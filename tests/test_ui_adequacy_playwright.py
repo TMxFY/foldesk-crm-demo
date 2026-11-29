@@ -305,7 +305,8 @@ const {{ chromium }} = require('playwright');
   // 2. Astryx Phase 0 Design System assertions (Cyrillic Inter, NEVER Figtree, 1px white inset dark bezel)
   const designCheck = await page.evaluate(() => {{
     const bodyStyle = getComputedStyle(document.body);
-    const boxStyle = getComputedStyle(document.querySelector('.surface-box'));
+    const bezelEl = document.querySelector('#board .lead-card') || document.querySelector('.surface-subcard');
+    const boxStyle = getComputedStyle(bezelEl);
     return {{
       theme: document.documentElement.getAttribute('data-theme'),
       fontFamily: bodyStyle.fontFamily,
@@ -380,9 +381,10 @@ const {{ chromium }} = require('playwright');
     throw new Error(`#stat-dialogs must remain 4 after clicking waiting chip, got ${{dialogsStatAfterChip}}`);
   }}
 
-  // Uncheck waiting chip and switch to single session #2 (only 1 dialog)
+  // Uncheck waiting chip and switch to single session #2 via session popover (only 1 dialog)
   await page.locator('#s04 [data-chip="waiting"]').click();
   await page.waitForTimeout(250);
+  await page.locator('#inbox-account-filter-btn').click();
   await page.locator('#inbox-session-switcher [data-session-filter="2"]').click();
   await page.waitForTimeout(300);
   const singleSessionRows = await page.locator('#dialog-results .dialog').count();
@@ -394,10 +396,12 @@ const {{ chromium }} = require('playwright');
     throw new Error(`#stat-dialogs must remain 4 after switching to 1 session, got ${{dialogsStatAfterSession}}`);
   }}
 
-  // Switch back to all sessions & open dialog to verify 1-click "Открыть в Telegram ↗"
+  // Switch back to all sessions & open dialog to verify 1-click "Открыть в Telegram ↗" inside #inbox-account-picker-popover
+  await page.locator('#inbox-account-filter-btn').click();
   await page.locator('#inbox-session-switcher [data-session-filter="all"]').click();
   await page.waitForTimeout(250);
   await page.locator('#dialog-results .dialog').filter({{ hasText: 'Алексей SaaS' }}).first().click();
+  await page.locator('#inbox-account-picker-btn').click();
   const openTgBtn = page.locator('#thread-open-tg-btn');
   await openTgBtn.waitFor({{ state: 'visible' }});
   const openTgText = (await openTgBtn.textContent()).trim();
@@ -406,6 +410,7 @@ const {{ chromium }} = require('playwright');
   if (openTgText !== 'Открыть в Telegram ↗' || openTgHref !== 'tg://resolve?domain=active_lead' || openTgFallback !== 'https://t.me/active_lead') {{
     throw new Error(`Unexpected Открыть в Telegram button: text=${{openTgText}} href=${{openTgHref}} fallback=${{openTgFallback}}`);
   }}
+  await page.keyboard.press('Escape');
   await page.waitForTimeout(200);
   const waitingChipCountAfterSelect = (await page.locator('#s04 [data-chip-count="waiting"]').textContent()).trim();
   if (waitingChipCountAfterSelect !== '2') {{
@@ -414,7 +419,7 @@ const {{ chromium }} = require('playwright');
 
   // 5. "В CRM" search MUST NOT mutate Kanban / state.leads!
   await page.locator('#q').fill('Алексей');
-  await page.locator('#search-form button[type="submit"]').click();
+  await page.locator('#q').press('Enter');
   await page.waitForTimeout(350);
   const searchedRows = await page.locator('#dialog-results .dialog').count();
   if (searchedRows !== 1) {{

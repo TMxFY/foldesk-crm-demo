@@ -837,6 +837,9 @@ const {{ chromium }} = require('playwright');
   // 5. Inbox v2 React: #inbox-connect-account-btn AND Account Picker #inbox-picker-manage-accounts-btn open modal
   await page.locator('a[data-sheet-link="inbox"]').first().click();
   await page.locator('#inbox-v2-host[data-inbox-v2="mounted"]').waitFor({{ state: 'visible', timeout: 15000 }});
+  const sessionPopTrigger = page.locator('#inbox-account-filter-btn');
+  await sessionPopTrigger.waitFor({{ state: 'visible' }});
+  await sessionPopTrigger.click();
   const inboxConnectBtn = page.locator('#inbox-connect-account-btn');
   await inboxConnectBtn.waitFor({{ state: 'visible' }});
   await page.screenshot({{ path: {str(shot_inbox)!r} }});

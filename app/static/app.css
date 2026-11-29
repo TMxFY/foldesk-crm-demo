@@ -9121,10 +9121,18 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   box-shadow: var(--bezel-low);
 }
 
+.pipeline-v7-host,
+.pipeline-v7-root {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .v7-subview-root {
   display: flex;
   flex-direction: column;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 100vh;
   background: var(--bg-canvas);
 }
@@ -9133,10 +9141,13 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   display: flex;
   flex-direction: column;
   gap: 0;
+  min-width: 0;
 }
 
 .subview-scroll {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   overflow-y: auto;
   padding: 20px 28px 28px;
 }

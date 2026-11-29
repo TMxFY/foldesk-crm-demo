@@ -330,12 +330,22 @@ export function PipelineV7() {
       setLeads((prev) =>
         prev.map((item) => (Number(item.id) === Number(leadId) ? { ...item, ...patch } : item)),
       );
+      setDrawerProfile((prev) =>
+        prev?.lead && Number(prev.lead.id) === Number(leadId)
+          ? { ...prev, lead: { ...prev.lead, ...patch } }
+          : prev,
+      );
       try {
         const updated = await patchLeadApi(leadId, patch);
         setLeads((prev) =>
           prev.map((item) =>
             Number(item.id) === Number(leadId) ? { ...item, ...(updated as PipeLead) } : item,
           ),
+        );
+        setDrawerProfile((prev) =>
+          prev?.lead && Number(prev.lead.id) === Number(leadId)
+            ? { ...prev, lead: { ...prev.lead, ...(updated as PipeLead) } }
+            : prev,
         );
         window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
         if (toastMsg) showToast(toastMsg, "ok");
@@ -464,9 +474,9 @@ export function PipelineV7() {
     [allStageOptions],
   );
 
-  const effDrawerLead: PipeLead | null = drawerProfile?.lead
-    ? { ...drawerLead, ...(drawerProfile.lead as PipeLead) }
-    : drawerLead;
+  const effDrawerLead: PipeLead | null = drawerLead
+    ? (drawerProfile?.lead ? { ...(drawerProfile.lead as PipeLead), ...drawerLead } : drawerLead)
+    : (drawerProfile?.lead as PipeLead | undefined) ?? null;
   const drawerTg = drawerProfile?.telegram_profile || null;
   const drawerOutreach = Array.isArray(drawerProfile?.outreach) ? drawerProfile.outreach[0] : null;
   const drawerRecentMessages = Array.isArray(drawerProfile?.recent_messages)

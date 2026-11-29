@@ -1881,7 +1881,7 @@ function renderAccounts() {
   const accountsSection = document.querySelector("#accounts");
   const summaryBar = document.querySelector("#accounts-summary-bar");
   const purgeBtn = document.querySelector("#purge-dead-accounts-btn");
-  list.replaceChildren();
+  if (list) list.replaceChildren();
   const connected = state.accounts.filter((account) => account.status === "connected");
   const activePoolAccounts = state.accounts.filter(isAccountPoolActive);
   const deadAccounts = state.accounts.filter((account) => !isAccountPoolActive(account));
@@ -5369,18 +5369,23 @@ function paintCard(lead) {
     timeline,
     renderLeadEventsSection(lead),
   ].filter(Boolean);
-  document.querySelector("#lead-card").replaceChildren(
-    el("div", { className: "panel", "aria-labelledby": "card-name" }, profile),
-  );
+  const legacyLeadCard = document.querySelector("#s09 #lead-card");
+  if (legacyLeadCard) {
+    legacyLeadCard.replaceChildren(
+      el("div", { className: "panel", "aria-labelledby": "card-name" }, profile),
+    );
+  }
   setView("#card-view", "filled");
 }
 
 function pipelineFilters() {
+  const stageNode = document.querySelector("#stage-filter");
+  const folderNode = document.querySelector("#folder-filter");
   const channelNode = document.querySelector("#channel-filter");
   const followupNode = document.querySelector("#followup-filter");
   return {
-    status: document.querySelector("#stage-filter").value,
-    folderId: document.querySelector("#folder-filter").value,
+    status: stageNode ? stageNode.value : "",
+    folderId: folderNode ? folderNode.value : "",
     channel: channelNode ? channelNode.value : "",
     followup: followupNode ? followupNode.value : "",
   };
@@ -5389,8 +5394,10 @@ function pipelineFilters() {
 function updateFilterNote() {
   const { status, folderId, channel, followup } = pipelineFilters();
   const on = Boolean(status || folderId || channel || followup || state.leadQuery);
-  document.querySelector("#filter-note").hidden = !on;
-  document.querySelector("#board").dataset.filtered = on ? "true" : "false";
+  const noteNode = document.querySelector("#filter-note");
+  if (noteNode) noteNode.hidden = !on;
+  const boardNode = document.querySelector("#board");
+  if (boardNode) boardNode.dataset.filtered = on ? "true" : "false";
 }
 
 function renderFolderFilter() {
@@ -5439,19 +5446,23 @@ async function loadViews() {
 }
 
 function applyPipelineView(view) {
-  document.querySelector("#stage-filter").value = view.status || "";
+  const stageEl = document.querySelector("#stage-filter");
+  if (stageEl) stageEl.value = view.status || "";
   const folder = document.querySelector("#folder-filter");
   const folderId = view.folder_id == null ? "" : String(view.folder_id);
-  if (folderId && ![...folder.options].some((option) => option.value === folderId)) {
-    folder.append(el("option", { value: folderId }, [`Папка ${folderId}`]));
+  if (folder) {
+    if (folderId && ![...folder.options].some((option) => option.value === folderId)) {
+      folder.append(el("option", { value: folderId }, [`Папка ${folderId}`]));
+    }
+    folder.value = folderId;
   }
-  folder.value = folderId;
   renderBoard();
   renderLeadTable();
 }
 
 async function savePipelineView() {
   const field = document.querySelector("#view-name");
+  if (!field) return;
   const name = field.value.trim();
   if (!name) {
     toast("Укажите имя вида", "error");
@@ -5468,21 +5479,26 @@ async function savePipelineView() {
     },
   });
   await loadViews();
-  document.querySelector("#saved-view").value = String(saved.id);
+  const savedSel = document.querySelector("#saved-view");
+  if (savedSel) savedSel.value = String(saved.id);
   toast("Вид сохранён", "ok");
 }
 
 async function resetPipelineView() {
-  document.querySelector("#stage-filter").value = "";
-  document.querySelector("#folder-filter").value = "";
+  const stageEl = document.querySelector("#stage-filter");
+  if (stageEl) stageEl.value = "";
+  const folderEl = document.querySelector("#folder-filter");
+  if (folderEl) folderEl.value = "";
   const channelNode = document.querySelector("#channel-filter");
   if (channelNode) channelNode.value = "";
   const followupNode = document.querySelector("#followup-filter");
   if (followupNode) followupNode.value = "";
   const pipelineSearchNode = document.querySelector("#pipeline-quick-search");
   if (pipelineSearchNode) pipelineSearchNode.value = "";
-  document.querySelector("#saved-view").value = "";
-  document.querySelector("#view-name").value = "";
+  const savedEl = document.querySelector("#saved-view");
+  if (savedEl) savedEl.value = "";
+  const viewNameEl = document.querySelector("#view-name");
+  if (viewNameEl) viewNameEl.value = "";
   if (!isInboxV2Active() && state.mode === "crm") {
     const query = document.querySelector("#q");
     if (query) query.value = "";
@@ -6739,7 +6755,8 @@ async function searchTelegram(query) {
   if (!connected.length && (!select || !select.value)) {
     state.dialogs = [];
     state.inbox = "error";
-    document.querySelector("#inbox-error").textContent = "Нет подключённого аккаунта";
+    const inboxErr = document.querySelector("#inbox-error");
+    if (inboxErr) inboxErr.textContent = "Нет подключённого аккаунта";
     setView("#inbox-view", "error");
     return;
   }
@@ -7955,22 +7972,31 @@ if (reminderScopesEl) {
   });
 }
 
-document.querySelector("#stage-filter").addEventListener("change", () => {
-  document.querySelector("#saved-view").value = "";
-  renderBoard();
-  renderLeadTable();
-});
+const stageFilterEl = document.querySelector("#stage-filter");
+if (stageFilterEl) {
+  stageFilterEl.addEventListener("change", () => {
+    const sv = document.querySelector("#saved-view");
+    if (sv) sv.value = "";
+    renderBoard();
+    renderLeadTable();
+  });
+}
 
-document.querySelector("#folder-filter").addEventListener("change", () => {
-  document.querySelector("#saved-view").value = "";
-  renderBoard();
-  renderLeadTable();
-});
+const folderFilterEl = document.querySelector("#folder-filter");
+if (folderFilterEl) {
+  folderFilterEl.addEventListener("change", () => {
+    const sv = document.querySelector("#saved-view");
+    if (sv) sv.value = "";
+    renderBoard();
+    renderLeadTable();
+  });
+}
 
 const channelFilterSelect = document.querySelector("#channel-filter");
 if (channelFilterSelect) {
   channelFilterSelect.addEventListener("change", () => {
-    document.querySelector("#saved-view").value = "";
+    const sv = document.querySelector("#saved-view");
+    if (sv) sv.value = "";
     renderBoard();
     renderLeadTable();
   });
@@ -7979,65 +8005,80 @@ if (channelFilterSelect) {
 const followupFilterSelect = document.querySelector("#followup-filter");
 if (followupFilterSelect) {
   followupFilterSelect.addEventListener("change", () => {
-    document.querySelector("#saved-view").value = "";
+    const sv = document.querySelector("#saved-view");
+    if (sv) sv.value = "";
     renderBoard();
     renderLeadTable();
   });
 }
 
-document.querySelector("#save-view").addEventListener("click", () => {
-  savePipelineView()
-    .then(() => closeSheetPopup())
-    .catch((error) => toast(error.message, "error"));
-});
-
-document.querySelector("#saved-view").addEventListener("change", (event) => {
-  const id = event.target.value;
-  if (!id) return;
-  const view = (state.views || []).find((item) => String(item.id) === id);
-  if (view) applyPipelineView(view);
-});
-
-document.querySelector("#reset-view").addEventListener("click", () => {
-  resetPipelineView().catch((error) => {
-    const node = document.querySelector("#board-error");
-    if (node) node.textContent = error.message;
-    setView("#board-view", "error");
-    toast(error.message, "error");
+const saveViewBtn = document.querySelector("#save-view");
+if (saveViewBtn) {
+  saveViewBtn.addEventListener("click", () => {
+    savePipelineView()
+      .then(() => closeSheetPopup())
+      .catch((error) => toast(error.message, "error"));
   });
-});
+}
 
-document.querySelector("#to-leads").addEventListener("click", async () => {
-  const dialog = state.selectedDialog;
-  const accountId = Number(document.querySelector("#tg-account").value);
-  const button = document.querySelector("#to-leads");
-  if (!dialog || !accountId) {
-    toast("Нет подключённого аккаунта", "error");
-    return;
-  }
-  button.disabled = true;
-  button.setAttribute("aria-busy", "true");
-  try {
-    const lead = await api("/api/leads", {
-      method: "POST",
-      body: {
-        account_id: accountId,
-        telegram_user_id: dialog.telegram_user_id,
-        username: dialog.username,
-        name: dialog.name,
-      },
+const savedViewEl = document.querySelector("#saved-view");
+if (savedViewEl) {
+  savedViewEl.addEventListener("change", (event) => {
+    const id = event.target.value;
+    if (!id) return;
+    const view = (state.views || []).find((item) => String(item.id) === id);
+    if (view) applyPipelineView(view);
+  });
+}
+
+const resetViewBtn = document.querySelector("#reset-view");
+if (resetViewBtn) {
+  resetViewBtn.addEventListener("click", () => {
+    resetPipelineView().catch((error) => {
+      const node = document.querySelector("#board-error");
+      if (node) node.textContent = error.message;
+      setView("#board-view", "error");
+      toast(error.message, "error");
     });
-    state.leadCache[lead.id] = lead;
-    await loadLeads(state.leadQuery, lead.id);
-    toast("Записан в лиды", "ok");
-  } catch (error) {
-    document.querySelector("#side-error").textContent = error.message;
-    toast(error.message, "error");
-  } finally {
-    button.disabled = false;
-    button.removeAttribute("aria-busy");
-  }
-});
+  });
+}
+
+const toLeadsBtn = document.querySelector("#to-leads");
+if (toLeadsBtn) {
+  toLeadsBtn.addEventListener("click", async () => {
+    const dialog = state.selectedDialog;
+    const tgAccEl = document.querySelector("#tg-account");
+    const accountId = Number((tgAccEl && tgAccEl.value) || 0);
+    const button = document.querySelector("#to-leads");
+    if (!dialog || !accountId) {
+      toast("Нет подключённого аккаунта", "error");
+      return;
+    }
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    try {
+      const lead = await api("/api/leads", {
+        method: "POST",
+        body: {
+          account_id: accountId,
+          telegram_user_id: dialog.telegram_user_id,
+          username: dialog.username,
+          name: dialog.name,
+        },
+      });
+      state.leadCache[lead.id] = lead;
+      await loadLeads(state.leadQuery, lead.id);
+      toast("Записан в лиды", "ok");
+    } catch (error) {
+      const sideErr = document.querySelector("#side-error");
+      if (sideErr) sideErr.textContent = error.message;
+      toast(error.message, "error");
+    } finally {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+    }
+  });
+}
 
 {
   const tgWebNewChatForm = document.querySelector("#tg-web-new-chat-form");
@@ -10950,7 +10991,7 @@ async function boot() {
     renderScheduleDays();
     renderCrmProperties();
     const addStageBtn = document.querySelector("#add-stage-btn");
-    if (addStageBtn && !addStageBtn.dataset.bound) {
+    if (addStageBtn && !addStageBtn.dataset.bound && !window.__PIPELINE_V7_ACTIVE__) {
       addStageBtn.dataset.bound = "1";
       addStageBtn.addEventListener("click", () => promptCreateStage());
     }
@@ -10978,7 +11019,8 @@ async function boot() {
       if (mySeq !== bootSeq) return;
       initialLeadsFailed = true;
       failRegion("#leads-view", "#leads-error", error);
-      document.querySelector("#board-error").textContent = error.message;
+      const boardErr1 = document.querySelector("#board-error");
+      if (boardErr1) boardErr1.textContent = error.message;
       setView("#board-view", "error");
     }
     if (mySeq !== bootSeq) return;
@@ -11052,7 +11094,8 @@ async function boot() {
       } catch (error) {
         if (mySeq !== bootSeq) return;
         failRegion("#leads-view", "#leads-error", error);
-        document.querySelector("#board-error").textContent = error.message;
+        const boardErr2 = document.querySelector("#board-error");
+        if (boardErr2) boardErr2.textContent = error.message;
         setView("#board-view", "error");
       }
     } else {

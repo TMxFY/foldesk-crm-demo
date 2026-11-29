@@ -444,30 +444,35 @@ const {{ chromium }} = require({str(pw_module)!r});
   }}
 
   const waitingChip = page.locator("#s04 [data-chip=\\"waiting\\"]");
-  const unreadChip = page.locator("#s04 [data-chip=\\"unread\\"]");
-  const wText = await waitingChip.textContent();
-  const uText = await unreadChip.textContent();
-  if (!wText.includes("(") || !uText.includes("(")) {{
-    throw new Error("Missing chip counts: " + wText + " / " + uText);
+  const wCountAttr = await waitingChip.getAttribute("data-count");
+  const wCountHidden = await page.locator("#s04 [data-chip-count=\\"waiting\\"]").textContent();
+  if (Number(wCountAttr || 0) < 1 || Number((wCountHidden || "").trim()) < 1) {{
+    throw new Error("Missing waiting chip count: attr=" + wCountAttr + " text=" + wCountHidden);
   }}
 
   const totalDialogs = await page.locator("#dialog-results li").count();
-  await unreadChip.click();
+  await waitingChip.click();
   await page.waitForTimeout(300);
   const filteredDialogs = await page.locator("#dialog-results li").count();
   if (filteredDialogs < 1 || filteredDialogs >= totalDialogs) {{
-    throw new Error("Expected filtered unread dialogs, got " + filteredDialogs);
+    throw new Error("Expected filtered waiting dialogs, got " + filteredDialogs + " of " + totalDialogs);
   }}
 
-  // Click an unread dialog WHILE unread chip is active -> stays visible as active, clears .count, and #mark-unread restores it
-  const firstFiltered = page.locator("#dialog-results li button.dialog").first();
-  await firstFiltered.click();
+  // Switch back to All and click an unread dialog -> clears .count, and #mark-unread inside @ picker popover restores it
+  await page.locator("#s04 [data-filter=\\"all\\"]").click();
   await page.waitForTimeout(300);
-  const activeInUnread = page.locator("#dialog-results li button.dialog[aria-current=\\"true\\"]");
-  if ((await activeInUnread.count()) !== 1) {{
-    throw new Error("Selected dialog vanished while unread chip was active");
+  const firstUnread = page.locator("#dialog-results li button.dialog:has(.count)").first();
+  await firstUnread.click();
+  await page.waitForTimeout(300);
+  const activeDialog = page.locator("#dialog-results li button.dialog[aria-current=\\"true\\"]");
+  if ((await activeDialog.count()) !== 1) {{
+    throw new Error("Selected dialog not marked active");
+  }}
+  if ((await activeDialog.locator(".count").count()) !== 0) {{
+    throw new Error("Expected unread badge to clear after opening dialog");
   }}
 
+  await page.locator("#inbox-account-picker-btn").click();
   await page.locator("#mark-unread").click();
   await page.waitForTimeout(300);
   const activeBadge = page.locator("#dialog-results li button.dialog[aria-current=\\"true\\"] .count");

@@ -21,17 +21,16 @@ test.afterEach(() => {
 test('F27-B6 Unified lead_events timeline in #s06/#s09 and focus/today API flow in 4-tab UI', async ({ page }) => {
   await page.locator('#seed-demo').click();
   await expect(page.locator('#seed-demo')).not.toHaveAttribute('aria-busy', 'true', { timeout: 10000 });
+  await page.locator('a[data-sheet-link="inbox"]').first().click();
   await expect(page.locator('#dialog-results .dialog').first()).toBeVisible();
 
-  // 1. Select dialog for 'Алексей Соколов · TON Labs', open Deal Popup (#s06), and verify compact event timeline
+  // 1. Select dialog for 'Алексей Соколов · TON Labs' and verify compact event timeline in #inbox-client-panel
   const alexDialog = page.locator('#dialog-results .dialog').filter({ hasText: 'Алексей Соколов' }).first();
   await alexDialog.click();
-  await page.locator('#open-deal-popup-btn').click();
-  const sideTimeline = page.locator('#side-card .lead-events-section .event-timeline');
+  const sideTimeline = page.locator('#inbox-client-panel .lead-events-section .event-timeline');
   await expect(sideTimeline).toBeVisible();
   const sideItemsCount = await sideTimeline.locator('.event-timeline-item').count();
   expect(sideItemsCount).toBeGreaterThanOrEqual(2);
-  await page.keyboard.press('Escape');
 
   // 2. Verify /api/focus/today lists waiting replies, due reminders/tasks, and stale leads, and completing reduces counts
   const focusResBefore = await page.request.get('/api/focus/today');
@@ -61,27 +60,37 @@ test('F27-B6 Unified lead_events timeline in #s06/#s09 and focus/today API flow 
     : (focusAfter.due_reminders || []).filter((x: { kind?: string }) => x.kind === 'task')).length;
   expect(dueAfter + tasksAfter).toBe(dueReminders.length + openTasks.length - 2);
 
-  // 3. Switch to Лиды tab, open 'Илья Ковалёв · CloudNine' card (#s09), and verify timeline + status_changed event
+  // 3. Switch to Лиды tab, open 'Илья Ковалёв · CloudNine' PipelineV7 drawer (#lead-card)
   await page.locator('.nav a[data-sheet-link="leads"]').click();
   const ilyaCard = page.locator('#board .lead-card').filter({ hasText: 'Илья Ковалёв' }).first();
   await expect(ilyaCard).toBeVisible();
+  const ilyaId = await ilyaCard.getAttribute('data-lead-id');
+  expect(ilyaId).toBeTruthy();
   await ilyaCard.click();
 
-  const cardName = page.locator('#lead-card #card-name');
-  await expect(cardName).toBeVisible();
-  await expect(cardName).toContainText('Илья Ковалёв');
+  const drawerTitle = page.locator('.lead-drawer .v7-drawer-title');
+  await expect(drawerTitle).toBeVisible();
+  await expect(drawerTitle).toContainText('Илья Ковалёв');
 
-  const cardTimeline = page.locator('#lead-card .lead-events-section .event-timeline');
-  await expect(cardTimeline).toBeVisible();
-  const initialCardEventCount = await cardTimeline.locator('.event-timeline-item').count();
+  const cardBeforeRes = await page.request.get(`/api/leads/${ilyaId}/card`);
+  expect(cardBeforeRes.ok()).toBeTruthy();
+  const cardBefore = await cardBeforeRes.json();
+  const initialCardEventCount = (cardBefore.events || []).length;
   expect(initialCardEventCount).toBeGreaterThanOrEqual(3);
 
-  // 4. Change status on #lead-card and verify new status_changed event appears in #s09 timeline
+  // 4. Change status on #lead-card and verify new status_changed event appears in card API & Inbox timeline
   const cardStatusSelect = page.locator('#lead-card select[aria-label="Статус"]');
   await cardStatusSelect.selectOption('won');
+  await expect(cardStatusSelect).toHaveValue('won');
 
-  await expect(page.locator('#lead-card #card-name')).toContainText('Илья Ковалёв');
-  await expect(cardTimeline.locator('.event-timeline-item[data-event-type="status_changed"]').first()).toContainText('won');
-  const updatedCardEventCount = await cardTimeline.locator('.event-timeline-item').count();
-  expect(updatedCardEventCount).toBeGreaterThan(initialCardEventCount);
+  await expect.poll(async () => {
+    const r = await page.request.get(`/api/leads/${ilyaId}/card`);
+    const d = await r.json();
+    return (d.events || []).length;
+  }).toBeGreaterThan(initialCardEventCount);
+
+  await page.locator('.lead-drawer button', { hasText: 'Открыть переписку' }).click();
+  const inboxTimeline = page.locator('#inbox-client-panel .lead-events-section .event-timeline');
+  await expect(inboxTimeline).toBeVisible();
+  await expect(inboxTimeline.locator('.event-timeline-item[data-event-type="status_changed"]').first()).toContainText('won');
 });
