@@ -524,34 +524,35 @@ function pickReauthTargetAccount(account, accountId) {
 
 function focusAccountsModalAuthField(tabMode) {
   window.requestAnimationFrame(() => {
+    if (!isAccountsInModal()) return;
     const box = document.querySelector("#account-auth-box");
     if (!box) return;
     if (tabMode === "session") {
       const target = box.querySelector("#session-import-text");
-      if (target && target.focus) target.focus();
+      if (target && target.focus) target.focus({ preventScroll: true });
       return;
     }
     if (tabMode === "whatsapp") {
       const waPhone = box.querySelector("#wa-phone-input");
-      if (waPhone && waPhone.focus) waPhone.focus();
+      if (waPhone && waPhone.focus) waPhone.focus({ preventScroll: true });
       return;
     }
     const codeForm = box.querySelector("#code-form");
     const pwdForm = box.querySelector("#password-form");
     if (pwdForm && !pwdForm.hidden) {
-      box.querySelector("#password")?.focus();
+      box.querySelector("#password")?.focus({ preventScroll: true });
       return;
     }
     if (codeForm && !codeForm.hidden) {
-      box.querySelector("#code")?.focus();
+      box.querySelector("#code")?.focus({ preventScroll: true });
       return;
     }
     const phoneInput = box.querySelector("#phone");
     if (phoneInput && phoneInput.value) {
       const submitBtn = box.querySelector('#login-form button[type="submit"]');
-      if (submitBtn && submitBtn.focus) submitBtn.focus();
+      if (submitBtn && submitBtn.focus) submitBtn.focus({ preventScroll: true });
     } else if (phoneInput && phoneInput.focus) {
-      phoneInput.focus();
+      phoneInput.focus({ preventScroll: true });
     }
   });
 }
@@ -571,6 +572,11 @@ function openAccountsModal(opts = {}) {
     state.outreachSubView = "accounts";
     activateSheet("outreach", true);
     return;
+  }
+
+  if (!dialog.open) {
+    const savedScrollY = window.scrollY;
+    dialog.dataset.savedScrollY = String(savedScrollY);
   }
 
   clearAccountsModalStatus();
@@ -910,7 +916,7 @@ function syncSheetVisibility(opts = {}) {
       : (showLeads && isManualQueueSub ? manualQueuesSec : document.querySelector(`#${active}`)));
   if (!opts || !opts.preserveScroll) {
     triggerSheetEntrance(activeNode);
-    window.requestAnimationFrame(() => window.scrollTo(0, 0));
+    window.scrollTo(0, 0);
   }
 }
 
@@ -6931,7 +6937,7 @@ async function startWhatsappLogin(mode) {
   const rawPhone = (phoneInput && phoneInput.value.trim()) || "";
   if (mode === "code" && !rawPhone) {
     toast("Укажите номер телефона WhatsApp", "error");
-    if (phoneInput) phoneInput.focus();
+    if (phoneInput) phoneInput.focus({ preventScroll: true });
     return;
   }
   const phone = rawPhone;
@@ -7098,7 +7104,7 @@ bindBusy(document.querySelector("#login-form"), async (event) => {
   document.querySelector("#code-form").hidden = false;
   document.querySelector("#password-form").hidden = true;
   await loadAccounts();
-  document.querySelector("#code")?.focus();
+  document.querySelector("#code")?.focus({ preventScroll: true });
 });
 
 let uploadedSessionFilename = "";
@@ -7220,7 +7226,7 @@ bindBusy(document.querySelector("#code-form"), async (event) => {
     closeSheetPopup();
     toast("Аккаунт подключён", "ok");
   } else if (result.status === "pending_password") {
-    document.querySelector("#password")?.focus();
+    document.querySelector("#password")?.focus({ preventScroll: true });
   }
   await loadAccounts();
   if (result.status === "connected") await loadInbox();
@@ -8748,7 +8754,7 @@ if (accountReauthResetBtn) {
     clearReauthBanner();
     resetAccountAuthFormState();
     switchAuthTab("phone");
-    document.querySelector("#phone")?.focus();
+    document.querySelector("#phone")?.focus({ preventScroll: true });
   });
 }
 
@@ -8756,6 +8762,9 @@ const accountsDialogEl = document.querySelector("#accounts-modal");
 if (accountsDialogEl) {
   accountsDialogEl.addEventListener("close", () => {
     accountsDialogEl.returnValue = "";
+    const rawSavedY = accountsDialogEl.dataset.savedScrollY;
+    const savedY = rawSavedY != null && rawSavedY !== "" ? Number(rawSavedY) : NaN;
+    delete accountsDialogEl.dataset.savedScrollY;
     const accountsSection = document.querySelector("#accounts");
     const homePane = document.querySelector("#outreach-accounts-pane");
     if (accountsSection) {
@@ -8769,6 +8778,10 @@ if (accountsDialogEl) {
     resetAccountAuthFormState();
     clearAccountsModalStatus();
     syncSheetVisibility({ preserveScroll: true });
+    if (Number.isFinite(savedY)) {
+      window.scrollTo(0, savedY);
+      window.requestAnimationFrame(() => window.scrollTo(0, savedY));
+    }
   });
 
   if (!("closedBy" in HTMLDialogElement.prototype)) {
