@@ -1,47 +1,21 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CalendarClock, Pencil, Search, UserPlus } from "lucide-react";
 import { apiFetch, fetchAccountsApi } from "../api";
 import type { AccountItem } from "../types";
 import { accountDisplayHandle, isAccountDead } from "../utils/format";
+import {
+  CampaignStudioModal,
+  LEADGEN_SOURCES,
+  RecipientImportModal,
+  SendingScheduleModal,
+  resolveCampaignSteps,
+  type CampaignRaw,
+  type CampaignRecipientRaw,
+} from "./OutreachModalsV7";
 
-interface CampaignStepRaw {
-  step_order?: number;
-  delay_hours?: number;
-  template_text?: string;
-  text?: string;
-}
-
-interface CampaignRaw {
-  id: number;
-  name: string;
-  status: string;
-  daily_limit?: number | null;
-  sent_today?: number | null;
-  pending_count?: number | null;
-  in_progress_count?: number | null;
-  replied_count?: number | null;
-  completed_count?: number | null;
-  total_recipients?: number | null;
-  account_id?: number | null;
-  account_ids?: number[];
-  accounts?: Array<{
-    id: number;
-    telegram_username?: string | null;
-    telegram_name?: string | null;
-    phone?: string | null;
-    sent_today?: number | null;
-    daily_limit?: number | null;
-  }>;
-  steps?: CampaignStepRaw[];
-  custom_step_templates?: Record<string, unknown> | null;
-  leadgen_sources?: string[];
-  recipients?: Array<{
-    status?: string;
-    current_step?: number;
-    last_sent_at?: string | null;
-  }>;
-  reply_rate_pct?: number | null;
-}
+type CampaignStatusFilter = "all" | "running" | "paused" | "draft" | "completed";
+type InspectorTab = "chain" | "recipients" | "settings";
+type RecipientFilter = "all" | "step0" | "in_progress" | "replied" | "failed";
 
 interface DryRunPreviewItem {
   recipient_id?: number;
@@ -63,6 +37,22 @@ interface DryRunModalState {
   sendingCanary: boolean;
 }
 
+const CAMPAIGN_FILTERS: Array<{ key: CampaignStatusFilter; label: string }> = [
+  { key: "all", label: "Все" },
+  { key: "running", label: "Активные" },
+  { key: "paused", label: "На паузе" },
+  { key: "draft", label: "Черновики" },
+  { key: "completed", label: "Завершённые" },
+];
+
+const RECIPIENT_FILTERS: Array<{ key: RecipientFilter; label: string }> = [
+  { key: "all", label: "Все" },
+  { key: "step0", label: "Очередь Step 0" },
+  { key: "in_progress", label: "В работе" },
+  { key: "replied", label: "Ответили" },
+  { key: "failed", label: "Ошибки" },
+];
+
 function getCampaignReplyRate(c: CampaignRaw): number {
   if (typeof c.reply_rate_pct === "number" && Number.isFinite(c.reply_rate_pct)) {
     return Math.round(c.reply_rate_pct * 10) / 10;
@@ -76,46 +66,17 @@ function getCampaignReplyRate(c: CampaignRaw): number {
   return Math.round((replied / sent) * 1000) / 10;
 }
 
-function stepLabel(order: number, delayHours: number): string {
-  if (order <= 1) return "Step 1 (сразу, step == 0)";
-  const days = delayHours >= 24 && delayHours % 24 === 0 ? `${delayHours / 24} дн.` : `${delayHours}ч`;
-  return `Follow-up ${order - 1} (+${days} при тишине)`;
-}
-
-function resolveCampaignSteps(camp: CampaignRaw | null): Array<{ label: string; text: string }> {
-  if (!camp) return [];
-  const rawSteps = Array.isArray(camp.steps) ? [...camp.steps] : [];
-  rawSteps.sort((a, b) => Number(a.step_order || 1) - Number(b.step_order || 1));
-  const custom = (camp.custom_step_templates || {}) as Record<string, unknown>;
-  if (!rawSteps.length) {
-    return [
-      {
-        label: "Step 1 (сразу, step == 0)",
-        text: String(custom.step1 || custom.step1_text || "Шаблон Step 1 не задан"),
-      },
-    ];
-  }
-  return rawSteps.map((s, idx) => {
-    const order = Number(s.step_order || idx + 1);
-    const delay = Number(s.delay_hours ?? (order === 1 ? 0 : 48));
-    const customKey = `step${order}`;
-    const customVal = custom[customKey] ?? custom[`${customKey}_text`];
-    const overrideText =
-      typeof customVal === "string"
-        ? customVal
-        : customVal && typeof customVal === "object" && "template_text" in customVal
-          ? String((customVal as { template_text?: unknown }).template_text || "")
-          : "";
-    return {
-      label: stepLabel(order, delay),
-      text: overrideText || String(s.template_text || s.text || ""),
-    };
-  });
+function normalizeCampaignStatus(status: string | undefined): CampaignStatusFilter {
+  const st = String(status || "draft").toLowerCase();
+  if (st === "running" || st === "active") return "running";
+  if (st === "paused") return "paused";
+  if (st === "completed") return "completed";
+  return "draft";
 }
 
 function statusPill(status: string) {
-  const st = String(status || "draft").toLowerCase();
-  if (st === "running" || st === "active") {
+  const st = normalizeCampaignStatus(status);
+  if (st === "running") {
     return <span className="status-chip-sm ok">Активна</span>;
   }
   if (st === "paused") {
@@ -127,12 +88,70 @@ function statusPill(status: string) {
   return <span className="status-chip-sm">Черновик</span>;
 }
 
+function recipientStatusPill(status: string | null | undefined) {
+  const st = String(status || "pending").toLowerCase();
+  if (st === "replied") return <span className="status-chip-sm ok">Ответил</span>;
+  if (st === "failed") return <span className="status-chip-sm danger">Ошибка</span>;
+  if (st === "in_progress") return <span className="status-chip-sm warn">В работе</span>;
+  if (st === "completed") return <span className="status-chip-sm">Завершён</span>;
+  return <span className="status-chip-sm">Очередь</span>;
+}
+
+function formatSentStamp(raw: string | null | undefined): string {
+  if (!raw) return "Ещё не отправлялось";
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function matchesRecipientFilter(rec: CampaignRecipientRaw, filter: RecipientFilter): boolean {
+  const st = String(rec.status || "pending").toLowerCase();
+  const step = Number(rec.current_step ?? 0);
+  if (filter === "all") return true;
+  if (filter === "step0") return st === "pending" || step === 0;
+  if (filter === "in_progress") return st === "in_progress" || st === "completed";
+  if (filter === "replied") return st === "replied";
+  if (filter === "failed") return st === "failed";
+  return true;
+}
+
 export function OutreachV7() {
   const [campaigns, setCampaigns] = useState<CampaignRaw[]>([]);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [detailCampaign, setDetailCampaign] = useState<CampaignRaw | null>(null);
+  const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [showHealthStrip, setShowHealthStrip] = useState<boolean>(false);
+
+  // Toolbar filters
+  const [statusFilter, setStatusFilter] = useState<CampaignStatusFilter>("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+
+  // Inspector tabs & recipient sub-filter
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("chain");
+  const [recipientFilter, setRecipientFilter] = useState<RecipientFilter>("all");
+  const [recipientQuery, setRecipientQuery] = useState<string>("");
+
+  // Modals
+  const [studioModal, setStudioModal] = useState<{
+    open: boolean;
+    mode: "create" | "edit";
+    campaignId: number | null;
+    initialCampaign: CampaignRaw | null;
+  }>({
+    open: false,
+    mode: "create",
+    campaignId: null,
+    initialCampaign: null,
+  });
+  const [importModalCampaignId, setImportModalCampaignId] = useState<number | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState<boolean>(false);
 
   const [dryRun, setDryRun] = useState<DryRunModalState>({
     open: false,
@@ -143,16 +162,27 @@ export function OutreachV7() {
     sendingCanary: false,
   });
 
-  // New Campaign Modal
-  const [newOpen, setNewOpen] = useState<boolean>(false);
-  const [newName, setNewName] = useState<string>("");
-  const [newLimit, setNewLimit] = useState<string>("20");
-  const [newStep1, setNewStep1] = useState<string>("");
-  const [newStep2, setNewStep2] = useState<string>("");
-  const [creating, setCreating] = useState<boolean>(false);
+  const detailSeqRef = useRef(0);
 
   const showToast = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
     window.__CRM_BRIDGE__?.showToast?.(msg, kind);
+  }, []);
+
+  const loadCampaignDetail = useCallback(async (cid: number) => {
+    const seq = ++detailSeqRef.current;
+    setDetailLoading(true);
+    try {
+      const full = await apiFetch<CampaignRaw>(`/api/campaigns/${cid}`);
+      if (seq === detailSeqRef.current && full) {
+        setDetailCampaign(full);
+      }
+    } catch {
+      /* fallback to list item if detail fetch transiently fails */
+    } finally {
+      if (seq === detailSeqRef.current) {
+        setDetailLoading(false);
+      }
+    }
   }, []);
 
   const loadData = useCallback(async () => {
@@ -190,7 +220,12 @@ export function OutreachV7() {
       void loadData();
     };
     const onOpenNew = () => {
-      setNewOpen(true);
+      setStudioModal({
+        open: true,
+        mode: "create",
+        campaignId: null,
+        initialCampaign: null,
+      });
     };
     window.addEventListener("softugc:campaigns-updated", onUpdated);
     window.addEventListener("softugc:open-new-campaign", onOpenNew);
@@ -200,10 +235,56 @@ export function OutreachV7() {
     };
   }, [loadData]);
 
-  const selected = useMemo(
-    () => campaigns.find((c) => Number(c.id) === Number(selectedId)) || campaigns[0] || null,
-    [campaigns, selectedId],
-  );
+  useEffect(() => {
+    if (selectedId == null) {
+      setDetailCampaign(null);
+      return;
+    }
+    void loadCampaignDetail(selectedId);
+  }, [selectedId, loadCampaignDetail]);
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<CampaignStatusFilter, number> = {
+      all: campaigns.length,
+      running: 0,
+      paused: 0,
+      draft: 0,
+      completed: 0,
+    };
+    for (const c of campaigns) {
+      const st = normalizeCampaignStatus(c.status);
+      counts[st] += 1;
+    }
+    return counts;
+  }, [campaigns]);
+
+  const filteredCampaigns = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return campaigns.filter((c) => {
+      if (statusFilter !== "all" && normalizeCampaignStatus(c.status) !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [c.name, ...(c.leadgen_sources || [])].filter(Boolean).join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }, [campaigns, statusFilter, searchQuery]);
+
+  const selected = useMemo(() => {
+    if (selectedId != null) {
+      const byId = campaigns.find((c) => Number(c.id) === Number(selectedId));
+      if (byId) return byId;
+    }
+    return filteredCampaigns[0] || campaigns[0] || null;
+  }, [campaigns, filteredCampaigns, selectedId]);
+
+  const activeDetail = useMemo(() => {
+    if (!selected) return null;
+    if (detailCampaign && Number(detailCampaign.id) === Number(selected.id)) {
+      return detailCampaign;
+    }
+    return selected;
+  }, [detailCampaign, selected]);
 
   const kpis = useMemo(() => {
     const activeAccs = accounts.filter((a) => !isAccountDead(a));
@@ -234,6 +315,9 @@ export function OutreachV7() {
       setCampaigns((prev) =>
         prev.map((c) => (Number(c.id) === Number(camp.id) ? { ...c, status: nextStatus } : c)),
       );
+      if (detailCampaign && Number(detailCampaign.id) === Number(camp.id)) {
+        setDetailCampaign((prev) => (prev ? { ...prev, status: nextStatus } : prev));
+      }
       try {
         await apiFetch(`/api/campaigns/${camp.id}`, {
           method: "PUT",
@@ -241,12 +325,15 @@ export function OutreachV7() {
         });
         showToast(`${camp.name}: ${nextStatus === "running" ? "Запущена" : "Пауза"}`, "ok");
         await loadData();
+        if (selectedId != null && Number(selectedId) === Number(camp.id)) {
+          await loadCampaignDetail(camp.id);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Не удалось изменить статус", "error");
         await loadData();
       }
     },
-    [loadData, showToast],
+    [detailCampaign, loadCampaignDetail, loadData, selectedId, showToast],
   );
 
   const handleOpenDryRun = useCallback(async (camp: CampaignRaw) => {
@@ -282,9 +369,10 @@ export function OutreachV7() {
 
   const handleApproveCanary = useCallback(async () => {
     if (!dryRun.campaign) return;
+    const targetId = dryRun.campaign.id;
     setDryRun((prev) => ({ ...prev, sendingCanary: true }));
     try {
-      await apiFetch(`/api/campaigns/${dryRun.campaign.id}/run`, {
+      await apiFetch(`/api/campaigns/${targetId}/run`, {
         method: "POST",
         body: { max_send: 1, respect_delays: true, dry_run: false },
       });
@@ -298,6 +386,9 @@ export function OutreachV7() {
       });
       showToast("Canary = 1 подтверждён и выполнен для 1-го получателя", "ok");
       await loadData();
+      if (selectedId != null && Number(selectedId) === Number(targetId)) {
+        await loadCampaignDetail(targetId);
+      }
     } catch (err) {
       setDryRun((prev) => ({
         ...prev,
@@ -305,62 +396,52 @@ export function OutreachV7() {
         error: err instanceof Error ? err.message : "Ошибка отправки Canary = 1",
       }));
     }
-  }, [dryRun.campaign, loadData, showToast]);
+  }, [dryRun.campaign, loadCampaignDetail, loadData, selectedId, showToast]);
 
-  const handleCreateCampaign = useCallback(
-    async (ev: React.FormEvent) => {
-      ev.preventDefault();
-      const name = newName.trim();
-      const step1 = newStep1.trim();
-      if (!name || !step1) return;
-      const legacyBrandRx = new RegExp("creator" + "\\s*os", "i");
-      if (legacyBrandRx.test(`${name} ${step1} ${newStep2}`)) {
-        showToast("Запрещено упоминание устаревшего бренда — используйте SoftUGC", "error");
-        return;
-      }
-      setCreating(true);
-      try {
-        const steps = [{ step_order: 1, delay_hours: 0, template_text: step1 }];
-        if (newStep2.trim()) {
-          steps.push({ step_order: 2, delay_hours: 48, template_text: newStep2.trim() });
-        }
-        const activeAccIds = accounts.filter((a) => !isAccountDead(a)).map((a) => a.id);
-        const created = await apiFetch<CampaignRaw>("/api/campaigns", {
-          method: "POST",
-          body: {
-            name,
-            daily_limit: Math.max(1, Number(newLimit) || 20),
-            account_id: activeAccIds[0] ?? null,
-            account_ids: activeAccIds,
-            status: "draft",
-            steps,
-          },
-        });
-        setNewOpen(false);
-        setNewName("");
-        setNewStep1("");
-        setNewStep2("");
-        if (created?.id) setSelectedId(created.id);
-        await loadData();
-        showToast("Кампания создана (черновик)", "ok");
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "Не удалось создать кампанию", "error");
-      } finally {
-        setCreating(false);
+  const handleStudioSaved = useCallback(
+    async (saved: CampaignRaw | null, action: "created" | "updated" | "deleted") => {
+      await loadData();
+      if (action === "created" && saved?.id) {
+        setSelectedId(saved.id);
+        setDetailCampaign(saved);
+        await loadCampaignDetail(saved.id);
+      } else if (action === "updated" && saved?.id) {
+        setDetailCampaign(saved);
+        await loadCampaignDetail(saved.id);
+      } else if (action === "deleted") {
+        setSelectedId(null);
+        setDetailCampaign(null);
       }
     },
-    [newName, newLimit, newStep1, newStep2, accounts, loadData, showToast],
+    [loadCampaignDetail, loadData],
   );
 
-  const selectedSteps = useMemo(() => resolveCampaignSteps(selected), [selected]);
+  const handleRecipientsImported = useCallback(async () => {
+    await loadData();
+    const targetId = importModalCampaignId ?? selectedId;
+    if (targetId != null) {
+      await loadCampaignDetail(targetId);
+    }
+  }, [importModalCampaignId, loadCampaignDetail, loadData, selectedId]);
+
+  const importModalCampaign = useMemo(() => {
+    if (importModalCampaignId == null) return null;
+    if (activeDetail && Number(activeDetail.id) === Number(importModalCampaignId)) {
+      return activeDetail;
+    }
+    return campaigns.find((c) => Number(c.id) === Number(importModalCampaignId)) || null;
+  }, [activeDetail, campaigns, importModalCampaignId]);
+
+  const selectedSteps = useMemo(() => resolveCampaignSteps(activeDetail), [activeDetail]);
 
   const selectedAccountTags = useMemo(() => {
-    if (!selected) return [];
-    const linked = Array.isArray(selected.accounts) && selected.accounts.length
-      ? selected.accounts
-      : accounts.filter((a) => (selected.account_ids || []).includes(a.id));
-    if (!linked.length && selected.account_id) {
-      const single = accounts.find((a) => Number(a.id) === Number(selected.account_id));
+    if (!activeDetail) return [];
+    const linked =
+      Array.isArray(activeDetail.accounts) && activeDetail.accounts.length
+        ? activeDetail.accounts
+        : accounts.filter((a) => (activeDetail.account_ids || []).includes(a.id));
+    if (!linked.length && activeDetail.account_id) {
+      const single = accounts.find((a) => Number(a.id) === Number(activeDetail.account_id));
       if (single) linked.push(single);
     }
     return linked.map((a) => {
@@ -369,7 +450,45 @@ export function OutreachV7() {
       const lim = Number(a.daily_limit ?? 20);
       return `${handle} (${sent}/${lim})`;
     });
-  }, [selected, accounts]);
+  }, [activeDetail, accounts]);
+
+  const recipients = useMemo(
+    () => (Array.isArray(activeDetail?.recipients) ? activeDetail.recipients : []),
+    [activeDetail],
+  );
+
+  const recipientCounts = useMemo(() => {
+    const out: Record<RecipientFilter, number> = {
+      all: recipients.length,
+      step0: 0,
+      in_progress: 0,
+      replied: 0,
+      failed: 0,
+    };
+    for (const r of recipients) {
+      if (matchesRecipientFilter(r, "step0")) out.step0 += 1;
+      if (matchesRecipientFilter(r, "in_progress")) out.in_progress += 1;
+      if (matchesRecipientFilter(r, "replied")) out.replied += 1;
+      if (matchesRecipientFilter(r, "failed")) out.failed += 1;
+    }
+    return out;
+  }, [recipients]);
+
+  const filteredRecipients = useMemo(() => {
+    const q = recipientQuery.trim().toLowerCase();
+    return recipients.filter((r) => {
+      if (!matchesRecipientFilter(r, recipientFilter)) return false;
+      if (!q) return true;
+      const hay = [r.name, r.company, r.username, r.phone, r.assigned_account_name]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [recipients, recipientFilter, recipientQuery]);
+
+  const totalRecipientsCount =
+    activeDetail?.total_recipients != null ? Number(activeDetail.total_recipients) : recipients.length;
 
   return (
     <div className="v7-outreach-root">
@@ -405,6 +524,76 @@ export function OutreachV7() {
         </div>
       </div>
 
+      {/* Action & Filter Toolbar above Master-Detail */}
+      <div
+        className="v7-outreach-toolbar"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
+          marginBottom: 14,
+          padding: "10px 14px",
+          borderRadius: 12,
+          background: "var(--bg-list)",
+          border: "1px solid var(--hairline)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", minWidth: 0 }}>
+          <div className="seg-control" role="tablist" aria-label="Фильтр кампаний">
+            {CAMPAIGN_FILTERS.map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === f.key}
+                className={`seg-btn ${statusFilter === f.key ? "active" : ""}`}
+                onClick={() => setStatusFilter(f.key)}
+              >
+                {f.label} ({filterCounts[f.key]})
+              </button>
+            ))}
+          </div>
+
+          <div className="mini-search" style={{ width: 220 }}>
+            <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Поиск рассылки..."
+              aria-label="Поиск рассылки"
+            />
+          </div>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn-subtle"
+            onClick={() => setScheduleOpen(true)}
+          >
+            <CalendarClock size={14} />
+            <span>Расписание</span>
+          </button>
+          <button
+            type="button"
+            className="btn-primary v7-btn-primary"
+            onClick={() =>
+              setStudioModal({
+                open: true,
+                mode: "create",
+                campaignId: null,
+                initialCampaign: null,
+              })
+            }
+          >
+            + Новая кампания
+          </button>
+        </div>
+      </div>
+
       {/* 2-Column Master-Detail */}
       {loading && !campaigns.length ? (
         <div className="v7-empty-hint">Загрузка кампаний рассылок…</div>
@@ -414,11 +603,46 @@ export function OutreachV7() {
           <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
             Создайте первую кампанию SoftUGC с проверкой Step 1 до Follow-up.
           </div>
+          <div>
+            <button
+              type="button"
+              className="btn-primary v7-btn-primary"
+              onClick={() =>
+                setStudioModal({
+                  open: true,
+                  mode: "create",
+                  campaignId: null,
+                  initialCampaign: null,
+                })
+              }
+            >
+              + Новая кампания
+            </button>
+          </div>
+        </div>
+      ) : !filteredCampaigns.length ? (
+        <div className="inspector-panel">
+          <div style={{ fontSize: 14, fontWeight: 600 }}>Ничего не найдено по фильтру</div>
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+            Измените статус или поисковый запрос, чтобы увидеть кампании.
+          </div>
+          <div>
+            <button
+              type="button"
+              className="btn-subtle"
+              onClick={() => {
+                setStatusFilter("all");
+                setSearchQuery("");
+              }}
+            >
+              Сбросить фильтры
+            </button>
+          </div>
         </div>
       ) : (
         <div className="campaigns-split v7-campaigns-split">
           <div className="campaign-list-col">
-            {campaigns.map((camp) => {
+            {filteredCampaigns.map((camp) => {
               const limit = Math.max(1, Number(camp.daily_limit || 20));
               const sentToday = Number(camp.sent_today || 0);
               const pct = Math.min(100, Math.round((sentToday / limit) * 100));
@@ -492,60 +716,369 @@ export function OutreachV7() {
             })}
           </div>
 
-          {selected ? (
+          {activeDetail ? (
             <div className="inspector-panel">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <div>
+              {/* Inspector Header */}
+              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                <div style={{ minWidth: 0 }}>
                   <div className="v7-inspector-eyebrow">Инспектор кампании</div>
-                  <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>{selected.name}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 16, fontWeight: 600 }}>{activeDetail.name}</span>
+                    {statusPill(activeDetail.status)}
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn-primary v7-btn-primary"
-                  onClick={() => void handleOpenDryRun(selected)}
-                >
-                  Dry-Run (5 лидов)
-                </button>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    onClick={() =>
+                      setStudioModal({
+                        open: true,
+                        mode: "edit",
+                        campaignId: activeDetail.id,
+                        initialCampaign: activeDetail,
+                      })
+                    }
+                  >
+                    <Pencil size={13} />
+                    <span>Редактировать</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    onClick={() => setImportModalCampaignId(activeDetail.id)}
+                  >
+                    <UserPlus size={13} />
+                    <span>+ Получатели</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary v7-btn-primary"
+                    onClick={() => void handleOpenDryRun(activeDetail)}
+                  >
+                    Dry-Run (5 лидов)
+                  </button>
+                </div>
               </div>
 
-              <div>
-                <div className="dossier-sec-title" style={{ marginBottom: 8 }}>
-                  Цепочка шагов (Step 1 строго до Follow-up)
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {selectedSteps.map((st, idx) => (
-                    <div key={`${selected.id}-step-${idx}`} className="step-box">
-                      <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--accent)" }}>
-                        {st.label}
-                      </div>
-                      <div style={{ fontSize: 12.5, lineHeight: 1.45, color: "var(--text-primary)" }}>
-                        {st.text}
-                      </div>
+              {/* 3 Underline Tabs */}
+              <div
+                className="v7-tabs-bar"
+                role="tablist"
+                aria-label="Разделы инспектора кампании"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 18,
+                  borderBottom: "1px solid var(--hairline)",
+                  marginTop: -4,
+                }}
+              >
+                {[
+                  { key: "chain" as const, label: "Цепочка" },
+                  { key: "recipients" as const, label: `Получатели (${totalRecipientsCount})` },
+                  { key: "settings" as const, label: "Настройки" },
+                ].map((tab) => {
+                  const active = inspectorTab === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      className={`v7-tab-btn ${active ? "active" : ""}`}
+                      onClick={() => setInspectorTab(tab.key)}
+                      style={{
+                        background: "transparent",
+                        border: 0,
+                        borderBottom: `2px solid ${active ? "var(--accent)" : "transparent"}`,
+                        padding: "8px 2px 10px",
+                        marginBottom: -1,
+                        fontSize: 13,
+                        fontWeight: active ? 600 : 500,
+                        color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* TAB 1: Цепочка */}
+              {inspectorTab === "chain" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div className="dossier-sec-title">
+                      Цепочка шагов (Step 1 строго до Follow-up)
                     </div>
-                  ))}
-                </div>
-              </div>
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      onClick={() =>
+                        setStudioModal({
+                          open: true,
+                          mode: "edit",
+                          campaignId: activeDetail.id,
+                          initialCampaign: activeDetail,
+                        })
+                      }
+                    >
+                      + Редактировать шаги
+                    </button>
+                  </div>
 
-              <div>
-                <div className="dossier-sec-title" style={{ marginBottom: 6 }}>
-                  Аккаунты и источники лидгена
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {selectedSteps.map((st, idx) => (
+                      <div key={`${activeDetail.id}-step-${idx}`} className="step-box">
+                        <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--accent)" }}>
+                          {st.label}
+                        </div>
+                        <div style={{ fontSize: 12.5, lineHeight: 1.45, color: "var(--text-primary)", whiteSpace: "pre-wrap" }}>
+                          {st.text || "Шаблон не задан"}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {selectedAccountTags.map((tag) => (
-                    <span key={tag} className="tag-pill">
-                      {tag}
-                    </span>
-                  ))}
-                  {(selected.leadgen_sources || []).map((src) => (
-                    <span key={src} className="status-chip-sm">
-                      {src}
-                    </span>
-                  ))}
-                  {!selectedAccountTags.length && !(selected.leadgen_sources || []).length ? (
-                    <span className="status-chip-sm">Telegram CRM</span>
-                  ) : null}
+              ) : null}
+
+              {/* TAB 2: Получатели (N) */}
+              {inspectorTab === "recipients" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {RECIPIENT_FILTERS.map((rf) => (
+                        <button
+                          key={rf.key}
+                          type="button"
+                          className={`seg-btn ${recipientFilter === rf.key ? "active" : ""}`}
+                          style={{ border: "1px solid var(--hairline)" }}
+                          onClick={() => setRecipientFilter(rf.key)}
+                        >
+                          {rf.label} ({recipientCounts[rf.key]})
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="mini-search" style={{ width: 185 }}>
+                      <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                      <input
+                        type="search"
+                        value={recipientQuery}
+                        onChange={(e) => setRecipientQuery(e.target.value)}
+                        placeholder="Поиск получателя..."
+                        aria-label="Поиск получателя"
+                      />
+                    </div>
+                  </div>
+
+                  {detailLoading && !recipients.length ? (
+                    <div className="v7-empty-hint">Загрузка списка получателей…</div>
+                  ) : !recipients.length ? (
+                    <div
+                      style={{
+                        padding: "16px",
+                        borderRadius: 10,
+                        background: "var(--bg-surface)",
+                        border: "1px dashed var(--hairline-strong)",
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "flex-start",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 13, fontWeight: 500 }}>В этой кампании пока нет получателей</div>
+                      <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                        Добавьте свежих лидов из CRM или загрузите CSV-файл.
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-primary v7-btn-sm"
+                        onClick={() => setImportModalCampaignId(activeDetail.id)}
+                      >
+                        <UserPlus size={13} />
+                        <span>+ Получатели</span>
+                      </button>
+                    </div>
+                  ) : !filteredRecipients.length ? (
+                    <div className="v7-empty-hint">Нет получателей под выбранный фильтр</div>
+                  ) : (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        maxHeight: 420,
+                        overflowY: "auto",
+                        paddingRight: 2,
+                      }}
+                    >
+                      {filteredRecipients.map((rec, idx) => {
+                        const cleanHandle = rec.username
+                          ? `@${String(rec.username).replace(/^@+/, "")}`
+                          : rec.phone || (rec.telegram_user_id ? `ID ${rec.telegram_user_id}` : "—");
+                        const title = rec.name || cleanHandle;
+                        const errMsg = rec.error || rec.error_text;
+                        return (
+                          <div
+                            key={String(rec.id ?? `${activeDetail.id}-rec-${idx}`)}
+                            style={{
+                              padding: "9px 11px",
+                              borderRadius: 10,
+                              background: "var(--bg-surface)",
+                              border: "1px solid var(--hairline)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 4,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                              <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <strong style={{ fontSize: 13, color: "var(--text-primary)" }}>{title}</strong>
+                                {rec.company ? (
+                                  <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                    · {rec.company}
+                                  </span>
+                                ) : null}
+                                {rec.username ? (
+                                  <span style={{ fontSize: 12, color: "var(--accent)", fontFamily: "var(--font-mono)" }}>
+                                    {cleanHandle}
+                                  </span>
+                                ) : null}
+                              </div>
+
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                                <span
+                                  className="status-chip-sm"
+                                  style={{ fontFamily: "var(--font-mono)" }}
+                                >
+                                  step == {Number(rec.current_step ?? 0)}
+                                </span>
+                                {recipientStatusPill(rec.status)}
+                              </div>
+                            </div>
+
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                fontSize: 11.5,
+                                color: "var(--text-muted)",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span>
+                                Отправитель: {rec.assigned_account_name || "из пула ротации"}
+                              </span>
+                              <span style={{ fontFamily: "var(--font-mono)" }}>
+                                {formatSentStamp(rec.last_sent_at)}
+                              </span>
+                            </div>
+
+                            {errMsg ? (
+                              <div style={{ fontSize: 11.5, color: "var(--red)" }}>{errMsg}</div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
+              ) : null}
+
+              {/* TAB 3: Настройки */}
+              {inspectorTab === "settings" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div className="prop-rows">
+                    <div className="prop-row">
+                      <span className="prop-label">Дневной лимит</span>
+                      <span className="prop-val" style={{ fontFamily: "var(--font-mono)" }}>
+                        {activeDetail.sent_today ?? 0} / {activeDetail.daily_limit ?? 20} сообщ./сутки
+                      </span>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Лидген</span>
+                      <span className="prop-val">
+                        {activeDetail.leadgen_enabled ? (
+                          <span className="status-chip-sm ok">
+                            Автопополнение ВКЛ · квота {activeDetail.leadgen_daily_quota ?? 20}/сут
+                          </span>
+                        ) : (
+                          <span className="status-chip-sm">Автопополнение ВЫКЛ</span>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="dossier-sec-title" style={{ marginBottom: 6 }}>
+                      Пул аккаунтов ротации
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {selectedAccountTags.length ? (
+                        selectedAccountTags.map((tag) => (
+                          <span key={tag} className="tag-pill">
+                            {tag}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="status-chip-sm">Аккаунты не выбраны</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="dossier-sec-title" style={{ marginBottom: 6 }}>
+                      Источники лидгена
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {(activeDetail.leadgen_sources || []).length ? (
+                        (activeDetail.leadgen_sources || []).map((src) => {
+                          const meta = LEADGEN_SOURCES.find((item) => item.key === src);
+                          return (
+                            <span key={src} className="status-chip-sm">
+                              {meta ? `${meta.label} (${src})` : src}
+                            </span>
+                          );
+                        })
+                      ) : (
+                        <span className="status-chip-sm">Telegram CRM (вручную / CSV)</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      onClick={() => void handleToggleCampaign(activeDetail)}
+                    >
+                      {activeDetail.status === "running" || activeDetail.status === "active"
+                        ? "Пауза"
+                        : "Запустить"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary v7-btn-primary"
+                      onClick={() =>
+                        setStudioModal({
+                          open: true,
+                          mode: "edit",
+                          campaignId: activeDetail.id,
+                          initialCampaign: activeDetail,
+                        })
+                      }
+                    >
+                      Открыть полный редактор
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -573,8 +1106,11 @@ export function OutreachV7() {
             }
           }}
         >
-          <div className="cmd-palette v7-dryrun-modal">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <div
+            className="cmd-palette v7-dryrun-modal"
+            style={{ maxHeight: "88vh", display: "flex", flexDirection: "column", overflow: "hidden" }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexShrink: 0 }}>
               <div>
                 <strong style={{ fontSize: 15.5, fontWeight: 600 }}>
                   Dry-Run проверка · 5 свежих лидов (Rule 5)
@@ -600,7 +1136,7 @@ export function OutreachV7() {
               </div>
             ) : (
               <>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
                   <span className="status-chip-sm ok">&#10003; Бренд строго SoftUGC (0 нарушений)</span>
                   <span className="status-chip-sm ok">
                     &#10003; Все {dryRun.previews.length} лидов: current_step == 0
@@ -608,7 +1144,7 @@ export function OutreachV7() {
                   <span className="status-chip-sm ok">&#10003; Step 1 строго до follow-up</span>
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 360, overflowY: "auto" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minHeight: 0, overflowY: "auto" }}>
                   {dryRun.previews.map((dl, idx) => (
                     <div key={String(dl.recipient_id ?? idx)} className="v7-dryrun-row">
                       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
@@ -634,7 +1170,7 @@ export function OutreachV7() {
               </>
             )}
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexShrink: 0 }}>
               <button
                 type="button"
                 className="btn-subtle"
@@ -657,71 +1193,33 @@ export function OutreachV7() {
         </div>
       ) : null}
 
-      {/* New Campaign Modal */}
-      {newOpen ? (
-        <div
-          className="modal-backdrop open"
-          onClick={(ev) => {
-            if (ev.target === ev.currentTarget) setNewOpen(false);
-          }}
-        >
-          <form className="cmd-palette v7-modal-card" onSubmit={(ev) => void handleCreateCampaign(ev)}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <strong style={{ fontSize: 15, fontWeight: 600 }}>Новая рассылка SoftUGC (Step 1)</strong>
-              <button
-                type="button"
-                className="v7-icon-close"
-                aria-label="Закрыть"
-                onClick={() => setNewOpen(false)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <input
-                className="modal-input"
-                placeholder="Название (например: UK Beauty Brands · Dec Test)"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                required
-                autoFocus
-              />
-              <input
-                className="modal-input"
-                type="number"
-                min={1}
-                max={200}
-                placeholder="Дневной лимит (20)"
-                value={newLimit}
-                onChange={(e) => setNewLimit(e.target.value)}
-              />
-              <textarea
-                className="who-is-editor"
-                rows={3}
-                placeholder="Текст Step 1 (только бренд SoftUGC)..."
-                value={newStep1}
-                onChange={(e) => setNewStep1(e.target.value)}
-                required
-              />
-              <textarea
-                className="who-is-editor"
-                rows={2}
-                placeholder="Follow-up 1 (+48ч, необязательно)..."
-                value={newStep2}
-                onChange={(e) => setNewStep2(e.target.value)}
-              />
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="btn-subtle" onClick={() => setNewOpen(false)}>
-                Отмена
-              </button>
-              <button type="submit" className="btn-primary v7-btn-primary" disabled={creating}>
-                {creating ? "Создание…" : "Создать кампанию"}
-              </button>
-            </div>
-          </form>
-        </div>
-      ) : null}
+      {/* Campaign Create & Edit Studio Modal */}
+      <CampaignStudioModal
+        open={studioModal.open}
+        mode={studioModal.mode}
+        campaignId={studioModal.campaignId}
+        initialCampaign={studioModal.initialCampaign}
+        accounts={accounts}
+        onClose={() => setStudioModal((prev) => ({ ...prev, open: false }))}
+        onSaved={(saved, action) => void handleStudioSaved(saved, action)}
+        onToast={showToast}
+      />
+
+      {/* Dedicated + Получатели Modal */}
+      <RecipientImportModal
+        open={Boolean(importModalCampaign)}
+        campaign={importModalCampaign}
+        onClose={() => setImportModalCampaignId(null)}
+        onImported={() => void handleRecipientsImported()}
+        onToast={showToast}
+      />
+
+      {/* Sending Schedule Modal */}
+      <SendingScheduleModal
+        open={scheduleOpen}
+        onClose={() => setScheduleOpen(false)}
+        onToast={showToast}
+      />
     </div>
   );
 }
