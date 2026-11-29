@@ -287,11 +287,19 @@ function patchGroupWithRawDialog(
   const forcedZero = pendingReadIds.has(primaryId) || pendingReadIds.has(incomingId);
   const effectiveUnread = forcedZero ? 0 : Number(incoming.unread_count ?? 0);
 
+  const prevReadMax = Number(primaryRow.read_outbox_max_id || 0);
+  const incReadMax = Number(incoming.read_outbox_max_id || 0);
   let base: DialogItem =
     primaryId === incomingId
       ? {
           ...primaryRow,
           ...incoming,
+          read_outbox_max_id:
+            incReadMax > 0
+              ? Math.max(prevReadMax, incReadMax)
+              : incoming.read_outbox_max_id ?? primaryRow.read_outbox_max_id,
+          last_message_is_read:
+            incoming.last_message_is_read ?? primaryRow.last_message_is_read,
           peer_dialogs:
             Array.isArray(incoming.peer_dialogs) && incoming.peer_dialogs.length
               ? incoming.peer_dialogs
@@ -308,6 +316,13 @@ function patchGroupWithRawDialog(
         base.last_message_preview = incoming.last_message_preview;
       }
       if (incoming.last_from_peer != null) base.last_from_peer = incoming.last_from_peer;
+      if (incoming.last_message_is_read != null) {
+        base.last_message_is_read = incoming.last_message_is_read;
+      }
+      if (incoming.read_outbox_max_id != null) {
+        base.read_outbox_max_id =
+          incReadMax > 0 ? Math.max(prevReadMax, incReadMax) : incoming.read_outbox_max_id;
+      }
     }
     if (base.lead_id == null && incoming.lead_id != null) base.lead_id = incoming.lead_id;
     if (!base.lead_status && incoming.lead_status) base.lead_status = incoming.lead_status;
@@ -325,6 +340,8 @@ function patchGroupWithRawDialog(
           last_message_at: incoming.last_message_at ?? p.last_message_at,
           last_from_peer: incoming.last_from_peer ?? p.last_from_peer,
           is_waiting_our_answer: incoming.is_waiting_our_answer ?? p.is_waiting_our_answer,
+          read_outbox_max_id: incoming.read_outbox_max_id ?? p.read_outbox_max_id,
+          last_message_is_read: incoming.last_message_is_read ?? p.last_message_is_read,
         };
       }
       return p;
@@ -337,6 +354,8 @@ function patchGroupWithRawDialog(
         last_message_at: incoming.last_message_at,
         last_from_peer: incoming.last_from_peer ?? undefined,
         is_waiting_our_answer: incoming.is_waiting_our_answer ?? undefined,
+        read_outbox_max_id: incoming.read_outbox_max_id ?? undefined,
+        last_message_is_read: incoming.last_message_is_read ?? undefined,
       });
     }
     const lead = matchLeadForDialog(base, leads);
@@ -393,7 +412,14 @@ function mergeMessageLists(existing: MessageItem[], incoming: MessageItem[]): Me
     }
   }
   for (const msg of incoming) {
-    map.set(messageIdentityKey(msg), normalizeMessageItem(msg));
+    const key = messageIdentityKey(msg);
+    const prevMsg = map.get(key);
+    const normalized = normalizeMessageItem(msg);
+    if (prevMsg?.is_read && !normalized.is_read) {
+      map.set(key, { ...normalized, is_read: true });
+    } else {
+      map.set(key, normalized);
+    }
   }
   const merged = [...map.values()].sort((a, b) => {
     const aStamp = normalizeDialogStamp(a.sent_at);
@@ -935,7 +961,10 @@ export function useInboxStore() {
       let loadedMsgs: MessageItem[] = [];
       let loadErr = "";
       try {
-        loadedMsgs = await fetchDialogMessages(dlgId, { limit: MESSAGE_PAGE_LIMIT });
+        loadedMsgs = await fetchDialogMessages(dlgId, {
+          limit: MESSAGE_PAGE_LIMIT,
+          fast: !opts?.forceReload,
+        });
       } catch (err) {
         loadErr = err instanceof Error ? err.message : "Не удалось загрузить сообщения";
       }
@@ -950,6 +979,19 @@ export function useInboxStore() {
         ...prev,
         [dlgId]: mergeMessageLists(prev[dlgId] || [], loadedMsgs),
       }));
+      if (loadedMsgs.length > 0) {
+        const newest = loadedMsgs[loadedMsgs.length - 1];
+        if (newest.direction === "out" && (newest.is_read || newest.read_at)) {
+          setDialogsById((prev) => {
+            const row = prev[dlgId];
+            if (!row || row.last_message_is_read) return prev;
+            return {
+              ...prev,
+              [dlgId]: { ...row, last_message_is_read: true },
+            };
+          });
+        }
+      }
       setHasMoreByDialog((prev) => ({
         ...prev,
         [dlgId]: loadedMsgs.length >= MESSAGE_PAGE_LIMIT,
@@ -1155,8 +1197,13 @@ export function useInboxStore() {
               ),
           );
 
+        const readOutboxMaxId = Number(incoming.read_outbox_max_id || 0);
+        const primaryId =
+          cur.inboxMode === "unified"
+            ? findUnifiedPrimaryId(cur.dialogsById, cur.dialogOrder, incoming)
+            : null;
+
         if (cur.inboxMode === "unified") {
-          const primaryId = findUnifiedPrimaryId(cur.dialogsById, cur.dialogOrder, incoming);
           if (primaryId != null && cur.dialogsById[primaryId]) {
             setDialogsById((prev) => {
               const target = prev[primaryId];
@@ -1177,7 +1224,17 @@ export function useInboxStore() {
         } else {
           setDialogsById((prev) => {
             const prevRow = prev[dlgId];
-            const merged = { ...(prevRow || {}), ...incoming };
+            const prevMax = Number(prevRow?.read_outbox_max_id || 0);
+            const merged: DialogItem = {
+              ...(prevRow || {}),
+              ...incoming,
+              read_outbox_max_id:
+                readOutboxMaxId > 0
+                  ? Math.max(prevMax, readOutboxMaxId)
+                  : incoming.read_outbox_max_id ?? prevRow?.read_outbox_max_id,
+              last_message_is_read:
+                incoming.last_message_is_read ?? prevRow?.last_message_is_read,
+            };
             if (pendingReadIdsRef.current.has(dlgId)) merged.unread_count = 0;
             return { ...prev, [dlgId]: merged };
           });
@@ -1185,6 +1242,40 @@ export function useInboxStore() {
           setDialogOrder((prevOrder) => {
             if (prevOrder.includes(dlgId)) return prevOrder;
             return [dlgId, ...prevOrder];
+          });
+        }
+
+        if (readOutboxMaxId > 0) {
+          const targetCacheIds = new Set<number>([dlgId]);
+          if (primaryId != null) targetCacheIds.add(primaryId);
+          if (isCurrentSelected && cur.selectedDialogId != null) {
+            targetCacheIds.add(cur.selectedDialogId);
+          }
+          setMessagesByDialog((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const cid of targetCacheIds) {
+              const list = prev[cid];
+              if (!list?.length) continue;
+              let listChanged = false;
+              const updatedList = list.map((m) => {
+                if (
+                  m.direction === "out" &&
+                  !m.is_read &&
+                  m.telegram_message_id != null &&
+                  Number(m.telegram_message_id) <= readOutboxMaxId
+                ) {
+                  listChanged = true;
+                  return { ...m, is_read: true };
+                }
+                return m;
+              });
+              if (listChanged) {
+                next[cid] = updatedList;
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
           });
         }
 

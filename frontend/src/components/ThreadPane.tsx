@@ -2350,16 +2350,27 @@ export function ThreadPane({
                                   <RotateCcw size={11} aria-hidden="true" /> Повторить
                                 </button>
                               ) : isOut ? (
-                                <span
-                                  className={`msg-read-check${message.read_at ? " is-read" : ""}`}
-                                  title={message.read_at ? `Прочитано: ${message.read_at}` : "Отправлено"}
-                                >
-                                  {message.read_at ? (
-                                    <CheckCheck size={13} aria-hidden="true" />
-                                  ) : (
-                                    <Check size={13} aria-hidden="true" />
-                                  )}
-                                </span>
+                                (() => {
+                                  const isRead = Boolean(message.is_read || message.read_at);
+                                  return (
+                                    <span
+                                      className={`msg-read-check${isRead ? " is-read" : ""}`}
+                                      title={
+                                        message.read_at
+                                          ? `Прочитано: ${message.read_at}`
+                                          : isRead
+                                            ? "Прочитано"
+                                            : "Отправлено (не прочитано)"
+                                      }
+                                    >
+                                      {isRead ? (
+                                        <CheckCheck size={14} strokeWidth={2.2} aria-hidden="true" />
+                                      ) : (
+                                        <Check size={13} strokeWidth={2} aria-hidden="true" />
+                                      )}
+                                    </span>
+                                  );
+                                })()
                               ) : null}
                             </div>
                           </div>

@@ -58,10 +58,15 @@ function getCampaignReplyRate(c: CampaignRaw): number {
     return Math.round(c.reply_rate_pct * 10) / 10;
   }
   const recs = Array.isArray(c.recipients) ? c.recipients : [];
-  const replied = Number(c.replied_count ?? recs.filter((r) => r.status === "replied").length) || 0;
-  const sent =
-    recs.filter((r) => ["in_progress", "completed", "replied"].includes(String(r.status || ""))).length ||
-    (Number(c.in_progress_count || 0) + Number(c.completed_count || 0) + replied);
+  const replied =
+    c.replied_count != null
+      ? Number(c.replied_count) || 0
+      : recs.filter((r) => r.status === "replied").length;
+  const hasAggregateCounts =
+    c.in_progress_count != null || c.completed_count != null || c.replied_count != null;
+  const sent = hasAggregateCounts
+    ? (Number(c.in_progress_count) || 0) + (Number(c.completed_count) || 0) + replied
+    : recs.filter((r) => ["in_progress", "completed", "replied"].includes(String(r.status || ""))).length;
   if (sent <= 0) return 0;
   return Math.round((replied / sent) * 1000) / 10;
 }
@@ -188,7 +193,7 @@ export function OutreachV7() {
   const loadData = useCallback(async () => {
     try {
       const [campsRes, accsRes] = await Promise.all([
-        apiFetch<CampaignRaw[]>("/api/campaigns"),
+        apiFetch<CampaignRaw[]>("/api/campaigns?include_recipients=0"),
         fetchAccountsApi().catch(() => []),
       ]);
       const list = Array.isArray(campsRes) ? campsRes : [];
@@ -289,11 +294,20 @@ export function OutreachV7() {
   const kpis = useMemo(() => {
     const activeAccs = accounts.filter((a) => !isAccountDead(a));
     const totalAccs = accounts.length;
-    const sentToday = campaigns.reduce((s, c) => s + (Number(c.sent_today) || 0), 0);
+    const sentToday = campaigns.reduce((s, c) => s + (Number(c.sent_today ?? 0) || 0), 0);
     const totalLimit =
       activeAccs.reduce((s, a) => s + (Number(a.daily_limit) || 20), 0) ||
       campaigns.reduce((s, c) => s + (Number(c.daily_limit) || 20), 0);
-    const queueStep0 = campaigns.reduce((s, c) => s + (Number(c.pending_count) || 0), 0);
+    const queueStep0 = campaigns.reduce(
+      (s, c) =>
+        s +
+        (c.pending_count != null
+          ? Number(c.pending_count) || 0
+          : Array.isArray(c.recipients)
+            ? c.recipients.filter((r) => matchesRecipientFilter(r, "step0")).length
+            : 0),
+      0,
+    );
     const rates = campaigns.map(getCampaignReplyRate).filter((r) => r > 0);
     const avgReply = rates.length
       ? Math.round((rates.reduce((a, b) => a + b, 0) / rates.length) * 10) / 10
@@ -452,14 +466,41 @@ export function OutreachV7() {
     });
   }, [activeDetail, accounts]);
 
+  const isDetailLoaded = Boolean(
+    selected && detailCampaign && Number(detailCampaign.id) === Number(selected.id),
+  );
+
   const recipients = useMemo(
     () => (Array.isArray(activeDetail?.recipients) ? activeDetail.recipients : []),
     [activeDetail],
   );
 
   const recipientCounts = useMemo(() => {
+    if (!isDetailLoaded && activeDetail) {
+      const total =
+        activeDetail.total_recipients != null
+          ? Number(activeDetail.total_recipients) || 0
+          : activeDetail.recipients?.length ?? 0;
+      const step0 =
+        activeDetail.pending_count != null ? Number(activeDetail.pending_count) || 0 : 0;
+      const inProgress =
+        (Number(activeDetail.in_progress_count) || 0) +
+        (Number(activeDetail.completed_count) || 0);
+      const replied = Number(activeDetail.replied_count) || 0;
+      const failed = Number(activeDetail.failed_count) || 0;
+      return {
+        all: total,
+        step0,
+        in_progress: inProgress,
+        replied,
+        failed,
+      };
+    }
     const out: Record<RecipientFilter, number> = {
-      all: recipients.length,
+      all:
+        activeDetail?.total_recipients != null
+          ? Number(activeDetail.total_recipients) || 0
+          : recipients.length,
       step0: 0,
       in_progress: 0,
       replied: 0,
@@ -472,7 +513,7 @@ export function OutreachV7() {
       if (matchesRecipientFilter(r, "failed")) out.failed += 1;
     }
     return out;
-  }, [recipients]);
+  }, [activeDetail, isDetailLoaded, recipients]);
 
   const filteredRecipients = useMemo(() => {
     const q = recipientQuery.trim().toLowerCase();
@@ -644,9 +685,14 @@ export function OutreachV7() {
           <div className="campaign-list-col">
             {filteredCampaigns.map((camp) => {
               const limit = Math.max(1, Number(camp.daily_limit || 20));
-              const sentToday = Number(camp.sent_today || 0);
+              const sentToday = Number(camp.sent_today ?? 0) || 0;
               const pct = Math.min(100, Math.round((sentToday / limit) * 100));
-              const step0 = Number(camp.pending_count || 0);
+              const step0 =
+                camp.pending_count != null
+                  ? Number(camp.pending_count) || 0
+                  : Array.isArray(camp.recipients)
+                    ? camp.recipients.filter((r) => matchesRecipientFilter(r, "step0")).length
+                    : 0;
               const replyPct = getCampaignReplyRate(camp);
               const isSelected = selected && Number(selected.id) === Number(camp.id);
               const isRunning = camp.status === "running" || camp.status === "active";

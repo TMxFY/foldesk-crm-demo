@@ -1012,15 +1012,30 @@ def schedule_cloud_backup(app: Any, delay_seconds: float = 1.5) -> None:
         app.state._cloud_backup_rerun = True
         return
 
+    raw_min = os.getenv("CLOUD_BACKUP_MIN_INTERVAL_SEC", "").strip()
+    if raw_min:
+        try:
+            min_interval = max(0.0, float(raw_min))
+        except ValueError:
+            min_interval = 300.0 if is_vps_runtime() else 0.0
+    else:
+        min_interval = 300.0 if is_vps_runtime() else 0.0
+
     async def _runner():
         while True:
             app.state._cloud_backup_rerun = False
-            await asyncio.sleep(delay_seconds)
+            last_mono = float(getattr(app.state, "_last_cloud_backup_mono", 0.0) or 0.0)
+            wait_sec = float(delay_seconds)
+            if min_interval > 0 and last_mono > 0:
+                elapsed = time.monotonic() - last_mono
+                wait_sec = max(wait_sec, max(0.0, min_interval - elapsed))
+            await asyncio.sleep(wait_sec)
             try:
                 if getattr(app.state, "tg_lease_ready", True) and await asyncio.to_thread(
                     check_tg_runtime_lease_owned, None
                 ):
                     await asyncio.to_thread(backup_to_cloud, None, DEFAULT_DB)
+                    app.state._last_cloud_backup_mono = time.monotonic()
             except Exception:
                 pass
             if not getattr(app.state, "_cloud_backup_rerun", False):

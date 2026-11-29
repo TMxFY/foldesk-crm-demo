@@ -299,12 +299,15 @@ def test_start_account_watch_on_outgoing_and_on_read_inbox_sse_and_legacy_gatewa
             assert ev1["id"] == dlg_id
             assert ev1["unread_count"] == 0
 
-            # 2. Outbox read update -> stamps campaign_recipients.read_at
+            # 2. Outbox read update -> stamps campaign_recipients.read_at and publishes SSE
             await gw.on_read_cb({"telegram_user_id": 70011, "read_outbox_max_id": 55})
             rec_row = conn.execute(
                 "SELECT read_at FROM campaign_recipients WHERE telegram_user_id = 70011"
             ).fetchone()
             assert rec_row["read_at"] is not None
+            ev_outbox = await asyncio.wait_for(q.get(), timeout=2)
+            assert ev_outbox["id"] == dlg_id
+            assert ev_outbox["read_outbox_max_id"] == 55
 
             # 3. Outgoing reply from phone/TG Desktop -> updates dialog & publishes SSE
             await gw.on_outgoing_cb(
