@@ -4,6 +4,7 @@ import importlib
 import inspect
 import json
 import logging
+import mimetypes
 import os
 import re
 import sqlite3
@@ -13,6 +14,8 @@ import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from email.parser import BytesParser
+from email.policy import default as _email_default_policy
 from pathlib import Path
 from typing import Any
 
@@ -79,10 +82,13 @@ from app.inbox import (
     _load_dialog_public,
     _person_is_crm_relevant,
     _query_inbox_rows,
+    _resolve_dialog_and_peer,
     apply_incoming,
     clean_tg_username_lookup,
+    delete_dialog_message_action,
     edit_dialog_message,
     ensure_playable_voice_wav,
+    forward_dialog_message,
     get_dialog_avatar_with_cache,
     get_inbox_counts,
     get_thread,
@@ -93,12 +99,15 @@ from app.inbox import (
     mark_dialog_read,
     mark_dialog_unread,
     open_dialog_by_lead,
+    pin_dialog_message_action,
+    react_dialog_message,
     remember_dialogs,
     repair_dialog_last_from_peer_drift,
     send_dialog_media,
     send_reply,
     start_direct_dialog,
     sync_inbox,
+    transcribe_dialog_message_action,
 )
 from app.folders import list_folders, pull_folders, sync_all_folders, sync_folder, update_folder
 from app.leads import (
@@ -141,12 +150,29 @@ from app.digest import (
     _norm_ts,
     apply_digest_callback,
     callback_data_from_update,
+    forward_urgent_notification_to_bot,
     is_ineligible_reply_notify_peer,
     send_morning_digest,
 )
+from app.media_pipeline import build_range_response
 from app.reminders import complete_reminder, create_reminder, list_reminders, postpone_reminder
 from app.tasks import create_task, set_task_done
 from app.telegram_gateway import GatewayError, TelethonGateway, listening_event
+from app.tg_interactions import (
+    _ensure_v7_schema,
+    compute_vlad_queue_counts,
+    create_internal_note,
+    dialog_matches_vlad_queue,
+    enrich_lead_profile,
+    execute_video_macro,
+    list_dialog_presence,
+    list_internal_notes,
+    list_media_snippets,
+    list_notifications,
+    mark_notification_read,
+    set_dialog_chat_state,
+    upsert_dialog_presence,
+)
 from app.views import list_views, save_view
 from app.snippets import create_snippet, delete_snippet, list_snippets
 from app.whatsapp_gateway import WhatsAppGateway
@@ -300,6 +326,11 @@ class LeadIn(BaseModel):
     next_follow_up: str | None = None
     last_contacted: str | None = None
     airtable_record_id: str | None = None
+    video_status: str | None = None
+    videos_sent_at: str | None = None
+    who_is_summary: str | None = None
+    snooze_until: str | None = None
+    snooze_cancel_on_reply: int | bool | None = None
 
 
 class LeadPatch(BaseModel):
@@ -325,6 +356,11 @@ class LeadPatch(BaseModel):
     next_follow_up: str | None = None
     last_contacted: str | None = None
     airtable_record_id: str | None = None
+    video_status: str | None = None
+    videos_sent_at: str | None = None
+    who_is_summary: str | None = None
+    snooze_until: str | None = None
+    snooze_cancel_on_reply: int | bool | None = None
 
 
 class PipelineStageIn(BaseModel):
@@ -366,6 +402,7 @@ class MessageIn(BaseModel):
     text: str
     reply_to: int | None = None
     reply_to_msg_id: int | None = None
+    schedule_date: str | None = None
 
 
 class MessageEditIn(BaseModel):
@@ -381,6 +418,95 @@ class MediaSendIn(BaseModel):
     duration: int | None = None
     reply_to: int | None = None
     reply_to_msg_id: int | None = None
+    schedule_date: str | None = None
+
+
+class ReactionIn(BaseModel):
+    emoji: str | None = None
+
+
+class ForwardIn(BaseModel):
+    target_dialog_id: int | None = None
+    to_dialog_id: int | None = None
+
+
+class PinIn(BaseModel):
+    unpin: bool | None = None
+    pinned: bool | None = None
+
+
+class TypingIn(BaseModel):
+    action: str = "typing"
+
+
+class PresenceIn(BaseModel):
+    action: str = "viewing"
+    user_name: str | None = None
+
+
+class ChatStateIn(BaseModel):
+    pinned: bool | int | None = None
+    is_pinned_chat: bool | int | None = None
+    muted: bool | int | None = None
+    archived: bool | int | None = None
+
+
+class InternalNoteIn(BaseModel):
+    body: str
+    mentions: list[str] | None = None
+    author_user: str | None = None
+
+
+class VideoMacroIn(BaseModel):
+    snooze_hours: int = 24
+    dialog_id: int | None = None
+
+
+class NotificationReadIn(BaseModel):
+    id: int | None = None
+    notification_id: int | None = None
+
+
+def _resolve_crm_actor(request: Request, fallback: str = "Влад") -> str:
+    try:
+        from app.crm_auth import resolve_request_crm_user
+
+        with locked_conn(request.app.state.conn):
+            user = resolve_request_crm_user(request.app.state.conn, request)
+        if isinstance(user, dict):
+            name = str(user.get("display_name") or user.get("username") or "").strip()
+            if name:
+                return name
+    except Exception as exc:
+        _runtime_logger.debug("_resolve_crm_actor skipped: %s", exc)
+    return fallback
+
+
+def _parse_multipart_payload(content_type: str, raw_body: bytes) -> tuple[dict[str, str], dict[str, tuple[str, str, bytes]]]:
+    """Parse multipart/form-data without requiring python-multipart."""
+    header_bytes = (
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n"
+    ).encode("latin-1", errors="replace")
+    msg = BytesParser(policy=_email_default_policy).parsebytes(header_bytes + raw_body)
+    fields: dict[str, str] = {}
+    files: dict[str, tuple[str, str, bytes]] = {}
+    if not msg.is_multipart():
+        return fields, files
+    for part in msg.iter_parts():
+        field_name = part.get_param("name", header="content-disposition")
+        if not field_name:
+            continue
+        filename = part.get_param("filename", header="content-disposition")
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            raw_val = part.get_payload()
+            payload = raw_val.encode("utf-8") if isinstance(raw_val, str) else b""
+        if filename is not None:
+            part_mime = str(part.get_content_type() or "")
+            files[str(field_name)] = (str(filename), part_mime, bytes(payload))
+        else:
+            fields[str(field_name)] = bytes(payload).decode("utf-8", errors="replace")
+    return fields, files
 
 
 class NoteIn(BaseModel):
@@ -636,6 +762,8 @@ def _enrich_and_filter_inbox_result(
     segment_filter: set[str],
     *,
     limit: int | None = None,
+    queue: str | None = None,
+    folder_id: int | None = None,
 ):
     dialogs = (
         list(result.get("dialogs") or result.get("items") or [])
@@ -650,15 +778,21 @@ def _enrich_and_filter_inbox_result(
         }
     )
     lead_meta_by_id: dict[int, dict] = {}
+    folder_names: dict[int, str] = {}
     if lead_ids:
         with locked_conn(conn):
+            _ensure_v7_schema(conn)
+            for frow in conn.execute("SELECT id, title FROM folders").fetchall():
+                folder_names[int(frow["id"])] = str(frow["title"] or "")
             for start in range(0, len(lead_ids), 400):
                 chunk = lead_ids[start : start + 400]
                 ph = ",".join("?" for _ in chunk)
                 for lrow in conn.execute(
                     f"""
                     SELECT id, segment, language, exclude_from_airtable,
-                           pool_usd, manual_action_url, manual_draft_text
+                           pool_usd, manual_action_url, manual_draft_text,
+                           amount, monthly_value, company, niche, folder_id,
+                           video_status, videos_sent_at, who_is_summary, snooze_until
                     FROM leads
                     WHERE id IN ({ph})
                     """,
@@ -680,6 +814,21 @@ def _enrich_and_filter_inbox_result(
             dlg["pool_usd"] = lmeta["pool_usd"]
             dlg["manual_action_url"] = lmeta["manual_action_url"]
             dlg["manual_draft_text"] = lmeta["manual_draft_text"]
+            dlg["video_status"] = lmeta.get("video_status") or dlg.get("video_status") or "none"
+            dlg["videos_sent_at"] = lmeta.get("videos_sent_at") or dlg.get("videos_sent_at")
+            dlg["who_is_summary"] = lmeta.get("who_is_summary") or dlg.get("who_is_summary")
+            dlg["snooze_until"] = lmeta.get("snooze_until") or dlg.get("snooze_until")
+            fid = lmeta.get("folder_id") if lmeta.get("folder_id") is not None else dlg.get("folder_id")
+            dlg["folder_id"] = fid
+            dlg["folder_name"] = folder_names.get(int(fid)) if fid is not None else dlg.get("folder_name")
+            if dlg.get("lead_amount") is None and lmeta.get("amount") is not None:
+                dlg["lead_amount"] = lmeta.get("amount")
+            if dlg.get("monthly_value") is None and lmeta.get("monthly_value") is not None:
+                dlg["monthly_value"] = lmeta.get("monthly_value")
+            if dlg.get("lead_company") is None and lmeta.get("company"):
+                dlg["lead_company"] = lmeta.get("company")
+            if dlg.get("lead_niche") is None and lmeta.get("niche"):
+                dlg["lead_niche"] = lmeta.get("niche")
         else:
             dlg["segment"] = None
             dlg["language"] = None
@@ -687,7 +836,23 @@ def _enrich_and_filter_inbox_result(
             dlg["pool_usd"] = None
             dlg["manual_action_url"] = None
             dlg["manual_draft_text"] = None
+            dlg.setdefault("video_status", "none")
 
+    queue_keys = (
+        "all",
+        "unread",
+        "waiting_videos",
+        "videos_sent",
+        "videos_silent_24h",
+        "whales",
+        "archived",
+    )
+    queue_counts = {
+        k: sum(1 for d in dialogs if isinstance(d, dict) and dialog_matches_vlad_queue(d, k))
+        for k in queue_keys
+    }
+
+    clean_queue = str(queue or "").strip().lower()
     if segment_filter:
         dialogs = [
             d
@@ -695,11 +860,34 @@ def _enrich_and_filter_inbox_result(
             if isinstance(d, dict)
             and str(d.get("segment") or "").strip().lower() in segment_filter
         ]
-        if limit is not None and int(limit) > 0:
-            dialogs = dialogs[: int(limit)]
-        if isinstance(result, dict):
-            result["dialogs"] = dialogs
-            result["items"] = dialogs
+    if folder_id is not None:
+        target_fid = int(folder_id)
+        dialogs = [
+            d
+            for d in dialogs
+            if isinstance(d, dict) and d.get("folder_id") is not None and int(d["folder_id"]) == target_fid
+        ]
+    if clean_queue:
+        dialogs = [
+            d
+            for d in dialogs
+            if isinstance(d, dict) and dialog_matches_vlad_queue(d, clean_queue)
+        ]
+    else:
+        dialogs = [
+            d
+            for d in dialogs
+            if isinstance(d, dict) and int(d.get("archived") or 0) != 1
+        ]
+
+    if limit is not None and int(limit) > 0:
+        dialogs = dialogs[: int(limit)]
+
+    if isinstance(result, dict):
+        result["dialogs"] = dialogs
+        result["items"] = dialogs
+        result["queue_counts"] = queue_counts
+        if segment_filter or not isinstance(result.get("counts"), dict):
             result["counts"] = {
                 "waiting": sum(
                     1
@@ -724,7 +912,16 @@ def _enrich_and_filter_inbox_result(
                 "groups": sum(1 for d in dialogs if int(d.get("is_group") or 0) == 1),
                 "muted": sum(1 for d in dialogs if int(d.get("muted") or 0) == 1),
             }
-            return result
+        result["counts"] = {
+            **result["counts"],
+            "waiting_videos": queue_counts["waiting_videos"],
+            "videos_sent": queue_counts["videos_sent"],
+            "videos_silent_24h": queue_counts["videos_silent_24h"],
+            "whales": queue_counts["whales"],
+            "archived": queue_counts["archived"],
+        }
+        return result
+    if segment_filter or clean_queue or folder_id is not None:
         return dialogs
     return result
 
@@ -1763,6 +1960,15 @@ class InboxHub:
             else:
                 queue.put_nowait(item)
 
+    def publish_event(self, account_id: int, event_name: str, payload: dict) -> None:
+        self.publish(
+            account_id,
+            {
+                "__sse_event__": str(event_name or "message"),
+                "payload": dict(payload or {}),
+            },
+        )
+
 
 def _watch_alive(app, account_id: int) -> bool:
     if account_id == 0:
@@ -2063,6 +2269,12 @@ async def start_account_watch(app, account_id: int) -> None:
         except ValueError:
             return
         app.state.inbox_hub.publish(account_id, dialog)
+        if isinstance(dialog, dict) and dialog.get("lead_id") is not None:
+            app.state.inbox_hub.publish_event(
+                account_id,
+                "notification",
+                {"dialog_id": dialog.get("id"), "lead_id": dialog.get("lead_id"), "kind": "reply"},
+            )
 
     async def on_outgoing(message):
         if not isinstance(message, dict):
@@ -3411,8 +3623,25 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             await start_account_watch(request.app, account_id)
         return _mask_account_payload_for_caller(request, result)
 
+    def _list_all_folders(conn_obj):
+        rows = conn_obj.execute(
+            """
+            SELECT f.*,
+                   (SELECT COUNT(*) FROM leads l WHERE l.folder_id = f.id) AS leads_count
+            FROM folders f
+            ORDER BY f.account_id ASC, f.id ASC
+            """
+        ).fetchall()
+        return [as_dict(r) for r in rows]
+
     @app.get("/api/folders")
-    def folders_list(request: Request, account_id: int):
+    def folders_list(request: Request, account_id: int | None = None):
+        if account_id is None or int(account_id) == 0:
+            return _call(_list_all_folders, request.app.state.conn)
+        return _call(list_folders, request.app.state.conn, int(account_id))
+
+    @app.get("/api/accounts/{account_id}/folders")
+    def account_folders_list(account_id: int, request: Request):
         return _call(list_folders, request.app.state.conn, account_id)
 
     @app.post("/api/folders/pull")
@@ -4144,10 +4373,59 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     @app.patch("/api/leads/{lead_id}")
     async def leads_patch(lead_id: int, body: LeadPatch, request: Request):
         fields = body.model_dump(exclude_unset=True)
+        v7_keys = (
+            "video_status",
+            "videos_sent_at",
+            "who_is_summary",
+            "snooze_until",
+            "snooze_cancel_on_reply",
+        )
+        v7_fields = {k: fields.pop(k) for k in v7_keys if k in fields}
         updated = _call(update_lead, request.app.state.conn, lead_id, **fields)
+        if v7_fields:
+            def _apply_v7_lead_fields(conn_obj):
+                _ensure_v7_schema(conn_obj)
+                now = utc_now()
+                if (
+                    v7_fields.get("video_status") == "videos_sent"
+                    and "videos_sent_at" not in v7_fields
+                ):
+                    v7_fields["videos_sent_at"] = now
+                if "snooze_cancel_on_reply" in v7_fields and v7_fields["snooze_cancel_on_reply"] is not None:
+                    v7_fields["snooze_cancel_on_reply"] = 1 if bool(v7_fields["snooze_cancel_on_reply"]) else 0
+                assigns = ", ".join(f"{k} = ?" for k in v7_fields)
+                vals = [*v7_fields.values(), now, int(lead_id)]
+                conn_obj.execute(
+                    f"UPDATE leads SET {assigns}, updated_at = ? WHERE id = ?",
+                    vals,
+                )
+                conn_obj.commit()
+                return get_lead(conn_obj, int(lead_id))
+
+            updated = _call(_apply_v7_lead_fields, request.app.state.conn)
+            if isinstance(updated, dict):
+                _normalize_lead_v2_fields(updated)
         if isinstance(updated, dict) and updated.get("id"):
             _schedule_airtable_push_lead(request.app, int(updated["id"]))
         return updated
+
+    @app.post("/api/leads/{lead_id}/enrich")
+    def leads_enrich(lead_id: int, request: Request):
+        res = _call(enrich_lead_profile, request.app.state.conn, lead_id)
+        return {"ok": True, **res}
+
+    @app.post("/api/leads/{lead_id}/macro/videos")
+    @app.post("/api/leads/{lead_id}/macros/videos-sent")
+    @app.post("/api/leads/{lead_id}/video-macro")
+    def leads_video_macro(lead_id: int, request: Request, body: VideoMacroIn | None = None):
+        hours = body.snooze_hours if body is not None else 24
+        res = _call(
+            execute_video_macro,
+            request.app.state.conn,
+            lead_id,
+            snooze_hours=hours,
+        )
+        return {"ok": True, **res}
 
     @app.get("/api/pipeline/stages")
     def pipeline_stages_list(request: Request):
@@ -4292,6 +4570,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         crm_only: bool = False,
         group_by_lead: bool = False,
         segment: str = "",
+        queue: str | None = None,
+        folder_id: int | None = None,
     ):
         if account_id is None or account_id == 0:
             with locked_conn(request.app.state.conn):
@@ -4303,7 +4583,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         else:
             await ensure_private_inbox(request.app, account_id)
         seg_filter = _parse_segment_filter(segment)
-        fetch_limit = 2000 if seg_filter else None
+        fetch_limit = 2000 if (seg_filter or queue or folder_id is not None) else None
         if group_by_lead:
             res = _call(
                 list_unified_inbox,
@@ -4331,7 +4611,11 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 limit=fetch_limit,
             )
         return _enrich_and_filter_inbox_result(
-            request.app.state.conn, res, seg_filter
+            request.app.state.conn,
+            res,
+            seg_filter,
+            queue=queue,
+            folder_id=folder_id,
         )
 
     @app.get("/api/inbox/unified")
@@ -4345,6 +4629,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         crm_only: bool = True,
         limit: int | None = None,
         segment: str = "",
+        queue: str | None = None,
+        folder_id: int | None = None,
     ):
         if account_id is None or account_id == 0:
             with locked_conn(request.app.state.conn):
@@ -4356,7 +4642,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         else:
             await ensure_private_inbox(request.app, account_id)
         seg_filter = _parse_segment_filter(segment)
-        fetch_limit = 2000 if seg_filter else limit
+        fetch_limit = 2000 if (seg_filter or queue or folder_id is not None) else limit
         res = _call(
             list_unified_inbox,
             request.app.state.conn,
@@ -4370,7 +4656,12 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             limit=fetch_limit,
         )
         return _enrich_and_filter_inbox_result(
-            request.app.state.conn, res, seg_filter, limit=limit
+            request.app.state.conn,
+            res,
+            seg_filter,
+            limit=limit,
+            queue=queue,
+            folder_id=folder_id,
         )
 
     @app.get("/api/inbox/counts")
@@ -4565,6 +4856,12 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                             break
                         yield _sse("live", {"ok": _watch_alive(request.app, account_id)})
                         yield ": ping\n\n"
+                        continue
+                    if isinstance(dialog, dict) and "__sse_event__" in dialog:
+                        yield _sse(
+                            str(dialog.get("__sse_event__") or "message"),
+                            dialog.get("payload") or {},
+                        )
                         continue
                     if crm_only and isinstance(dialog, dict):
                         with locked_conn(conn):
@@ -4961,8 +5258,17 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         return {"ok": True, "api_id": int(api_id)}
 
     @app.get("/api/dialogs/{dialog_id}/messages")
-    async def dialog_messages(dialog_id: int, request: Request):
+    async def dialog_messages(
+        dialog_id: int,
+        request: Request,
+        before_id: int | None = None,
+        limit: int = 50,
+        q: str | None = None,
+    ):
         conn = request.app.state.conn
+        cap = max(1, min(int(limit or 50), 200))
+        if before_id is not None or (q and str(q).strip()):
+            return _call(list_messages, conn, dialog_id, cap, before_id=before_id, q=q)
         with locked_conn(conn):
             demo_row = conn.execute(
                 """
@@ -4989,13 +5295,13 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             and demo_row["peer_type"] == "user"
             and not int(demo_row["is_group"] or 0)
         ):
-            return _call(list_messages, conn, dialog_id, 50)
+            return _call(list_messages, conn, dialog_id, cap)
         if demo_row and str(demo_row["provider"] or "telegram").strip().lower() == "whatsapp":
             gateway = _gateway_for_provider(request, "whatsapp")
-            return await _call_async(get_thread, conn, dialog_id, gateway)
+            return await _call_async(get_thread, conn, dialog_id, gateway, cap)
         gateway = _gateway(request)
         return await _call_async(
-            get_thread, conn, dialog_id, gateway
+            get_thread, conn, dialog_id, gateway, cap
         )
 
     def _resolve_dialog_gateway(dialog_id: int, request: Request):
@@ -5032,6 +5338,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             body.text,
             gateway,
             reply_target,
+            schedule_date=body.schedule_date,
         )
 
     @app.patch("/api/dialogs/{dialog_id}/messages/{telegram_message_id}")
@@ -5053,29 +5360,89 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
 
     @app.post("/api/dialogs/{dialog_id}/media")
-    async def dialog_send_media(dialog_id: int, body: MediaSendIn, request: Request):
+    @app.post("/api/dialogs/{dialog_id}/media/upload")
+    async def dialog_send_media(dialog_id: int, request: Request):
         conn = request.app.state.conn
         gateway = _resolve_dialog_gateway(dialog_id, request)
-        raw_b64 = (body.data_base64 or "").strip()
-        if "," in raw_b64 and raw_b64.startswith("data:"):
-            raw_b64 = raw_b64.split(",", 1)[1]
-        try:
-            file_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail="Некорректный base64 файл") from exc
-        reply_target = body.reply_to if body.reply_to is not None else body.reply_to_msg_id
+        content_type = (request.headers.get("content-type") or "").lower()
+
+        if "multipart/form-data" in content_type:
+            raw_ct = request.headers.get("content-type") or ""
+            raw_body = await request.body()
+            form = None
+            try:
+                form = await request.form()
+            except (AssertionError, RuntimeError):
+                form = None
+
+            if form is not None:
+                upload = form.get("file")
+                if upload is None or not hasattr(upload, "read"):
+                    raise HTTPException(status_code=400, detail="Файл не передан")
+                file_bytes = await upload.read()
+                filename = str(getattr(upload, "filename", None) or form.get("filename") or "upload.bin")
+                mime_type = str(getattr(upload, "content_type", None) or form.get("mime_type") or "")
+                media_type = str(form.get("media_type") or "document")
+                caption = str(form.get("caption") or "")
+                raw_reply = form.get("reply_to") if form.get("reply_to") is not None else form.get("reply_to_msg_id")
+                raw_dur = form.get("duration")
+                schedule_date = str(form.get("schedule_date") or "").strip() or None
+            else:
+                fields_map, files_map = _parse_multipart_payload(raw_ct, raw_body)
+                file_tuple = files_map.get("file") or (next(iter(files_map.values())) if files_map else None)
+                if file_tuple is None:
+                    raise HTTPException(status_code=400, detail="Файл не передан")
+                orig_fname, part_mime, file_bytes = file_tuple
+                filename = str(orig_fname or fields_map.get("filename") or "upload.bin")
+                mime_type = str(part_mime or fields_map.get("mime_type") or "")
+                media_type = str(fields_map.get("media_type") or "document")
+                caption = str(fields_map.get("caption") or "")
+                raw_reply = fields_map.get("reply_to") if fields_map.get("reply_to") is not None else fields_map.get("reply_to_msg_id")
+                raw_dur = fields_map.get("duration")
+                schedule_date = str(fields_map.get("schedule_date") or "").strip() or None
+
+            reply_target = int(raw_reply) if raw_reply not in (None, "", "null") else None
+            try:
+                duration = int(round(float(raw_dur))) if raw_dur not in (None, "", "null") else None
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Некорректная длительность") from exc
+        else:
+            try:
+                raw_json = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+            try:
+                body = MediaSendIn.model_validate(raw_json)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raw_b64 = (body.data_base64 or "").strip()
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            try:
+                file_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Некорректный base64 файл") from exc
+            filename = body.filename
+            mime_type = body.mime_type
+            media_type = body.media_type
+            caption = body.caption
+            duration = body.duration
+            reply_target = body.reply_to if body.reply_to is not None else body.reply_to_msg_id
+            schedule_date = body.schedule_date
+
         return await _call_async(
             send_dialog_media,
             conn,
             dialog_id,
             file_bytes,
-            body.filename,
-            mime_type=body.mime_type,
-            media_type=body.media_type,
-            caption=body.caption,
-            duration=body.duration,
+            filename,
+            mime_type=mime_type,
+            media_type=media_type,
+            caption=caption,
+            duration=duration,
             reply_to=reply_target,
             gateway=gateway,
+            schedule_date=schedule_date,
         )
 
     @app.get("/media/inbox/{filename}")
@@ -5084,23 +5451,37 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         target = INBOX_MEDIA_DIR / safe_name
         if not target.exists() or not target.is_file():
             raise HTTPException(status_code=404, detail="Медиафайл не найден")
+        range_header = request.headers.get("range")
         playable_flag = str(request.query_params.get("playable") or "").strip().lower() in (
             "1",
             "true",
             "yes",
         )
         if playable_flag:
+            cache_stem = Path(safe_name).stem
             wav_bytes = ensure_playable_voice_wav(
                 target.read_bytes(),
-                cache_key=Path(safe_name).stem,
+                cache_key=cache_stem,
             )
             if wav_bytes:
+                cached_wav = INBOX_MEDIA_DIR / "playable" / f"{cache_stem}.wav"
+                wav_target = cached_wav if cached_wav.is_file() else target
+                if wav_target.is_file() and wav_target == cached_wav:
+                    resp = build_range_response(wav_target, range_header, media_type="audio/wav")
+                    resp.headers["Cache-Control"] = "no-store"
+                    return resp
                 return Response(
                     content=wav_bytes,
                     media_type="audio/wav",
                     headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"},
                 )
-        return FileResponse(target, headers={"Content-Security-Policy": "sandbox"})
+        guessed_mime, _ = mimetypes.guess_type(target.name)
+        return build_range_response(
+            target,
+            range_header,
+            media_type=guessed_mime or "application/octet-stream",
+            csp="sandbox",
+        )
 
     @app.get("/api/dialogs/{dialog_id}/avatar")
     async def dialog_avatar_get(dialog_id: int, request: Request):
@@ -5140,9 +5521,22 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 """,
                 (dialog_id, telegram_message_id),
             ).fetchone()
+            if msg_row is None:
+                msg_row = conn.execute(
+                    """
+                    SELECT m.*, d.peer_id, d.account_id, a.session_path
+                    FROM messages m
+                    JOIN dialogs d ON d.id = m.dialog_id
+                    JOIN accounts a ON a.id = d.account_id
+                    WHERE m.dialog_id = ? AND m.id = ?
+                    LIMIT 1
+                    """,
+                    (dialog_id, telegram_message_id),
+                ).fetchone()
         if msg_row is None:
             raise HTTPException(status_code=404, detail="Сообщение не найдено")
 
+        range_header = request.headers.get("range")
         playable_flag = str(request.query_params.get("playable") or "").strip().lower() in (
             "1",
             "true",
@@ -5152,7 +5546,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         media_url = str(msg_row["media_url"] or "").strip()
         resolved_local: Path | None = None
         resolved_mime: str | None = msg_row["media_mime"]
-        resolved_filename: str | None = msg_row["media_filename"]
 
         if media_url.startswith("/media/inbox/"):
             local_file = INBOX_MEDIA_DIR / Path(media_url).name
@@ -5162,8 +5555,9 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         if resolved_local is None:
             INBOX_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
             ext = ".ogg" if mtype == "voice" else (".mp4" if mtype in ("video", "video_note") else (".jpg" if mtype == "photo" else ".bin"))
-            dest_path = INBOX_MEDIA_DIR / f"dlg{dialog_id}_msg{telegram_message_id}{ext}"
-            wav_cand = INBOX_MEDIA_DIR / f"dlg{dialog_id}_msg{telegram_message_id}.wav"
+            tg_mid_val = int(msg_row["telegram_message_id"] or telegram_message_id)
+            dest_path = INBOX_MEDIA_DIR / f"dlg{dialog_id}_msg{tg_mid_val}{ext}"
+            wav_cand = INBOX_MEDIA_DIR / f"dlg{dialog_id}_msg{tg_mid_val}.wav"
             if wav_cand.exists() and wav_cand.is_file():
                 resolved_local = wav_cand
                 resolved_mime = resolved_mime or "audio/wav"
@@ -5178,7 +5572,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                     dl_res = await gateway.download_message_media(
                         msg_row["session_path"],
                         int(msg_row["peer_id"]),
-                        int(telegram_message_id),
+                        tg_mid_val,
                         str(dest_path),
                     )
                     if isinstance(dl_res, dict) and dl_res.get("file_path"):
@@ -5193,16 +5587,21 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                                 conn.commit()
                             resolved_local = actual_path
                             resolved_mime = dl_res.get("media_mime") or resolved_mime
-                            resolved_filename = dl_res.get("media_filename") or resolved_filename
 
         if playable_flag and mtype in ("voice", "audio"):
             raw_bytes = resolved_local.read_bytes() if (resolved_local and resolved_local.exists()) else b""
+            cache_key = f"dlg{dialog_id}_msg{telegram_message_id}"
             wav_bytes = ensure_playable_voice_wav(
                 raw_bytes,
-                cache_key=f"dlg{dialog_id}_msg{telegram_message_id}",
+                cache_key=cache_key,
                 text_hint=str(msg_row["text"] or ""),
             )
             if wav_bytes:
+                cached_wav = INBOX_MEDIA_DIR / "playable" / f"{cache_key}.wav"
+                if cached_wav.is_file():
+                    resp = build_range_response(cached_wav, range_header, media_type="audio/wav")
+                    resp.headers["Cache-Control"] = "no-store"
+                    return resp
                 return Response(
                     content=wav_bytes,
                     media_type="audio/wav",
@@ -5210,13 +5609,275 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 )
 
         if resolved_local is not None and resolved_local.exists():
-            return FileResponse(
+            guessed_mime, _ = mimetypes.guess_type(resolved_local.name)
+            return build_range_response(
                 resolved_local,
-                media_type=resolved_mime or "application/octet-stream",
-                filename=resolved_filename or resolved_local.name,
+                range_header,
+                media_type=resolved_mime or guessed_mime or "application/octet-stream",
             )
 
         raise HTTPException(status_code=404, detail="Медиафайл недоступен")
+
+    @app.post("/api/dialogs/{dialog_id}/messages/{msg_id}/reaction")
+    @app.post("/api/dialogs/{dialog_id}/messages/{msg_id}/reactions")
+    @app.post("/api/dialogs/{dialog_id}/messages/{msg_id}/react")
+    async def dialog_message_reaction(
+        dialog_id: int,
+        msg_id: int,
+        body: ReactionIn,
+        request: Request,
+    ):
+        conn = request.app.state.conn
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        actor = _resolve_crm_actor(request, fallback="Владислав")
+        return await _call_async(
+            react_dialog_message,
+            conn,
+            dialog_id,
+            msg_id,
+            body.emoji,
+            gateway=gateway,
+            actor=actor,
+        )
+
+    @app.post("/api/dialogs/{dialog_id}/messages/{msg_id}/forward")
+    async def dialog_message_forward(
+        dialog_id: int,
+        msg_id: int,
+        body: ForwardIn,
+        request: Request,
+    ):
+        target_id = body.target_dialog_id if body.target_dialog_id is not None else body.to_dialog_id
+        if target_id is None:
+            raise HTTPException(status_code=400, detail="Укажите target_dialog_id")
+        conn = request.app.state.conn
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        res = await _call_async(
+            forward_dialog_message,
+            conn,
+            dialog_id,
+            msg_id,
+            int(target_id),
+            gateway=gateway,
+        )
+        return res
+
+    @app.delete("/api/dialogs/{dialog_id}/messages/{msg_id}")
+    async def dialog_message_delete(
+        dialog_id: int,
+        msg_id: int,
+        request: Request,
+        revoke: int = 1,
+    ):
+        conn = request.app.state.conn
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        actor = _resolve_crm_actor(request, fallback="Влад")
+        return await _call_async(
+            delete_dialog_message_action,
+            conn,
+            dialog_id,
+            msg_id,
+            revoke=bool(int(revoke)),
+            gateway=gateway,
+            actor=actor,
+        )
+
+    @app.post("/api/dialogs/{dialog_id}/messages/{msg_id}/pin")
+    async def dialog_message_pin(
+        dialog_id: int,
+        msg_id: int,
+        request: Request,
+        body: PinIn | None = None,
+    ):
+        conn = request.app.state.conn
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        if body is not None and body.unpin is not None:
+            eff_unpin = bool(body.unpin)
+        elif body is not None and body.pinned is not None:
+            eff_unpin = not bool(body.pinned)
+        else:
+            eff_unpin = False
+        return await _call_async(
+            pin_dialog_message_action,
+            conn,
+            dialog_id,
+            msg_id,
+            unpin=eff_unpin,
+            gateway=gateway,
+        )
+
+    @app.post("/api/dialogs/{dialog_id}/messages/{msg_id}/transcribe")
+    async def dialog_message_transcribe(
+        dialog_id: int,
+        msg_id: int,
+        request: Request,
+    ):
+        conn = request.app.state.conn
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        return await _call_async(
+            transcribe_dialog_message_action,
+            conn,
+            dialog_id,
+            msg_id,
+            gateway=gateway,
+        )
+
+    @app.post("/api/dialogs/{dialog_id}/typing")
+    async def dialog_typing_action(
+        dialog_id: int,
+        request: Request,
+        body: TypingIn | None = None,
+    ):
+        conn = request.app.state.conn
+        action = str(body.action if body is not None else "typing").strip().lower() or "typing"
+        with locked_conn(conn):
+            dialog, account, peer_target = _resolve_dialog_and_peer(conn, dialog_id)
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        if gateway is not None and hasattr(gateway, "send_typing_action") and account.get("status") == "connected":
+            try:
+                await gateway.send_typing_action(account["session_path"], peer_target, action=action)
+            except Exception as exc:
+                _runtime_logger.debug("send_typing_action skipped: %s", exc)
+        actor = _resolve_crm_actor(request, fallback="Влад")
+        request.app.state.inbox_hub.publish_event(
+            int(dialog["account_id"]),
+            "peer_typing",
+            {"dialog_id": int(dialog_id), "action": action, "user_name": actor},
+        )
+        return {"ok": True, "dialog_id": int(dialog_id), "action": action}
+
+    @app.post("/api/dialogs/{dialog_id}/presence")
+    def dialog_presence_post(
+        dialog_id: int,
+        request: Request,
+        body: PresenceIn | None = None,
+    ):
+        conn = request.app.state.conn
+        actor = (
+            str(body.user_name).strip()
+            if (body is not None and body.user_name and str(body.user_name).strip())
+            else _resolve_crm_actor(request, fallback="Влад")
+        )
+        action = str(body.action if body is not None else "viewing").strip() or "viewing"
+
+        def _upsert_and_list(c):
+            _ensure_v7_schema(c)
+            dlg = c.execute("SELECT id, account_id FROM dialogs WHERE id = ?", (int(dialog_id),)).fetchone()
+            if dlg is None:
+                raise LookupError("dialog")
+            upsert_dialog_presence(c, dialog_id, actor, action)
+            users = list_dialog_presence(c, dialog_id)
+            return int(dlg["account_id"]), users
+
+        acc_id, users = _call(_upsert_and_list, conn)
+        request.app.state.inbox_hub.publish_event(
+            acc_id,
+            "team_presence",
+            {"dialog_id": int(dialog_id), "users": users},
+        )
+        return {"ok": True, "dialog_id": int(dialog_id), "users": users, "presence": users}
+
+    @app.get("/api/dialogs/{dialog_id}/presence")
+    def dialog_presence_get(dialog_id: int, request: Request):
+        users = _call(list_dialog_presence, request.app.state.conn, dialog_id)
+        return {"dialog_id": int(dialog_id), "users": users, "presence": users}
+
+    @app.post("/api/dialogs/{dialog_id}/chat-state")
+    @app.post("/api/dialogs/{dialog_id}/state")
+    @app.patch("/api/dialogs/{dialog_id}/state")
+    @app.patch("/api/dialogs/{dialog_id}")
+    def dialog_chat_state(dialog_id: int, body: ChatStateIn, request: Request):
+        eff_pinned = body.pinned if body.pinned is not None else body.is_pinned_chat
+        res = _call(
+            set_dialog_chat_state,
+            request.app.state.conn,
+            dialog_id,
+            pinned=eff_pinned,
+            muted=body.muted,
+            archived=body.archived,
+        )
+        return {"ok": True, **res}
+
+    @app.get("/api/dialogs/{dialog_id}/notes")
+    def dialog_notes_list(dialog_id: int, request: Request):
+        def _fetch_notes(c):
+            if c.execute("SELECT 1 FROM dialogs WHERE id = ?", (int(dialog_id),)).fetchone() is None:
+                raise LookupError("dialog")
+            return list_internal_notes(c, dialog_id)
+
+        return _call(_fetch_notes, request.app.state.conn)
+
+    @app.post("/api/dialogs/{dialog_id}/notes")
+    def dialog_notes_create(dialog_id: int, body: InternalNoteIn, request: Request):
+        conn = request.app.state.conn
+        author = (
+            str(body.author_user).strip()
+            if (body.author_user and str(body.author_user).strip())
+            else _resolve_crm_actor(request, fallback="Влад")
+        )
+        note = _call(
+            create_internal_note,
+            conn,
+            dialog_id,
+            author,
+            body.body,
+            mentions=body.mentions,
+        )
+        if isinstance(note, dict) and note.get("mentions"):
+            request.app.state.inbox_hub.publish_event(
+                0,
+                "notification",
+                {"dialog_id": int(dialog_id), "kind": "mention", "note_id": note.get("id")},
+            )
+            opener = getattr(request.app.state, "digest_opener", None)
+            with locked_conn(conn):
+                pending_rows = conn.execute(
+                    """
+                    SELECT id FROM notifications
+                    WHERE dialog_id = ? AND kind = 'mention' AND tg_sent_at IS NULL
+                    ORDER BY id DESC
+                    LIMIT 10
+                    """,
+                    (int(dialog_id),),
+                ).fetchall()
+            for nrow in pending_rows:
+                forward_urgent_notification_to_bot(
+                    conn, int(nrow["id"]), opener=opener
+                )
+        return note
+
+    @app.get("/api/media-snippets")
+    def media_snippets_list(request: Request):
+        return _call(list_media_snippets, request.app.state.conn)
+
+    @app.get("/api/notifications")
+    def notifications_list(
+        request: Request,
+        unread_only: int = 0,
+        user_target: str = "all",
+    ):
+        return _call(
+            list_notifications,
+            request.app.state.conn,
+            user_target=user_target,
+            unread_only=bool(int(unread_only)),
+        )
+
+    @app.post("/api/notifications/read")
+    def notifications_mark_read(
+        request: Request,
+        body: NotificationReadIn | None = None,
+    ):
+        target_id = None
+        if body is not None:
+            target_id = body.id if body.id is not None else body.notification_id
+        res = _call(mark_notification_read, request.app.state.conn, notif_id=target_id)
+        return {"ok": True, **res}
+
+    @app.post("/api/notifications/{notif_id}/read")
+    def notification_single_mark_read(notif_id: int, request: Request):
+        res = _call(mark_notification_read, request.app.state.conn, notif_id=notif_id)
+        return {"ok": True, **res}
 
     @app.get("/api/outreach/schedule")
     def outreach_schedule_get(request: Request):
