@@ -17,6 +17,7 @@ import type {
   DialogItem,
   LeadItem,
   MessageItem,
+  SnippetItem,
   StageItem,
 } from "../types";
 import {
@@ -25,6 +26,7 @@ import {
   formatShortTime,
   formatVoiceDuration,
   normalizeDialogStamp,
+  renderSnippetTemplate,
 } from "../utils/format";
 
 export interface InternalNoteRecord {
@@ -56,6 +58,7 @@ interface ClientContextPanelProps {
   selectedLead: LeadItem | null;
   selectedProfile: ClientProfileData | null;
   stages: StageItem[];
+  snippets?: SnippetItem[];
   messages?: MessageItem[];
   internalNotes?: InternalNoteRecord[];
   onClose: () => void;
@@ -63,6 +66,8 @@ interface ClientContextPanelProps {
   onCreateLead: () => void;
   onPatchLeadField: (leadId: number, patch: Record<string, unknown>) => Promise<void>;
   onAddNote: (leadId: number, body: string) => Promise<void>;
+  onCreateSnippet?: (payload: { shortcut: string; title: string; body: string }) => Promise<unknown>;
+  onApplySnippetText?: (rendered: string, shortcut: string) => void;
   onEnrichLead?: (leadId: number) => Promise<void>;
   onOpenCalendar?: () => void;
 }
@@ -99,6 +104,7 @@ export function ClientContextPanel({
   selectedLead,
   selectedProfile,
   stages,
+  snippets = [],
   messages = [],
   internalNotes = [],
   onClose,
@@ -106,6 +112,8 @@ export function ClientContextPanel({
   onCreateLead,
   onPatchLeadField,
   onAddNote,
+  onCreateSnippet,
+  onApplySnippetText,
   onEnrichLead,
   onOpenCalendar,
 }: ClientContextPanelProps) {
@@ -118,6 +126,10 @@ export function ClientContextPanel({
   const [noteInput, setNoteInput] = useState("");
   const [savingNote, setSavingNote] = useState(false);
   const [enriching, setEnriching] = useState(false);
+  const [scShortcut, setScShortcut] = useState("");
+  const [scTitle, setScTitle] = useState("");
+  const [scBody, setScBody] = useState("");
+  const [savingSnippet, setSavingSnippet] = useState(false);
 
   const [lightboxState, setLightboxState] = useState<{
     photos: Array<{ src: string; caption: string }>;
@@ -800,6 +812,47 @@ export function ClientContextPanel({
                     </button>
                   </form>
                 </section>
+
+                {/* 6. Compact Deal Event Timeline */}
+                <section className="dossier-section lead-events-section" aria-label="История событий">
+                  <div className="dossier-sec-head event-section-head">
+                    <span className="dossier-sec-title">История событий</span>
+                    <span className="badge b-new event-count-badge">{events.length}</span>
+                  </div>
+                  {events.length ? (
+                    <ol className="event-timeline is-compact">
+                      {events.slice(0, 8).map((ev) => {
+                        const meta = LEAD_EVENT_META[ev.event_type] || {
+                          label: ev.event_type,
+                          badge: "b-new",
+                        };
+                        return (
+                          <li
+                            key={ev.id}
+                            className="event-timeline-item"
+                            data-event-type={ev.event_type || ""}
+                          >
+                            <div className="event-timeline-head">
+                              <span className={`badge ${meta.badge} event-type-badge`}>
+                                {meta.label}
+                              </span>
+                              {ev.created_at ? (
+                                <time className="meta event-time" dateTime={ev.created_at}>
+                                  {formatShortTime(ev.created_at)}
+                                </time>
+                              ) : null}
+                            </div>
+                            <p className="event-timeline-title">{ev.title || ""}</p>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  ) : (
+                    <p className="hint" style={{ margin: 0, fontSize: "12px" }}>
+                      Событий пока нет
+                    </p>
+                  )}
+                </section>
               </div>
             ) : null}
 
@@ -1047,6 +1100,129 @@ export function ClientContextPanel({
               </div>
             ) : null}
           </div>
+        </div>
+
+        <div
+          id="side-snippets-panel"
+          className="snippets-panel"
+          aria-label="Быстрые шаблоны рядом с чатом"
+          style={{
+            borderTop: "1px solid var(--hairline)",
+            padding: "8px 14px",
+            display: "flex",
+            flexDirection: "column",
+            gap: "6px",
+            flexShrink: 0,
+          }}
+        >
+          <div className="snippets-panel-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
+            <strong className="snippets-panel-title" style={{ fontSize: "11.5px" }}>
+              Быстрые шаблоны
+            </strong>
+            <span className="hint" style={{ fontSize: "10.5px" }}>
+              <code>{"{name}"}</code>, <code>{"{company}"}</code>
+            </span>
+          </div>
+          <div
+            id="side-snippets-list"
+            className="snippets-chips-row"
+            style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}
+          >
+            {snippets.map((s) => (
+              <div
+                key={s.id}
+                className="snippet-chip"
+                data-snippet-id={String(s.id)}
+                data-snippet-shortcut={s.shortcut}
+              >
+                <button
+                  type="button"
+                  className="snippet-chip-btn btn-subtle"
+                  data-snippet-id={String(s.id)}
+                  data-snippet-shortcut={s.shortcut}
+                  title={s.body}
+                  onClick={() => {
+                    const rendered = renderSnippetTemplate(
+                      s.body,
+                      selectedDialog,
+                      effectiveLead,
+                    );
+                    onApplySnippetText?.(rendered, s.shortcut);
+                  }}
+                  style={{ height: "22px", padding: "0 7px", fontSize: "11px" }}
+                >
+                  <code>{s.shortcut}</code> <span>{s.title}</span>
+                </button>
+              </div>
+            ))}
+          </div>
+          {onCreateSnippet ? (
+            <form
+              id="snippet-create-form"
+              className="snippet-create-form"
+              aria-label="Добавить быстрый шаблон"
+              style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}
+              onSubmit={async (ev) => {
+                ev.preventDefault();
+                if (!scShortcut.trim() || !scTitle.trim() || !scBody.trim() || savingSnippet) return;
+                setSavingSnippet(true);
+                try {
+                  await onCreateSnippet({
+                    shortcut: scShortcut.trim(),
+                    title: scTitle.trim(),
+                    body: scBody.trim(),
+                  });
+                  setScShortcut("");
+                  setScTitle("");
+                  setScBody("");
+                } finally {
+                  setSavingSnippet(false);
+                }
+              }}
+            >
+              <input
+                id="snippet-shortcut"
+                name="shortcut"
+                type="text"
+                className="modal-input"
+                style={{ height: "24px", fontSize: "11px", width: "74px" }}
+                autoComplete="off"
+                placeholder="/demo"
+                value={scShortcut}
+                onChange={(ev) => setScShortcut(ev.target.value)}
+              />
+              <input
+                id="snippet-title"
+                name="title"
+                type="text"
+                className="modal-input"
+                style={{ height: "24px", fontSize: "11px", width: "86px" }}
+                autoComplete="off"
+                placeholder="Название"
+                value={scTitle}
+                onChange={(ev) => setScTitle(ev.target.value)}
+              />
+              <input
+                id="snippet-body"
+                name="body"
+                type="text"
+                className="modal-input"
+                style={{ height: "24px", fontSize: "11px", flex: 1, minWidth: "90px" }}
+                autoComplete="off"
+                placeholder="Текст шаблона..."
+                value={scBody}
+                onChange={(ev) => setScBody(ev.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn-subtle"
+                disabled={savingSnippet}
+                style={{ height: "24px", fontSize: "11px", padding: "0 7px" }}
+              >
+                +
+              </button>
+            </form>
+          ) : null}
         </div>
       </section>
 

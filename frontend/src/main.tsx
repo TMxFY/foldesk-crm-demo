@@ -42,12 +42,17 @@ function mountInboxV2() {
 }
 
 function mountCalendarV7() {
-  const host = document.getElementById("calendar-v7-host");
+  const host =
+    document.getElementById("calendar") ||
+    document.getElementById("calendar-v7-host");
   if (!host || host.dataset.calendarV7 === "mounted") return;
+  (window as unknown as Record<string, unknown>).__CALENDAR_V7_ACTIVE__ = true;
   host.dataset.calendarV7 = "mounted";
 
+  // Replace SSR fallback calendar markup while preserving the outer #calendar[data-sheet="calendar"] host
   let mountPoint = document.getElementById("calendar-v7-root");
   if (!mountPoint) {
+    host.replaceChildren();
     mountPoint = document.createElement("div");
     mountPoint.id = "calendar-v7-root";
     mountPoint.className = "calendar-v7-root";

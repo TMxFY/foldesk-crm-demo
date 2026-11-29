@@ -807,7 +807,7 @@ export function ThreadPane({
         onDraftSaved();
       }
       await copyToClipboard(rendered);
-      setSnippetStatus(`Вставлен шаблон ${snippet.shortcut}`);
+      setSnippetStatus(`Скопировано (${snippet.shortcut}): ${rendered}`);
       textareaRef.current?.focus();
     },
     [editingMessage, leads, noteMode, onDraftSaved, selectedDialog, selectedLead],
@@ -1777,9 +1777,23 @@ export function ThreadPane({
                     rel="noreferrer noopener"
                     title={tgLinks.title}
                     aria-label={tgLinks.label}
+                    style={{ width: "auto", padding: "0 8px", fontSize: "11.5px", fontWeight: 500, whiteSpace: "nowrap" }}
                   >
-                    <span style={{ fontSize: "13px", fontWeight: 600 }}>↗</span>
+                    {tgLinks.label}
                   </a>
+
+                  {/* Open Deal Popup / Timeline Card */}
+                  <button
+                    type="button"
+                    id="open-deal-popup-btn"
+                    className="hdr-icon-btn"
+                    title="Карточка сделки и история"
+                    aria-label="Карточка сделки и история"
+                    onClick={onOpenDealPopup}
+                    style={{ width: "auto", padding: "0 8px", fontSize: "12px", fontWeight: 500 }}
+                  >
+                    Сделка
+                  </button>
 
                   {/* Toggle Dossier Panel */}
                   <button
@@ -2388,11 +2402,109 @@ export function ThreadPane({
                 <div className="composer-status-toast" role="status">
                   {localToast}
                 </div>
-              ) : snippetStatus ? (
-                <div id="snippet-copy-status" className="composer-status-toast" role="status">
-                  {snippetStatus}
-                </div>
               ) : null}
+
+              {/* Quick Reply Snippets Bar + Slash Suggest */}
+              <div
+                id="reply-snippets-bar"
+                className="snippets-bar reply-snippets-bar"
+                aria-label="Быстрые шаблоны для чата"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                  padding: "4px 6px",
+                }}
+              >
+                <div
+                  className="snippets-bar-top"
+                  style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}
+                >
+                  <span
+                    className="snippets-bar-label"
+                    style={{ fontSize: "11px", color: "var(--text-muted, #6C727F)" }}
+                  >
+                    Шаблоны:
+                  </span>
+                  <div
+                    id="reply-snippets-list"
+                    className="snippets-chips-row"
+                    style={{ display: "flex", alignItems: "center", gap: "4px", flexWrap: "wrap" }}
+                  >
+                    {snippets.map((snippet) => (
+                      <div
+                        key={snippet.id}
+                        className="snippet-chip"
+                        data-snippet-id={String(snippet.id)}
+                        data-snippet-shortcut={snippet.shortcut}
+                        style={{ display: "inline-flex", alignItems: "center", gap: "2px" }}
+                      >
+                        <button
+                          type="button"
+                          className="snippet-chip-btn btn-subtle"
+                          data-snippet-id={String(snippet.id)}
+                          data-snippet-shortcut={snippet.shortcut}
+                          title={snippet.body}
+                          onClick={() => applySnippet(snippet)}
+                          style={{ height: "22px", padding: "0 7px", fontSize: "11px" }}
+                        >
+                          <code>{snippet.shortcut}</code> <span>{snippet.title}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="snippet-delete-btn"
+                          data-delete-snippet-id={String(snippet.id)}
+                          data-delete-snippet-shortcut={snippet.shortcut}
+                          title={`Удалить шаблон ${snippet.shortcut}`}
+                          aria-label={`Удалить шаблон ${snippet.shortcut}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onDeleteSnippet(snippet.id);
+                          }}
+                          style={{
+                            border: 0,
+                            background: "transparent",
+                            color: "var(--text-muted, #6C727F)",
+                            cursor: "pointer",
+                            fontSize: "12px",
+                            lineHeight: 1,
+                            padding: "0 3px",
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div
+                  id="reply-snippets-suggest"
+                  className="snippets-suggest"
+                  hidden={slashMatches.length === 0}
+                  style={{ display: slashMatches.length === 0 ? "none" : "flex", gap: "4px", flexWrap: "wrap" }}
+                >
+                  {slashMatches.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="btn-subtle snippet-suggest-btn"
+                      data-suggest-shortcut={item.shortcut}
+                      onClick={() => applySnippet(item)}
+                    >
+                      {`${item.shortcut} · ${item.title}`}
+                    </button>
+                  ))}
+                </div>
+                <p
+                  id="snippet-copy-status"
+                  className="hint snippet-copy-status"
+                  role="status"
+                  hidden={!snippetStatus}
+                  style={{ margin: 0, fontSize: "11px" }}
+                >
+                  {snippetStatus}
+                </p>
+              </div>
 
               {/* Reply / Edit Context Banner */}
               <div

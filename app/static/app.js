@@ -804,13 +804,13 @@ function syncSheetVisibility(opts = {}) {
     }
     if (digest) digest.hidden = true;
     if (accounts) accounts.hidden = false;
-    const sheetCalAll = document.querySelector("#sheet-calendar");
     const calV7HostAll = document.querySelector("#calendar-v7-host");
     const calV7MountedAll = Boolean(
-      window.__CALENDAR_V7_ACTIVE__ || (calV7HostAll && calV7HostAll.children && calV7HostAll.children.length > 0),
+      window.__CALENDAR_V7_ACTIVE__ ||
+        (calendarSec && calendarSec.dataset.calendarV7 === "mounted") ||
+        (calV7HostAll && calV7HostAll.children && calV7HostAll.children.length > 0),
     );
-    if (sheetCalAll) sheetCalAll.hidden = active !== "calendar";
-    if (calendarSec) calendarSec.hidden = active !== "calendar" || calV7MountedAll;
+    if (calendarSec) calendarSec.hidden = active !== "calendar";
     if (analyticsSec) analyticsSec.hidden = false;
     if (crmProps) crmProps.hidden = active !== "crm-properties";
     if (funnelSec) funnelSec.hidden = true;
@@ -870,15 +870,15 @@ function syncSheetVisibility(opts = {}) {
     }
   }
 
-  const sheetCalendar = document.querySelector("#sheet-calendar");
   const calV7Host = document.querySelector("#calendar-v7-host");
   const calV7Mounted = Boolean(
-    window.__CALENDAR_V7_ACTIVE__ || (calV7Host && calV7Host.children && calV7Host.children.length > 0),
+    window.__CALENDAR_V7_ACTIVE__ ||
+      (calendarSec && calendarSec.dataset.calendarV7 === "mounted") ||
+      (calV7Host && calV7Host.children && calV7Host.children.length > 0),
   );
   if (digest) digest.hidden = true;
   if (crmProps) crmProps.hidden = active !== "crm-properties";
-  if (sheetCalendar) sheetCalendar.hidden = active !== "calendar";
-  if (calendarSec) calendarSec.hidden = active !== "calendar" || calV7Mounted;
+  if (calendarSec) calendarSec.hidden = active !== "calendar";
   if (analyticsSec) analyticsSec.hidden = active !== "analytics";
   if (funnelSec) funnelSec.hidden = true;
 
@@ -12170,6 +12170,7 @@ function makeDropCellAttrs(dateStr, extraClass = "") {
 }
 
 function renderCalendarGrid() {
+  if (window.__CALENDAR_V7_ACTIVE__) return;
   const host = document.querySelector("#calendar-grid-container");
   if (!host) return;
   const view = state.calView || "month";
@@ -12306,6 +12307,13 @@ function renderCalendarGrid() {
 }
 
 async function loadCalendar() {
+  if (window.__CALENDAR_V7_ACTIVE__) {
+    const calSec = document.querySelector("#calendar");
+    if (calSec && !calSec.hidden) {
+      window.dispatchEvent(new CustomEvent("softugc:calendar-refresh"));
+    }
+    return null;
+  }
   populateCalendarLeadSelect();
   ensureDefaultCalendarFormDates();
   try {

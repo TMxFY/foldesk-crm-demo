@@ -8996,10 +8996,14 @@ html[data-theme="dark"] .surface-box {
 }
 
 /* ==================== 7. CALENDAR & ANALYTICS v2.1 ==================== */
-#sheet-calendar {
+#sheet-calendar,
+#calendar[data-calendar-v7="mounted"] {
   width: 100%;
   min-height: 100vh;
   background: var(--bg-canvas);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
 }
 
 .workspace[data-view-mode="sheet"] #analytics.analytics-section {

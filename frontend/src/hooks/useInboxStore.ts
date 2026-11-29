@@ -595,11 +595,36 @@ export function useInboxStore() {
         if (active) setSnippets(rows);
       })
       .catch(() => {});
-    fetchFoldersApi()
-      .then((rows) => {
-        if (active) setFolders(rows);
-      })
-      .catch(() => {});
+    let foldersObs: MutationObserver | null = null;
+    let foldersLoaded = false;
+    const loadFoldersWhenVisible = () => {
+      if (foldersLoaded || !active) return;
+      foldersLoaded = true;
+      fetchFoldersApi()
+        .then((rows) => {
+          if (active) setFolders(rows);
+        })
+        .catch(() => {});
+    };
+    const inboxHostEl = document.getElementById("inbox-v2-host");
+    const wsMainEl = document.getElementById("workspace-main");
+    const hashSheet = (window.location.hash || "").replace(/^#/, "");
+    const activeSheet = wsMainEl?.dataset.activeSheet || hashSheet || "leads";
+    const isInboxVisibleNow =
+      inboxHostEl != null &&
+      !inboxHostEl.hidden &&
+      (wsMainEl?.dataset.viewMode !== "sheet" || activeSheet === "inbox" || activeSheet === "s04");
+    if (isInboxVisibleNow) {
+      loadFoldersWhenVisible();
+    } else if (inboxHostEl) {
+      foldersObs = new MutationObserver(() => {
+        if (!inboxHostEl.hidden) {
+          loadFoldersWhenVisible();
+          foldersObs?.disconnect();
+        }
+      });
+      foldersObs.observe(inboxHostEl, { attributes: true, attributeFilter: ["hidden"] });
+    }
     fetchNotifications(false)
       .then((rows) => {
         if (active) setNotifications(rows);
@@ -607,6 +632,7 @@ export function useInboxStore() {
       .catch(() => {});
     return () => {
       active = false;
+      foldersObs?.disconnect();
     };
   }, []);
 

@@ -912,14 +912,6 @@ def _enrich_and_filter_inbox_result(
                 "groups": sum(1 for d in dialogs if int(d.get("is_group") or 0) == 1),
                 "muted": sum(1 for d in dialogs if int(d.get("muted") or 0) == 1),
             }
-        result["counts"] = {
-            **result["counts"],
-            "waiting_videos": queue_counts["waiting_videos"],
-            "videos_sent": queue_counts["videos_sent"],
-            "videos_silent_24h": queue_counts["videos_silent_24h"],
-            "whales": queue_counts["whales"],
-            "archived": queue_counts["archived"],
-        }
         return result
     if segment_filter or clean_queue or folder_id is not None:
         return dialogs

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Theme } from "@astryxdesign/core/theme";
 import { CalendarDays, Clock, Copy, ExternalLink, MessageSquare, Plus, X } from "lucide-react";
 import { apiFetch, fetchLeadsApi, patchLeadApi } from "../api";
@@ -88,6 +88,41 @@ function formatRangeLabel(mon: Date): string {
   const startStr = mon.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "");
   const endStr = fri.toLocaleDateString("ru-RU", { day: "numeric", month: "short" }).replace(".", "");
   return `${startStr} – ${endStr}`;
+}
+
+function buildMonthGridDates(cursorDateIso: string): string[] {
+  const [yy, mm] = cursorDateIso.split("-").map(Number);
+  const year = Number.isFinite(yy) ? yy : new Date().getFullYear();
+  const month = Number.isFinite(mm) ? mm - 1 : new Date().getMonth();
+  const firstOfMonth = new Date(year, month, 1);
+  const dayOfWeek = firstOfMonth.getDay(); // 0=Sun..6=Sat
+  const offsetToMon = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
+  const gridStart = new Date(year, month, 1 - offsetToMon);
+  const out: string[] = [];
+  for (let i = 0; i < 42; i += 1) {
+    const d = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+    out.push(toIsoDate(d));
+  }
+  return out;
+}
+
+function addDaysIso(iso: string, delta: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, (d || 1) + delta);
+  return toIsoDate(dt);
+}
+
+function addMonthsIso(iso: string, delta: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1 + delta, Math.min(d || 1, 28));
+  return toIsoDate(dt);
+}
+
+function formatMonthLabel(iso: string): string {
+  const [y, m] = iso.split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, 1);
+  const raw = dt.toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
 function parseMinutesFromIso(raw: string | null | undefined): { startMin: number; label: string } {
@@ -216,8 +251,9 @@ function getCurrentMskTime(): { dateStr: string; minutesFromMidnight: number; la
 
 export function CalendarApp() {
   const [themeMode, setThemeMode] = useState<"dark" | "light">(getThemeFromDom);
+  const [cursorDate, setCursorDate] = useState<string>(() => toIsoDate(new Date()));
   const [weekOffset, setWeekOffset] = useState(0);
-  const [viewMode, setViewMode] = useState<"week" | "agenda">("week");
+  const [viewMode, setViewMode] = useState<"month" | "week" | "day" | "agenda">("month");
   const [typeFilter, setTypeFilter] = useState<"all" | "call" | "followup" | "deadline">("all");
 
   const [items, setItems] = useState<CalendarApiItem[]>([]);
@@ -237,6 +273,17 @@ export function CalendarApp() {
   const [newCallMeet, setNewCallMeet] = useState<string>("");
   const [newCallNotes, setNewCallNotes] = useState<string>("");
   const [savingCall, setSavingCall] = useState(false);
+
+  // Quick inline event creation bar (#calendar-event-form)
+  const [quickTitle, setQuickTitle] = useState("");
+  const [quickType, setQuickType] = useState("call");
+  const [quickStart, setQuickStart] = useState(() => `${toIsoDate(new Date())}T14:00`);
+  const [quickEnd, setQuickEnd] = useState(() => `${toIsoDate(new Date())}T14:30`);
+  const [quickLink, setQuickLink] = useState("");
+  const [savingQuick, setSavingQuick] = useState(false);
+
+  const draggedUidRef = useRef<string | null>(null);
+  const [dragOverDate, setDragOverDate] = useState<string | null>(null);
 
   // Sync dark/light theme with <html data-theme> and softugc:theme-change
   useEffect(() => {
@@ -261,7 +308,12 @@ export function CalendarApp() {
     };
   }, []);
 
-  const monday = useMemo(() => getMondayOfWeek(new Date(), weekOffset), [weekOffset]);
+  const baseDateObj = useMemo(() => {
+    const [y, m, d] = cursorDate.split("-").map(Number);
+    return new Date(y, (m || 1) - 1, d || 1);
+  }, [cursorDate]);
+
+  const monday = useMemo(() => getMondayOfWeek(baseDateObj, weekOffset), [baseDateObj, weekOffset]);
   const weekDates = useMemo(
     () =>
       Array.from({ length: 5 }, (_, i) => {
@@ -270,13 +322,24 @@ export function CalendarApp() {
       }),
     [monday],
   );
-  const rangeLabel = useMemo(() => formatRangeLabel(monday), [monday]);
+  const monthGridDates = useMemo(() => buildMonthGridDates(cursorDate), [cursorDate]);
+  const rangeLabel = useMemo(() => {
+    if (viewMode === "month") return formatMonthLabel(cursorDate);
+    if (viewMode === "day") return cursorDate;
+    return formatRangeLabel(monday);
+  }, [cursorDate, monday, viewMode]);
 
   const loadCalendarData = useCallback(async () => {
     setLoading(true);
     try {
-      const startIso = weekDates[0].iso;
-      const endIso = weekDates[4].iso;
+      const startIso =
+        viewMode === "month" || viewMode === "agenda"
+          ? monthGridDates[0]
+          : weekDates[0].iso;
+      const endIso =
+        viewMode === "month" || viewMode === "agenda"
+          ? monthGridDates[monthGridDates.length - 1]
+          : weekDates[4].iso;
       const [calRes, focusRes, leadsRes] = await Promise.all([
         apiFetch<{ items?: CalendarApiItem[] }>(
           `/api/calendar?start_date=${encodeURIComponent(startIso)}&end_date=${encodeURIComponent(endIso)}&include_completed=false`,
@@ -292,25 +355,30 @@ export function CalendarApp() {
     } finally {
       setLoading(false);
     }
-  }, [weekDates]);
+  }, [monthGridDates, viewMode, weekDates]);
 
   useEffect(() => {
-    loadCalendarData();
+    const calEl =
+      document.getElementById("calendar") || document.getElementById("sheet-calendar");
+    if (!calEl || !calEl.hidden) {
+      loadCalendarData();
+    }
   }, [loadCalendarData]);
 
-  // Refresh whenever #sheet-calendar becomes visible or custom refresh event fires
+  // Refresh whenever #calendar becomes visible or custom refresh event fires
   useEffect(() => {
     const onRefresh = () => {
       loadCalendarData();
     };
     window.addEventListener("softugc:calendar-refresh", onRefresh);
-    const sheetEl = document.getElementById("sheet-calendar");
+    const calEl =
+      document.getElementById("calendar") || document.getElementById("sheet-calendar");
     let obs: MutationObserver | null = null;
-    if (sheetEl) {
+    if (calEl) {
       obs = new MutationObserver(() => {
-        if (!sheetEl.hidden) loadCalendarData();
+        if (!calEl.hidden) loadCalendarData();
       });
-      obs.observe(sheetEl, { attributes: true, attributeFilter: ["hidden"] });
+      obs.observe(calEl, { attributes: true, attributeFilter: ["hidden"] });
     }
     return () => {
       window.removeEventListener("softugc:calendar-refresh", onRefresh);
@@ -419,6 +487,91 @@ export function CalendarApp() {
     }
   };
 
+  const handleQuickCreate = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (savingQuick || !quickTitle.trim()) return;
+    setSavingQuick(true);
+    try {
+      const startVal = quickStart.trim() || `${cursorDate}T14:00`;
+      const endVal = quickEnd.trim() || `${startVal.slice(0, 10)}T14:30`;
+      const normStart = startVal.length === 16 ? `${startVal}:00` : startVal;
+      const normEnd = endVal.length === 16 ? `${endVal}:00` : endVal;
+      const created = await apiFetch<CalendarApiItem>("/api/calendar/events", {
+        method: "POST",
+        body: {
+          title: quickTitle.trim(),
+          start_at: normStart,
+          end_at: normEnd,
+          event_type: quickType || "call",
+          all_day: false,
+          meet_link: quickLink.trim() || null,
+          status: "scheduled",
+        },
+      });
+      if (created?.uid) {
+        setItems((prev) => (prev.some((x) => x.uid === created.uid) ? prev : [...prev, created]));
+      }
+      const createdDate = normStart.slice(0, 10);
+      if (createdDate.length === 10) {
+        setCursorDate(createdDate);
+        setWeekOffset(0);
+      }
+      setQuickTitle("");
+      setQuickLink("");
+      await loadCalendarData();
+      window.__CRM_BRIDGE__?.showToast?.("Событие добавлено в календарь", "ok");
+    } catch (err) {
+      window.__CRM_BRIDGE__?.showToast?.(
+        err instanceof Error ? err.message : "Не удалось создать событие",
+        "error",
+      );
+    } finally {
+      setSavingQuick(false);
+    }
+  };
+
+  const handleDropReschedule = async (uid: string, targetDate: string) => {
+    if (!uid || !targetDate) return;
+    setDragOverDate(null);
+    draggedUidRef.current = null;
+    const matched = items.find((it) => it.uid === uid);
+    setItems((prev) =>
+      prev.map((it) =>
+        it.uid === uid
+          ? {
+              ...it,
+              date: targetDate,
+              start_at: it.start_at.includes("T")
+                ? `${targetDate}${it.start_at.slice(10)}`
+                : targetDate,
+            }
+          : it,
+      ),
+    );
+    try {
+      const newStart = matched?.start_at?.includes("T")
+        ? `${targetDate}${matched.start_at.slice(10)}`
+        : targetDate;
+      await apiFetch("/api/calendar/reschedule", {
+        method: "POST",
+        body: {
+          uid,
+          item_kind: matched?.item_kind,
+          item_id: matched?.id,
+          new_start_at: newStart,
+        },
+      });
+      await loadCalendarData();
+      window.__CRM_BRIDGE__?.showToast?.(`Перенесено на ${targetDate}`, "ok");
+    } catch (err) {
+      await loadCalendarData();
+      window.__CRM_BRIDGE__?.showToast?.(
+        err instanceof Error ? err.message : "Не удалось перенести событие",
+        "error",
+      );
+    }
+  };
+
   const handleSnoozeLead24h = async (leadId: number) => {
     const snoozeUntil = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 19);
     try {
@@ -522,43 +675,79 @@ export function CalendarApp() {
             <div className="seg-control">
               <button
                 type="button"
+                id="cal-prev-btn"
                 className="seg-btn"
-                aria-label="Предыдущая неделя"
-                onClick={() => setWeekOffset((w) => w - 1)}
+                aria-label="Предыдущий период"
+                onClick={() => {
+                  if (viewMode === "month") setCursorDate((d) => addMonthsIso(d, -1));
+                  else if (viewMode === "day") setCursorDate((d) => addDaysIso(d, -1));
+                  else setWeekOffset((w) => w - 1);
+                }}
               >
                 ←
               </button>
               <button
                 type="button"
+                id="cal-today-btn"
                 className="seg-btn"
-                onClick={() => setWeekOffset(0)}
+                onClick={() => {
+                  setCursorDate(toIsoDate(new Date()));
+                  setWeekOffset(0);
+                }}
               >
                 Сегодня
               </button>
               <button
                 type="button"
+                id="cal-next-btn"
                 className="seg-btn"
-                aria-label="Следующая неделя"
-                onClick={() => setWeekOffset((w) => w + 1)}
+                aria-label="Следующий период"
+                onClick={() => {
+                  if (viewMode === "month") setCursorDate((d) => addMonthsIso(d, 1));
+                  else if (viewMode === "day") setCursorDate((d) => addDaysIso(d, 1));
+                  else setWeekOffset((w) => w + 1);
+                }}
               >
                 →
               </button>
             </div>
 
-            <div className="seg-control">
+            <div id="cal-view-switch" className="seg-control" role="group" aria-label="Вид календаря">
+              <button
+                type="button"
+                className={`seg-btn${viewMode === "month" ? " active" : ""}`}
+                data-cal-view="month"
+                aria-pressed={viewMode === "month" ? "true" : "false"}
+                onClick={() => setViewMode("month")}
+              >
+                Месяц
+              </button>
               <button
                 type="button"
                 className={`seg-btn${viewMode === "week" ? " active" : ""}`}
+                data-cal-view="week"
+                aria-pressed={viewMode === "week" ? "true" : "false"}
                 onClick={() => setViewMode("week")}
               >
                 Неделя
               </button>
               <button
                 type="button"
+                className={`seg-btn${viewMode === "day" ? " active" : ""}`}
+                data-cal-view="day"
+                aria-pressed={viewMode === "day" ? "true" : "false"}
+                onClick={() => setViewMode("day")}
+              >
+                День
+              </button>
+              <button
+                type="button"
                 className={`seg-btn${viewMode === "agenda" ? " active" : ""}`}
+                data-cal-view="agenda"
+                aria-pressed={viewMode === "agenda" ? "true" : "false"}
                 onClick={() => setViewMode("agenda")}
               >
-                Повестка дня
+                Повестка
               </button>
             </div>
 
@@ -581,6 +770,85 @@ export function CalendarApp() {
 
         {/* Scrollable Content */}
         <div className="subview-scroll">
+          <form
+            id="calendar-event-form"
+            onSubmit={handleQuickCreate}
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(170px, 1.5fr) 120px 165px 165px minmax(140px, 1fr) auto",
+              gap: "8px",
+              alignItems: "center",
+              marginBottom: "14px",
+              padding: "10px 12px",
+              borderRadius: "10px",
+              border: "1px solid var(--hairline)",
+              background: "var(--bg-list, rgba(255,255,255,0.03))",
+            }}
+          >
+            <input
+              id="cal-ev-title"
+              name="title"
+              type="text"
+              className="modal-input"
+              style={{ height: "32px", fontSize: "12.5px" }}
+              placeholder="Название созвона / события..."
+              value={quickTitle}
+              onChange={(ev) => setQuickTitle(ev.target.value)}
+              required
+            />
+            <select
+              id="cal-ev-type"
+              name="event_type"
+              className="modal-input"
+              style={{ height: "32px", fontSize: "12.5px" }}
+              value={quickType}
+              onChange={(ev) => setQuickType(ev.target.value)}
+            >
+              <option value="call">Созвон</option>
+              <option value="meeting">Встреча</option>
+              <option value="followup">Follow-up</option>
+              <option value="task_deadline">Дедлайн</option>
+            </select>
+            <input
+              id="cal-ev-start"
+              name="start_at"
+              type="datetime-local"
+              className="modal-input"
+              style={{ height: "32px", fontSize: "12px" }}
+              value={quickStart}
+              onChange={(ev) => setQuickStart(ev.target.value)}
+              required
+            />
+            <input
+              id="cal-ev-end"
+              name="end_at"
+              type="datetime-local"
+              className="modal-input"
+              style={{ height: "32px", fontSize: "12px" }}
+              value={quickEnd}
+              onChange={(ev) => setQuickEnd(ev.target.value)}
+            />
+            <input
+              id="cal-ev-link"
+              name="meet_link"
+              type="text"
+              className="modal-input"
+              style={{ height: "32px", fontSize: "12.5px" }}
+              placeholder="Ссылка Meet / Zoom"
+              value={quickLink}
+              onChange={(ev) => setQuickLink(ev.target.value)}
+            />
+            <button
+              type="submit"
+              id="cal-ev-submit-btn"
+              className="btn-primary"
+              disabled={savingQuick}
+              style={{ height: "32px", whiteSpace: "nowrap" }}
+            >
+              {savingQuick ? "..." : "+ Добавить"}
+            </button>
+          </form>
+
           <div className="chip-bar" style={{ marginBottom: "16px" }}>
             <button
               type="button"
@@ -613,8 +881,91 @@ export function CalendarApp() {
           </div>
 
           <div className="calendar-layout">
-            <div>
-              {viewMode === "week" ? (
+            <div id="calendar-grid-container" className="calendar-grid-container" data-cal-view={viewMode}>
+              {viewMode === "month" ? (
+                <div className="cal-grid-wrap" style={{ padding: "10px" }}>
+                  <div className="cal-weekdays-row">
+                    {["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].map((w) => (
+                      <div key={w} className="cal-weekday-head">
+                        {w}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="cal-month-grid">
+                    {monthGridDates.map((dStr) => {
+                      const activeMonth = cursorDate.slice(0, 7);
+                      const isOtherMonth = dStr.slice(0, 7) !== activeMonth;
+                      const isToday = dStr === mskNow.dateStr;
+                      const dayEvents = filteredItems.filter(
+                        (ev) => (ev.date || ev.start_at.slice(0, 10)) === dStr,
+                      );
+                      const dayNum = Number(dStr.slice(8, 10));
+                      return (
+                        <div
+                          key={dStr}
+                          data-cal-date={dStr}
+                          className={`cal-day-cell${isOtherMonth ? " is-muted-month" : ""}${isToday ? " is-today" : ""}${dragOverDate === dStr ? " is-drag-over" : ""}`}
+                          onDragOver={(ev) => {
+                            ev.preventDefault();
+                            if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+                            if (dragOverDate !== dStr) setDragOverDate(dStr);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverDate === dStr) setDragOverDate(null);
+                          }}
+                          onDrop={(ev) => {
+                            ev.preventDefault();
+                            const dtUid = ev.dataTransfer?.getData("text/plain") || "";
+                            const uid = draggedUidRef.current || dtUid;
+                            if (uid) handleDropReschedule(uid, dStr);
+                            else setDragOverDate(null);
+                          }}
+                        >
+                          <div className="cal-day-head">
+                            <span className="cal-day-num">{dayNum}</span>
+                            {dayEvents.length > 0 ? (
+                              <span className="cal-day-count">{dayEvents.length}</span>
+                            ) : null}
+                          </div>
+                          <div className="cal-day-items">
+                            {dayEvents.map((evItem) => {
+                              const tone = classifyEventTone(evItem);
+                              const timeLbl = evItem.all_day
+                                ? "День"
+                                : parseMinutesFromIso(evItem.start_at).label;
+                              return (
+                                <div
+                                  key={evItem.uid}
+                                  draggable
+                                  data-cal-uid={evItem.uid}
+                                  data-cal-date={dStr}
+                                  className={`cal-item-chip cal-event-card type-${tone}`}
+                                  style={{ position: "relative", left: "auto", right: "auto", cursor: "grab" }}
+                                  onDragStart={(de) => {
+                                    draggedUidRef.current = evItem.uid;
+                                    if (de.dataTransfer) {
+                                      de.dataTransfer.effectAllowed = "move";
+                                      de.dataTransfer.setData("text/plain", evItem.uid);
+                                    }
+                                  }}
+                                  onDragEnd={() => {
+                                    draggedUidRef.current = null;
+                                    setDragOverDate(null);
+                                  }}
+                                  onClick={() => setSelectedEvent(evItem)}
+                                >
+                                  <span className="cal-chip-time">{timeLbl}</span>{" "}
+                                  <strong className="cal-chip-title">{evItem.title}</strong>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : viewMode === "week" ? (
                 <div className="cal-grid-wrap">
                   <div className="cal-days-head">
                     <div
@@ -659,7 +1010,22 @@ export function CalendarApp() {
                       const dayEvents = filteredItems.filter((ev) => ev.date === dayInfo.iso);
                       const laidOut = layoutDayEvents(dayEvents);
                       return (
-                        <div key={dayInfo.iso} className="cal-day-col">
+                        <div
+                          key={dayInfo.iso}
+                          data-cal-date={dayInfo.iso}
+                          className={`cal-day-col cal-day-cell${dragOverDate === dayInfo.iso ? " is-drag-over" : ""}`}
+                          onDragOver={(ev) => {
+                            ev.preventDefault();
+                            if (dragOverDate !== dayInfo.iso) setDragOverDate(dayInfo.iso);
+                          }}
+                          onDrop={(ev) => {
+                            ev.preventDefault();
+                            const dtUid = ev.dataTransfer?.getData("text/plain") || "";
+                            const uid = draggedUidRef.current || dtUid;
+                            if (uid) handleDropReschedule(uid, dayInfo.iso);
+                            else setDragOverDate(null);
+                          }}
+                        >
                           {laidOut.map(({ item, startMin, endMin, colIdx, colCount }) => {
                             const topPx =
                               ((startMin - GRID_START_HOUR * 60) / 60) * HOUR_HEIGHT_PX + 2;
@@ -689,8 +1055,14 @@ export function CalendarApp() {
                               <button
                                 key={item.uid}
                                 type="button"
-                                className={`cal-event-card type-${tone}`}
+                                draggable
+                                data-cal-uid={item.uid}
+                                className={`cal-item-chip cal-event-card type-${tone}`}
                                 style={cardStyle}
+                                onDragStart={(de) => {
+                                  draggedUidRef.current = item.uid;
+                                  de.dataTransfer?.setData("text/plain", item.uid);
+                                }}
                                 onClick={() => setSelectedEvent(item)}
                               >
                                 <div
@@ -720,6 +1092,46 @@ export function CalendarApp() {
                       );
                     })}
                   </div>
+                </div>
+              ) : viewMode === "day" ? (
+                <div className="cal-day-view-layout">
+                  {[cursorDate, addDaysIso(cursorDate, 1)].map((dStr, idx) => {
+                    const dayEvents = filteredItems.filter(
+                      (ev) => (ev.date || ev.start_at.slice(0, 10)) === dStr,
+                    );
+                    return (
+                      <div
+                        key={dStr}
+                        data-cal-date={dStr}
+                        className="cal-day-cell cal-day-focus-col campaign-card"
+                        style={{ cursor: "default" }}
+                      >
+                        <div className="cal-day-head">
+                          <strong>{idx === 0 ? `Расписание на ${dStr}` : `Следующий день (${dStr})`}</strong>
+                          <span className="tag-pill">{dayEvents.length}</span>
+                        </div>
+                        <div className="cal-day-items">
+                          {dayEvents.length === 0 ? (
+                            <span style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>
+                              Событий нет
+                            </span>
+                          ) : (
+                            dayEvents.map((evItem) => (
+                              <div
+                                key={evItem.uid}
+                                data-cal-uid={evItem.uid}
+                                className="cal-item-chip"
+                                onClick={() => setSelectedEvent(evItem)}
+                              >
+                                <strong>{evItem.title}</strong> ·{" "}
+                                {parseMinutesFromIso(evItem.start_at).label} MSK
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>

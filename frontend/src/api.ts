@@ -76,6 +76,7 @@ export function normalizeInboxResponse(raw: InboxResponsePayload | DialogItem[])
   return {
     dialogs: Array.isArray(raw?.dialogs) ? raw.dialogs : [],
     counts: raw?.counts ?? null,
+    queue_counts: raw?.queue_counts ?? null,
     all_counts: raw?.all_counts ?? null,
     raw_counts: raw?.raw_counts ?? null,
     workspace_total_dialogs: raw?.workspace_total_dialogs ?? raw?.total_dialogs ?? null,

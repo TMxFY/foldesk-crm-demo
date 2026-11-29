@@ -74,6 +74,11 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
   const [localNotifications, setLocalNotifications] = useState<NotificationFeedItem[]>([]);
   const [localInternalNotes, setLocalInternalNotes] = useState<InternalNoteRecord[]>([]);
   const [localMediaSnippets, setLocalMediaSnippets] = useState<SnippetItem[]>([]);
+  const [externalSnippetRequest, setExternalSnippetRequest] = useState<{
+    text: string;
+    shortcut: string;
+    seq: number;
+  } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -495,6 +500,13 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
     onChatState: store.handleChatState,
   };
 
+  const mergedSnippets = useMemo(() => {
+    const base = Array.isArray(store.snippets) ? store.snippets : [];
+    const seen = new Set(base.map((s) => s.shortcut));
+    const extras = mediaSnippets.filter((s) => !seen.has(s.shortcut));
+    return [...base, ...extras];
+  }, [mediaSnippets, store.snippets]);
+
   return (
     <Theme theme={RESOLVED_THEME} mode={themeMode}>
       <div
@@ -541,7 +553,7 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
           accounts={store.accounts}
           leads={store.leads}
           stages={store.stages}
-          snippets={mediaSnippets}
+          snippets={mergedSnippets}
           selectedDialog={store.selectedDialog}
           selectedLead={store.selectedLead}
           messages={store.selectedMessages}
@@ -570,7 +582,7 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
           }}
           onMobileBack={() => setMobilePane("list")}
           onDeleteSnippet={store.handleDeleteSnippet}
-          externalSnippetRequest={null}
+          externalSnippetRequest={externalSnippetRequest}
           {...threadExtraProps}
         />
 
@@ -581,6 +593,7 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
           selectedLead={store.selectedLead}
           selectedProfile={store.selectedProfile}
           stages={store.stages}
+          snippets={store.snippets}
           messages={store.selectedMessages}
           internalNotes={internalNotes}
           onClose={() => {
@@ -594,6 +607,10 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
           onCreateLead={store.handleCreateLeadFromDialog}
           onPatchLeadField={store.handlePatchLeadField}
           onAddNote={store.handleAddNote}
+          onCreateSnippet={store.handleCreateSnippet}
+          onApplySnippetText={(text, shortcut) => {
+            setExternalSnippetRequest({ text, shortcut, seq: Date.now() });
+          }}
           onEnrichLead={handleEnrichLead}
           onOpenCalendar={() => window.__CRM_BRIDGE__?.switchSheet?.("calendar")}
         />

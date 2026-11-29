@@ -798,7 +798,10 @@ const {{ chromium }} = require('playwright');
 
 (async () => {{
   const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  const launchOpts = {{ headless: true }};
+  const launchOpts = {{
+    headless: true,
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+  }};
   if (fs.existsSync(chromePath)) launchOpts.executablePath = chromePath;
   const browser = await chromium.launch(launchOpts);
   const context = await browser.newContext({{ viewport: {{ width: 1440, height: 900 }} }});

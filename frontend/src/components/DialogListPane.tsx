@@ -228,7 +228,7 @@ export function DialogListPane({
     }
   }, [activeChips]);
 
-  // Fetch Telegram folders for connected TG account
+  // Fetch Telegram folders only when Inbox host is visible (prevents wasted boot fetch on #leads)
   useEffect(() => {
     const tgAcc =
       sessionFilter !== "all"
@@ -239,17 +239,37 @@ export function DialogListPane({
       return;
     }
     let cancelled = false;
-    apiFetch<FolderItem[]>(`/api/folders?account_id=${tgAcc.id}`)
-      .then((rows) => {
-        if (!cancelled && Array.isArray(rows)) {
-          setFolders(rows);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setFolders([]);
-      });
+    let loaded = false;
+    const loadFolders = () => {
+      if (loaded || cancelled) return;
+      loaded = true;
+      apiFetch<FolderItem[]>(`/api/folders?account_id=${tgAcc.id}`)
+        .then((rows) => {
+          if (!cancelled && Array.isArray(rows)) {
+            setFolders(rows);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setFolders([]);
+        });
+    };
+    const hostEl = document.getElementById("inbox-v2-host");
+    if (!hostEl || !hostEl.hidden) {
+      loadFolders();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const obs = new MutationObserver(() => {
+      if (!hostEl.hidden) {
+        loadFolders();
+        obs.disconnect();
+      }
+    });
+    obs.observe(hostEl, { attributes: true, attributeFilter: ["hidden"] });
     return () => {
       cancelled = true;
+      obs.disconnect();
     };
   }, [connectedAccounts, sessionFilter]);
 
@@ -489,9 +509,10 @@ export function DialogListPane({
             alignItems: "center",
             justifyContent: "space-between",
             gap: "6px",
+            flexWrap: "wrap",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flexWrap: "wrap" }}>
             <h2
               id="s04-title"
               style={{
@@ -505,6 +526,15 @@ export function DialogListPane({
             >
               Чаты
             </h2>
+            <span
+              id="inbox-crm-only-badge"
+              className="badge b-ok"
+              hidden={inboxMode !== "unified"}
+              title="Отображаются только чаты сделок CRM и ответившие из рассылок"
+              style={{ fontSize: "10px", padding: "2px 6px", whiteSpace: "nowrap" }}
+            >
+              Только CRM
+            </span>
             <button
               type="button"
               className={`chip inbox-unread-pill${activeChips.includes("unread") ? " is-active" : ""}`}
@@ -517,6 +547,7 @@ export function DialogListPane({
                 fontSize: "11px",
                 padding: "2px 7px",
                 borderRadius: "99px",
+                whiteSpace: "nowrap",
                 opacity: unreadCount > 0 || activeChips.includes("unread") ? 1 : 0.68,
               }}
             >
@@ -524,7 +555,7 @@ export function DialogListPane({
             </button>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "3px", position: "relative" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "3px", position: "relative", flexShrink: 0 }}>
             <button
               type="button"
               id="inbox-new-chat-btn"
@@ -778,6 +809,44 @@ export function DialogListPane({
           </div>
         </div>
 
+        {/* Session Switcher Strip */}
+        {connectedAccounts.length > 0 ? (
+          <div
+            id="inbox-session-switcher"
+            className="inbox-session-switcher"
+            role="group"
+            aria-label="Сессии Telegram и WhatsApp"
+          >
+            <button
+              type="button"
+              className={`chip inbox-session-pill${sessionFilter === "all" ? " is-active" : ""}`}
+              data-session-filter="all"
+              aria-pressed={sessionFilter === "all" ? "true" : "false"}
+              onClick={() => onSessionChange("all")}
+            >
+              Все ({connectedAccounts.length})
+            </button>
+            {connectedAccounts.map((acc) => {
+              const key = String(acc.id);
+              const isAct = sessionFilter === key;
+              const isWa = normalizeProvider(acc.provider) === "whatsapp";
+              const label = accountDisplayHandle(acc);
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  className={`chip inbox-session-pill${isAct ? " is-active" : ""}`}
+                  data-session-filter={key}
+                  aria-pressed={isAct ? "true" : "false"}
+                  onClick={() => onSessionChange(key)}
+                >
+                  {isWa ? `WA · ${label}` : `TG · ${label}`}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
         {/* Search Pill + ⌘K chip */}
         <form
           id="search-form"
@@ -829,6 +898,14 @@ export function DialogListPane({
               >
                 ⌘K
               </button>
+              <button
+                type="submit"
+                className="kbd-chip"
+                title="Найти"
+                aria-label="Найти"
+              >
+                ↵
+              </button>
             </div>
           </div>
 
@@ -860,11 +937,6 @@ export function DialogListPane({
                 В Telegram
               </button>
             </div>
-            {searchMode === "telegram" ? (
-              <button type="submit" className="btn primary sm">
-                Найти
-              </button>
-            ) : null}
           </div>
 
           {showChipNote ? (
@@ -897,7 +969,7 @@ export function DialogListPane({
             aria-pressed={activeChips.includes("waiting") ? "true" : "false"}
             onClick={() => handleTabClick("awaiting_reply")}
           >
-            Ждут ответ ({waitingCount})
+            Ждут ответ (<span className="chip-count" data-chip-count="waiting">{waitingCount}</span>)
           </button>
           <button
             type="button"

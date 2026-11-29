@@ -179,6 +179,7 @@ export interface InboxCounts {
 export interface InboxResponsePayload {
   dialogs: DialogItem[];
   counts?: InboxCounts | null;
+  queue_counts?: Record<string, number> | null;
   all_counts?: InboxCounts | null;
   raw_counts?: InboxCounts | null;
   workspace_total_dialogs?: number | null;

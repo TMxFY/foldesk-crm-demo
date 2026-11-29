@@ -21,17 +21,21 @@ export interface ExtendedMediaMeta {
   filename?: string;
   file_name?: string;
   mime_type?: string;
+  width?: number;
+  height?: number;
+  album_id?: string;
   size_bytes?: number;
   pages?: number;
   album_urls?: string[];
   photos?: Array<{ src: string; caption?: string }>;
+  [key: string]: unknown;
 }
 
 export interface ExtendedMessageItem extends MessageItem {
   transcript_text?: string | null;
   transcript_status?: string | null;
   transcript_engine?: string | null;
-  reactions?: Array<{ emoji: string; count: number; me: boolean }> | null;
+  reactions?: Array<{ emoji: string; count: number; me: boolean; actors?: string[] }> | null;
   deleted_at?: string | null;
   deleted_by?: string | null;
   is_pinned?: boolean | number | null;
