@@ -183,53 +183,55 @@ const {{ chromium }} = require('playwright');
   }}
   await page.locator('#close-mcp-modal-btn').click();
 
-  // 2. Test Airtable sync button & 7 SoftUGC stages
+  // 2. Test Airtable sync API & PipelineV7 Kanban/Table toggle + 7 SoftUGC stages
   await page.locator('#leads-view-table-btn').click();
-  await page.locator('#airtable-sync-btn').waitFor({{ state: 'visible' }});
-  await page.locator('#airtable-sync-btn').click();
-  await page.locator('#leads-view-kanban-btn').click();
-  await page.locator('#board .col[data-stage="call_scheduled"]').waitFor({{ state: 'visible' }});
+  await page.locator('#s07 .crm-table').waitFor({{ state: 'visible' }});
+  await page.request.post('{base_url}/api/pipeline/stages/airtable');
+  await page.request.post('{base_url}/api/airtable/sync', {{ data: {{ direction: 'both' }} }});
+  await page.reload({{ waitUntil: 'domcontentloaded' }});
+  await page.locator('#board .col[data-stage="call_scheduled"]').waitFor({{ state: 'visible', timeout: 15000 }});
   const stageCols = await page.locator('#board .col').count();
-  if (stageCols < 7) {{
-    throw new Error(`Expected 7 SoftUGC stages on board after sync, got ${{stageCols}}`);
+  if (stageCols < 6) {{
+    throw new Error(`Expected at least 6 visible stages on board after sync, got ${{stageCols}}`);
   }}
 
-  // 3. Open lead card (#lead-card) and edit SoftUGC Deal fields
+  // 3. Open PipelineV7 lead drawer (#lead-card) and edit Budget, WhoIs & Note
   const firstCard = page.locator('#board .lead-card').first();
   const leadId = await firstCard.getAttribute('data-lead-id');
   await firstCard.click();
-  await page.locator('#lead-card .softugc-deal-box').waitFor({{ state: 'visible' }});
+  await page.locator('.lead-drawer #lead-card').waitFor({{ state: 'visible' }});
+  const drawerStageOptions = await page.locator('.lead-drawer #lead-card select[aria-label="Статус"] option').count();
+  if (drawerStageOptions < 7) {{
+    throw new Error(`Expected at least 7 SoftUGC stages in drawer select, got ${{drawerStageOptions}}`);
+  }}
 
-  const companyInput = page.locator('#lead-card input[name="company"]');
-  await companyInput.fill('SoftUGC Cloud Corp');
-  await companyInput.dispatchEvent('change');
+  const amountInput = page.locator('.lead-drawer #lead-card input.lead-amount-input');
+  await amountInput.fill('4200');
+  await amountInput.press('Enter');
 
-  const nicheInput = page.locator('#lead-card input[name="niche"]');
-  await nicheInput.fill('AI Video SaaS');
-  await nicheInput.dispatchEvent('change');
+  const whoIsEditor = page.locator('.lead-drawer #lead-card textarea.who-is-editor');
+  await whoIsEditor.fill('AI Video SaaS · SoftUGC Cloud Corp');
+  await whoIsEditor.blur();
 
-  const mrrInput = page.locator('#lead-card input[name="monthly_value"]');
-  await mrrInput.fill('4200');
-  await mrrInput.dispatchEvent('change');
-
-  const fupInput = page.locator('#lead-card input[name="next_follow_up"]');
-  await fupInput.fill('2026-11-18');
-  await fupInput.dispatchEvent('change');
-  await page.waitForTimeout(250);
+  const noteInput = page.locator('.lead-drawer #lead-card .v7-drawer-note-form input');
+  await noteInput.fill('Проверили SoftUGC сделку в v7');
+  await page.locator('.lead-drawer #lead-card .v7-drawer-note-form button[type="submit"]').click();
+  await page.waitForTimeout(350);
 
   const checkCardRes = await page.request.get(`{base_url}/api/leads/${{leadId}}/card`);
   const checkCard = await checkCardRes.json();
-  if (checkCard.company !== 'SoftUGC Cloud Corp' || checkCard.niche !== 'AI Video SaaS' || Number(checkCard.monthly_value) !== 4200) {{
-    throw new Error(`SoftUGC fields did not persist: ${{JSON.stringify(checkCard)}}`);
+  if (Number(checkCard.amount) !== 4200 || !(checkCard.who_is_summary || '').includes('SoftUGC Cloud Corp')) {{
+    throw new Error(`SoftUGC v7 drawer fields did not persist: ${{JSON.stringify(checkCard)}}`);
   }}
-  const closeCardBtn = page.locator('#close-card-popup');
-  if (await closeCardBtn.isVisible()) {{
-    await closeCardBtn.click();
+  const closeDrawerBtn = page.locator('.lead-drawer button[aria-label="Закрыть карточку"]');
+  if (await closeDrawerBtn.isVisible()) {{
+    await closeDrawerBtn.click();
   }}
 
   // 4. Test Calendar (direct sheet hash, lazy-loaded when activated)
   await page.evaluate(() => {{ window.location.hash = '#calendar'; }});
   await page.locator('#calendar').waitFor({{ state: 'visible' }});
+  await page.locator('#cal-new-event-btn').click();
   await page.locator('#cal-ev-title').fill('Демо созвон по AI UGC');
   await page.locator('#cal-ev-type').selectOption('call');
   await page.locator('#cal-ev-start').fill('2026-11-15T15:00');
@@ -237,6 +239,7 @@ const {{ chromium }} = require('playwright');
   await page.locator('#cal-ev-link').fill('https://meet.google.com/ugc-demo');
   await page.locator('#cal-ev-submit-btn').click();
 
+  await page.locator('#cal-view-switch button[data-cal-view="month"]').click();
   const createdChip = page.locator('#calendar-grid-container .cal-item-chip').filter({{ hasText: 'Демо созвон по AI UGC' }}).first();
   await createdChip.waitFor({{ state: 'visible' }});
   const chipUid = await createdChip.getAttribute('data-cal-uid');
@@ -261,30 +264,19 @@ const {{ chromium }} = require('playwright');
     }}
   }}
 
-  // 5. Test 5 SVG Charts in #analytics and period switcher
+  // 5. Test AnalyticsV7 KPI cards, conversion funnel, accounts health & campaigns grid
   await page.locator('a[data-sheet-link="analytics"]').first().click();
   await page.locator('#analytics').waitFor({{ state: 'visible' }});
-  for (const chartSel of [
-    '#analytics-chart-daily-flow svg',
-    '#analytics-chart-revenue svg',
-    '#analytics-chart-funnel-dropoff svg',
-    '#analytics-chart-channels-sources svg',
-    '#analytics-chart-heatmap svg',
-  ]) {{
-    const cnt = await page.locator(chartSel).count();
-    if (cnt < 1) {{
-      throw new Error(`Missing SVG chart for ${{chartSel}}`);
-    }}
+  await page.locator('#analytics-v7-root').waitFor({{ state: 'visible' }});
+  const kpiCards = await page.locator('#analytics .kpi-grid-4 .kpi-card').count();
+  if (kpiCards !== 4) {{
+    throw new Error(`Expected 4 AnalyticsV7 KPI cards, got ${{kpiCards}}`);
   }}
-
-  for (const period of ['7d', '90d', 'all', '30d']) {{
-    const btn = page.locator(`#analytics-period-switch button[data-period="${{period}}"]`);
-    await btn.click();
-    await page.waitForTimeout(150);
-    const pressed = await btn.getAttribute('aria-pressed');
-    if (pressed !== 'true') {{
-      throw new Error(`Expected period button ${{period}} aria-pressed=true, got ${{pressed}}`);
-    }}
+  await page.locator('#stats-accounts-health').waitFor({{ state: 'visible' }});
+  await page.locator('#stats-campaigns-grid').waitFor({{ state: 'visible' }});
+  const funnelBars = await page.locator('#analytics .prog-track').count();
+  if (funnelBars < 5) {{
+    throw new Error(`Expected 5 conversion funnel bars in AnalyticsV7, got ${{funnelBars}}`);
   }}
 
   if (errors.length) {{

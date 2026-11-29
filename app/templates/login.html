@@ -4,63 +4,84 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
-  <title>Вход — Foldesk CRM</title>
-  <link rel="icon" href="data:,">
+  <title>Вход — SoftUGC CRM</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='7' fill='%231E7CF5'/%3E%3Cpath d='M7.8 14.3l11.2-4.3c.5-.2.9.1.7.8l-1.9 8.8c-.1.6-.5.7-1 .4l-3-2.2-1.4 1.3c-.2.2-.3.3-.6.3l.2-3 5.5-5c.2-.2 0-.3-.3-.1l-6.8 4.3-2.9-.9c-.6-.2-.6-.6.3-1z' fill='%23fff'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("softugc_theme") || localStorage.getItem("theme");
+        document.documentElement.dataset.theme = saved === "light" ? "light" : "dark";
+      } catch (_err) {
+        document.documentElement.dataset.theme = "dark";
+      }
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap&subset=cyrillic,latin">
   <link rel="stylesheet" href="/design/tokens.css">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v=20261124waveb">
   <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
 </head>
 <body class="auth-page-body">
   <main class="auth-page-wrap">
-    <section class="surface-box auth-card stack" aria-labelledby="auth-card-title" style="max-width: 420px; margin: 0 auto;">
+    <section class="surface-box auth-card stack" aria-labelledby="auth-card-title">
       <div class="auth-card-header">
         <div class="ws-header auth-ws-brand">
-          <span class="ws-logo" aria-hidden="true">F</span>
+          <span class="auth-brand-logo" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 28 28" fill="none">
+              <rect width="28" height="28" rx="8" fill="#1E7CF5"/>
+              <path d="M7.8 14.3l11.2-4.3c.5-.2.9.1.7.8l-1.9 8.8c-.1.6-.5.7-1 .4l-3-2.2-1.4 1.3c-.2.2-.3.3-.6.3l.2-3 5.5-5c.2-.2 0-.3-.3-.1l-6.8 4.3-2.9-.9c-.6-.2-.6-.6.3-1z" fill="#FFFFFF"/>
+            </svg>
+          </span>
           <div class="ws-meta">
-            <h1 id="auth-card-title" class="brand">Foldesk CRM</h1>
+            <h1 id="auth-card-title" class="brand">SoftUGC CRM</h1>
             <span class="ws-sub">Telegram &amp; WhatsApp Sales Workspace</span>
           </div>
         </div>
-        <div class="row">
+        <div class="row auth-head-actions">
           <span id="auth-current-badge" class="badge b-new" hidden>Проверка сессии...</span>
-          <button type="button" id="auth-theme-btn" class="btn ghost sm">Тема</button>
+          <button type="button" id="auth-theme-btn" class="btn ghost sm auth-theme-pill" aria-label="Переключить тему">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+            <span>Тема</span>
+          </button>
         </div>
       </div>
 
       <div id="pane-login" class="auth-tab-pane stack">
         <form id="login-page-form" class="stack">
-          <label for="login-password">Пароль или быстрый PIN
-            <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль или PIN доступа" value="" required autofocus>
+          <label class="auth-field-label" for="login-password">Пароль или быстрый PIN
+            <input id="login-password" class="auth-input" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль или PIN доступа" value="" required autofocus>
           </label>
 
-          <div class="row">
-            <button type="submit" id="login-submit-btn" class="btn primary sm" style="width: 100%; justify-content: center;">Войти</button>
+          <div class="row auth-submit-row">
+            <button type="submit" id="login-submit-btn" class="btn primary auth-submit-btn">Войти в SoftUGC</button>
             <button type="button" id="login-logout-btn" class="btn ghost sm" hidden>Выйти</button>
           </div>
 
           <details class="login-advanced-toggle">
             <summary>Войти по логину сотрудника</summary>
-            <div class="stack" style="margin-top: 10px;">
-              <label for="login-username">Логин сотрудника
-                <input id="login-username" name="username" type="text" autocomplete="username" placeholder="tim, vlad или operator (необязательно)" value="">
+            <div class="stack auth-advanced-body">
+              <label class="auth-field-label" for="login-username">Логин сотрудника
+                <input id="login-username" class="auth-input" name="username" type="text" autocomplete="username" placeholder="tim, vlad или operator (необязательно)" value="">
               </label>
               <div class="auth-presets-grid">
                 <button type="button" class="auth-preset-card" data-preset-user="tim">
-                  <div class="row">
+                  <div class="auth-preset-top">
                     <strong>Тимофей</strong>
                     <span class="badge b-won">Admin</span>
                   </div>
                   <code>@tim</code>
                 </button>
                 <button type="button" class="auth-preset-card" data-preset-user="vlad">
-                  <div class="row">
+                  <div class="auth-preset-top">
                     <strong>Влад</strong>
                     <span class="badge b-talk">Sales</span>
                   </div>
                   <code>@vlad</code>
                 </button>
                 <button type="button" class="auth-preset-card" data-preset-user="operator">
-                  <div class="row">
+                  <div class="auth-preset-top">
                     <strong>Оператор</strong>
                     <span class="badge b-new">Outreach</span>
                   </div>
@@ -72,7 +93,7 @@
         </form>
       </div>
 
-      <p id="auth-status-msg" class="msg" role="status" hidden></p>
+      <p id="auth-status-msg" class="msg auth-status-msg" role="status" hidden></p>
 
       <div id="auth-users-card" class="surface-subcard stack" hidden>
         <div class="subcard-head">
@@ -87,8 +108,8 @@
   <script>
     (function () {
       try {
-        const savedTheme = localStorage.getItem("theme") || "dark";
-        document.documentElement.dataset.theme = savedTheme;
+        const savedTheme = localStorage.getItem("softugc_theme") || localStorage.getItem("theme") || "dark";
+        document.documentElement.dataset.theme = savedTheme === "light" ? "light" : "dark";
       } catch (_err) {
         document.documentElement.dataset.theme = "dark";
       }
@@ -99,6 +120,7 @@
           const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
           document.documentElement.dataset.theme = next;
           try {
+            localStorage.setItem("softugc_theme", next);
             localStorage.setItem("theme", next);
           } catch (_err) {
             /* ignore storage restrictions */
@@ -142,7 +164,7 @@
           const res = await apiCall("/api/auth/webapp", "POST", { init_data: initData });
           if (res && res.authenticated) {
             try {
-              if (res.user) localStorage.setItem("foldesk_crm_user", JSON.stringify(res.user));
+              if (res.user) localStorage.setItem("softugc_crm_user", JSON.stringify(res.user));
             } catch (_err) {
               /* ignore */
             }
@@ -162,7 +184,7 @@
           const res = await apiCall("/api/auth/login", "POST", { username, password });
           if (res && res.user) {
             try {
-              localStorage.setItem("foldesk_crm_user", JSON.stringify(res.user));
+              localStorage.setItem("softugc_crm_user", JSON.stringify(res.user));
             } catch (_err) {
               /* ignore */
             }
@@ -209,8 +231,8 @@
         logoutBtn.addEventListener("click", async () => {
           await apiCall("/api/auth/logout", "POST").catch(() => {});
           try {
-            localStorage.removeItem("foldesk_auth_token");
-            localStorage.removeItem("foldesk_crm_user");
+            localStorage.removeItem("softugc_auth_token");
+            localStorage.removeItem("softugc_crm_user");
           } catch (_err) {
             /* ignore */
           }

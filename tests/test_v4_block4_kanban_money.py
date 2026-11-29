@@ -324,43 +324,53 @@ const {{ chromium }} = require("playwright");
   const delta = 5800;
   const targetAmount = cardAmount + delta;
   await amountInput.fill(String(targetAmount));
-  await amountInput.dispatchEvent("change");
-  await page.waitForTimeout(300);
+  await amountInput.press("Enter");
+  await page.waitForTimeout(400);
 
   const updatedTalkingSum = Number(await talkingCol.locator(".col-sum").getAttribute("data-col-sum"));
   if (updatedTalkingSum !== afterDragTalkingSum + delta) {{
     throw new Error(`Expected talking sum ${{afterDragTalkingSum + delta}}, got ${{updatedTalkingSum}}`);
   }}
+  await page.locator(".lead-drawer button[aria-label='Закрыть карточку']").click();
 
-  // 4. Create custom stage via #add-stage-btn and verify #board column + #s09 status select update
+  // 4. Create custom stage via #add-stage-btn and verify #board column + #lead-card status select update
+  const initColCount = await page.locator("#board .col").count();
   page.once("dialog", (dlg) => dlg.accept("Договор"));
   await page.locator("#add-stage-btn").click();
   await page.waitForTimeout(300);
 
   const colCount = await page.locator("#board .col").count();
-  if (colCount !== 6) {{
-    throw new Error(`Expected 6 columns after adding stage, got ${{colCount}}`);
+  if (colCount !== initColCount + 1) {{
+    throw new Error(`Expected ${{initColCount + 1}} columns after adding stage, got ${{colCount}}`);
   }}
-  const customDotColor = await page.locator("#board .col").nth(5).locator(".stage-dot").getAttribute("data-stage-color");
+  const newColIdx = colCount - 1;
+  const customDotColor = await page.locator("#board .col").nth(newColIdx).locator(".stage-dot").getAttribute("data-stage-color");
   if (!customDotColor) {{
     throw new Error("Expected custom stage dot to have data-stage-color");
   }}
 
-  const cardStatusOptions = await page.locator("#lead-card select[aria-label='Статус'] option").allTextContents();
+  await movedCard.click();
+  await page.locator(".lead-drawer #lead-card").waitFor();
+  const cardStatusOptions = await page.locator(".lead-drawer #lead-card select[aria-label='Статус'] option").allTextContents();
   if (!cardStatusOptions.includes("Договор")) {{
     throw new Error(`Expected #lead-card status select to include 'Договор', got ${{JSON.stringify(cardStatusOptions)}}`);
   }}
+  await page.locator(".lead-drawer button[aria-label='Закрыть карточку']").click();
 
   // 5. Rename stage via double-click on column heading
+  const newColHeading = page.locator("#board .col").nth(newColIdx).locator("header h3");
+  await newColHeading.evaluate((el) => el.scrollIntoView({{ inline: "end", block: "center" }}));
   page.once("dialog", (dlg) => dlg.accept("Подписание"));
-  await page.locator("#board .col").nth(5).locator("header h3").dblclick();
+  await newColHeading.dblclick();
   await page.waitForTimeout(300);
 
-  const renamedHeading = (await page.locator("#board .col").nth(5).locator("header h3").textContent()).trim();
+  const renamedHeading = (await page.locator("#board .col").nth(newColIdx).locator("header h3").textContent()).trim();
   if (renamedHeading !== "Подписание") {{
     throw new Error(`Expected renamed heading 'Подписание', got ${{renamedHeading}}`);
   }}
-  const cardStatusOptionsAfterRename = await page.locator("#lead-card select[aria-label='Статус'] option").allTextContents();
+  await movedCard.click();
+  await page.locator(".lead-drawer #lead-card").waitFor();
+  const cardStatusOptionsAfterRename = await page.locator(".lead-drawer #lead-card select[aria-label='Статус'] option").allTextContents();
   if (!cardStatusOptionsAfterRename.includes("Подписание")) {{
     throw new Error(`Expected #lead-card status select to include 'Подписание', got ${{JSON.stringify(cardStatusOptionsAfterRename)}}`);
   }}

@@ -2,43 +2,66 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   addLeadNoteApi,
+  createInternalNote,
   createLeadApi,
   createSnippetApi,
+  deleteDialogMessage,
   deleteSnippetApi,
   editDialogMessage,
+  enrichLeadApi,
   fetchAccountsApi,
   fetchClientProfile,
   fetchDialogMessages,
+  fetchFoldersApi,
   fetchInbox,
+  fetchInternalNotes,
   fetchLeadCard,
   fetchLeadsApi,
+  fetchNotifications,
   fetchSnippetsApi,
   fetchStagesApi,
+  forwardDialogMessage,
   markDialogReadApi,
   markDialogUnreadApi,
+  markNotificationsRead,
   openDialogByLeadApi,
   patchLeadApi,
+  pinDialogMessage,
+  runVideoMacro,
   searchTelegramInbox,
   sendDialogMedia,
+  sendDialogMediaMultipart,
   sendDialogMessage,
+  sendPresenceHeartbeat,
+  sendTypingAction,
+  setDialogChatState,
+  startDirectDialogApi,
   switchDialogAccountApi,
   syncInboxNow,
+  toggleMessageReaction,
+  transcribeDialogMessage,
 } from "../api";
 import type {
   AccountItem,
   ChipKey,
   ClientProfileData,
   DialogItem,
+  FolderItem,
   InboxCounts,
   InboxMode,
   InboxResponsePayload,
   InboxViewState,
+  InternalNoteItem,
   LeadItem,
   MessageItem,
+  MessageReaction,
+  NotificationItem,
+  PresenceItem,
   SearchMode,
   SnippetItem,
   StageItem,
   ThreadViewState,
+  VladQueueKey,
 } from "../types";
 import {
   DEFAULT_STAGES,
@@ -52,7 +75,17 @@ import {
 } from "../utils/format";
 import { draftKeyForDialog, listDraftKeysSnapshot, writeDraft } from "../utils/drafts";
 
-const EMPTY_COUNTS: InboxCounts = { waiting: 0, our_turn: 0, unread: 0, muted: 0 };
+const EMPTY_COUNTS: InboxCounts = {
+  waiting: 0,
+  our_turn: 0,
+  unread: 0,
+  muted: 0,
+  waiting_videos: 0,
+  videos_silent_24h: 0,
+  whales: 0,
+};
+
+const MESSAGE_PAGE_LIMIT = 50;
 
 function notifyToast(message: string, kind: "ok" | "error" = "ok"): void {
   if (window.__CRM_BRIDGE__?.showToast) {
@@ -89,13 +122,63 @@ function syncLivePill(ok: boolean): void {
   node.textContent = ok ? "Список обновляется сам" : "Список не обновляется";
 }
 
+function isSilent24hDialog(d: DialogItem, lead: LeadItem | null): boolean {
+  const vStatus = String(lead?.video_status || d.video_status || "").trim();
+  if (vStatus === "videos_silent_24h") return true;
+  if (vStatus === "videos_sent" && Number(d.last_from_peer || 0) === 0) {
+    const sentIso = lead?.videos_sent_at || d.videos_sent_at || d.last_message_at;
+    if (sentIso) {
+      const ms = Date.parse(normalizeDialogStamp(sentIso));
+      if (!Number.isNaN(ms) && Date.now() - ms >= 24 * 3600 * 1000) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function dialogMatchesQueue(d: DialogItem, queue: VladQueueKey, lead: LeadItem | null): boolean {
+  if (queue === "all") return true;
+  if (queue === "unread") return Number(d.unread_count || 0) > 0;
+  if (queue === "waiting_videos") {
+    return String(lead?.video_status || d.video_status || "").trim() === "waiting_videos";
+  }
+  if (queue === "videos_silent_24h") {
+    return isSilent24hDialog(d, lead);
+  }
+  if (queue === "whales") {
+    return Number(lead?.amount ?? d.lead_amount ?? 0) >= 5000;
+  }
+  return true;
+}
+
+function sortDialogsWithPinned(rows: DialogItem[]): DialogItem[] {
+  const recencySorted = sortDialogsByRecency(rows);
+  const pinned: DialogItem[] = [];
+  const regular: DialogItem[] = [];
+  for (const d of recencySorted) {
+    if (Boolean(d.is_pinned_chat)) pinned.push(d);
+    else regular.push(d);
+  }
+  return [...pinned, ...regular];
+}
+
 function computeLocalCounts(
   dialogs: DialogItem[],
   sessionFilter: string,
   leads: LeadItem[],
 ): InboxCounts {
-  const counts: InboxCounts = { waiting: 0, our_turn: 0, unread: 0, muted: 0 };
+  const counts: InboxCounts = {
+    waiting: 0,
+    our_turn: 0,
+    unread: 0,
+    muted: 0,
+    waiting_videos: 0,
+    videos_silent_24h: 0,
+    whales: 0,
+  };
   for (const d of dialogs) {
+    if (Boolean(d.archived)) continue;
     if (sessionFilter !== "all") {
       const targetId = Number(sessionFilter);
       const matchesOwn = Number(d.account_id) === targetId;
@@ -107,6 +190,11 @@ function computeLocalCounts(
     if (Number(d.last_from_peer || 0) === 0) counts.our_turn += 1;
     if (Number(d.unread_count || 0) > 0) counts.unread += 1;
     if (Boolean(d.muted)) counts.muted += 1;
+    if (dialogMatchesQueue(d, "waiting_videos", lead)) counts.waiting_videos = (counts.waiting_videos || 0) + 1;
+    if (dialogMatchesQueue(d, "videos_silent_24h", lead)) {
+      counts.videos_silent_24h = (counts.videos_silent_24h || 0) + 1;
+    }
+    if (dialogMatchesQueue(d, "whales", lead)) counts.whales = (counts.whales || 0) + 1;
   }
   return counts;
 }
@@ -118,6 +206,7 @@ function resolveCountsFromResponse(
   fallbackPool: DialogItem[],
   leads: LeadItem[],
 ): InboxCounts {
+  const local = computeLocalCounts(fallbackPool, sessionFilter, leads);
   const useAll = sessionFilter === "all" && connectedCount > 1;
   const incoming = useAll && res.all_counts ? res.all_counts : res.counts;
   if (incoming) {
@@ -126,15 +215,22 @@ function resolveCountsFromResponse(
         ? Number(incoming.waiting_active)
         : incoming.waiting != null
           ? Number(incoming.waiting)
-          : computeLocalCounts(fallbackPool, sessionFilter, leads).waiting;
+          : local.waiting;
     return {
       waiting: waitingVal,
       our_turn: Number(incoming.our_turn || 0),
       unread: Number(incoming.unread || 0),
       muted: Number(incoming.muted || 0),
+      waiting_videos:
+        incoming.waiting_videos != null ? Number(incoming.waiting_videos) : local.waiting_videos,
+      videos_silent_24h:
+        incoming.videos_silent_24h != null
+          ? Number(incoming.videos_silent_24h)
+          : local.videos_silent_24h,
+      whales: incoming.whales != null ? Number(incoming.whales) : local.whales,
     };
   }
-  return computeLocalCounts(fallbackPool, sessionFilter, leads);
+  return local;
 }
 
 function unifiedGroupKey(dialog: DialogItem): string {
@@ -265,6 +361,27 @@ function patchGroupWithRawDialog(
   return base;
 }
 
+function parseMessageReactions(msg: MessageItem): MessageReaction[] {
+  if (Array.isArray(msg.reactions)) return msg.reactions;
+  if (typeof msg.reactions_json === "string" && msg.reactions_json.trim()) {
+    try {
+      const parsed = JSON.parse(msg.reactions_json);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      /* ignore malformed json */
+    }
+  }
+  return [];
+}
+
+function normalizeMessageItem(msg: MessageItem): MessageItem {
+  const parsedReactions = parseMessageReactions(msg);
+  if (parsedReactions.length && !Array.isArray(msg.reactions)) {
+    return { ...msg, reactions: parsedReactions };
+  }
+  return msg;
+}
+
 function mergeMessageLists(existing: MessageItem[], incoming: MessageItem[]): MessageItem[] {
   const map = new Map<string, MessageItem>();
   const localOptimistic: MessageItem[] = [];
@@ -272,11 +389,11 @@ function mergeMessageLists(existing: MessageItem[], incoming: MessageItem[]): Me
     if (msg.clientTempId && msg.localStatus) {
       localOptimistic.push(msg);
     } else {
-      map.set(messageIdentityKey(msg), msg);
+      map.set(messageIdentityKey(msg), normalizeMessageItem(msg));
     }
   }
   for (const msg of incoming) {
-    map.set(messageIdentityKey(msg), msg);
+    map.set(messageIdentityKey(msg), normalizeMessageItem(msg));
   }
   const merged = [...map.values()].sort((a, b) => {
     const aStamp = normalizeDialogStamp(a.sent_at);
@@ -296,6 +413,32 @@ function mergeMessageLists(existing: MessageItem[], incoming: MessageItem[]): Me
   return merged;
 }
 
+function clearDialogUnreadInMap(
+  prev: Record<number, DialogItem>,
+  dlgId: number,
+  peerIds: number[],
+): Record<number, DialogItem> {
+  const idSet = new Set<number>([dlgId, ...peerIds]);
+  const next = { ...prev };
+  for (const [keyStr, row] of Object.entries(next)) {
+    const keyNum = Number(keyStr);
+    const matchesDirect = idSet.has(keyNum);
+    const matchesPeer = Boolean(row.peer_dialogs?.some((p) => idSet.has(Number(p.dialog_id))));
+    if (!matchesDirect && !matchesPeer) continue;
+    const nextPeers = Array.isArray(row.peer_dialogs)
+      ? row.peer_dialogs.map((p) =>
+          idSet.has(Number(p.dialog_id)) || matchesDirect ? { ...p, unread_count: 0 } : p,
+        )
+      : row.peer_dialogs;
+    next[keyNum] = {
+      ...row,
+      unread_count: 0,
+      ...(nextPeers ? { peer_dialogs: nextPeers } : {}),
+    };
+  }
+  return next;
+}
+
 export function useInboxStore() {
   const boot = window.__CRM_BRIDGE__?.getBootData?.();
 
@@ -309,11 +452,14 @@ export function useInboxStore() {
     Array.isArray(boot?.stages) && boot.stages.length ? boot.stages : DEFAULT_STAGES,
   );
   const [snippets, setSnippets] = useState<SnippetItem[]>([]);
+  const [folders, setFolders] = useState<FolderItem[]>([]);
 
   const [inboxMode, setInboxMode] = useState<InboxMode>("unified");
   const [searchMode, setSearchMode] = useState<SearchMode>("crm");
   const [sessionFilter, setSessionFilter] = useState<string>("all");
   const [activeChips, setActiveChips] = useState<ChipKey[]>([]);
+  const [activeQueue, setActiveQueue] = useState<VladQueueKey>("all");
+  const [activeFolderId, setActiveFolderId] = useState<number | null>(null);
   const [query, setQuery] = useState<string>("");
   const [telegramSubmittedQuery, setTelegramSubmittedQuery] = useState<string>("");
 
@@ -333,6 +479,14 @@ export function useInboxStore() {
   const [threadViewState, setThreadViewState] = useState<ThreadViewState>("empty");
   const [threadError, setThreadError] = useState<string>("");
   const [messagesByDialog, setMessagesByDialog] = useState<Record<number, MessageItem[]>>({});
+  const [hasMoreByDialog, setHasMoreByDialog] = useState<Record<number, boolean>>({});
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState<boolean>(false);
+
+  const [internalNotesByDialog, setInternalNotesByDialog] = useState<
+    Record<number, InternalNoteItem[]>
+  >({});
+  const [presenceByDialog, setPresenceByDialog] = useState<Record<number, PresenceItem[]>>({});
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   const [replyToMessage, setReplyToMessage] = useState<MessageItem | null>(null);
   const [editingMessage, setEditingMessage] = useState<MessageItem | null>(null);
@@ -350,10 +504,13 @@ export function useInboxStore() {
     searchMode,
     sessionFilter,
     activeChips,
+    activeQueue,
+    activeFolderId,
     query,
     telegramSubmittedQuery,
     dialogsById,
     dialogOrder,
+    allDialogsPool,
     selectedDialogId,
     pinnedDialogId,
     counts,
@@ -367,10 +524,13 @@ export function useInboxStore() {
     searchMode,
     sessionFilter,
     activeChips,
+    activeQueue,
+    activeFolderId,
     query,
     telegramSubmittedQuery,
     dialogsById,
     dialogOrder,
+    allDialogsPool,
     selectedDialogId,
     pinnedDialogId,
     counts,
@@ -388,6 +548,8 @@ export function useInboxStore() {
       mode?: InboxMode;
       chips?: ChipKey[];
       q?: string;
+      queue?: VladQueueKey;
+      folderId?: number | null;
       silent?: boolean;
     }) => Promise<DialogItem[]>) | null
   >(null);
@@ -396,6 +558,11 @@ export function useInboxStore() {
   const connectedAccounts = useMemo(
     () => accounts.filter((a) => a.status === "connected"),
     [accounts],
+  );
+
+  const hasWhatsappAccount = useMemo(
+    () => connectedAccounts.some((a) => normalizeProvider(a.provider) === "whatsapp"),
+    [connectedAccounts],
   );
 
   // Initial metadata hydration if __CRM_BRIDGE__ didn't have boot data yet
@@ -428,61 +595,94 @@ export function useInboxStore() {
         if (active) setSnippets(rows);
       })
       .catch(() => {});
+    let foldersObs: MutationObserver | null = null;
+    let foldersLoaded = false;
+    const loadFoldersWhenVisible = () => {
+      if (foldersLoaded || !active) return;
+      foldersLoaded = true;
+      fetchFoldersApi()
+        .then((rows) => {
+          if (active) setFolders(rows);
+        })
+        .catch(() => {});
+    };
+    const inboxHostEl = document.getElementById("inbox-v2-host");
+    const wsMainEl = document.getElementById("workspace-main");
+    const hashSheet = (window.location.hash || "").replace(/^#/, "");
+    const activeSheet = wsMainEl?.dataset.activeSheet || hashSheet || "leads";
+    const isInboxVisibleNow =
+      inboxHostEl != null &&
+      !inboxHostEl.hidden &&
+      (wsMainEl?.dataset.viewMode !== "sheet" || activeSheet === "inbox" || activeSheet === "s04");
+    if (isInboxVisibleNow) {
+      loadFoldersWhenVisible();
+    } else if (inboxHostEl) {
+      foldersObs = new MutationObserver(() => {
+        if (!inboxHostEl.hidden) {
+          loadFoldersWhenVisible();
+          foldersObs?.disconnect();
+        }
+      });
+      foldersObs.observe(inboxHostEl, { attributes: true, attributeFilter: ["hidden"] });
+    }
+    fetchNotifications(false)
+      .then((rows) => {
+        if (active) setNotifications(rows);
+      })
+      .catch(() => {});
     return () => {
       active = false;
+      foldersObs?.disconnect();
     };
   }, []);
 
-  const upsertDialogsBatch = useCallback(
-    (rows: DialogItem[], replaceList = false) => {
-      const sorted = sortDialogsByRecency(rows);
-      setDialogsById((prev) => {
-        const next = replaceList ? { ...prev } : { ...prev };
-        for (const r of sorted) {
-          if (!r?.id) continue;
-          const id = Number(r.id);
-          const existing = prev[id];
-          const isPinnedRead =
-            stateRef.current.pinnedDialogId != null &&
-            id === Number(stateRef.current.pinnedDialogId) &&
-            stateRef.current.selectedDialogId === id &&
-            Number(existing?.unread_count || 0) === 0;
-          const forcedRead = pendingReadIdsRef.current.has(id) || isPinnedRead;
-          next[id] = {
-            ...(existing || {}),
-            ...r,
-            ...(forcedRead ? { unread_count: 0 } : {}),
-          };
-        }
-        return next;
-      });
-      if (replaceList) {
-        const nextIds = sorted.map((d) => Number(d.id));
-        const curPinned = stateRef.current.pinnedDialogId;
-        const isCoveredByPeer =
-          curPinned != null &&
-          sorted.some((d) =>
-            d.peer_dialogs?.some((p) => Number(p.dialog_id) === Number(curPinned)),
-          );
-        if (
-          curPinned != null &&
-          stateRef.current.selectedDialogId === curPinned &&
-          !nextIds.includes(Number(curPinned)) &&
-          !isCoveredByPeer
-        ) {
-          nextIds.unshift(Number(curPinned));
-        }
-        setDialogOrder(nextIds);
-      } else {
-        setDialogOrder((prevOrder) => {
-          const idSet = new Set(prevOrder);
-          for (const d of sorted) idSet.add(Number(d.id));
-          return [...idSet];
-        });
+  const upsertDialogsBatch = useCallback((rows: DialogItem[], replaceList = false) => {
+    const sorted = sortDialogsWithPinned(rows);
+    setDialogsById((prev) => {
+      const next = { ...prev };
+      for (const r of sorted) {
+        if (!r?.id) continue;
+        const id = Number(r.id);
+        const existing = prev[id];
+        const isPinnedRead =
+          stateRef.current.pinnedDialogId != null &&
+          id === Number(stateRef.current.pinnedDialogId) &&
+          stateRef.current.selectedDialogId === id &&
+          Number(existing?.unread_count || 0) === 0;
+        const forcedRead = pendingReadIdsRef.current.has(id) || isPinnedRead;
+        next[id] = {
+          ...(existing || {}),
+          ...r,
+          ...(forcedRead ? { unread_count: 0 } : {}),
+        };
       }
-    },
-    [],
-  );
+      return next;
+    });
+    if (replaceList) {
+      const nextIds = sorted.map((d) => Number(d.id));
+      const curPinned = stateRef.current.pinnedDialogId;
+      const isCoveredByPeer =
+        curPinned != null &&
+        sorted.some((d) =>
+          d.peer_dialogs?.some((p) => Number(p.dialog_id) === Number(curPinned)),
+        );
+      if (
+        curPinned != null &&
+        stateRef.current.selectedDialogId === curPinned &&
+        !nextIds.includes(Number(curPinned)) &&
+        !isCoveredByPeer
+      ) {
+        nextIds.unshift(Number(curPinned));
+      }
+      setDialogOrder(nextIds);
+    } else {
+      setDialogOrder((prevOrder) => {
+        const idSet = new Set(prevOrder);
+        for (const d of sorted) idSet.add(Number(d.id));
+        return [...idSet];
+      });
+    }
+  }, []);
 
   const loadInboxList = useCallback(
     async (opts?: {
@@ -490,6 +690,8 @@ export function useInboxStore() {
       mode?: InboxMode;
       chips?: ChipKey[];
       q?: string;
+      queue?: VladQueueKey;
+      folderId?: number | null;
       silent?: boolean;
     }): Promise<DialogItem[]> => {
       const cur = stateRef.current;
@@ -497,6 +699,8 @@ export function useInboxStore() {
       const effMode = opts?.mode ?? cur.inboxMode;
       const effChips = opts?.chips ?? cur.activeChips;
       const effQuery = opts?.q ?? cur.query;
+      const effQueue = opts?.queue ?? cur.activeQueue;
+      const effFolderId = opts?.folderId !== undefined ? opts.folderId : cur.activeFolderId;
       const connected = cur.accounts.filter((a) => a.status === "connected");
       if (!connected.length) {
         setDialogOrder([]);
@@ -528,10 +732,12 @@ export function useInboxStore() {
           groupByLead: effMode === "unified",
           chips: effChips,
           q: effQuery,
+          queue: effQueue,
+          folderId: effFolderId,
         });
         if (token !== inboxFetchTokenRef.current) return [];
 
-        let sorted = sortDialogsByRecency(res.dialogs || []);
+        let sorted = sortDialogsWithPinned(res.dialogs || []);
         const latestCur = stateRef.current;
         if (effMode === "unified" && effSession === "all" && latestCur.selectedDialogId != null) {
           const activeId = Number(latestCur.selectedDialogId);
@@ -559,7 +765,12 @@ export function useInboxStore() {
         upsertDialogsBatch(sorted, true);
         setServerQueryApplied(Boolean(effQuery.trim() && (res.q_applied || res.search_applied)));
 
-        const isUnfilteredAll = effSession === "all" && effChips.length === 0 && !effQuery.trim();
+        const isUnfilteredAll =
+          effSession === "all" &&
+          effChips.length === 0 &&
+          !effQuery.trim() &&
+          effQueue === "all" &&
+          effFolderId == null;
         if (isUnfilteredAll) {
           setAllDialogsPool(sorted);
         }
@@ -576,7 +787,13 @@ export function useInboxStore() {
 
         const poolForCounts = isUnfilteredAll ? sorted : allDialogsPool.length ? allDialogsPool : sorted;
         setCounts(resolveCountsFromResponse(res, effSession, connected.length, poolForCounts, cur.leads));
-        setInboxViewState(sorted.length ? "filled" : effQuery.trim() || effChips.length ? "none" : "empty");
+        setInboxViewState(
+          sorted.length
+            ? "filled"
+            : effQuery.trim() || effChips.length || effQueue !== "all" || effFolderId != null
+              ? "none"
+              : "empty",
+        );
         return sorted;
       } catch (err) {
         if (token !== inboxFetchTokenRef.current) return [];
@@ -607,39 +824,35 @@ export function useInboxStore() {
     }
   }, [connectedIdsKey, loadInboxList]);
 
-  // Load client profile & lead card when selectedDialogId changes
   const selectedDialog = selectedDialogId != null ? dialogsById[selectedDialogId] || null : null;
   const selectedLead = useMemo(
     () => matchLeadForDialog(selectedDialog, leads),
     [selectedDialog, leads],
   );
 
-  const loadContextForDialog = useCallback(
-    async (dlg: DialogItem | null) => {
-      if (!dlg?.id) return;
-      const lead = matchLeadForDialog(dlg, stateRef.current.leads);
-      const leadId = dlg.lead_id ?? lead?.id ?? null;
-      const pKey = `${dlg.id}:${leadId ?? "none"}`;
+  const loadContextForDialog = useCallback(async (dlg: DialogItem | null) => {
+    if (!dlg?.id) return;
+    const lead = matchLeadForDialog(dlg, stateRef.current.leads);
+    const leadId = dlg.lead_id ?? lead?.id ?? null;
+    const pKey = `${dlg.id}:${leadId ?? "none"}`;
+    try {
+      const prof = await fetchClientProfile(dlg.id, leadId);
+      setProfilesByKey((prev) => ({ ...prev, [pKey]: prof }));
+      if (prof.lead?.id) {
+        setCardsByLeadId((prev) => ({ ...prev, [prof.lead!.id]: prof.lead! }));
+      }
+    } catch {
+      /* non-fatal profile load */
+    }
+    if (leadId != null) {
       try {
-        const prof = await fetchClientProfile(dlg.id, leadId);
-        setProfilesByKey((prev) => ({ ...prev, [pKey]: prof }));
-        if (prof.lead?.id) {
-          setCardsByLeadId((prev) => ({ ...prev, [prof.lead!.id]: prof.lead! }));
-        }
+        const card = await fetchLeadCard(Number(leadId));
+        setCardsByLeadId((prev) => ({ ...prev, [Number(leadId)]: card }));
       } catch {
-        /* non-fatal profile load */
+        /* non-fatal */
       }
-      if (leadId != null) {
-        try {
-          const card = await fetchLeadCard(Number(leadId));
-          setCardsByLeadId((prev) => ({ ...prev, [Number(leadId)]: card }));
-        } catch {
-          /* non-fatal */
-        }
-      }
-    },
-    [],
-  );
+    }
+  }, []);
 
   const selectDialog = useCallback(
     async (dialog: DialogItem | null, opts?: { markRead?: boolean; forceReload?: boolean }) => {
@@ -655,21 +868,61 @@ export function useInboxStore() {
       }
 
       const dlgId = Number(dialog.id);
-      setDialogsById((prev) => ({
-        ...prev,
-        [dlgId]: { ...(prev[dlgId] || {}), ...dialog },
-      }));
+      const markRead = opts?.markRead !== false;
+      const peerIds = Array.isArray(dialog.peer_dialogs)
+        ? dialog.peer_dialogs.map((p) => Number(p.dialog_id)).filter(Boolean)
+        : [];
+      const allGroupIds = [dlgId, ...peerIds];
+
+      // Immediate optimistic unread=0 reset & counts recalculation on click
+      const storedBefore = stateRef.current.dialogsById[dlgId];
+      const wasUnread =
+        Number(dialog.unread_count || 0) > 0 ||
+        Number(storedBefore?.unread_count || 0) > 0 ||
+        Boolean(dialog.peer_dialogs?.some((p) => Number(p.unread_count || 0) > 0));
+
+      if (markRead) {
+        setPinnedDialogId(dlgId);
+        for (const gid of allGroupIds) {
+          pendingReadIdsRef.current.add(gid);
+        }
+      } else if (stateRef.current.pinnedDialogId !== dlgId) {
+        setPinnedDialogId(null);
+      }
+
+      setDialogsById((prev) => {
+        const baseMerged = {
+          ...prev,
+          [dlgId]: {
+            ...(prev[dlgId] || {}),
+            ...dialog,
+            ...(markRead ? { unread_count: 0 } : {}),
+          },
+        };
+        const updated = markRead ? clearDialogUnreadInMap(baseMerged, dlgId, peerIds) : baseMerged;
+        if (markRead && wasUnread) {
+          const cur = stateRef.current;
+          const nextPool = Object.values(updated);
+          setCounts(computeLocalCounts(nextPool, cur.sessionFilter, cur.leads));
+        }
+        return updated;
+      });
+      if (markRead && wasUnread) {
+        setAllDialogsPool((prevPool) =>
+          prevPool.map((row) => {
+            const rid = Number(row.id);
+            const matches =
+              allGroupIds.includes(rid) ||
+              Boolean(row.peer_dialogs?.some((p) => allGroupIds.includes(Number(p.dialog_id))));
+            return matches ? { ...row, unread_count: 0 } : row;
+          }),
+        );
+      }
+
       setSelectedDialogId(dlgId);
       setReplyToMessage(null);
       setEditingMessage(null);
       setThreadError("");
-
-      const markRead = opts?.markRead !== false;
-      if (markRead) {
-        setPinnedDialogId(dlgId);
-      } else if (stateRef.current.pinnedDialogId !== dlgId) {
-        setPinnedDialogId(null);
-      }
 
       const cachedMsgs = messagesByDialog[dlgId];
       if (!cachedMsgs || opts?.forceReload) {
@@ -682,33 +935,42 @@ export function useInboxStore() {
       let loadedMsgs: MessageItem[] = [];
       let loadErr = "";
       try {
-        loadedMsgs = await fetchDialogMessages(dlgId);
+        loadedMsgs = await fetchDialogMessages(dlgId, { limit: MESSAGE_PAGE_LIMIT });
       } catch (err) {
         loadErr = err instanceof Error ? err.message : "Не удалось загрузить сообщения";
       }
-      if (token !== dialogLoadTokenRef.current) return;
+      if (token !== dialogLoadTokenRef.current) {
+        if (markRead) {
+          for (const gid of allGroupIds) pendingReadIdsRef.current.delete(gid);
+        }
+        return;
+      }
 
       setMessagesByDialog((prev) => ({
         ...prev,
         [dlgId]: mergeMessageLists(prev[dlgId] || [], loadedMsgs),
       }));
+      setHasMoreByDialog((prev) => ({
+        ...prev,
+        [dlgId]: loadedMsgs.length >= MESSAGE_PAGE_LIMIT,
+      }));
       setThreadViewState("filled");
+
       if (loadErr) {
         setThreadError(loadErr);
+        if (markRead) {
+          for (const gid of allGroupIds) pendingReadIdsRef.current.delete(gid);
+        }
       } else if (markRead) {
         const liveRow = stateRef.current.dialogsById[dlgId] || dialog;
         const liveStamp = normalizeDialogStamp(liveRow.last_message_at);
         const newestStamp = loadedMsgs.length
           ? normalizeDialogStamp(loadedMsgs[loadedMsgs.length - 1].sent_at)
           : "";
-        const newerSse = Boolean(liveStamp && liveStamp > preFetchStamp && (!newestStamp || liveStamp > newestStamp));
-        const effectiveUnread = Math.max(Number(dialog.unread_count || 0), Number(liveRow.unread_count || 0));
-        if (!newerSse && effectiveUnread > 0) {
-          pendingReadIdsRef.current.add(dlgId);
-          setDialogsById((prev) => ({
-            ...prev,
-            [dlgId]: { ...(prev[dlgId] || dialog), unread_count: 0 },
-          }));
+        const newerSse = Boolean(
+          liveStamp && liveStamp > preFetchStamp && (!newestStamp || liveStamp > newestStamp),
+        );
+        if (!newerSse && wasUnread) {
           markDialogReadApi(dlgId)
             .then((res) => {
               if (res && typeof res === "object" && "counts" in res) {
@@ -718,7 +980,7 @@ export function useInboxStore() {
                     payload,
                     stateRef.current.sessionFilter,
                     stateRef.current.accounts.filter((a) => a.status === "connected").length,
-                    allDialogsPool,
+                    stateRef.current.allDialogsPool,
                     stateRef.current.leads,
                   ),
                 );
@@ -726,15 +988,44 @@ export function useInboxStore() {
             })
             .catch(() => {})
             .finally(() => {
-              pendingReadIdsRef.current.delete(dlgId);
+              for (const gid of allGroupIds) pendingReadIdsRef.current.delete(gid);
             });
+        } else {
+          for (const gid of allGroupIds) pendingReadIdsRef.current.delete(gid);
         }
       }
 
       loadContextForDialog(dialog).catch(() => {});
+      fetchInternalNotes(dlgId)
+        .then((notes) => {
+          if (token === dialogLoadTokenRef.current) {
+            setInternalNotesByDialog((prev) => ({ ...prev, [dlgId]: notes }));
+          }
+        })
+        .catch(() => {});
+      sendPresenceHeartbeat(dlgId, "viewing")
+        .then((users) => {
+          if (token === dialogLoadTokenRef.current && users.length) {
+            setPresenceByDialog((prev) => ({ ...prev, [dlgId]: users }));
+          }
+        })
+        .catch(() => {});
     },
-    [allDialogsPool, loadContextForDialog, messagesByDialog],
+    [loadContextForDialog, messagesByDialog],
   );
+
+  // Presence heartbeat every 25s while viewing an active dialog
+  useEffect(() => {
+    if (selectedDialogId == null) return;
+    const timer = window.setInterval(() => {
+      sendPresenceHeartbeat(selectedDialogId, "viewing")
+        .then((users) => {
+          setPresenceByDialog((prev) => ({ ...prev, [selectedDialogId]: users }));
+        })
+        .catch(() => {});
+    }, 25000);
+    return () => window.clearInterval(timer);
+  }, [selectedDialogId]);
 
   // Persistent SSE connection (/api/inbox/events?account_id=0&crm_only=1)
   useEffect(() => {
@@ -796,7 +1087,7 @@ export function useInboxStore() {
             ? parsed.dialogs
             : null;
         if (!Array.isArray(rows)) return;
-        const sorted = sortDialogsByRecency(rows);
+        const sorted = sortDialogsWithPinned(rows);
         if (parsed && !Array.isArray(parsed) && parsed.workspace_total_dialogs != null) {
           const total = Number(parsed.workspace_total_dialogs);
           setWorkspaceTotalDialogs(total);
@@ -813,8 +1104,6 @@ export function useInboxStore() {
             setInboxViewState(sorted.length ? "filled" : "empty");
           }
         } else {
-          // In unified mode, SSE emits raw ungrouped dialogs: only patch existing primary rows
-          // and their peer_dialogs; never append ungrouped secondary rows into dialogOrder.
           const patchedOrder = [...cur.dialogOrder];
           const hasUnknown =
             (!patchedOrder.length && sorted.length > 0) ||
@@ -861,7 +1150,9 @@ export function useInboxStore() {
           cur.selectedDialogId === dlgId ||
           Boolean(
             cur.selectedDialogId != null &&
-              cur.dialogsById[cur.selectedDialogId]?.peer_dialogs?.some((p) => Number(p.dialog_id) === dlgId),
+              cur.dialogsById[cur.selectedDialogId]?.peer_dialogs?.some(
+                (p) => Number(p.dialog_id) === dlgId,
+              ),
           );
 
         if (cur.inboxMode === "unified") {
@@ -897,10 +1188,9 @@ export function useInboxStore() {
           });
         }
 
-        // Incrementally patch active thread messages without full redraw or scroll jump
         if (isCurrentSelected) {
           const activeId = cur.selectedDialogId!;
-          fetchDialogMessages(activeId)
+          fetchDialogMessages(activeId, { limit: MESSAGE_PAGE_LIMIT })
             .then((msgs) => {
               setMessagesByDialog((prev) => ({
                 ...prev,
@@ -914,13 +1204,17 @@ export function useInboxStore() {
       }
     });
 
+    src.addEventListener("notification", () => {
+      fetchNotifications(false).then(setNotifications).catch(() => {});
+    });
+
     return () => {
       src.close();
       if (sseRef.current === src) sseRef.current = null;
     };
   }, [connectedAccounts.length, upsertDialogsBatch]);
 
-  // Visible dialogs computed cleanly with pinnedDialogId support + client filtering
+  // Visible dialogs computed cleanly with pinned chats, queues, folders, chips & search
   const visibleDialogs = useMemo(() => {
     const rawList = dialogOrder.map((id) => dialogsById[id]).filter(Boolean);
     const isTgSearch = searchMode === "telegram" && Boolean(telegramSubmittedQuery.trim());
@@ -928,6 +1222,8 @@ export function useInboxStore() {
     const cleanQNoAt = cleanQ.replace(/^@+/, "");
 
     const filtered = rawList.filter((dialog) => {
+      if (Boolean(dialog.archived)) return false;
+
       if (sessionFilter !== "all") {
         const targetId = Number(sessionFilter);
         const matchesMain = Number(dialog.account_id) === targetId;
@@ -935,8 +1231,14 @@ export function useInboxStore() {
         if (!matchesMain && !matchesPeer) return false;
       }
 
+      const lead = matchLeadForDialog(dialog, leads);
+
+      if (activeFolderId != null) {
+        const dlgFolder = dialog.folder_id ?? lead?.folder_id ?? null;
+        if (Number(dlgFolder) !== Number(activeFolderId)) return false;
+      }
+
       if (cleanQ && !serverQueryApplied) {
-        const lead = matchLeadForDialog(dialog, leads);
         const haystack = [
           dialog.name,
           dialog.title,
@@ -957,11 +1259,15 @@ export function useInboxStore() {
         }
       }
 
-      if (pinnedDialogId != null && Number(dialog.id) === Number(pinnedDialogId) && selectedDialogId === Number(dialog.id)) {
+      if (
+        pinnedDialogId != null &&
+        Number(dialog.id) === Number(pinnedDialogId) &&
+        selectedDialogId === Number(dialog.id)
+      ) {
         return true;
       }
 
-      const lead = matchLeadForDialog(dialog, leads);
+      if (activeQueue !== "all" && !dialogMatchesQueue(dialog, activeQueue, lead)) return false;
       if (activeChips.includes("waiting") && !isDialogWaitingOurAnswer(dialog, lead)) return false;
       if (activeChips.includes("our_turn") && Number(dialog.last_from_peer || 0) !== 0) return false;
       if (activeChips.includes("unread") && Number(dialog.unread_count || 0) <= 0) return false;
@@ -969,9 +1275,11 @@ export function useInboxStore() {
       return true;
     });
 
-    return sortDialogsByRecency(filtered);
+    return sortDialogsWithPinned(filtered);
   }, [
     activeChips,
+    activeFolderId,
+    activeQueue,
     dialogOrder,
     dialogsById,
     leads,
@@ -987,11 +1295,27 @@ export function useInboxStore() {
   const effectiveInboxViewState: InboxViewState = useMemo(() => {
     if (inboxViewState === "loading" || inboxViewState === "error") return inboxViewState;
     if (visibleDialogs.length > 0) return "filled";
-    if (dialogOrder.length === 0 && !query.trim() && activeChips.length === 0 && !telegramSubmittedQuery.trim()) {
+    if (
+      dialogOrder.length === 0 &&
+      !query.trim() &&
+      activeChips.length === 0 &&
+      activeQueue === "all" &&
+      activeFolderId == null &&
+      !telegramSubmittedQuery.trim()
+    ) {
       return "empty";
     }
     return "none";
-  }, [activeChips.length, dialogOrder.length, inboxViewState, query, telegramSubmittedQuery, visibleDialogs.length]);
+  }, [
+    activeChips.length,
+    activeFolderId,
+    activeQueue,
+    dialogOrder.length,
+    inboxViewState,
+    query,
+    telegramSubmittedQuery,
+    visibleDialogs.length,
+  ]);
 
   // Search debounce in CRM mode
   const crmSearchTimerRef = useRef<number>(0);
@@ -1118,6 +1442,28 @@ export function useInboxStore() {
     [loadInboxList],
   );
 
+  const handleSelectQueue = useCallback(
+    async (queue: VladQueueKey) => {
+      setPinnedDialogId(null);
+      setActiveQueue(queue);
+      if (!stateRef.current.telegramSubmittedQuery) {
+        await loadInboxList({ queue, silent: true });
+      }
+    },
+    [loadInboxList],
+  );
+
+  const handleSelectFolder = useCallback(
+    async (folderId: number | null) => {
+      setPinnedDialogId(null);
+      setActiveFolderId(folderId);
+      if (!stateRef.current.telegramSubmittedQuery) {
+        await loadInboxList({ folderId, silent: true });
+      }
+    },
+    [loadInboxList],
+  );
+
   const handleSyncNow = useCallback(async () => {
     setSyncing(true);
     try {
@@ -1125,7 +1471,7 @@ export function useInboxStore() {
       await syncInboxNow(accId);
       await loadInboxList();
       if (selectedDialogId != null) {
-        const msgs = await fetchDialogMessages(selectedDialogId);
+        const msgs = await fetchDialogMessages(selectedDialogId, { limit: MESSAGE_PAGE_LIMIT });
         setMessagesByDialog((prev) => ({
           ...prev,
           [selectedDialogId]: mergeMessageLists(prev[selectedDialogId] || [], msgs),
@@ -1139,10 +1485,46 @@ export function useInboxStore() {
     }
   }, [loadInboxList, selectedDialogId, sessionFilter]);
 
+  const handleLoadOlderMessages = useCallback(async () => {
+    const dlgId = selectedDialogId;
+    if (dlgId == null || loadingOlderMessages) return;
+    const current = messagesByDialog[dlgId] || [];
+    const realMsgs = current.filter((m) => Number(m.id) > 0);
+    const oldest = realMsgs[0];
+    if (!oldest) {
+      setHasMoreByDialog((prev) => ({ ...prev, [dlgId]: false }));
+      return;
+    }
+    const beforeId = Number(oldest.telegram_message_id || oldest.id);
+    setLoadingOlderMessages(true);
+    try {
+      const older = await fetchDialogMessages(dlgId, {
+        beforeId,
+        limit: MESSAGE_PAGE_LIMIT,
+      });
+      if (!older.length) {
+        setHasMoreByDialog((prev) => ({ ...prev, [dlgId]: false }));
+      } else {
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlgId]: mergeMessageLists(older, prev[dlgId] || []),
+        }));
+        setHasMoreByDialog((prev) => ({
+          ...prev,
+          [dlgId]: older.length >= MESSAGE_PAGE_LIMIT,
+        }));
+      }
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : "Не удалось догрузить историю", "error");
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [loadingOlderMessages, messagesByDialog, selectedDialogId]);
+
   const handleSendText = useCallback(
     async (
       text: string,
-      opts?: { tempIdToRetry?: string },
+      opts?: { tempIdToRetry?: string; schedule_date?: string | null },
     ): Promise<"sent" | "failed-bubble" | "rejected"> => {
       const dlg = selectedDialog;
       setThreadError("");
@@ -1176,7 +1558,12 @@ export function useInboxStore() {
             ...prev,
             [dlg.id]: (prev[dlg.id] || []).map((m) =>
               Number(m.telegram_message_id || m.id) === Number(targetId)
-                ? { ...m, ...updated, text: clean, edited_at: updated.edited_at || new Date().toISOString() }
+                ? {
+                    ...m,
+                    ...updated,
+                    text: clean,
+                    edited_at: updated.edited_at || new Date().toISOString(),
+                  }
                 : m,
             ),
           }));
@@ -1195,7 +1582,8 @@ export function useInboxStore() {
         }
       }
 
-      const tempId = opts?.tempIdToRetry || `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const tempId =
+        opts?.tempIdToRetry || `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const replyId = replyToMessage ? replyToMessage.telegram_message_id || replyToMessage.id : null;
       const optimistic: MessageItem = {
         id: -Date.now(),
@@ -1203,6 +1591,7 @@ export function useInboxStore() {
         direction: "out",
         text: clean,
         sent_at: new Date().toISOString(),
+        schedule_date: opts?.schedule_date || null,
         reply_to_telegram_message_id: replyId ? Number(replyId) : null,
         clientTempId: tempId,
         localStatus: "sending",
@@ -1216,25 +1605,31 @@ export function useInboxStore() {
       setReplyToMessage(null);
 
       try {
-        const sent = await sendDialogMessage(dlg.id, clean, replyId ? Number(replyId) : null);
+        const sent = await sendDialogMessage(dlg.id, clean, replyId ? Number(replyId) : null, {
+          schedule_date: opts?.schedule_date || null,
+        });
         const hadUnread = Number(dlg.unread_count || 0) > 0;
         setMessagesByDialog((prev) => {
           const filtered = (prev[dlg.id] || []).filter((m) => m.clientTempId !== tempId);
           return { ...prev, [dlg.id]: mergeMessageLists(filtered, [sent]) };
         });
         setPinnedDialogId(dlg.id);
-        setDialogsById((prev) => ({
-          ...prev,
-          [dlg.id]: {
-            ...(prev[dlg.id] || dlg),
-            last_message_preview: clean,
-            last_from_peer: 0,
-            last_message_at: sent.sent_at || new Date().toISOString(),
-            unread_count: 0,
-            waiting_our_answer: false,
-            is_waiting_our_answer: false,
-          },
-        }));
+        if (!opts?.schedule_date) {
+          setDialogsById((prev) => ({
+            ...prev,
+            [dlg.id]: {
+              ...(prev[dlg.id] || dlg),
+              last_message_preview: clean,
+              last_from_peer: 0,
+              last_message_at: sent.sent_at || new Date().toISOString(),
+              unread_count: 0,
+              waiting_our_answer: false,
+              is_waiting_our_answer: false,
+            },
+          }));
+        } else {
+          notifyToast("Сообщение запланировано", "ok");
+        }
         writeDraft(dlg, "");
         setDraftRevision((r) => r + 1);
         if (hadUnread) {
@@ -1264,6 +1659,16 @@ export function useInboxStore() {
     [accounts, editingMessage, replyToMessage, selectedDialog],
   );
 
+  const handleSendScheduledText = useCallback(
+    async (
+      text: string,
+      scheduleDate: string,
+    ): Promise<"sent" | "failed-bubble" | "rejected"> => {
+      return handleSendText(text, { schedule_date: scheduleDate });
+    },
+    [handleSendText],
+  );
+
   const handleSendMedia = useCallback(
     async (payload: {
       media_type: string;
@@ -1272,6 +1677,7 @@ export function useInboxStore() {
       data_base64: string;
       caption?: string;
       duration?: number;
+      schedule_date?: string | null;
     }): Promise<boolean> => {
       const dlg = selectedDialog;
       if (!dlg?.id) {
@@ -1295,7 +1701,12 @@ export function useInboxStore() {
           [dlg.id]: {
             ...(prev[dlg.id] || dlg),
             last_message_preview:
-              sent.text || (payload.media_type === "voice" ? "🎤 Голосовое сообщение" : `📎 ${payload.filename}`),
+              sent.text ||
+              (payload.media_type === "voice"
+                ? "Голосовое сообщение"
+                : payload.media_type === "video_note"
+                  ? "Видеокружок"
+                  : payload.filename),
             last_from_peer: 0,
             last_message_at: sent.sent_at || new Date().toISOString(),
             unread_count: 0,
@@ -1318,6 +1729,423 @@ export function useInboxStore() {
     [replyToMessage, selectedDialog],
   );
 
+  const handleSendMediaMultipart = useCallback(
+    async (
+      formData: FormData,
+      previewMeta?: { media_type?: string; filename?: string },
+    ): Promise<boolean> => {
+      const dlg = selectedDialog;
+      if (!dlg?.id) {
+        notifyToast("Сначала выберите чат", "error");
+        return false;
+      }
+      const replyId = replyToMessage ? replyToMessage.telegram_message_id || replyToMessage.id : null;
+      if (replyId != null && !formData.has("reply_to_msg_id")) {
+        formData.set("reply_to_msg_id", String(replyId));
+      }
+      try {
+        const sent = await sendDialogMediaMultipart(dlg.id, formData);
+        const hadUnread = Number(dlg.unread_count || 0) > 0;
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlg.id]: mergeMessageLists(prev[dlg.id] || [], [sent]),
+        }));
+        setPinnedDialogId(dlg.id);
+        const mType = previewMeta?.media_type || String(formData.get("media_type") || "");
+        const fName = previewMeta?.filename || String(formData.get("filename") || "файл");
+        setDialogsById((prev) => ({
+          ...prev,
+          [dlg.id]: {
+            ...(prev[dlg.id] || dlg),
+            last_message_preview:
+              sent.text ||
+              (mType === "voice"
+                ? "Голосовое сообщение"
+                : mType === "video_note"
+                  ? "Видеокружок"
+                  : fName),
+            last_from_peer: 0,
+            last_message_at: sent.sent_at || new Date().toISOString(),
+            unread_count: 0,
+            waiting_our_answer: false,
+            is_waiting_our_answer: false,
+          },
+        }));
+        setReplyToMessage(null);
+        writeDraft(dlg, "");
+        setDraftRevision((r) => r + 1);
+        if (hadUnread) {
+          markDialogReadApi(dlg.id).catch(() => {});
+        }
+        return true;
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Ошибка загрузки медиа", "error");
+        return false;
+      }
+    },
+    [replyToMessage, selectedDialog],
+  );
+
+  const handleReactMessage = useCallback(
+    async (msgId: number, emoji: string) => {
+      const dlg = selectedDialog;
+      if (!dlg?.id || !emoji) return;
+      const dlgId = dlg.id;
+
+      // Optimistic toggle
+      setMessagesByDialog((prev) => ({
+        ...prev,
+        [dlgId]: (prev[dlgId] || []).map((m) => {
+          const mid = Number(m.telegram_message_id || m.id);
+          if (mid !== Number(msgId) && Number(m.id) !== Number(msgId)) return m;
+          const existing = parseMessageReactions(m);
+          const idx = existing.findIndex((r) => r.emoji === emoji);
+          let nextReacts: MessageReaction[];
+          if (idx >= 0) {
+            const cur = existing[idx];
+            if (cur.me) {
+              nextReacts =
+                cur.count <= 1
+                  ? existing.filter((_, i) => i !== idx)
+                  : existing.map((r, i) => (i === idx ? { ...r, count: r.count - 1, me: false } : r));
+            } else {
+              nextReacts = existing.map((r, i) =>
+                i === idx ? { ...r, count: r.count + 1, me: true } : r,
+              );
+            }
+          } else {
+            nextReacts = [...existing, { emoji, count: 1, me: true }];
+          }
+          return { ...m, reactions: nextReacts };
+        }),
+      }));
+
+      try {
+        const res = await toggleMessageReaction(dlgId, msgId, emoji);
+        if (Array.isArray(res?.reactions)) {
+          setMessagesByDialog((prev) => ({
+            ...prev,
+            [dlgId]: (prev[dlgId] || []).map((m) => {
+              const mid = Number(m.telegram_message_id || m.id);
+              if (mid !== Number(msgId) && Number(m.id) !== Number(msgId)) return m;
+              return { ...m, reactions: res.reactions! };
+            }),
+          }));
+        }
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось поставить реакцию", "error");
+      }
+    },
+    [selectedDialog],
+  );
+
+  const handleForwardMessage = useCallback(
+    async (msgId: number, targetDialogId: number): Promise<boolean> => {
+      const dlg = selectedDialog;
+      if (!dlg?.id) return false;
+      try {
+        await forwardDialogMessage(dlg.id, msgId, targetDialogId);
+        notifyToast("Сообщение переслано", "ok");
+        return true;
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось переслать", "error");
+        return false;
+      }
+    },
+    [selectedDialog],
+  );
+
+  const handleDeleteMessage = useCallback(
+    async (msgId: number, revoke = true): Promise<boolean> => {
+      const dlg = selectedDialog;
+      if (!dlg?.id) return false;
+      const dlgId = dlg.id;
+      try {
+        const res = await deleteDialogMessage(dlgId, msgId, revoke);
+        const delAt = res?.deleted_at || new Date().toISOString();
+        const delBy = res?.deleted_by || "Влад";
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlgId]: (prev[dlgId] || []).map((m) => {
+            const mid = Number(m.telegram_message_id || m.id);
+            if (mid !== Number(msgId) && Number(m.id) !== Number(msgId)) return m;
+            return { ...m, deleted_at: delAt, deleted_by: delBy };
+          }),
+        }));
+        notifyToast("Сообщение удалено (сохранено в аудите)", "ok");
+        return true;
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось удалить сообщение", "error");
+        return false;
+      }
+    },
+    [selectedDialog],
+  );
+
+  const handlePinMessage = useCallback(
+    async (msgId: number, unpin = false) => {
+      const dlg = selectedDialog;
+      if (!dlg?.id) return;
+      const dlgId = dlg.id;
+      try {
+        await pinDialogMessage(dlgId, msgId, unpin);
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlgId]: (prev[dlgId] || []).map((m) => {
+            const mid = Number(m.telegram_message_id || m.id);
+            if (mid === Number(msgId) || Number(m.id) === Number(msgId)) {
+              return { ...m, is_pinned: !unpin };
+            }
+            return unpin ? m : { ...m, is_pinned: false };
+          }),
+        }));
+        notifyToast(unpin ? "Сообщение откреплено" : "Сообщение закреплено", "ok");
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось закрепить", "error");
+      }
+    },
+    [selectedDialog],
+  );
+
+  const handleTranscribeMessage = useCallback(
+    async (msgId: number) => {
+      const dlg = selectedDialog;
+      if (!dlg?.id) return;
+      const dlgId = dlg.id;
+      setMessagesByDialog((prev) => ({
+        ...prev,
+        [dlgId]: (prev[dlgId] || []).map((m) => {
+          const mid = Number(m.telegram_message_id || m.id);
+          if (mid !== Number(msgId) && Number(m.id) !== Number(msgId)) return m;
+          return { ...m, transcript_status: "pending" };
+        }),
+      }));
+      try {
+        const res = await transcribeDialogMessage(dlgId, msgId);
+        const text = res.transcript_text ?? res.text ?? null;
+        const status = res.transcript_status ?? res.status ?? (text ? "ready" : "unavailable");
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlgId]: (prev[dlgId] || []).map((m) => {
+            const mid = Number(m.telegram_message_id || m.id);
+            if (mid !== Number(msgId) && Number(m.id) !== Number(msgId)) return m;
+            return {
+              ...m,
+              transcript_text: text,
+              transcript_status: status,
+              transcript_engine: res.engine ?? m.transcript_engine,
+            };
+          }),
+        }));
+      } catch (err) {
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlgId]: (prev[dlgId] || []).map((m) => {
+            const mid = Number(m.telegram_message_id || m.id);
+            if (mid !== Number(msgId) && Number(m.id) !== Number(msgId)) return m;
+            return { ...m, transcript_status: "error" };
+          }),
+        }));
+        notifyToast(err instanceof Error ? err.message : "Ошибка расшифровки", "error");
+      }
+    },
+    [selectedDialog],
+  );
+
+  const handleAddInternalNote = useCallback(
+    async (
+      arg1: number | string,
+      arg2?: string | string[],
+      arg3?: string[],
+    ): Promise<InternalNoteItem | null> => {
+      const targetDialogId = typeof arg1 === "number" ? arg1 : selectedDialog?.id;
+      const rawBody = typeof arg1 === "number" ? (typeof arg2 === "string" ? arg2 : "") : arg1;
+      const mentions = typeof arg1 === "number" ? arg3 : Array.isArray(arg2) ? arg2 : undefined;
+      const clean = String(rawBody || "").trim();
+      if (!targetDialogId || !clean) return null;
+      try {
+        const created = await createInternalNote(targetDialogId, clean, mentions);
+        setInternalNotesByDialog((prev) => ({
+          ...prev,
+          [targetDialogId]: [...(prev[targetDialogId] || []), created],
+        }));
+        notifyToast("Внутренняя заметка добавлена", "ok");
+        return created;
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось сохранить заметку", "error");
+        return null;
+      }
+    },
+    [selectedDialog],
+  );
+
+  const handleRunVideoMacro = useCallback(
+    async (explicitLeadId?: number | null): Promise<boolean> => {
+      const dlg = selectedDialog;
+      const lead = selectedLead;
+      const targetLeadId = explicitLeadId ?? lead?.id ?? dlg?.lead_id ?? null;
+      if (!targetLeadId) {
+        notifyToast("Сначала привяжите лида к этому чату", "error");
+        return false;
+      }
+      try {
+        await runVideoMacro(Number(targetLeadId), dlg?.id ?? null);
+        const nowIso = new Date().toISOString();
+        const snoozeIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+        setLeads((prev) =>
+          prev.map((l) =>
+            Number(l.id) === Number(targetLeadId)
+              ? { ...l, video_status: "videos_sent", videos_sent_at: nowIso, snooze_until: snoozeIso }
+              : l,
+          ),
+        );
+        setCardsByLeadId((prev) => ({
+          ...prev,
+          [Number(targetLeadId)]: {
+            ...(prev[Number(targetLeadId)] || {}),
+            video_status: "videos_sent",
+            videos_sent_at: nowIso,
+            snooze_until: snoozeIso,
+          } as LeadItem,
+        }));
+        if (dlg?.id) {
+          setDialogsById((prev) => ({
+            ...prev,
+            [dlg.id]: {
+              ...prev[dlg.id],
+              video_status: "videos_sent",
+              videos_sent_at: nowIso,
+              snooze_until: snoozeIso,
+            },
+          }));
+          loadContextForDialog(dlg).catch(() => {});
+        }
+        notifyToast("Макрос: видосы отправлены + Snooze 24ч", "ok");
+        return true;
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Ошибка макроса видосов", "error");
+        return false;
+      }
+    },
+    [loadContextForDialog, selectedDialog, selectedLead],
+  );
+
+  const handleEnrichLead = useCallback(
+    async (explicitLeadId?: number | null) => {
+      const dlg = selectedDialog;
+      const lead = selectedLead;
+      const targetLeadId = explicitLeadId ?? lead?.id ?? dlg?.lead_id ?? null;
+      if (!targetLeadId) {
+        notifyToast("Лид не выбран", "error");
+        return;
+      }
+      try {
+        const res = await enrichLeadApi(Number(targetLeadId));
+        if (res && typeof res === "object" && "id" in res) {
+          const updated = res as LeadItem;
+          setLeads((prev) =>
+            prev.map((l) => (Number(l.id) === Number(targetLeadId) ? { ...l, ...updated } : l)),
+          );
+          setCardsByLeadId((prev) => ({
+            ...prev,
+            [Number(targetLeadId)]: { ...(prev[Number(targetLeadId)] || {}), ...updated },
+          }));
+        }
+        if (dlg) {
+          await loadContextForDialog(dlg);
+        }
+        notifyToast("Данные лида обновлены", "ok");
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось обновить данные", "error");
+      }
+    },
+    [loadContextForDialog, selectedDialog, selectedLead],
+  );
+
+  const handleChatState = useCallback(
+    async (
+      dialogIdOrPatch:
+        | number
+        | { pinned?: boolean; muted?: boolean | number; archived?: boolean },
+      maybePatch?: { pinned?: boolean; muted?: boolean | number; archived?: boolean },
+    ) => {
+      const isPatchFirst = typeof dialogIdOrPatch === "object" && dialogIdOrPatch !== null;
+      const dialogId = isPatchFirst ? selectedDialog?.id : dialogIdOrPatch;
+      const patch = isPatchFirst ? dialogIdOrPatch : maybePatch || {};
+      if (!dialogId) return;
+      setDialogsById((prev) => {
+        const cur = prev[dialogId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [dialogId]: {
+            ...cur,
+            ...(patch.pinned !== undefined ? { is_pinned_chat: patch.pinned } : {}),
+            ...(patch.muted !== undefined ? { muted: patch.muted } : {}),
+            ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+          },
+        };
+      });
+      try {
+        await setDialogChatState(dialogId, patch);
+        if (patch.archived) {
+          notifyToast("Диалог убран в архив", "ok");
+        } else if (patch.pinned !== undefined) {
+          notifyToast(patch.pinned ? "Чат закреплён сверху" : "Чат откреплён", "ok");
+        } else if (patch.muted !== undefined) {
+          notifyToast(patch.muted ? "Уведомления отключены" : "Уведомления включены", "ok");
+        }
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось обновить чат", "error");
+      }
+    },
+    [selectedDialog?.id],
+  );
+
+  const handleMarkAllNotifsRead = useCallback(async (id?: number) => {
+    const nowIso = new Date().toISOString();
+    setNotifications((prev) =>
+      prev.map((n) => (id == null || n.id === id ? { ...n, read_at: n.read_at || nowIso } : n)),
+    );
+    try {
+      await markNotificationsRead(id);
+    } catch {
+      /* ignore non-fatal */
+    }
+  }, []);
+
+  const handleSendTyping = useCallback(
+    async (action: "typing" | "record_audio" | "record_round" | "cancel" = "typing") => {
+      if (selectedDialogId == null) return;
+      await sendTypingAction(selectedDialogId, action);
+    },
+    [selectedDialogId],
+  );
+
+  const handleStartDirectDialog = useCallback(
+    async (payload: {
+      handle: string;
+      account_id?: number | null;
+      name?: string | null;
+    }): Promise<DialogItem | null> => {
+      try {
+        const accId = payload.account_id ?? connectedAccounts[0]?.id ?? null;
+        const created = await startDirectDialogApi({ ...payload, account_id: accId });
+        if (created?.id) {
+          upsertDialogsBatch([created], false);
+          await selectDialog(created, { markRead: true });
+          notifyToast("Чат открыт", "ok");
+          return created;
+        }
+        return null;
+      } catch (err) {
+        notifyToast(err instanceof Error ? err.message : "Не удалось открыть чат", "error");
+        return null;
+      }
+    },
+    [connectedAccounts, selectDialog, upsertDialogsBatch],
+  );
+
   const handleMarkUnread = useCallback(async () => {
     const dlg = selectedDialog;
     if (!dlg?.id) {
@@ -1329,16 +2157,25 @@ export function useInboxStore() {
       pendingReadIdsRef.current.delete(dlg.id);
       const res = await markDialogUnreadApi(dlg.id);
       setPinnedDialogId(dlg.id);
-      const nextUnread = Number((res as { unread_count?: number })?.unread_count ?? Math.max(1, Number(dlg.unread_count) || 0));
-      setDialogsById((prev) => ({
-        ...prev,
-        [dlg.id]: {
-          ...(prev[dlg.id] || dlg),
-          unread_count: nextUnread,
-          last_from_peer: 1,
-          is_waiting_our_answer: true,
-        },
-      }));
+      const nextUnread = Number(
+        (res as { unread_count?: number })?.unread_count ??
+          Math.max(1, Number(dlg.unread_count) || 0),
+      );
+      setDialogsById((prev) => {
+        const updated = {
+          ...prev,
+          [dlg.id]: {
+            ...(prev[dlg.id] || dlg),
+            unread_count: nextUnread,
+            last_from_peer: 1,
+            is_waiting_our_answer: true,
+          },
+        };
+        if (!(res && "counts" in res)) {
+          setCounts(computeLocalCounts(Object.values(updated), sessionFilter, leads));
+        }
+        return updated;
+      });
       if (res && "counts" in res) {
         setCounts(
           resolveCountsFromResponse(
@@ -1393,7 +2230,9 @@ export function useInboxStore() {
           [dlg.id]: { ...prev[dlg.id], lead_id: updated.id, lead_status: updated.status },
         }));
         window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
-        loadContextForDialog({ ...dlg, lead_id: updated.id, lead_status: updated.status }).catch(() => {});
+        loadContextForDialog({ ...dlg, lead_id: updated.id, lead_status: updated.status }).catch(
+          () => {},
+        );
         const stLabel = stages.find((s) => s.key === targetStatus)?.label || targetStatus;
         notifyToast(`Этап: «${stLabel}»`, "ok");
       } catch (err) {
@@ -1496,7 +2335,7 @@ export function useInboxStore() {
             }));
           }
           await selectDialog(nextDlg, { markRead: false, forceReload: !res.messages?.length });
-          notifyToast(`Сессия переключена`, "ok");
+          notifyToast("Сессия переключена", "ok");
         }
       } catch (err) {
         notifyToast(err instanceof Error ? err.message : "Не удалось переключить аккаунт", "error");
@@ -1551,6 +2390,18 @@ export function useInboxStore() {
     [snippets],
   );
 
+  // Listen to shell rail queue events
+  useEffect(() => {
+    const onQueueEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ queue?: VladQueueKey }>).detail;
+      if (detail?.queue) {
+        handleSelectQueue(detail.queue);
+      }
+    };
+    window.addEventListener("softugc:set-queue", onQueueEvent);
+    return () => window.removeEventListener("softugc:set-queue", onQueueEvent);
+  }, [handleSelectQueue]);
+
   // Register global window.__INBOX_V2_BRIDGE__
   useEffect(() => {
     window.__INBOX_V2_BRIDGE__ = {
@@ -1575,8 +2426,10 @@ export function useInboxStore() {
         let found = allVals.find(
           (d) =>
             (lead.id && Number(d.lead_id) === Number(lead.id)) ||
-            (lead.telegram_user_id && Number(d.telegram_user_id ?? d.peer_id) === Number(lead.telegram_user_id)) ||
-            (cleanUser && String(d.username || "").replace(/^@+/, "").toLowerCase() === cleanUser),
+            (lead.telegram_user_id &&
+              Number(d.telegram_user_id ?? d.peer_id) === Number(lead.telegram_user_id)) ||
+            (cleanUser &&
+              String(d.username || "").replace(/^@+/, "").toLowerCase() === cleanUser),
         );
         if (!found) {
           const connected = stateRef.current.accounts.filter((a) => a.status === "connected");
@@ -1652,6 +2505,15 @@ export function useInboxStore() {
       setStages: (nextStages: StageItem[]) => {
         if (Array.isArray(nextStages) && nextStages.length) setStages(nextStages);
       },
+      setQueue: (queue: VladQueueKey) => {
+        handleSelectQueue(queue);
+      },
+      setVladQueue: (queue: VladQueueKey) => {
+        handleSelectQueue(queue);
+      },
+      setFolderId: (folderId: number | null) => {
+        handleSelectFolder(folderId);
+      },
       getState: () => {
         const cur = stateRef.current;
         return {
@@ -1659,13 +2521,14 @@ export function useInboxStore() {
           mode: cur.inboxMode,
           searchMode: cur.searchMode,
           sessionFilter: cur.sessionFilter,
+          activeQueue: cur.activeQueue,
           counts: cur.counts,
           dialogCount: cur.dialogOrder.length,
           liveOk: cur.liveOk,
         };
       },
     };
-  }, [loadInboxList, selectDialog, upsertDialogsBatch]);
+  }, [handleSelectFolder, handleSelectQueue, loadInboxList, selectDialog, upsertDialogsBatch]);
 
   const selectedMessages = selectedDialogId != null ? messagesByDialog[selectedDialogId] || [] : [];
   const selectedProfileKey = selectedDialog
@@ -1679,6 +2542,16 @@ export function useInboxStore() {
       ? cardsByLeadId[Number(resolvedLeadId)] || selectedProfile?.lead || selectedLead || null
       : selectedProfile?.lead || null;
 
+  const internalNotes =
+    selectedDialogId != null ? internalNotesByDialog[selectedDialogId] || [] : [];
+  const presenceUsers = selectedDialogId != null ? presenceByDialog[selectedDialogId] || [] : [];
+  const hasMoreMessages =
+    selectedDialogId != null ? Boolean(hasMoreByDialog[selectedDialogId]) : false;
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.read_at).length,
+    [notifications],
+  );
+
   const hasDraftForDialog = useCallback(
     (d: DialogItem): boolean => {
       const k = draftKeyForDialog(d);
@@ -1687,19 +2560,29 @@ export function useInboxStore() {
     [draftKeys],
   );
 
+  const allDialogs = useMemo(
+    () => (allDialogsPool.length ? allDialogsPool : visibleDialogs),
+    [allDialogsPool, visibleDialogs],
+  );
+
   return {
     accounts,
     connectedAccounts,
+    hasWhatsappAccount,
     leads,
     stages,
     snippets,
+    folders,
     inboxMode,
     searchMode,
     sessionFilter,
     activeChips,
+    activeQueue,
+    activeFolderId,
     query,
     telegramSubmittedQuery,
     visibleDialogs,
+    allDialogs,
     inboxViewState: effectiveInboxViewState,
     inboxError,
     counts,
@@ -1710,6 +2593,12 @@ export function useInboxStore() {
     selectedLead: selectedLeadCard,
     selectedProfile,
     selectedMessages,
+    internalNotes,
+    notifications,
+    unreadNotificationsCount,
+    presenceUsers,
+    hasMoreMessages,
+    loadingOlderMessages,
     threadViewState,
     threadError,
     replyToMessage,
@@ -1717,6 +2606,8 @@ export function useInboxStore() {
     switchingAccount,
     setReplyToMessage,
     setEditingMessage,
+    setActiveQueue,
+    setActiveFolderId,
     setDraftRevision,
     hasDraftForDialog,
     selectDialog,
@@ -1726,9 +2617,26 @@ export function useInboxStore() {
     handleSessionChange,
     handleInboxModeChange,
     handleToggleChip,
+    handleSelectQueue,
+    handleSelectFolder,
     handleSyncNow,
+    handleLoadOlderMessages,
     handleSendText,
+    handleSendScheduledText,
     handleSendMedia,
+    handleSendMediaMultipart,
+    handleReactMessage,
+    handleForwardMessage,
+    handleDeleteMessage,
+    handlePinMessage,
+    handleTranscribeMessage,
+    handleAddInternalNote,
+    handleRunVideoMacro,
+    handleEnrichLead,
+    handleChatState,
+    handleMarkAllNotifsRead,
+    handleSendTyping,
+    handleStartDirectDialog,
     handleMarkUnread,
     handleMoveStage,
     handleCreateLeadFromDialog,

@@ -798,7 +798,10 @@ const {{ chromium }} = require('playwright');
 
 (async () => {{
   const chromePath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  const launchOpts = {{ headless: true }};
+  const launchOpts = {{
+    headless: true,
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+  }};
   if (fs.existsSync(chromePath)) launchOpts.executablePath = chromePath;
   const browser = await chromium.launch(launchOpts);
   const context = await browser.newContext({{ viewport: {{ width: 1440, height: 900 }} }});
@@ -814,7 +817,7 @@ const {{ chromium }} = require('playwright');
   await page.request.post('{base_url}/api/test/reset');
   await page.request.post('{base_url}/api/demo/seed');
   await page.goto('{base_url}/#inbox');
-  await page.locator('#inbox-crm-only-badge').waitFor({{ state: 'visible' }});
+  await page.locator('#inbox-v2-host[data-inbox-v2="mounted"]').waitFor({{ state: 'visible', timeout: 15000 }});
 
   // Wait for CRM dialogs in #dialog-results and click the first one
   await page.locator('#dialog-results .dialog').first().waitFor({{ state: 'visible' }});
@@ -826,7 +829,8 @@ const {{ chromium }} = require('playwright');
   await page.locator('#messages li.out strong', {{ hasText: 'спецпредложение' }}).waitFor();
   await page.locator('#messages li.out code', {{ hasText: 'ПРОМО2026' }}).waitFor();
 
-  // Edit the outgoing message via .msg-edit-btn
+  // Edit the outgoing message via .msg-edit-btn (revealed on hover)
+  await page.locator('#messages li.out').last().hover();
   await page.locator('#messages li.out .msg-edit-btn').last().click();
   await page.locator('#reply-context-bar').waitFor({{ state: 'visible' }});
   await page.locator('#reply-text').fill('Привет! Вот **обновлённое КП** и `ПРОМО2026`');

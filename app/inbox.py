@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import html
+import inspect
 import io
 import json
 import logging
@@ -19,6 +20,7 @@ import weakref
 from app.db import (
     INBOX_MEDIA_DIR,
     PERSONAL_HYGIENE_ERRORS,
+    _ensure_column,
     as_dict,
     clean_tg_username,
     clean_tg_username_lookup,
@@ -40,10 +42,96 @@ from app.digest import (
     is_closed_lead_status,
     is_ineligible_reply_notify_peer,
 )
+from app.media_pipeline import (
+    MediaPipelineError,
+    compute_audio_waveform,
+    probe_media_duration,
+    transcode_video_note_mp4,
+    transcode_voice_to_ogg_opus,
+    transcribe_media_whisper,
+)
 from app.telegram_gateway import GatewayError, render_formatted_html
+from app.tg_interactions import (
+    _ensure_v7_schema,
+    _find_dialog_message,
+    _parse_reactions_json,
+    cancel_snooze_on_incoming_reply,
+    push_notification,
+    set_message_pinned,
+    soft_delete_message,
+    toggle_message_reaction,
+)
 
 logger = logging.getLogger(__name__)
 _PERSONAL_HYGIENE_ERRORS = PERSONAL_HYGIENE_ERRORS
+
+
+def _ensure_v7_message_columns(conn) -> None:
+    try:
+        qrow = conn.execute("PRAGMA query_only").fetchone()
+        if qrow and int(qrow[0] or 0):
+            return
+    except sqlite3.Error:
+        pass
+    msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    has_tables = len(
+        conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('internal_notes','media_snippets','notifications','dialog_presence')"
+        ).fetchall()
+    ) >= 4
+    if has_tables and {"transcript_text", "reactions_json", "deleted_at", "is_pinned", "media_meta_json", "scheduled_at", "forwarded_from"}.issubset(msg_cols):
+        return
+    try:
+        _ensure_v7_schema(conn)
+        _ensure_column(conn, "messages", "media_meta_json", "TEXT")
+        _ensure_column(conn, "messages", "scheduled_at", "TEXT")
+        _ensure_column(conn, "messages", "forwarded_from", "TEXT")
+    except sqlite3.OperationalError as exc:
+        if "readonly" in str(exc).lower():
+            return
+        raise
+
+
+def _extract_media_meta_json(item: dict) -> str | None:
+    meta = dict(item.get("media_meta")) if isinstance(item.get("media_meta"), dict) else {}
+    if item.get("media_waveform") and "waveform" not in meta:
+        meta["waveform"] = item["media_waveform"]
+    if item.get("media_width") is not None and "width" not in meta:
+        meta["width"] = item["media_width"]
+    if item.get("media_height") is not None and "height" not in meta:
+        meta["height"] = item["media_height"]
+    if item.get("media_duration") is not None and "duration" not in meta:
+        meta["duration"] = item["media_duration"]
+    if item.get("media_filename") and "filename" not in meta:
+        meta["filename"] = item["media_filename"]
+    if item.get("media_mime") and "mime_type" not in meta:
+        meta["mime_type"] = item["media_mime"]
+    return json.dumps(meta, ensure_ascii=False) if meta else None
+
+
+def _public_message(row) -> dict:
+    d = as_dict(row) if not isinstance(row, dict) else dict(row)
+    if not d.get("formatted_html") and d.get("text"):
+        d["formatted_html"] = render_formatted_html(d["text"], d.get("entities_json"))
+    elif d.get("formatted_html") is None:
+        d["formatted_html"] = ""
+    d["reactions"] = _parse_reactions_json(d.get("reactions_json"))
+    d["is_pinned"] = bool(d.get("is_pinned"))
+    raw_meta = d.get("media_meta_json")
+    parsed_meta = None
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            cand = json.loads(raw_meta)
+            if isinstance(cand, dict):
+                parsed_meta = cand
+        except Exception as exc:
+            logger.debug("Invalid media_meta_json: %s", exc)
+    elif isinstance(d.get("media_meta"), dict):
+        parsed_meta = d["media_meta"]
+    d["media_meta"] = parsed_meta
+    if d.get("scheduled_at") and not d.get("schedule_date"):
+        d["schedule_date"] = d["scheduled_at"]
+    return d
 
 
 def _clean_tg_username_display(raw: str | None) -> str | None:
@@ -354,12 +442,26 @@ def _public(row) -> dict:
         "muted": data["muted"],
         "is_group": data["is_group"],
         "is_bot": int(data.get("is_bot") or 0),
+        "is_pinned_chat": int(data.get("is_pinned_chat") or 0),
+        "archived": int(data.get("archived") or 0),
         "last_message_at": data["last_message_at"],
         "last_message_preview": data["last_message_preview"],
         "last_from_peer": data["last_from_peer"],
         "lead_id": resolved_lead_id,
         "avatar_url": f"/api/dialogs/{data['id']}/avatar",
     }
+    if data.get("folder_id") is not None:
+        out["folder_id"] = data["folder_id"]
+    if data.get("folder_name") is not None:
+        out["folder_name"] = data["folder_name"]
+    if data.get("video_status") is not None:
+        out["video_status"] = data["video_status"]
+    if data.get("videos_sent_at") is not None:
+        out["videos_sent_at"] = data["videos_sent_at"]
+    if data.get("snooze_until") is not None:
+        out["snooze_until"] = data["snooze_until"]
+    if data.get("who_is_summary") is not None:
+        out["who_is_summary"] = data["who_is_summary"]
     if "account_phone" in data:
         out["account_phone"] = data["account_phone"]
     if "account_name" in data:
@@ -1511,6 +1613,9 @@ def _prepare_message_fields(conn, account_id: int, message: dict, now: str) -> d
     explicit_sent_at = message.get("sent_at")
     sent_at = str(explicit_sent_at or now)
     mid = int(message["telegram_message_id"]) if message.get("telegram_message_id") is not None else None
+    media_meta_json = _extract_media_meta_json(message)
+    forwarded_from = str(message.get("forwarded_from") or "").strip() or None
+    scheduled_at = str(message.get("scheduled_at") or message.get("schedule_date") or "").strip() or None
     return {
         "peer_id": int(peer_id),
         "provider": provider,
@@ -1523,6 +1628,9 @@ def _prepare_message_fields(conn, account_id: int, message: dict, now: str) -> d
         "media_mime": media_mime,
         "media_filename": media_filename,
         "media_duration": media_duration,
+        "media_meta_json": media_meta_json,
+        "forwarded_from": forwarded_from,
+        "scheduled_at": scheduled_at,
         "entities_json": entities_json,
         "formatted_html": formatted_html,
         "edited_at": edited_at,
@@ -1569,15 +1677,17 @@ def _upsert_dialog_message_row(conn, dialog_id: int, direction: str, fields: dic
                         (clean_preview, sent_at, now, int(dialog_id)),
                     )
         return
+    _ensure_v7_message_columns(conn)
     body = None if fields["text"] is None else str(fields["text"])
     conn.execute(
         """
         INSERT INTO messages (
             dialog_id, telegram_message_id, external_message_id, direction, text, media_url,
-            media_type, media_mime, media_filename, media_duration,
+            media_type, media_mime, media_filename, media_duration, media_meta_json,
+            forwarded_from, scheduled_at,
             entities_json, formatted_html, edited_at,
             sent_at, reply_to_telegram_message_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(dialog_id, telegram_message_id) DO UPDATE SET
             external_message_id = COALESCE(excluded.external_message_id, messages.external_message_id),
             direction = excluded.direction,
@@ -1590,6 +1700,9 @@ def _upsert_dialog_message_row(conn, dialog_id: int, direction: str, fields: dic
             media_mime = COALESCE(excluded.media_mime, messages.media_mime),
             media_duration = COALESCE(excluded.media_duration, messages.media_duration),
             media_filename = COALESCE(excluded.media_filename, messages.media_filename),
+            media_meta_json = COALESCE(excluded.media_meta_json, messages.media_meta_json),
+            forwarded_from = COALESCE(excluded.forwarded_from, messages.forwarded_from),
+            scheduled_at = COALESCE(excluded.scheduled_at, messages.scheduled_at),
             sent_at = excluded.sent_at,
             updated_at = excluded.updated_at
         """,
@@ -1604,6 +1717,9 @@ def _upsert_dialog_message_row(conn, dialog_id: int, direction: str, fields: dic
             fields["media_mime"],
             fields["media_filename"],
             fields["media_duration"],
+            fields.get("media_meta_json"),
+            fields.get("forwarded_from"),
+            fields.get("scheduled_at"),
             fields["entities_json"],
             fields["formatted_html"],
             fields["edited_at"],
@@ -1838,6 +1954,43 @@ def apply_incoming(conn, account_id: int, message: dict, opener=None) -> dict:
             "SELECT * FROM dialogs WHERE id = ?",
             (row["id"],),
         ).fetchone()
+        if row is not None and not is_stale_backfill:
+            try:
+                snooze_res = cancel_snooze_on_incoming_reply(conn, int(row["id"]))
+            except Exception as exc:
+                logger.debug("cancel_snooze_on_incoming_reply skipped: %s", exc)
+                snooze_res = {"cancelled_count": 0}
+            if should_notify and not row_is_bot:
+                inelig_peer, _ = is_ineligible_reply_notify_peer(
+                    conn,
+                    peer_id=int(row["peer_id"]),
+                    username=row["username"],
+                    phone=row["phone"],
+                    account_id=account_id,
+                    is_bot=row_is_bot,
+                )
+                cancelled_cnt = int(snooze_res.get("cancelled_count") or 0)
+                if not inelig_peer and (row["lead_id"] is not None or cancelled_cnt > 0):
+                    chat_label = (row["title"] or row["username"] or f"Диалог #{row['id']}").strip()
+                    notif_kind = "urgent_reply" if cancelled_cnt > 0 else "reply"
+                    notif_title = (
+                        f"Срочный ответ от {chat_label} (Snooze отменён)"
+                        if cancelled_cnt > 0
+                        else f"Новое сообщение от {chat_label}"
+                    )
+                    try:
+                        push_notification(
+                            conn,
+                            user_target="all",
+                            kind=notif_kind,
+                            title=notif_title,
+                            body=(fields.get("preview") or "")[:240] or None,
+                            dialog_id=int(row["id"]),
+                            lead_id=row["lead_id"],
+                            commit=False,
+                        )
+                    except Exception as exc:
+                        logger.debug("push_notification skipped in apply_incoming: %s", exc)
     conn.commit()
     return _load_dialog_public(conn, int(row["id"]))
 
@@ -3463,67 +3616,102 @@ def open_dialog_by_lead(
     return _public(created_row)
 
 
-def list_messages(conn, dialog_id: int, limit: int | None = None) -> list:
+def list_messages(
+    conn,
+    dialog_id: int,
+    limit: int | None = None,
+    *,
+    before_id: int | None = None,
+    q: str | None = None,
+) -> list:
+    _ensure_v7_message_columns(conn)
     dialog = conn.execute(
         "SELECT id, last_message_at, last_message_preview, last_from_peer FROM dialogs WHERE id = ?",
         (dialog_id,),
     ).fetchone()
     if dialog is None:
         raise LookupError("dialog")
+
+    clauses = ["dialog_id = ?"]
+    params: list = [dialog_id]
+
+    clean_q = str(q or "").strip()
+    if clean_q:
+        like_pat = f"%{clean_q.casefold()}%"
+        clauses.append(
+            "deleted_at IS NULL AND (lower(COALESCE(text, '')) LIKE ? OR lower(COALESCE(transcript_text, '')) LIKE ? OR lower(COALESCE(media_filename, '')) LIKE ?)"
+        )
+        params.extend([like_pat, like_pat, like_pat])
+
+    if before_id is not None:
+        bid = int(before_id)
+        anchor = conn.execute(
+            "SELECT id, sent_at FROM messages WHERE dialog_id = ? AND (id = ? OR telegram_message_id = ?) LIMIT 1",
+            (dialog_id, bid, bid),
+        ).fetchone()
+        if anchor is not None:
+            clauses.append(
+                "(REPLACE(COALESCE(sent_at, ''), ' ', 'T') < REPLACE(COALESCE(?, ''), ' ', 'T') "
+                "OR (REPLACE(COALESCE(sent_at, ''), ' ', 'T') = REPLACE(COALESCE(?, ''), ' ', 'T') AND id < ?))"
+            )
+            params.extend([anchor["sent_at"], anchor["sent_at"], int(anchor["id"])])
+        else:
+            clauses.append("id < ?")
+            params.append(bid)
+
+    where_sql = " AND ".join(clauses)
     if limit is None:
         rows = conn.execute(
-            """
+            f"""
             SELECT * FROM messages
-            WHERE dialog_id = ?
+            WHERE {where_sql}
             ORDER BY REPLACE(COALESCE(sent_at, ''), ' ', 'T'), id
             """,
-            (dialog_id,),
+            params,
         ).fetchall()
     else:
         rows = conn.execute(
-            """
+            f"""
             SELECT * FROM (
                 SELECT * FROM messages
-                WHERE dialog_id = ?
+                WHERE {where_sql}
                 ORDER BY REPLACE(COALESCE(sent_at, ''), ' ', 'T') DESC, id DESC
                 LIMIT ?
             ) ORDER BY REPLACE(COALESCE(sent_at, ''), ' ', 'T'), id
             """,
-            (dialog_id, int(limit)),
+            [*params, int(limit)],
         ).fetchall()
-    out = []
-    for row in rows:
-        d = as_dict(row)
-        if not d.get("formatted_html") and d.get("text"):
-            d["formatted_html"] = render_formatted_html(d["text"], d.get("entities_json"))
-        elif d.get("formatted_html") is None:
-            d["formatted_html"] = ""
-        out.append(d)
 
-    snap_preview = str(dialog["last_message_preview"] or "")
-    snap_at = str(dialog["last_message_at"] or "")
-    if is_newer_dialog_snapshot_unbacked(
-        snap_preview,
-        snap_at,
-        dialog["last_from_peer"],
-        out[-1].get("text") if out else "",
-        out[-1].get("sent_at") if out else "",
-        out[-1].get("direction") if out else "",
-    ):
-        out.append(
-            {
-                "id": -int(dialog_id),
-                "dialog_id": int(dialog_id),
-                "telegram_message_id": None,
-                "direction": "in" if int(dialog["last_from_peer"] or 0) else "out",
-                "text": snap_preview,
-                "formatted_html": render_formatted_html(snap_preview, None),
-                "sent_at": snap_at,
-                "is_snapshot_preview": True,
-                "media_url": None,
-                "media_type": None,
-            }
-        )
+    out = [_public_message(row) for row in rows]
+
+    if before_id is None and not clean_q:
+        snap_preview = str(dialog["last_message_preview"] or "")
+        snap_at = str(dialog["last_message_at"] or "")
+        if is_newer_dialog_snapshot_unbacked(
+            snap_preview,
+            snap_at,
+            dialog["last_from_peer"],
+            out[-1].get("text") if out else "",
+            out[-1].get("sent_at") if out else "",
+            out[-1].get("direction") if out else "",
+        ):
+            out.append(
+                {
+                    "id": -int(dialog_id),
+                    "dialog_id": int(dialog_id),
+                    "telegram_message_id": None,
+                    "direction": "in" if int(dialog["last_from_peer"] or 0) else "out",
+                    "text": snap_preview,
+                    "formatted_html": render_formatted_html(snap_preview, None),
+                    "sent_at": snap_at,
+                    "is_snapshot_preview": True,
+                    "media_url": None,
+                    "media_type": None,
+                    "reactions": [],
+                    "is_pinned": False,
+                    "media_meta": None,
+                }
+            )
     if limit is not None:
         cap = max(0, int(limit))
         out = out[-cap:] if cap > 0 else []
@@ -3532,7 +3720,17 @@ def list_messages(conn, dialog_id: int, limit: int | None = None) -> list:
 
 def _cache_messages(conn, dialog_id: int, items: list, *, skip_reply_stop: bool = False) -> None:
     now = utc_now()
+    _ensure_v7_message_columns(conn)
     normalized = [_normalize_message(item, now) for item in items]
+    extra_by_mid = {
+        int(item["telegram_message_id"]): {
+            "media_meta_json": _extract_media_meta_json(item),
+            "forwarded_from": str(item.get("forwarded_from") or "").strip() or None,
+            "scheduled_at": str(item.get("scheduled_at") or item.get("schedule_date") or "").strip() or None,
+        }
+        for item in items
+        if isinstance(item, dict) and item.get("telegram_message_id") is not None
+    }
     try:
         for (
             message_id,
@@ -3549,14 +3747,16 @@ def _cache_messages(conn, dialog_id: int, items: list, *, skip_reply_stop: bool 
             formatted_html,
             edited_at,
         ) in normalized:
+            extra = extra_by_mid.get(int(message_id), {})
             conn.execute(
                 """
                 INSERT INTO messages (
                     dialog_id, telegram_message_id, direction, text, media_url,
-                    media_type, media_mime, media_filename, media_duration,
+                    media_type, media_mime, media_filename, media_duration, media_meta_json,
+                    forwarded_from, scheduled_at,
                     entities_json, formatted_html, edited_at,
                     sent_at, reply_to_telegram_message_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dialog_id, telegram_message_id) DO UPDATE SET
                     direction = excluded.direction,
                     text = excluded.text,
@@ -3568,6 +3768,9 @@ def _cache_messages(conn, dialog_id: int, items: list, *, skip_reply_stop: bool 
                     media_mime = COALESCE(excluded.media_mime, messages.media_mime),
                     media_duration = COALESCE(excluded.media_duration, messages.media_duration),
                     media_filename = COALESCE(excluded.media_filename, messages.media_filename),
+                    media_meta_json = COALESCE(excluded.media_meta_json, messages.media_meta_json),
+                    forwarded_from = COALESCE(excluded.forwarded_from, messages.forwarded_from),
+                    scheduled_at = COALESCE(excluded.scheduled_at, messages.scheduled_at),
                     sent_at = excluded.sent_at,
                     reply_to_telegram_message_id = excluded.reply_to_telegram_message_id,
                     updated_at = excluded.updated_at
@@ -3582,6 +3785,9 @@ def _cache_messages(conn, dialog_id: int, items: list, *, skip_reply_stop: bool 
                     media_mime,
                     media_filename,
                     media_duration,
+                    extra.get("media_meta_json"),
+                    extra.get("forwarded_from"),
+                    extra.get("scheduled_at"),
                     entities_json,
                     formatted_html,
                     edited_at,
@@ -3826,10 +4032,19 @@ async def get_thread(conn, dialog_id: int, gateway, limit: int = 50) -> list:
         return list_messages(conn, dialog_id, cap)
 
 
-async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) -> dict:
+async def send_reply(
+    conn,
+    dialog_id: int,
+    text: str,
+    gateway,
+    reply_to=None,
+    schedule_date: str | None = None,
+) -> dict:
     body = (text or "").strip()
     if not body:
         raise ValueError("Напишите сообщение")
+    _ensure_v7_message_columns(conn)
+    clean_schedule = str(schedule_date).strip() if schedule_date is not None and str(schedule_date).strip() else None
     dialog = conn.execute("SELECT * FROM dialogs WHERE id = ?", (dialog_id,)).fetchone()
     if dialog is None:
         raise LookupError("dialog")
@@ -3856,6 +4071,7 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
             "telegram_message_id": int(next_row["next_id"]),
             "text": body,
             "sent_at": utc_now(),
+            "schedule_date": clean_schedule,
         }
     else:
         peer_target = int(dialog["peer_id"])
@@ -3881,13 +4097,23 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
                             conn.commit()
                         except sqlite3.IntegrityError:
                             conn.rollback()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("search_dialogs synthetic peer resolve skipped: %s", exc)
             if isinstance(peer_target, int) and _is_synthetic_peer_id(peer_target):
                 peer_target = f"@{dialog['username']}"
+        send_kwargs: dict = {}
+        if clean_schedule is not None:
+            try:
+                sig_params = inspect.signature(gateway.send_message).parameters
+                if "schedule_date" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                ):
+                    send_kwargs["schedule_date"] = clean_schedule
+            except Exception as exc:
+                logger.debug("send_message signature inspect skipped: %s", exc)
         try:
             sent = await gateway.send_message(
-                account["session_path"], peer_target, body, reply_to
+                account["session_path"], peer_target, body, reply_to, **send_kwargs
             )
         except Exception as exc:
             uname = str(dialog.get("username") or "").strip().lstrip("@")
@@ -3897,7 +4123,7 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
                 and "could not find the input entity" in str(exc).casefold()
             ):
                 sent = await gateway.send_message(
-                    account["session_path"], f"@{uname}", body, reply_to
+                    account["session_path"], f"@{uname}", body, reply_to, **send_kwargs
                 )
             else:
                 raise
@@ -3905,6 +4131,7 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
         raise GatewayError("Ответ без номера сообщения")
     now = utc_now()
     sent_at = sent.get("sent_at") or now
+    scheduled_at = str(sent.get("schedule_date") or clean_schedule or "").strip() or None
     message_text = (sent.get("text") or body).strip() or body
     formatted_html = sent.get("formatted_html") or render_formatted_html(message_text, None)
     tg_mid = int(sent["telegram_message_id"])
@@ -3922,13 +4149,14 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
             """
             INSERT INTO messages (
                 dialog_id, telegram_message_id, external_message_id, direction, text, formatted_html,
-                sent_at, reply_to_telegram_message_id, created_at, updated_at
-            ) VALUES (?, ?, ?, 'out', ?, ?, ?, ?, ?, ?)
+                scheduled_at, sent_at, reply_to_telegram_message_id, created_at, updated_at
+            ) VALUES (?, ?, ?, 'out', ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(dialog_id, telegram_message_id) DO UPDATE SET
                 external_message_id = COALESCE(excluded.external_message_id, messages.external_message_id),
                 direction = 'out',
                 text = excluded.text,
                 formatted_html = excluded.formatted_html,
+                scheduled_at = COALESCE(excluded.scheduled_at, messages.scheduled_at),
                 sent_at = excluded.sent_at,
                 reply_to_telegram_message_id = COALESCE(excluded.reply_to_telegram_message_id, messages.reply_to_telegram_message_id),
                 updated_at = excluded.updated_at
@@ -3939,6 +4167,7 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
                 ext_mid,
                 message_text,
                 formatted_html,
+                scheduled_at,
                 sent_at,
                 int(reply_to) if reply_to else None,
                 now,
@@ -3952,7 +4181,7 @@ async def send_reply(conn, dialog_id: int, text: str, gateway, reply_to=None) ->
         "SELECT * FROM messages WHERE dialog_id = ? AND telegram_message_id = ?",
         (int(dialog_id), tg_mid),
     ).fetchone()
-    return as_dict(row)
+    return _public_message(row)
 
 
 async def edit_dialog_message(
@@ -4073,9 +4302,12 @@ async def send_dialog_media(
     duration: int | None = None,
     reply_to=None,
     gateway=None,
+    schedule_date: str | None = None,
 ) -> dict:
     if not file_bytes:
         raise ValueError("Пустой файл")
+    _ensure_v7_message_columns(conn)
+    clean_schedule = str(schedule_date).strip() if schedule_date is not None and str(schedule_date).strip() else None
     dialog = conn.execute("SELECT * FROM dialogs WHERE id = ?", (int(dialog_id),)).fetchone()
     if dialog is None:
         raise LookupError("dialog")
@@ -4107,7 +4339,7 @@ async def send_dialog_media(
     ext = Path(safe_orig_name).suffix.lower()
     allowed_exts = {
         ".jpg", ".jpeg", ".png", ".webp", ".gif",
-        ".ogg", ".mp3", ".wav", ".mp4",
+        ".ogg", ".mp3", ".wav", ".mp4", ".webm", ".mov",
         ".pdf", ".txt", ".csv", ".zip", ".bin",
     }
     if not ext or ext not in allowed_exts:
@@ -4120,15 +4352,85 @@ async def send_dialog_media(
         else:
             ext = ".bin"
 
+    payload_bytes = bytes(file_bytes)
+    waveform: list[int] | None = None
+    probed_dur: float | None = None
+
+    if clean_mtype == "voice":
+        try:
+            transcoded = await asyncio.to_thread(
+                transcode_voice_to_ogg_opus, payload_bytes, ext_hint=ext or ".webm"
+            )
+            payload_bytes = transcoded
+            ext = ".ogg"
+            clean_mime = "audio/ogg"
+            stem = Path(safe_orig_name).stem or "voice"
+            safe_orig_name = f"{stem}.ogg"
+        except MediaPipelineError as exc:
+            logger.warning("voice transcode fallback to raw bytes: %s", exc)
+        try:
+            waveform = await asyncio.to_thread(compute_audio_waveform, payload_bytes)
+        except MediaPipelineError as exc:
+            logger.debug("waveform skipped: %s", exc)
+            waveform = None
+        probed_dur = await asyncio.to_thread(probe_media_duration, payload_bytes, ext_hint=ext or ".ogg")
+    elif clean_mtype == "video_note":
+        try:
+            transcoded_vn = await asyncio.to_thread(
+                transcode_video_note_mp4, payload_bytes, ext_hint=ext or ".webm"
+            )
+            payload_bytes = transcoded_vn
+            ext = ".mp4"
+            clean_mime = "video/mp4"
+            stem = Path(safe_orig_name).stem or "video_note"
+            safe_orig_name = f"{stem}.mp4"
+        except MediaPipelineError as exc:
+            logger.warning("video_note transcode fallback to raw bytes: %s", exc)
+        probed_dur = await asyncio.to_thread(probe_media_duration, payload_bytes, ext_hint=ext or ".mp4")
+    elif clean_mtype in ("audio", "video") and duration is None:
+        probed_dur = await asyncio.to_thread(probe_media_duration, payload_bytes, ext_hint=ext or ".bin")
+
     INBOX_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(file_bytes).hexdigest()[:12]
+    digest = hashlib.sha256(payload_bytes).hexdigest()[:12]
     stored_filename = f"dlg{int(dialog_id)}_{digest}{ext}"
     dest_path = INBOX_MEDIA_DIR / stored_filename
-    dest_path.write_bytes(file_bytes)
+    dest_path.write_bytes(payload_bytes)
     media_url = f"/media/inbox/{stored_filename}"
 
     clean_caption = (caption or "").strip()
-    clean_duration = int(duration) if duration is not None else None
+    if duration is not None:
+        clean_duration = int(duration)
+    elif probed_dur is not None:
+        clean_duration = max(1, int(round(probed_dur)))
+    else:
+        clean_duration = None
+
+    media_meta: dict = {
+        "filename": safe_orig_name,
+        "mime_type": clean_mime or None,
+    }
+    if probed_dur is not None:
+        media_meta["duration"] = probed_dur
+    elif clean_duration is not None:
+        media_meta["duration"] = clean_duration
+    if waveform:
+        media_meta["waveform"] = waveform
+    media_meta_json = json.dumps(media_meta, ensure_ascii=False)
+
+    transcript_text: str | None = None
+    transcript_status: str | None = None
+    transcript_engine: str | None = None
+    if clean_mtype in ("voice", "video_note") and (
+        (os.environ.get("GROQ_API_KEY") or "").strip()
+        or (os.environ.get("OPENAI_API_KEY") or "").strip()
+    ):
+        stt = await asyncio.to_thread(
+            transcribe_media_whisper, payload_bytes, filename=safe_orig_name
+        )
+        transcript_status = str(stt.get("status") or "").strip() or None
+        transcript_engine = str(stt.get("engine") or "").strip() or None
+        if stt.get("status") == "done" and stt.get("text") is not None:
+            transcript_text = str(stt["text"]).strip()
 
     if gateway is None:
         next_row = conn.execute(
@@ -4139,21 +4441,35 @@ async def send_dialog_media(
             "telegram_message_id": int(next_row["next_id"]),
             "text": clean_caption,
             "media_type": clean_mtype,
+            "media_duration": clean_duration,
             "sent_at": utc_now(),
+            "schedule_date": clean_schedule,
         }
     else:
         peer_target = int(dialog["peer_id"])
         if _is_synthetic_peer_id(peer_target) and dialog.get("username"):
             peer_target = f"@{dialog['username']}"
+        media_kwargs: dict = {
+            "media_type": clean_mtype,
+            "caption": clean_caption,
+            "reply_to": reply_to,
+            "duration": clean_duration,
+        }
+        if clean_schedule is not None:
+            try:
+                sig_params = inspect.signature(gateway.send_media_message).parameters
+                if "schedule_date" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                ):
+                    media_kwargs["schedule_date"] = clean_schedule
+            except Exception as exc:
+                logger.debug("send_media_message signature inspect skipped: %s", exc)
         try:
             sent = await gateway.send_media_message(
                 account["session_path"],
                 peer_target,
                 str(dest_path),
-                media_type=clean_mtype,
-                caption=clean_caption,
-                reply_to=reply_to,
-                duration=clean_duration,
+                **media_kwargs,
             )
         except Exception as exc:
             uname = str(dialog.get("username") or "").strip().lstrip("@")
@@ -4166,10 +4482,7 @@ async def send_dialog_media(
                     account["session_path"],
                     f"@{uname}",
                     str(dest_path),
-                    media_type=clean_mtype,
-                    caption=clean_caption,
-                    reply_to=reply_to,
-                    duration=clean_duration,
+                    **media_kwargs,
                 )
             else:
                 raise
@@ -4179,6 +4492,7 @@ async def send_dialog_media(
 
     now = utc_now()
     sent_at = str(sent.get("sent_at") or now)
+    scheduled_at = str(sent.get("schedule_date") or clean_schedule or "").strip() or None
     msg_text = str(sent.get("text") if sent.get("text") is not None else clean_caption)
     formatted_html = sent.get("formatted_html") or render_formatted_html(msg_text, None)
     tg_mid = int(sent["telegram_message_id"])
@@ -4186,10 +4500,11 @@ async def send_dialog_media(
         """
         INSERT INTO messages (
             dialog_id, telegram_message_id, direction, text, media_url,
-            media_type, media_mime, media_filename, media_duration,
+            media_type, media_mime, media_filename, media_duration, media_meta_json,
+            scheduled_at, transcript_text, transcript_status, transcript_engine,
             formatted_html, sent_at, reply_to_telegram_message_id,
             created_at, updated_at
-        ) VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(dialog_id, telegram_message_id) DO UPDATE SET
             direction = 'out',
             text = excluded.text,
@@ -4198,6 +4513,11 @@ async def send_dialog_media(
             media_mime = COALESCE(excluded.media_mime, messages.media_mime),
             media_filename = COALESCE(excluded.media_filename, messages.media_filename),
             media_duration = COALESCE(excluded.media_duration, messages.media_duration),
+            media_meta_json = COALESCE(excluded.media_meta_json, messages.media_meta_json),
+            scheduled_at = COALESCE(excluded.scheduled_at, messages.scheduled_at),
+            transcript_text = COALESCE(excluded.transcript_text, messages.transcript_text),
+            transcript_status = COALESCE(excluded.transcript_status, messages.transcript_status),
+            transcript_engine = COALESCE(excluded.transcript_engine, messages.transcript_engine),
             formatted_html = excluded.formatted_html,
             sent_at = excluded.sent_at,
             reply_to_telegram_message_id = COALESCE(excluded.reply_to_telegram_message_id, messages.reply_to_telegram_message_id),
@@ -4212,6 +4532,11 @@ async def send_dialog_media(
             clean_mime or None,
             safe_orig_name,
             clean_duration,
+            media_meta_json,
+            scheduled_at,
+            transcript_text,
+            transcript_status,
+            transcript_engine,
             formatted_html,
             sent_at,
             int(reply_to) if reply_to else None,
@@ -4226,7 +4551,7 @@ async def send_dialog_media(
         "SELECT * FROM messages WHERE dialog_id = ? AND telegram_message_id = ?",
         (int(dialog_id), tg_mid),
     ).fetchone()
-    return as_dict(row)
+    return _public_message(row)
 
 
 async def start_direct_dialog(
@@ -4697,3 +5022,308 @@ async def get_dialog_avatar(
         conn, dialog_id, gateway=gateway
     )
     return (data, mime)
+
+
+def _resolve_dialog_and_peer(conn, dialog_id: int, *, require_connected: bool = False) -> tuple[dict, dict, int | str]:
+    dialog_row = conn.execute("SELECT * FROM dialogs WHERE id = ?", (int(dialog_id),)).fetchone()
+    if dialog_row is None:
+        raise LookupError("dialog")
+    dialog = as_dict(dialog_row)
+    account_row = conn.execute(
+        "SELECT * FROM accounts WHERE id = ?", (dialog["account_id"],)
+    ).fetchone()
+    if account_row is None:
+        raise LookupError("account")
+    account = as_dict(account_row)
+    if require_connected and account.get("status") != "connected":
+        raise ValueError("Аккаунт не подключён")
+    peer_target: int | str = int(dialog["peer_id"])
+    if _is_synthetic_peer_id(peer_target) and dialog.get("username"):
+        peer_target = f"@{str(dialog['username']).strip().lstrip('@')}"
+    return dialog, account, peer_target
+
+
+async def react_dialog_message(
+    conn,
+    dialog_id: int,
+    msg_id: int,
+    emoji: str | None,
+    *,
+    gateway=None,
+    actor: str = "Владислав",
+) -> dict:
+    _ensure_v7_message_columns(conn)
+    dialog, account, peer_target = _resolve_dialog_and_peer(
+        conn, dialog_id, require_connected=(gateway is not None)
+    )
+    res = toggle_message_reaction(conn, dialog_id, msg_id, emoji, actor=actor)
+    clean_emoji = res.get("emoji")
+    me_active = bool(
+        clean_emoji
+        and any(
+            r.get("emoji") == clean_emoji and r.get("me")
+            for r in (res.get("reactions") or [])
+        )
+    )
+    tg_emoji = clean_emoji if me_active else None
+    tg_mid = res.get("telegram_message_id")
+    if gateway is not None and hasattr(gateway, "send_reaction") and tg_mid is not None:
+        try:
+            await gateway.send_reaction(
+                account["session_path"], peer_target, int(tg_mid), tg_emoji
+            )
+        except Exception as exc:
+            uname = str(dialog.get("username") or "").strip().lstrip("@")
+            if uname and peer_target != f"@{uname}" and "could not find the input entity" in str(exc).casefold():
+                await gateway.send_reaction(
+                    account["session_path"], f"@{uname}", int(tg_mid), tg_emoji
+                )
+            else:
+                raise
+    return {"ok": True, **res}
+
+
+async def forward_dialog_message(
+    conn,
+    dialog_id: int,
+    msg_id: int,
+    target_dialog_id: int,
+    *,
+    gateway=None,
+) -> dict:
+    _ensure_v7_message_columns(conn)
+    src_dialog, account, from_peer = _resolve_dialog_and_peer(
+        conn, dialog_id, require_connected=(gateway is not None)
+    )
+    src_row = _find_dialog_message(conn, dialog_id, msg_id)
+    src_msg = as_dict(src_row)
+    dst_dialog, _, to_peer = _resolve_dialog_and_peer(conn, target_dialog_id)
+
+    src_tg_mid = int(src_msg.get("telegram_message_id") or src_msg["id"])
+    fwd_res: dict = {}
+    if gateway is not None and hasattr(gateway, "forward_message"):
+        try:
+            fwd_res = await gateway.forward_message(
+                account["session_path"], from_peer, src_tg_mid, to_peer
+            )
+        except Exception as exc:
+            uname = str(dst_dialog.get("username") or "").strip().lstrip("@")
+            if uname and to_peer != f"@{uname}" and "could not find the input entity" in str(exc).casefold():
+                fwd_res = await gateway.forward_message(
+                    account["session_path"], from_peer, src_tg_mid, f"@{uname}"
+                )
+            else:
+                raise
+    else:
+        next_row = conn.execute(
+            "SELECT COALESCE(MAX(telegram_message_id), 9000) + 1 AS next_id FROM messages WHERE dialog_id = ?",
+            (int(target_dialog_id),),
+        ).fetchone()
+        fwd_res = {
+            "telegram_message_id": int(next_row["next_id"]),
+            "sent_at": utc_now(),
+        }
+
+    new_tg_mid = fwd_res.get("telegram_message_id")
+    if new_tg_mid is None:
+        next_row = conn.execute(
+            "SELECT COALESCE(MAX(telegram_message_id), 9000) + 1 AS next_id FROM messages WHERE dialog_id = ?",
+            (int(target_dialog_id),),
+        ).fetchone()
+        new_tg_mid = int(next_row["next_id"])
+    new_tg_mid = int(new_tg_mid)
+
+    now = utc_now()
+    sent_at = str(fwd_res.get("sent_at") or now)
+    msg_text = str(fwd_res.get("text") or src_msg.get("text") or "")
+    formatted_html = src_msg.get("formatted_html") or render_formatted_html(msg_text, src_msg.get("entities_json"))
+    source_label = (
+        src_dialog.get("title")
+        or (f"@{src_dialog['username']}" if src_dialog.get("username") else None)
+        or str(src_dialog.get("peer_id") or dialog_id)
+    )
+    conn.execute(
+        """
+        INSERT INTO messages (
+            dialog_id, telegram_message_id, direction, text, media_url,
+            media_type, media_mime, media_filename, media_duration, media_meta_json,
+            forwarded_from, entities_json, formatted_html, sent_at, created_at, updated_at
+        ) VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(dialog_id, telegram_message_id) DO UPDATE SET
+            direction = 'out',
+            text = excluded.text,
+            forwarded_from = COALESCE(excluded.forwarded_from, messages.forwarded_from),
+            formatted_html = excluded.formatted_html,
+            sent_at = excluded.sent_at,
+            updated_at = excluded.updated_at
+        """,
+        (
+            int(target_dialog_id),
+            new_tg_mid,
+            msg_text,
+            src_msg.get("media_url"),
+            src_msg.get("media_type"),
+            src_msg.get("media_mime"),
+            src_msg.get("media_filename"),
+            src_msg.get("media_duration"),
+            src_msg.get("media_meta_json"),
+            str(source_label),
+            src_msg.get("entities_json"),
+            formatted_html,
+            sent_at,
+            now,
+            now,
+        ),
+    )
+    preview = _media_preview_label(src_msg.get("media_type"), msg_text, src_msg.get("media_filename"))
+    _mark_dialog_replied_out(conn, int(target_dialog_id), sent_at, preview, now)
+    conn.commit()
+    created_row = conn.execute(
+        "SELECT * FROM messages WHERE dialog_id = ? AND telegram_message_id = ?",
+        (int(target_dialog_id), new_tg_mid),
+    ).fetchone()
+    return {"ok": True, **_public_message(created_row)}
+
+
+async def delete_dialog_message_action(
+    conn,
+    dialog_id: int,
+    msg_id: int,
+    *,
+    revoke: bool = True,
+    gateway=None,
+    actor: str = "Влад",
+) -> dict:
+    _ensure_v7_message_columns(conn)
+    dialog, account, peer_target = _resolve_dialog_and_peer(
+        conn, dialog_id, require_connected=(gateway is not None)
+    )
+    res = soft_delete_message(conn, dialog_id, msg_id, deleted_by=actor)
+    tg_mid = res.get("telegram_message_id")
+    if gateway is not None and hasattr(gateway, "delete_message") and tg_mid is not None:
+        try:
+            await gateway.delete_message(
+                account["session_path"], peer_target, int(tg_mid), revoke=bool(revoke)
+            )
+        except Exception as exc:
+            uname = str(dialog.get("username") or "").strip().lstrip("@")
+            if uname and peer_target != f"@{uname}" and "could not find the input entity" in str(exc).casefold():
+                await gateway.delete_message(
+                    account["session_path"], f"@{uname}", int(tg_mid), revoke=bool(revoke)
+                )
+            else:
+                raise
+    return {"ok": True, "revoke": bool(revoke), **res}
+
+
+async def pin_dialog_message_action(
+    conn,
+    dialog_id: int,
+    msg_id: int,
+    *,
+    unpin: bool = False,
+    gateway=None,
+) -> dict:
+    _ensure_v7_message_columns(conn)
+    dialog, account, peer_target = _resolve_dialog_and_peer(
+        conn, dialog_id, require_connected=(gateway is not None)
+    )
+    res = set_message_pinned(conn, dialog_id, msg_id, pinned=not unpin, unpin=unpin)
+    tg_mid = res.get("telegram_message_id")
+    if gateway is not None and hasattr(gateway, "pin_message") and tg_mid is not None:
+        try:
+            await gateway.pin_message(
+                account["session_path"], peer_target, int(tg_mid), unpin=bool(unpin)
+            )
+        except Exception as exc:
+            uname = str(dialog.get("username") or "").strip().lstrip("@")
+            if uname and peer_target != f"@{uname}" and "could not find the input entity" in str(exc).casefold():
+                await gateway.pin_message(
+                    account["session_path"], f"@{uname}", int(tg_mid), unpin=bool(unpin)
+                )
+            else:
+                raise
+    return {"ok": True, **res}
+
+
+async def transcribe_dialog_message_action(
+    conn,
+    dialog_id: int,
+    msg_id: int,
+    *,
+    gateway=None,
+) -> dict:
+    _ensure_v7_message_columns(conn)
+    dialog, account, peer_target = _resolve_dialog_and_peer(conn, dialog_id)
+    msg_row = _find_dialog_message(conn, dialog_id, msg_id)
+    msg = as_dict(msg_row)
+    tg_mid = msg.get("telegram_message_id") or msg["id"]
+    mtype = str(msg.get("media_type") or "voice").strip().lower()
+    media_url = str(msg.get("media_url") or "").strip()
+
+    local_path: Path | None = None
+    if media_url.startswith("/media/inbox/"):
+        cand = INBOX_MEDIA_DIR / Path(media_url).name
+        if cand.is_file() and cand.stat().st_size > 0:
+            local_path = cand
+
+    if local_path is None:
+        for ext in (".ogg", ".mp4", ".wav", ".mp3", ".webm"):
+            cand = INBOX_MEDIA_DIR / f"dlg{int(dialog_id)}_msg{int(tg_mid)}{ext}"
+            if cand.is_file() and cand.stat().st_size > 0:
+                local_path = cand
+                break
+
+    if local_path is None and gateway is not None and hasattr(gateway, "download_message_media"):
+        INBOX_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        ext = ".mp4" if mtype in ("video", "video_note") else ".ogg"
+        dest = INBOX_MEDIA_DIR / f"dlg{int(dialog_id)}_msg{int(tg_mid)}{ext}"
+        dl_res = await gateway.download_message_media(
+            account["session_path"], peer_target, int(tg_mid), str(dest)
+        )
+        if isinstance(dl_res, dict) and dl_res.get("file_path"):
+            actual = Path(dl_res["file_path"])
+            if actual.is_file() and actual.stat().st_size > 0:
+                local_path = actual
+                rel_url = f"/media/inbox/{actual.name}"
+                conn.execute(
+                    "UPDATE messages SET media_url = ?, updated_at = ? WHERE id = ?",
+                    (rel_url, utc_now(), int(msg["id"])),
+                )
+
+    if local_path is None or not local_path.is_file():
+        raise LookupError("media")
+
+    filename = str(msg.get("media_filename") or local_path.name)
+    stt = await asyncio.to_thread(
+        transcribe_media_whisper, local_path.read_bytes(), filename=filename
+    )
+    status = str(stt.get("status") or "error")
+    text = stt.get("text")
+    engine = stt.get("engine")
+    now = utc_now()
+    conn.execute(
+        """
+        UPDATE messages
+        SET transcript_text = COALESCE(?, transcript_text),
+            transcript_status = ?,
+            transcript_engine = COALESCE(?, transcript_engine),
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (text, status, engine, now, int(msg["id"])),
+    )
+    conn.commit()
+    return {
+        "ok": status == "done",
+        "dialog_id": int(dialog_id),
+        "message_id": int(msg["id"]),
+        "telegram_message_id": msg.get("telegram_message_id"),
+        "status": status,
+        "text": text,
+        "transcript_text": text,
+        "transcript_status": status,
+        "engine": engine,
+        "transcript_engine": engine,
+        "error": stt.get("error"),
+    }

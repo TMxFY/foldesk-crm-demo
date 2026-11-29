@@ -376,10 +376,48 @@ const {{ chromium }} = require('playwright');
     throw new Error(`switch-account failed with ${{switchRes.status()}}`);
   }}
   await page.locator('#messages').getByText('Привет от второй сессии').waitFor({{ state: 'visible', timeout: 8000 }});
-  const pickerBtnAfter = (await pickerBtn.textContent()).trim();
-  if (!pickerBtnAfter.includes('@tim_sales')) {{
-    throw new Error(`Expected Account Picker button to update to @tim_sales, got ${{pickerBtnAfter}}`);
+  const pickerBtnTitleAfter = (await pickerBtn.getAttribute('title')) || '';
+  const pickerHeadAfter = (await pickerPop.locator('.inbox-popover-head').textContent()) || '';
+  if (!pickerBtnTitleAfter.includes('@tim_sales') || !pickerHeadAfter.includes('@tim_sales')) {{
+    throw new Error(`Expected Account Picker to update to @tim_sales, got title=${{pickerBtnTitleAfter}} head=${{pickerHeadAfter}}`);
   }}
+  if (pickerBtnTitleAfter.includes('@ @') || pickerHeadAfter.includes('@ @')) {{
+    throw new Error(`Account Picker has duplicate @ @ artifact: title=${{pickerBtnTitleAfter}} head=${{pickerHeadAfter}}`);
+  }}
+  const headOverflow1440 = await page.evaluate(() => {{
+    const h = document.querySelector('#thread-head');
+    if (!h) return {{ missing: true }};
+    return {{ scrollW: h.scrollWidth, clientW: h.clientWidth }};
+  }});
+  if (headOverflow1440.missing || headOverflow1440.scrollW > headOverflow1440.clientW + 2) {{
+    throw new Error(`#thread-head overflow at 1440px: ${{JSON.stringify(headOverflow1440)}}`);
+  }}
+  await page.setViewportSize({{ width: 1280, height: 800 }});
+  await page.waitForTimeout(120);
+  const headOverflow1280 = await page.evaluate(() => {{
+    const h = document.querySelector('#thread-head');
+    const picker = document.querySelector('#inbox-account-picker-btn');
+    const searchBtn = document.querySelector('#thread-search-toggle');
+    if (!h || !picker || !searchBtn) return {{ missing: true }};
+    const hr = h.getBoundingClientRect();
+    const pr = picker.getBoundingClientRect();
+    const sr = searchBtn.getBoundingClientRect();
+    return {{
+      scrollW: h.scrollWidth,
+      clientW: h.clientWidth,
+      pickerClipped: pr.right > hr.right + 1,
+      searchClipped: sr.right > hr.right + 1,
+    }};
+  }});
+  if (headOverflow1280.missing || headOverflow1280.scrollW > headOverflow1280.clientW + 2 || headOverflow1280.pickerClipped || headOverflow1280.searchClipped) {{
+    throw new Error(`#thread-head overflow/clipping at 1280px: ${{JSON.stringify(headOverflow1280)}}`);
+  }}
+  await pickerBtn.click();
+  await page.locator('#thread-open-tg-btn').waitFor({{ state: 'visible' }});
+  await page.locator('#open-deal-popup-btn').waitFor({{ state: 'visible' }});
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({{ width: 1440, height: 900 }});
+  await page.waitForTimeout(100);
 
   // 6. Draft persistence across dialog switching + Черновик badge
   const draftText = 'Черновик предложения по UGC';
@@ -467,7 +505,7 @@ const {{ chromium }} = require('playwright');
   await page.locator('#inbox-client-panel .inbox-v2-latest-note').filter({{ hasText: noteText }}).waitFor({{ state: 'visible', timeout: 10000 }});
 
   // 9. Keyboard triage (J, K, E, /, ?)
-  await page.locator('#s04-title').click();
+  await page.evaluate(() => {{ if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }});
   const selectedText = async () => (await page.locator('#dialog-results .dialog[aria-current="true"] .name').textContent()).trim();
   const firstSel = await selectedText();
   await page.keyboard.press('j');
@@ -481,7 +519,7 @@ const {{ chromium }} = require('playwright');
 
   // Jump to Борис Наш Ход (last row, our_turn), then press E -> jumps to waiting row!
   await page.locator('#dialog-results .dialog').filter({{ hasText: 'Борис Наш Ход' }}).first().click();
-  await page.locator('#s04-title').click();
+  await page.evaluate(() => {{ if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }});
   await page.keyboard.press('e');
   await page.waitForTimeout(150);
   const afterE = await selectedText();
@@ -498,6 +536,44 @@ const {{ chromium }} = require('playwright');
   const shortcutsOpen = await page.locator('#inbox-shortcuts-popover').evaluate((el) => el.matches(':popover-open'));
   if (!shortcutsOpen) throw new Error('Keyboard ? did not open #inbox-shortcuts-popover');
   await page.keyboard.press('?');
+
+  // 9b. Audit r1 checks: Internal Note submit + Rail Notifications + Rail Vlad Queue + Archive state call
+  await page.locator('#attachBtn').click();
+  await page.locator('#s05 .pop-item').filter({{ hasText: 'Внутренняя заметка' }}).first().click();
+  await page.locator('#s05 .note-mode-tag').waitFor({{ state: 'visible', timeout: 5000 }});
+  const intNotePromise = page.waitForResponse((res) =>
+    /\\/api\\/dialogs\\/\\d+\\/notes$/.test(new URL(res.url()).pathname) && res.request().method() === 'POST'
+  );
+  await page.locator('#reply-text').fill('Внутренняя заметка аудит-проверки');
+  await page.locator('#reply-submit-btn').click();
+  const intNoteRes = await intNotePromise;
+  if (intNoteRes.status() !== 200) throw new Error(`Internal note POST failed with ${{intNoteRes.status()}}`);
+  await page.locator('#messages .note-card').filter({{ hasText: 'Внутренняя заметка аудит-проверки' }}).waitFor({{ state: 'visible', timeout: 5000 }});
+
+  await page.locator('#rail-notif-btn').click();
+  await page.locator('#inbox-notifications-popover').waitFor({{ state: 'visible', timeout: 5000 }});
+  await page.keyboard.press('Escape');
+
+  await page.locator('#rail-queues [data-vlad-queue="whales"]').click();
+  await page.waitForFunction(() => window.__INBOX_V2_BRIDGE__?.getState?.().activeQueue === 'whales', {{ timeout: 5000 }});
+  await page.locator('#rail-queues [data-vlad-queue="all"]').click();
+  await page.waitForFunction(() => window.__INBOX_V2_BRIDGE__?.getState?.().activeQueue === 'all', {{ timeout: 5000 }});
+
+  await pickerBtn.click();
+  const archiveBtn = pickerPop.locator('button.pop-item').filter({{ hasText: 'В архив' }});
+  const archiveReqPromise = page.waitForResponse((res) =>
+    /\\/api\\/dialogs\\/\\d+\\/(?:state|chat-state)$/.test(new URL(res.url()).pathname)
+  );
+  await archiveBtn.click();
+  const archiveRes = await archiveReqPromise;
+  if (archiveRes.status() !== 200) throw new Error(`Archive chat-state failed with ${{archiveRes.status()}}`);
+  await pickerBtn.click();
+  const unarchiveBtn = pickerPop.locator('button.pop-item').filter({{ hasText: 'Вернуть из архива' }});
+  const unarchiveReqPromise = page.waitForResponse((res) =>
+    /\\/api\\/dialogs\\/\\d+\\/(?:state|chat-state)$/.test(new URL(res.url()).pathname)
+  );
+  await unarchiveBtn.click();
+  await unarchiveReqPromise;
 
   // 10. Tabs Рассылки (Аккаунты full names unclipped at 1440px) & Статистика (zero CSS regression)
   await page.locator('a[data-sheet-link="outreach"]').first().click();

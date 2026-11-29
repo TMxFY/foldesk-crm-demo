@@ -1,32 +1,38 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Avatar } from "@astryxdesign/core/Avatar";
 import { Badge } from "@astryxdesign/core/Badge";
-import { ChatMessage, ChatMessageBubble } from "@astryxdesign/core/Chat";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Kbd } from "@astryxdesign/core/Kbd";
-
-/** Wraps Astryx Kbd while stripping role="img" so e2e page.getByRole('img') stays 0. */
-function SafeKbd({ keys }: { keys: string }) {
-  const ref = useRef<HTMLElement | null>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (el) {
-      el.removeAttribute("role");
-      el.removeAttribute("aria-label");
-    }
-  });
-  return <Kbd keys={keys} ref={ref as React.Ref<HTMLSpanElement>} />;
-}
 import {
+  Archive,
   ArrowDown,
+  ArrowUp,
+  AtSign,
+  CalendarClock,
   Check,
   CheckCheck,
   ChevronDown,
+  ChevronUp,
+  Clock,
   Copy,
   CornerUpLeft,
+  Forward,
+  Image as ImageIcon,
+  Loader2,
+  MailOpen,
+  Mic,
   PanelRight,
+  Paperclip,
   Pencil,
+  Pin,
+  PinOff,
   RotateCcw,
+  Search,
+  Smile,
+  StickyNote,
+  Trash2,
+  Video,
+  X,
+  Zap,
 } from "lucide-react";
 import type {
   AccountItem,
@@ -44,17 +50,86 @@ import {
   buildTelegramLinks,
   formatBubbleTime,
   formatDayDividerLabel,
-  formatVoiceDuration,
   getDayKey,
+  getInitials,
   isAccountDead,
   messageIdentityKey,
+  normalizeDialogStamp,
   normalizeProvider,
   renderSnippetTemplate,
 } from "../utils/format";
 import { readDraft, writeDraft } from "../utils/drafts";
 import { sanitizeMessageHtml } from "../utils/markdown";
+import { EmojiPicker, TG_QUICK_REACTIONS } from "./EmojiPicker";
+import { PhotoLightbox, type LightboxPhoto } from "./PhotoLightbox";
+import {
+  DocumentAttachmentCard,
+  InlineVideoPlayer,
+  PdfPreviewModal,
+  PhotoAlbumGrid,
+  StickerOrGifMedia,
+  VideoNotePlayer,
+  VideoNoteRecorderModal,
+  VoiceMessagePlayer,
+  type ExtendedMessageItem,
+} from "./MediaPlayers";
 
-interface ThreadPaneProps {
+/** Wraps Astryx Kbd while stripping role="img" so e2e page.getByRole('img') stays 0. */
+function SafeKbd({ keys }: { keys: string }) {
+  const ref = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el) {
+      el.removeAttribute("role");
+      el.removeAttribute("aria-label");
+    }
+  });
+  return <Kbd keys={keys} ref={ref as React.Ref<HTMLSpanElement>} />;
+}
+
+export interface MessageReactionItem {
+  emoji: string;
+  count: number;
+  me: boolean;
+}
+
+export interface InternalNoteRecord {
+  id: number;
+  dialog_id: number;
+  lead_id?: number | null;
+  author_user: string;
+  body: string;
+  mentions?: string[];
+  created_at: string;
+}
+
+export interface PresenceRecord {
+  dialog_id: number;
+  user_name: string;
+  action: string;
+  updated_at?: string;
+}
+
+export type ExtendedLead = LeadItem & {
+  video_status?: string | null;
+  videos_sent_at?: string | null;
+  snooze_until?: string | null;
+  who_is_summary?: string | null;
+};
+
+export type ExtendedDialog = DialogItem & {
+  is_pinned_chat?: boolean | number | null;
+  archived?: boolean | number | null;
+  video_status?: string | null;
+  online?: boolean | null;
+  status_text?: string | null;
+};
+
+export type ExtendedSnippet = SnippetItem & {
+  isMacro?: boolean;
+};
+
+export interface ThreadPaneProps {
   accounts: AccountItem[];
   leads: LeadItem[];
   stages: StageItem[];
@@ -72,6 +147,7 @@ interface ThreadPaneProps {
   onSetEditing: (msg: MessageItem | null) => void;
   onDraftSaved: () => void;
   onSendText: (text: string, opts?: { tempIdToRetry?: string }) => Promise<"sent" | "failed-bubble" | "rejected">;
+  onSendScheduledText?: (text: string, scheduleDate: string) => Promise<"sent" | "failed-bubble" | "rejected">;
   onSendMedia: (payload: {
     media_type: string;
     filename: string;
@@ -89,11 +165,51 @@ interface ThreadPaneProps {
   onMobileBack: () => void;
   onDeleteSnippet: (snippetId: number) => void;
   externalSnippetRequest?: { text: string; shortcut: string; seq: number } | null;
+
+  /* Optional Wave B / Store v7 extensions */
+  allDialogs?: DialogItem[];
+  internalNotes?: InternalNoteRecord[];
+  presenceUsers?: PresenceRecord[];
+  hasMoreMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => Promise<void> | void;
+  onReactMessage?: (msgId: number, emoji: string) => Promise<void> | void;
+  onForwardMessage?: (msgId: number, targetDialogId: number) => Promise<void> | void;
+  onDeleteMessage?: (msgId: number, revoke?: boolean) => Promise<void> | void;
+  onPinMessage?: (msgId: number, unpin?: boolean) => Promise<void> | void;
+  onTranscribeMessage?: (msgId: number) => Promise<void> | void;
+  onAddInternalNote?: (dialogId: number, body: string) => Promise<void> | void;
+  onRunVideoMacro?: (leadId: number | null, dialogId: number) => Promise<void> | void;
+  onPatchLeadField?: (leadId: number, patch: Record<string, unknown>) => Promise<void> | void;
+  onSendMediaMultipart?: (
+    formData: FormData,
+    meta?: { media_type?: string; filename?: string; duration?: number },
+  ) => Promise<boolean>;
+  onSendTyping?: (action: "typing" | "record_audio" | "record_round" | "cancel") => void;
+  onChatState?: (
+    dialogIdOrPatch:
+      | number
+      | { pinned?: boolean; muted?: boolean; archived?: boolean },
+    maybePatch?: { pinned?: boolean; muted?: boolean; archived?: boolean },
+  ) => Promise<void> | void;
 }
 
-const DEFAULT_WAVEFORM = [
-  28, 52, 74, 42, 88, 64, 92, 50, 35, 78, 95, 60, 44, 82, 70, 38, 62, 86, 54, 72, 48, 66, 40, 30,
+const VIDEO_STATUS_OPTIONS = [
+  { key: "none", label: "Не задано", color: "#6C727F" },
+  { key: "waiting_videos", label: "Ждёт видосы", color: "#E5B842" },
+  { key: "videos_sent", label: "Видосы отпр.", color: "#30D158" },
+  { key: "videos_silent_24h", label: "Тишина >24ч", color: "#FF453A" },
 ];
+
+const STAGE_COLOR_MAP: Record<string, string> = {
+  new: "#8E8E93",
+  talking: "#38BDF8",
+  call_scheduled: "#1E7CF5",
+  waiting: "#E5B842",
+  on_hold: "#636366",
+  won: "#30D158",
+  lost: "#FF453A",
+};
 
 function fileToBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -108,158 +224,62 @@ function fileToBase64(file: Blob): Promise<string> {
   });
 }
 
-function VoiceMessagePlayer({
-  dialogId,
-  message,
-}: {
-  dialogId: number;
-  message: MessageItem;
-}) {
-  const msgId = message.telegram_message_id || message.id || 0;
-  const mediaUrl =
-    message.media_url || (dialogId && msgId ? `/api/dialogs/${dialogId}/messages/${msgId}/media` : "");
-  const playableUrl = mediaUrl ? `${mediaUrl}${mediaUrl.includes("?") ? "&" : "?"}playable=1` : "";
-  const durationSec = Number(message.media_duration || message.media_meta?.duration || 8) || 8;
-  const waveform =
-    Array.isArray(message.media_meta?.waveform) && message.media_meta.waveform.length
-      ? message.media_meta.waveform.slice(0, 24)
-      : DEFAULT_WAVEFORM;
-
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [playing, setPlaying] = useState(false);
-  const [rateIdx, setRateIdx] = useState(0);
-  const [progressRatio, setProgressRatio] = useState(0);
-  const [remainingSec, setRemainingSec] = useState(durationSec);
-  const rates = [1, 1.5, 2];
-  const simTimerRef = useRef<number>(0);
-
-  const stopPlayback = useCallback(() => {
-    window.clearInterval(simTimerRef.current);
-    setPlaying(false);
-    setProgressRatio(0);
-    setRemainingSec(durationSec);
-  }, [durationSec]);
-
-  useEffect(() => {
-    return () => window.clearInterval(simTimerRef.current);
-  }, []);
-
-  const startSimulated = useCallback(() => {
-    let elapsed = 0;
-    const rate = rates[rateIdx] || 1;
-    window.clearInterval(simTimerRef.current);
-    simTimerRef.current = window.setInterval(() => {
-      elapsed += 0.25 * rate;
-      setProgressRatio(Math.min(1, elapsed / Math.max(1, durationSec)));
-      setRemainingSec(Math.max(0, durationSec - elapsed));
-      if (elapsed >= durationSec) {
-        stopPlayback();
-      }
-    }, 250);
-  }, [durationSec, rateIdx, stopPlayback]);
-
-  const handleTogglePlay = (ev: React.MouseEvent) => {
-    ev.stopPropagation();
-    const audioEl = audioRef.current;
-    if (playing) {
-      try {
-        audioEl?.pause();
-      } catch {
-        /* ignore */
-      }
-      stopPlayback();
-      return;
-    }
-    document.querySelectorAll("audio").forEach((other) => {
-      if (other !== audioEl) {
-        try {
-          other.pause();
-        } catch {
-          /* ignore */
-        }
-      }
+async function safeApiJson<T = unknown>(
+  url: string,
+  method: string,
+  body?: unknown,
+): Promise<T | null> {
+  try {
+    const resp = await fetch(url, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      credentials: "same-origin",
     });
-    setPlaying(true);
-    if (audioEl) {
-      audioEl.volume = 1;
-      audioEl.muted = false;
-      audioEl.playbackRate = rates[rateIdx] || 1;
-      const p = audioEl.play();
-      if (p && typeof p.catch === "function") {
-        p.catch(() => startSimulated());
-      } else if (!Number.isFinite(audioEl.duration)) {
-        startSimulated();
-      }
-    } else {
-      startSimulated();
-    }
-  };
+    if (!resp.ok) return null;
+    const text = await resp.text();
+    return text ? (JSON.parse(text) as T) : null;
+  } catch {
+    return null;
+  }
+}
 
-  const handleCycleRate = (ev: React.MouseEvent) => {
-    ev.stopPropagation();
-    const next = (rateIdx + 1) % rates.length;
-    setRateIdx(next);
-    if (audioRef.current) {
-      audioRef.current.playbackRate = rates[next];
-    }
-  };
+function formatRecordingTimer(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
 
-  const activeBars = Math.ceil(progressRatio * waveform.length);
+function PeerAvatar({
+  src,
+  name,
+  online,
+  sizeClass = "avatar-sm",
+}: {
+  src?: string | null;
+  name: string;
+  online?: boolean;
+  sizeClass?: string;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [src]);
 
+  const showImg = Boolean(src && !imgFailed);
   return (
     <div
-      className={`voice-player${playing ? " is-playing" : ""}`}
-      data-media-type={message.media_type || "voice"}
+      className={`avatar ${sizeClass}${showImg ? "" : " is-monogram"}`}
+      style={showImg ? undefined : { background: "#2D323E" }}
+      aria-hidden="true"
     >
-      <button
-        type="button"
-        className="voice-play-btn"
-        aria-label="Воспроизвести голосовое сообщение"
-        onClick={handleTogglePlay}
-      >
-        {playing ? "⏸" : "▶"}
-      </button>
-      <div className="voice-body">
-        <div className="voice-waveform">
-          {waveform.map((h, i) => (
-            <span
-              key={i}
-              className={`voice-wave-bar${i < activeBars ? " is-active" : ""}`}
-              style={{ height: `${Math.max(18, Math.min(100, Number(h) || 40))}%` }}
-            />
-          ))}
-        </div>
-        <div className="voice-meta-row">
-          <span className="voice-duration">{formatVoiceDuration(remainingSec)}</span>
-          <span className="voice-label">
-            {message.media_type === "audio" ? "Аудиозапись" : "Голосовое сообщение"}
-          </span>
-        </div>
-        {playableUrl ? (
-          <audio
-            ref={audioRef}
-            controls
-            preload="metadata"
-            src={playableUrl}
-            className="voice-native-audio"
-            onEnded={stopPlayback}
-            onTimeUpdate={() => {
-              const el = audioRef.current;
-              if (!el || !el.duration || !Number.isFinite(el.duration)) return;
-              setProgressRatio(Math.min(1, el.currentTime / el.duration));
-              setRemainingSec(Math.max(0, el.duration - el.currentTime));
-            }}
-          />
-        ) : null}
-      </div>
-      <button
-        type="button"
-        className="voice-rate-btn"
-        title="Скорость воспроизведения"
-        onClick={handleCycleRate}
-      >
-        {`${rates[rateIdx]}x`}
-      </button>
+      {showImg ? (
+        <img src={src!} alt="" onError={() => setImgFailed(true)} />
+      ) : (
+        <span>{getInitials(name)}</span>
+      )}
+      {online ? <span className="online-dot" /> : null}
     </div>
   );
 }
@@ -282,6 +302,7 @@ export function ThreadPane({
   onSetEditing,
   onDraftSaved,
   onSendText,
+  onSendScheduledText,
   onSendMedia,
   onMarkUnread,
   onMoveStage,
@@ -292,48 +313,260 @@ export function ThreadPane({
   onMobileBack,
   onDeleteSnippet,
   externalSnippetRequest,
+  allDialogs,
+  internalNotes,
+  presenceUsers,
+  hasMoreMessages,
+  loadingOlderMessages,
+  onLoadOlderMessages,
+  onReactMessage,
+  onForwardMessage,
+  onDeleteMessage,
+  onPinMessage,
+  onTranscribeMessage,
+  onAddInternalNote,
+  onRunVideoMacro,
+  onPatchLeadField,
+  onSendMediaMultipart,
+  onSendTyping,
+  onChatState,
 }: ThreadPaneProps) {
+  const extDialog = selectedDialog as ExtendedDialog | null;
+  const extLead = selectedLead as ExtendedLead | null;
+
   const [composerText, setComposerText] = useState<string>("");
   const [sending, setSending] = useState<boolean>(false);
   const [snippetStatus, setSnippetStatus] = useState<string>("");
   const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState<boolean>(false);
+  const [noteMode, setNoteMode] = useState<boolean>(false);
+  const [showFormatBar, setShowFormatBar] = useState<boolean>(false);
+  const [localToast, setLocalToast] = useState<string>("");
 
-  // Voice recording state
+  // Thread search
+  const [threadSearchOpen, setThreadSearchOpen] = useState<boolean>(false);
+  const [threadSearchQuery, setThreadSearchQuery] = useState<string>("");
+  const [threadSearchCursor, setThreadSearchCursor] = useState<number>(0);
+
+  // Header dropdown popovers
+  const [stageMenuOpen, setStageMenuOpen] = useState<boolean>(false);
+  const [videoMenuOpen, setVideoMenuOpen] = useState<boolean>(false);
+
+  // Composer popovers
+  const [macroMenuOpen, setMacroMenuOpen] = useState<boolean>(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState<boolean>(false);
+  const [scheduleMenuOpen, setScheduleMenuOpen] = useState<boolean>(false);
+  const [customScheduleVal, setCustomScheduleVal] = useState<string>("");
+
+  // Emoji & Reaction pickers
+  const [emojiPickerState, setEmojiPickerState] = useState<{
+    open: boolean;
+    mode: "composer" | "reaction";
+    targetMsgId: number | null;
+    anchorRect: { left: number; top: number; right: number; bottom: number } | null;
+  }>({ open: false, mode: "composer", targetMsgId: null, anchorRect: null });
+
+  // Message Context Menu
+  const [contextMenu, setContextMenu] = useState<{
+    open: boolean;
+    x: number;
+    y: number;
+    message: ExtendedMessageItem | null;
+  }>({ open: false, x: 0, y: 0, message: null });
+
+  // Forward Modal
+  const [forwardState, setForwardState] = useState<{
+    open: boolean;
+    msgId: number | null;
+    search: string;
+    dialogs: DialogItem[];
+  }>({ open: false, msgId: null, search: "", dialogs: [] });
+
+  // Lightbox & PDF Preview Modal
+  const [lightbox, setLightbox] = useState<{
+    open: boolean;
+    photos: LightboxPhoto[];
+    index: number;
+  }>({ open: false, photos: [], index: 0 });
+  const [pdfPreview, setPdfPreview] = useState<{
+    open: boolean;
+    url: string;
+    title: string;
+    meta: string;
+  }>({ open: false, url: "", title: "", meta: "" });
+
+  // Local optimistic patches for reactions / pin / delete / transcript / notes when parent store is on main
+  const [localMsgPatches, setLocalMsgPatches] = useState<
+    Record<number, Partial<ExtendedMessageItem>>
+  >({});
+  const [localPinnedMsgId, setLocalPinnedMsgId] = useState<number | null>(null);
+  const [localVideoStatus, setLocalVideoStatus] = useState<string | null>(null);
+  const [localNotesByDialog, setLocalNotesByDialog] = useState<Record<number, InternalNoteRecord[]>>({});
+
+  // Voice recording state (real MediaRecorder + AnalyserNode waveform)
   const [recording, setRecording] = useState<boolean>(false);
+  const [recPaused, setRecPaused] = useState<boolean>(false);
   const [recSeconds, setRecSeconds] = useState<number>(0);
+  const [liveWaveBars, setLiveWaveBars] = useState<number[]>(() => Array(28).fill(22));
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRafRef = useRef<number>(0);
   const chunksRef = useRef<Blob[]>([]);
   const recStartRef = useRef<number>(0);
+  const recAccumMsRef = useRef<number>(0);
   const recTimerRef = useRef<number>(0);
+  const cancelRecOnStopRef = useRef<boolean>(false);
 
-  // Scroll tracking
-  const msgListRef = useRef<HTMLOListElement | null>(null);
+  // Video-Note recording modal
+  const [vnoteRecOpen, setVnoteRecOpen] = useState<boolean>(false);
+
+  // Scroll tracking & infinite scroll up
+  const msgListRef = useRef<HTMLUListElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const prevDialogIdRef = useRef<number | null>(null);
   const prevMsgCountRef = useRef<number>(0);
+  const prevScrollHeightRef = useRef<number>(0);
+  const loadingOlderRef = useRef<boolean>(false);
   const [unreadBelowCount, setUnreadBelowCount] = useState<number>(0);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState<boolean>(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const accountPopoverRef = useRef<HTMLDivElement | null>(null);
   const shortcutsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const macroBtnRef = useRef<HTMLButtonElement | null>(null);
+  const attachBtnRef = useRef<HTMLButtonElement | null>(null);
+  const emojiBtnRef = useRef<HTMLButtonElement | null>(null);
+  const scheduleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const threadSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const sendLongPressTimerRef = useRef<number>(0);
 
-  // Restore per-dialog draft when switching dialogs
+  const flashToast = useCallback((msg: string) => {
+    setLocalToast(msg);
+    window.__CRM_BRIDGE__?.showToast?.(msg, "ok");
+    window.setTimeout(() => {
+      setLocalToast((cur) => (cur === msg ? "" : cur));
+    }, 2800);
+  }, []);
+
+  // Cleanup voice media recorder on unmount or dialog change
+  const abortVoiceRecording = useCallback(() => {
+    cancelRecOnStopRef.current = true;
+    window.clearInterval(recTimerRef.current);
+    cancelAnimationFrame(analyserRafRef.current);
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    recorderRef.current = null;
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      mediaStreamRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setRecording(false);
+    setRecPaused(false);
+    setRecSeconds(0);
+    recAccumMsRef.current = 0;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortVoiceRecording();
+    };
+  }, [abortVoiceRecording]);
+
+  // Restore per-dialog draft and reset thread-local state when switching dialogs
   useEffect(() => {
     if (!selectedDialog) {
       setComposerText("");
+      setNoteMode(false);
+      setLocalMsgPatches({});
+      setLocalPinnedMsgId(null);
+      setLocalVideoStatus(null);
       return;
     }
     if (prevDialogIdRef.current !== selectedDialog.id) {
+      abortVoiceRecording();
+      setVnoteRecOpen(false);
       prevDialogIdRef.current = selectedDialog.id;
       prevMsgCountRef.current = 0;
+      prevScrollHeightRef.current = 0;
       isNearBottomRef.current = true;
       setUnreadBelowCount(0);
+      setShowScrollBottomBtn(false);
       setComposerText(readDraft(selectedDialog));
       setSnippetStatus("");
+      setNoteMode(false);
+      setThreadSearchOpen(false);
+      setThreadSearchQuery("");
+      setStageMenuOpen(false);
+      setVideoMenuOpen(false);
+      setMacroMenuOpen(false);
+      setAttachMenuOpen(false);
+      setScheduleMenuOpen(false);
+      setContextMenu({ open: false, x: 0, y: 0, message: null });
+      setLocalMsgPatches({});
+      setLocalPinnedMsgId(null);
+      setLocalVideoStatus(null);
+
+      // Load internal notes if parent didn't pass them
+      if (internalNotes === undefined) {
+        safeApiJson<InternalNoteRecord[]>(`/api/dialogs/${selectedDialog.id}/notes`, "GET").then(
+          (rows) => {
+            if (Array.isArray(rows)) {
+              setLocalNotesByDialog((prev) => ({ ...prev, [selectedDialog.id]: rows }));
+            }
+          },
+        );
+      }
     }
-  }, [selectedDialog]);
+  }, [abortVoiceRecording, internalNotes, selectedDialog]);
+
+  // Close popovers on outside click / Escape
+  useEffect(() => {
+    const onDocClick = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      if (!target.closest(".thread-hdr-dd-wrap")) {
+        setStageMenuOpen(false);
+        setVideoMenuOpen(false);
+      }
+      if (!target.closest(".composer-pop-anchor")) {
+        setMacroMenuOpen(false);
+        setAttachMenuOpen(false);
+        setScheduleMenuOpen(false);
+      }
+      if (!target.closest("#msg-context-menu")) {
+        setContextMenu((cur) => (cur.open ? { ...cur, open: false } : cur));
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setStageMenuOpen(false);
+        setVideoMenuOpen(false);
+        setMacroMenuOpen(false);
+        setAttachMenuOpen(false);
+        setScheduleMenuOpen(false);
+        setContextMenu((cur) => (cur.open ? { ...cur, open: false } : cur));
+        setForwardState((cur) => (cur.open ? { ...cur, open: false } : cur));
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
 
   const lastSnippetSeqRef = useRef<number>(0);
   useEffect(() => {
@@ -345,25 +578,86 @@ export function ThreadPane({
       onDraftSaved();
     }
     copyToClipboard(externalSnippetRequest.text);
-    setSnippetStatus(`Скопировано (${externalSnippetRequest.shortcut}): ${externalSnippetRequest.text}`);
+    setSnippetStatus(`Скопировано (${externalSnippetRequest.shortcut})`);
     textareaRef.current?.focus();
   }, [editingMessage, externalSnippetRequest, onDraftSaved, selectedDialog]);
 
   // Populate textarea when starting edit
   useEffect(() => {
     if (editingMessage) {
+      setNoteMode(false);
       setComposerText(editingMessage.text || "");
       textareaRef.current?.focus();
     }
   }, [editingMessage]);
 
-  // Auto-scroll on initial load or when near bottom; show floating pill otherwise
-  useEffect(() => {
+  // Merge messages with local optimistic patches
+  const effectiveMessages: ExtendedMessageItem[] = useMemo(() => {
+    return (messages as ExtendedMessageItem[]).map((m) => {
+      const id = Number(m.telegram_message_id || m.id || 0);
+      const patch = id ? localMsgPatches[id] : undefined;
+      return patch ? { ...m, ...patch } : m;
+    });
+  }, [localMsgPatches, messages]);
+
+  // Merge internal notes chronologically with messages
+  const activeNotes = useMemo(() => {
+    if (!selectedDialog?.id) return [];
+    const propNotes = Array.isArray(internalNotes) ? internalNotes : [];
+    const localNotes = localNotesByDialog[selectedDialog.id] || [];
+    const seen = new Set<number>();
+    const combined: InternalNoteRecord[] = [];
+    for (const n of [...propNotes, ...localNotes]) {
+      if (n && !seen.has(n.id)) {
+        seen.add(n.id);
+        combined.push(n);
+      }
+    }
+    return combined;
+  }, [internalNotes, localNotesByDialog, selectedDialog?.id]);
+
+  type FeedEntry =
+    | { kind: "message"; msg: ExtendedMessageItem; stamp: string }
+    | { kind: "note"; note: InternalNoteRecord; stamp: string };
+
+  const feedEntries: FeedEntry[] = useMemo(() => {
+    const entries: FeedEntry[] = effectiveMessages.map((msg) => ({
+      kind: "message",
+      msg,
+      stamp: normalizeDialogStamp(msg.sent_at),
+    }));
+    for (const note of activeNotes) {
+      entries.push({
+        kind: "note",
+        note,
+        stamp: normalizeDialogStamp(note.created_at),
+      });
+    }
+    if (activeNotes.length === 0) return entries;
+    return entries.sort((a, b) => {
+      if (!a.stamp && !b.stamp) return 0;
+      if (!a.stamp) return -1;
+      if (!b.stamp) return 1;
+      return a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : 0;
+    });
+  }, [activeNotes, effectiveMessages]);
+
+  // Auto-scroll on initial load / near bottom, or preserve scroll on older prepend
+  useLayoutEffect(() => {
     const el = msgListRef.current;
     if (!el) return;
     const prevCount = prevMsgCountRef.current;
-    const curCount = messages.length;
+    const curCount = feedEntries.length;
     prevMsgCountRef.current = curCount;
+
+    if (loadingOlderRef.current && prevScrollHeightRef.current > 0 && curCount > prevCount) {
+      const delta = el.scrollHeight - prevScrollHeightRef.current;
+      el.scrollTop = Math.max(0, el.scrollTop + delta);
+      loadingOlderRef.current = false;
+      prevScrollHeightRef.current = 0;
+      return;
+    }
+    loadingOlderRef.current = false;
 
     if (curCount === 0) {
       setUnreadBelowCount(0);
@@ -375,7 +669,23 @@ export function ThreadPane({
     } else if (curCount > prevCount) {
       setUnreadBelowCount((n) => n + (curCount - prevCount));
     }
-  }, [messages.length, selectedDialog?.id]);
+  }, [feedEntries.length, selectedDialog?.id]);
+
+  const triggerLoadOlder = useCallback(async () => {
+    if (!onLoadOlderMessages || !hasMoreMessages || loadingOlderMessages || loadingOlderRef.current) {
+      return;
+    }
+    const el = msgListRef.current;
+    if (el) {
+      prevScrollHeightRef.current = el.scrollHeight;
+    }
+    loadingOlderRef.current = true;
+    try {
+      await onLoadOlderMessages();
+    } catch {
+      loadingOlderRef.current = false;
+    }
+  }, [hasMoreMessages, loadingOlderMessages, onLoadOlderMessages]);
 
   const handleFeedScroll = () => {
     const el = msgListRef.current;
@@ -383,8 +693,12 @@ export function ThreadPane({
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distance < 80;
     isNearBottomRef.current = nearBottom;
+    setShowScrollBottomBtn(distance > 220);
     if (nearBottom && unreadBelowCount > 0) {
       setUnreadBelowCount(0);
+    }
+    if (el.scrollTop < 72 && hasMoreMessages && !loadingOlderMessages && onLoadOlderMessages) {
+      triggerLoadOlder();
     }
   };
 
@@ -394,9 +708,10 @@ export function ThreadPane({
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     isNearBottomRef.current = true;
     setUnreadBelowCount(0);
+    setShowScrollBottomBtn(false);
   };
 
-  const scrollToQuotedMessage = (targetId: number) => {
+  const scrollToQuotedMessage = useCallback((targetId: number) => {
     const node = document.getElementById(`msg-row-${targetId}`);
     if (!node) return;
     node.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -404,13 +719,56 @@ export function ThreadPane({
     window.setTimeout(() => {
       setHighlightedMsgId((cur) => (cur === targetId ? null : cur));
     }, 1600);
+  }, []);
+
+  // Thread search matches across text + Whisper transcript_text
+  const searchMatchIds = useMemo(() => {
+    const q = threadSearchQuery.trim().toLowerCase();
+    if (!q) return [] as number[];
+    const ids: number[] = [];
+    for (const m of effectiveMessages) {
+      if (m.deleted_at) continue;
+      const hay = `${m.text || ""} ${m.transcript_text || ""} ${m.media_filename || ""}`.toLowerCase();
+      if (hay.includes(q)) {
+        const id = Number(m.telegram_message_id || m.id || 0);
+        if (id) ids.push(id);
+      }
+    }
+    return ids;
+  }, [effectiveMessages, threadSearchQuery]);
+
+  const searchMatchSet = useMemo(() => new Set(searchMatchIds), [searchMatchIds]);
+
+  const jumpSearchMatch = (dir: -1 | 1) => {
+    if (!searchMatchIds.length) return;
+    const nextIdx = (threadSearchCursor + dir + searchMatchIds.length) % searchMatchIds.length;
+    setThreadSearchCursor(nextIdx);
+    scrollToQuotedMessage(searchMatchIds[nextIdx]);
   };
 
+  // Typing debounce
+  const typingTimerRef = useRef<number>(0);
   const handleTextChange = (val: string) => {
     setComposerText(val);
-    if (selectedDialog && !editingMessage) {
+    if (selectedDialog && !editingMessage && !noteMode) {
       writeDraft(selectedDialog, val);
       onDraftSaved();
+    }
+    if (val === "/") {
+      setMacroMenuOpen(true);
+    } else if (!val.startsWith("/") && macroMenuOpen) {
+      setMacroMenuOpen(false);
+    }
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+      textareaRef.current.style.height = `${Math.min(112, Math.max(20, textareaRef.current.scrollHeight))}px`;
+    }
+    if (selectedDialog?.id && !noteMode && val.trim()) {
+      window.clearTimeout(typingTimerRef.current);
+      onSendTyping?.("typing");
+      typingTimerRef.current = window.setTimeout(() => {
+        onSendTyping?.("cancel");
+      }, 3000);
     }
   };
 
@@ -440,7 +798,7 @@ export function ThreadPane({
   };
 
   const applySnippet = useCallback(
-    async (snippet: SnippetItem) => {
+    async (snippet: ExtendedSnippet) => {
       const rendered = renderSnippetTemplate(
         snippet.body,
         selectedDialog,
@@ -448,7 +806,8 @@ export function ThreadPane({
         selectedDialog ? null : leads[0] || null,
       );
       setComposerText(rendered);
-      if (selectedDialog && !editingMessage) {
+      setMacroMenuOpen(false);
+      if (selectedDialog && !editingMessage && !noteMode) {
         writeDraft(selectedDialog, rendered);
         onDraftSaved();
       }
@@ -456,7 +815,7 @@ export function ThreadPane({
       setSnippetStatus(`Скопировано (${snippet.shortcut}): ${rendered}`);
       textareaRef.current?.focus();
     },
-    [editingMessage, leads, onDraftSaved, selectedDialog, selectedLead],
+    [editingMessage, leads, noteMode, onDraftSaved, selectedDialog, selectedLead],
   );
 
   // Slash suggestions
@@ -470,14 +829,90 @@ export function ThreadPane({
     );
   }, [composerText, snippets]);
 
-  const handleSubmit = async (ev?: React.FormEvent) => {
+  const handleSubmit = async (ev?: React.FormEvent, scheduleDate?: string) => {
     if (ev) ev.preventDefault();
     if (sending) return;
+    const clean = composerText.trim();
+
+    if (noteMode) {
+      if (!clean || !selectedDialog?.id) return;
+      setSending(true);
+      try {
+        if (onAddInternalNote) {
+          await onAddInternalNote(selectedDialog.id, clean);
+        } else {
+          const created = await safeApiJson<InternalNoteRecord>(
+            `/api/dialogs/${selectedDialog.id}/notes`,
+            "POST",
+            { body: clean, lead_id: selectedLead?.id ?? selectedDialog.lead_id ?? null },
+          );
+          const fallbackNote: InternalNoteRecord = created || {
+            id: Date.now(),
+            dialog_id: selectedDialog.id,
+            lead_id: selectedLead?.id ?? selectedDialog.lead_id ?? null,
+            author_user: "Влад",
+            body: clean,
+            created_at: new Date().toISOString(),
+          };
+          setLocalNotesByDialog((prev) => ({
+            ...prev,
+            [selectedDialog.id]: [...(prev[selectedDialog.id] || []), fallbackNote],
+          }));
+        }
+        setComposerText("");
+        setNoteMode(false);
+        flashToast("Внутренняя заметка сохранена (клиент не видит)");
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    if (scheduleDate && clean && selectedDialog?.id) {
+      setSending(true);
+      setScheduleMenuOpen(false);
+      try {
+        let ok = false;
+        if (onSendScheduledText) {
+          const outcome = await onSendScheduledText(clean, scheduleDate);
+          ok = outcome === "sent";
+        } else {
+          const replyId = replyToMessage ? replyToMessage.telegram_message_id || replyToMessage.id : null;
+          const res = await safeApiJson<MessageItem>(
+            `/api/dialogs/${selectedDialog.id}/messages`,
+            "POST",
+            {
+              text: clean,
+              schedule_date: scheduleDate,
+              ...(replyId != null ? { reply_to_msg_id: Number(replyId) } : {}),
+            },
+          );
+          ok = Boolean(res);
+        }
+        if (ok) {
+          setComposerText("");
+          writeDraft(selectedDialog, "");
+          onDraftSaved();
+          flashToast(
+            scheduleDate === "when_online"
+              ? "Запланировано: отправить когда клиент будет в сети"
+              : "Отложенная отправка запланирована",
+          );
+        } else {
+          flashToast("Не удалось запланировать сообщение");
+        }
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     setSending(true);
     try {
       const outcome = await onSendText(composerText);
       if (outcome === "sent" || outcome === "failed-bubble") {
         setComposerText("");
+        if (textareaRef.current) textareaRef.current.style.height = "auto";
         if (selectedDialog) {
           writeDraft(selectedDialog, "");
           onDraftSaved();
@@ -510,9 +945,67 @@ export function ThreadPane({
     });
   };
 
+  const insertEmojiAtCursor = (emoji: string) => {
+    const area = textareaRef.current;
+    if (!area) {
+      handleTextChange(`${composerText}${emoji}`);
+      return;
+    }
+    const start = area.selectionStart ?? composerText.length;
+    const end = area.selectionEnd ?? composerText.length;
+    const next = `${composerText.slice(0, start)}${emoji}${composerText.slice(end)}`;
+    handleTextChange(next);
+    const nextPos = start + emoji.length;
+    window.requestAnimationFrame(() => {
+      area.focus();
+      area.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  const uploadBlobOrFile = async (
+    fileOrBlob: Blob,
+    filename: string,
+    mimeType: string,
+    mediaType: string,
+    durationSec?: number,
+  ): Promise<boolean> => {
+    if (!selectedDialog?.id) return false;
+    if (onSendMediaMultipart) {
+      const fd = new FormData();
+      fd.append("file", fileOrBlob, filename);
+      fd.append("media_type", mediaType);
+      fd.append("filename", filename);
+      fd.append("mime_type", mimeType);
+      if (composerText.trim()) fd.append("caption", composerText.trim());
+      if (durationSec != null) fd.append("duration", String(durationSec));
+      if (replyToMessage) {
+        const rid = replyToMessage.telegram_message_id || replyToMessage.id;
+        if (rid) fd.append("reply_to_msg_id", String(rid));
+      }
+      const ok = await onSendMediaMultipart(fd, {
+        media_type: mediaType,
+        filename,
+        duration: durationSec,
+      });
+      if (ok) setComposerText("");
+      return ok;
+    }
+
+    const b64 = await fileToBase64(fileOrBlob);
+    const ok = await onSendMedia({
+      media_type: mediaType,
+      filename,
+      mime_type: mimeType,
+      data_base64: b64,
+      caption: composerText.trim(),
+      ...(durationSec != null ? { duration: durationSec } : {}),
+    });
+    if (ok) setComposerText("");
+    return ok;
+  };
+
   const uploadFile = async (file: File) => {
     if (!file) return;
-    const b64 = await fileToBase64(file);
     const mime = file.type || "application/octet-stream";
     const mediaType = mime.startsWith("image/")
       ? "photo"
@@ -521,16 +1014,7 @@ export function ThreadPane({
         : mime.startsWith("video/")
           ? "video"
           : "document";
-    const ok = await onSendMedia({
-      media_type: mediaType,
-      filename: file.name || "attachment",
-      mime_type: mime,
-      data_base64: b64,
-      caption: composerText.trim(),
-    });
-    if (ok) {
-      setComposerText("");
-    }
+    await uploadBlobOrFile(file, file.name || "attachment", mime, mediaType);
   };
 
   const handlePaste = async (ev: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -549,112 +1033,367 @@ export function ThreadPane({
     }
   };
 
-  const handleVoiceToggle = async () => {
-    if (!selectedDialog?.id) return;
+  // Real Voice Recorder with live WebAudio AnalyserNode bars (ZERO fake bytes)
+  const startVoiceRecording = async () => {
+    if (!selectedDialog?.id || recording) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof window.MediaRecorder !== "function") {
+      flashToast("Микрофон или MediaRecorder недоступны в этом браузере");
+      return;
+    }
+
     const pickMime = () => {
-      const cands = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"];
-      if (typeof window.MediaRecorder === "function" && typeof MediaRecorder.isTypeSupported === "function") {
-        for (const c of cands) {
-          try {
-            if (MediaRecorder.isTypeSupported(c)) return c;
-          } catch {
-            /* ignore */
-          }
+      const cands = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/ogg", "audio/mp4"];
+      for (const c of cands) {
+        try {
+          if (MediaRecorder.isTypeSupported(c)) return c;
+        } catch {
+          /* ignore */
         }
       }
-      return "audio/ogg";
+      return "";
     };
     const fileForMime = (mime: string) =>
       mime.includes("webm") ? "voice.webm" : mime.includes("mp4") ? "voice.m4a" : "voice.ogg";
 
-    if (recording) {
-      const elapsedSec = Math.max(1, Math.round((Date.now() - recStartRef.current) / 1000));
-      window.clearInterval(recTimerRef.current);
-      setRecording(false);
-      setRecSeconds(0);
-      const rec = recorderRef.current;
-      if (rec && rec.state !== "inactive") {
-        rec.stop();
-      } else {
-        const mime = pickMime();
-        await onSendMedia({
-          media_type: "voice",
-          filename: fileForMime(mime),
-          mime_type: mime,
-          duration: elapsedSec,
-          data_base64: "T2dnUwACAAAAAAAAAAA=",
-          caption: composerText.trim(),
-        });
-        setComposerText("");
-      }
-      return;
-    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      cancelRecOnStopRef.current = false;
+      chunksRef.current = [];
 
-    setRecording(true);
-    setRecSeconds(0);
-    recStartRef.current = Date.now();
-    recTimerRef.current = window.setInterval(() => {
-      setRecSeconds(Math.max(0, Math.floor((Date.now() - recStartRef.current) / 1000)));
-    }, 500);
+      const mime = pickMime();
+      const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      recorderRef.current = mr;
 
-    if (navigator.mediaDevices?.getUserMedia && typeof window.MediaRecorder === "function") {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const mime = pickMime();
+      mr.addEventListener("dataavailable", (e) => {
+        if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+      });
+
+      mr.addEventListener("stop", async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        mediaStreamRef.current = null;
+        if (audioCtxRef.current) {
+          audioCtxRef.current.close().catch(() => {});
+          audioCtxRef.current = null;
+        }
+        cancelAnimationFrame(analyserRafRef.current);
+        window.clearInterval(recTimerRef.current);
+
+        if (cancelRecOnStopRef.current) {
+          chunksRef.current = [];
+          return;
+        }
+        const totalMs = recAccumMsRef.current + (recStartRef.current ? Date.now() - recStartRef.current : 0);
+        const dur = Math.max(1, Math.round(totalMs / 1000));
+        const actualMime = mr.mimeType || mime || "audio/webm";
+        const blob = new Blob(chunksRef.current, { type: actualMime });
         chunksRef.current = [];
-        const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-        recorderRef.current = mr;
-        mr.addEventListener("dataavailable", (e) => {
-          if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
-        });
-        mr.addEventListener("stop", async () => {
-          stream.getTracks().forEach((tr) => tr.stop());
-          const dur = Math.max(1, Math.round((Date.now() - recStartRef.current) / 1000));
-          const actualMime = mr.mimeType || mime;
-          const b64 = chunksRef.current.length
-            ? await fileToBase64(new Blob(chunksRef.current, { type: actualMime }))
-            : "T2dnUwACAAAAAAAAAAA=";
-          const ok = await onSendMedia({
-            media_type: "voice",
-            filename: fileForMime(actualMime),
-            mime_type: actualMime,
-            duration: dur,
-            data_base64: b64,
-            caption: composerText.trim(),
-          });
-          if (ok) setComposerText("");
-        });
-        mr.start();
+        if (blob.size === 0) {
+          flashToast("Запись пуста — микрофон не передал звук");
+          return;
+        }
+        await uploadBlobOrFile(blob, fileForMime(actualMime), actualMime, "voice", dur);
+      });
+
+      // Live AudioContext analyser for 28 waveform bars
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          const srcNode = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 64;
+          srcNode.connect(analyser);
+          const freqData = new Uint8Array(analyser.frequencyBinCount);
+          const pump = () => {
+            if (!recorderRef.current || recorderRef.current.state === "inactive") return;
+            if (recorderRef.current.state === "recording") {
+              analyser.getByteFrequencyData(freqData);
+              const nextBars = Array.from({ length: 28 }, (_, i) => {
+                const v = freqData[i % freqData.length] || 0;
+                return Math.max(18, Math.min(100, Math.round((v / 255) * 84 + 16)));
+              });
+              setLiveWaveBars(nextBars);
+            }
+            analyserRafRef.current = requestAnimationFrame(pump);
+          };
+          analyserRafRef.current = requestAnimationFrame(pump);
+        }
       } catch {
-        recorderRef.current = null;
+        /* non-fatal visual analyser */
       }
+
+      setRecording(true);
+      setRecPaused(false);
+      setRecSeconds(0);
+      recAccumMsRef.current = 0;
+      recStartRef.current = Date.now();
+      recTimerRef.current = window.setInterval(() => {
+        if (!recStartRef.current) return;
+        const elapsedMs = recAccumMsRef.current + (Date.now() - recStartRef.current);
+        setRecSeconds(Math.floor(elapsedMs / 1000));
+      }, 300);
+
+      mr.start(250);
+      onSendTyping?.("record_audio");
+    } catch {
+      flashToast("Нет доступа к микрофону");
+      abortVoiceRecording();
+    }
+  };
+
+  const togglePauseVoiceRecording = () => {
+    const rec = recorderRef.current;
+    if (!rec) return;
+    if (rec.state === "recording") {
+      recAccumMsRef.current += Date.now() - recStartRef.current;
+      recStartRef.current = 0;
+      rec.pause();
+      setRecPaused(true);
+    } else if (rec.state === "paused") {
+      recStartRef.current = Date.now();
+      rec.resume();
+      setRecPaused(false);
+    }
+  };
+
+  const finishVoiceRecording = (sendIt: boolean) => {
+    cancelRecOnStopRef.current = !sendIt;
+    window.clearInterval(recTimerRef.current);
+    cancelAnimationFrame(analyserRafRef.current);
+    const rec = recorderRef.current;
+    setRecording(false);
+    setRecPaused(false);
+    setRecSeconds(0);
+    onSendTyping?.("cancel");
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    } else {
+      abortVoiceRecording();
+    }
+  };
+
+  const handleVoiceBtnClick = () => {
+    if (recording) {
+      finishVoiceRecording(true);
+    } else {
+      startVoiceRecording();
+    }
+  };
+
+  // Actions: Reactions, Pin, Forward, Soft-Delete, Transcribe, Video Status, Video Macro
+  const handleToggleReaction = useCallback(
+    async (msgId: number, emoji: string) => {
+      if (!selectedDialog?.id || !msgId) return;
+      const target = effectiveMessages.find((m) => Number(m.telegram_message_id || m.id) === msgId);
+      const curList = Array.isArray(target?.reactions) ? [...target.reactions] : [];
+      const existingIdx = curList.findIndex((r) => r.emoji === emoji);
+      let nextList: MessageReactionItem[];
+      if (existingIdx >= 0) {
+        const cur = curList[existingIdx];
+        if (cur.me) {
+          nextList =
+            cur.count <= 1
+              ? curList.filter((_, i) => i !== existingIdx)
+              : curList.map((r, i) => (i === existingIdx ? { ...r, count: r.count - 1, me: false } : r));
+        } else {
+          nextList = curList.map((r, i) =>
+            i === existingIdx ? { ...r, count: r.count + 1, me: true } : r,
+          );
+        }
+      } else {
+        nextList = [...curList, { emoji, count: 1, me: true }];
+      }
+
+      setLocalMsgPatches((prev) => ({
+        ...prev,
+        [msgId]: { ...(prev[msgId] || {}), reactions: nextList },
+      }));
+
+      if (onReactMessage) {
+        await onReactMessage(msgId, emoji);
+      } else {
+        await safeApiJson(`/api/dialogs/${selectedDialog.id}/messages/${msgId}/react`, "POST", {
+          emoji,
+        });
+      }
+    },
+    [effectiveMessages, onReactMessage, selectedDialog?.id],
+  );
+
+  const handleTogglePin = useCallback(
+    async (msgId: number, unpin = false) => {
+      if (!selectedDialog?.id || !msgId) return;
+      setLocalPinnedMsgId(unpin ? null : msgId);
+      setLocalMsgPatches((prev) => ({
+        ...prev,
+        [msgId]: { ...(prev[msgId] || {}), is_pinned: !unpin },
+      }));
+      if (onPinMessage) {
+        await onPinMessage(msgId, unpin);
+      } else {
+        await safeApiJson(`/api/dialogs/${selectedDialog.id}/messages/${msgId}/pin`, "POST", {
+          unpin,
+        });
+      }
+      flashToast(unpin ? "Сообщение откреплено" : "Сообщение закреплено в шапке");
+    },
+    [flashToast, onPinMessage, selectedDialog?.id],
+  );
+
+  const handleSoftDelete = useCallback(
+    async (msgId: number) => {
+      if (!selectedDialog?.id || !msgId) return;
+      setLocalMsgPatches((prev) => ({
+        ...prev,
+        [msgId]: {
+          ...(prev[msgId] || {}),
+          deleted_at: new Date().toISOString(),
+          deleted_by: "Влад",
+        },
+      }));
+      if (onDeleteMessage) {
+        await onDeleteMessage(msgId, true);
+      } else {
+        await safeApiJson(`/api/dialogs/${selectedDialog.id}/messages/${msgId}`, "DELETE");
+      }
+      flashToast("Удалено с сохранением в audit-log");
+    },
+    [flashToast, onDeleteMessage, selectedDialog?.id],
+  );
+
+  const handleTranscribe = useCallback(
+    async (msgId: number) => {
+      if (!selectedDialog?.id || !msgId) return;
+      if (onTranscribeMessage) {
+        await onTranscribeMessage(msgId);
+        return;
+      }
+      const res = await safeApiJson<{ text?: string; transcript_text?: string; status?: string }>(
+        `/api/dialogs/${selectedDialog.id}/messages/${msgId}/transcribe`,
+        "POST",
+      );
+      if (res && (res.text || res.transcript_text)) {
+        setLocalMsgPatches((prev) => ({
+          ...prev,
+          [msgId]: {
+            ...(prev[msgId] || {}),
+            transcript_text: res.text || res.transcript_text,
+            transcript_status: "done",
+          },
+        }));
+      }
+    },
+    [onTranscribeMessage, selectedDialog?.id],
+  );
+
+  const openForwardModal = async (msgId: number) => {
+    let pool = allDialogs || [];
+    if (!pool.length) {
+      const res = await safeApiJson<{ dialogs?: DialogItem[] } | DialogItem[]>(
+        "/api/inbox?crm_only=1",
+        "GET",
+      );
+      if (Array.isArray(res)) pool = res;
+      else if (res && Array.isArray(res.dialogs)) pool = res.dialogs;
+    }
+    setForwardState({
+      open: true,
+      msgId,
+      search: "",
+      dialogs: pool.filter((d) => Number(d.id) !== Number(selectedDialog?.id)),
+    });
+  };
+
+  const executeForward = async (targetDialogId: number) => {
+    const msgId = forwardState.msgId;
+    if (!selectedDialog?.id || !msgId) return;
+    setForwardState((cur) => ({ ...cur, open: false }));
+    if (onForwardMessage) {
+      await onForwardMessage(msgId, targetDialogId);
+    } else {
+      await safeApiJson(`/api/dialogs/${selectedDialog.id}/messages/${msgId}/forward`, "POST", {
+        target_dialog_id: targetDialogId,
+      });
+    }
+    flashToast("Сообщение переслано");
+  };
+
+  const handleVideoStatusChange = async (nextStatus: string) => {
+    setVideoMenuOpen(false);
+    setLocalVideoStatus(nextStatus);
+    const leadId = selectedLead?.id ?? selectedDialog?.lead_id ?? null;
+    if (leadId) {
+      if (onPatchLeadField) {
+        await onPatchLeadField(leadId, { video_status: nextStatus });
+      } else {
+        await safeApiJson(`/api/leads/${leadId}`, "PATCH", { video_status: nextStatus });
+      }
+    }
+    const label = VIDEO_STATUS_OPTIONS.find((v) => v.key === nextStatus)?.label || nextStatus;
+    flashToast(`Видосы: ${label}`);
+  };
+
+  const handleExecuteVideoMacro = async () => {
+    if (!selectedDialog?.id) return;
+    setMacroMenuOpen(false);
+    const macroSnippet = snippets.find((s) => s.shortcut === "/videos-macro");
+    const macroText = renderSnippetTemplate(
+      macroSnippet?.body ||
+        "Собрали 3 тестовых ролика под ваш продукт (с разными хуками на 0–3 сек). Посмотрите, какой угол ближе по подаче — допилим или сразу уйдём в пакет 30 шт/мес.",
+      selectedDialog,
+      selectedLead,
+    );
+    const leadId = selectedLead?.id ?? selectedDialog.lead_id ?? null;
+    const sendOutcome = await onSendText(macroText);
+    if (sendOutcome === "rejected") return;
+    if (leadId) {
+      if (onRunVideoMacro) {
+        await onRunVideoMacro(leadId, selectedDialog.id);
+      } else {
+        await safeApiJson(`/api/leads/${leadId}/macros/videos-sent`, "POST", { snooze_hours: 24 });
+      }
+      setLocalVideoStatus("videos_sent");
+      flashToast("Макрос выполнен: видосы отправлены + Snooze 24ч");
+    } else {
+      flashToast("Шаблон видосов отправлен в чат");
     }
   };
 
   const msgById = useMemo(() => {
-    const map = new Map<number, MessageItem>();
-    for (const m of messages) {
+    const map = new Map<number, ExtendedMessageItem>();
+    for (const m of effectiveMessages) {
       if (m.telegram_message_id != null) map.set(Number(m.telegram_message_id), m);
       if (m.id != null) map.set(Number(m.id), m);
     }
     return map;
-  }, [messages]);
+  }, [effectiveMessages]);
 
   const ownerAcc = selectedDialog
     ? accounts.find((a) => Number(a.id) === Number(selectedDialog.account_id)) || null
     : null;
   const provider = normalizeProvider(selectedDialog?.provider || ownerAcc?.provider);
-  const ownerAccLabel =
-    ownerAcc?.telegram_name || ownerAcc?.phone || accountDisplayHandle(ownerAcc);
   const contactName = selectedDialog?.name || selectedDialog?.title || "Без имени";
-  const contactHint = selectedDialog?.username
-    ? `@${selectedDialog.username.replace(/^@+/, "")}${selectedDialog.phone ? ` · ${selectedDialog.phone}` : ""}`
-    : selectedDialog?.phone || "без ника";
+  const contactCompany =
+    selectedLead?.company || selectedDialog?.lead_company || selectedDialog?.company || "";
+  const contactHandle = selectedDialog?.username
+    ? `@${selectedDialog.username.replace(/^@+/, "")}`
+    : selectedDialog?.phone || "";
   const currentStageKey = selectedLead?.status || selectedDialog?.lead_status || "";
   const currentStageLabel =
-    stages.find((s) => s.key === currentStageKey)?.label || currentStageKey;
+    stages.find((s) => s.key === currentStageKey)?.label || currentStageKey || "Стадия";
+  const currentStageColor =
+    stages.find((s) => s.key === currentStageKey)?.color ||
+    STAGE_COLOR_MAP[currentStageKey] ||
+    "#8E8E93";
+
+  const currentVideoKey =
+    localVideoStatus || extLead?.video_status || extDialog?.video_status || "none";
+  const currentVideoMeta =
+    VIDEO_STATUS_OPTIONS.find((v) => v.key === currentVideoKey) || VIDEO_STATUS_OPTIONS[0];
+
   const tgLinks = selectedDialog ? buildTelegramLinks(selectedDialog, selectedLead) : null;
-  const ownerQuota = ownerAcc ? accountRemainingQuota(ownerAcc) : null;
   const peerDialogAccountIds = new Set(
     (selectedDialog?.peer_dialogs || []).map((p) => Number(p.account_id)),
   );
@@ -670,10 +1409,34 @@ export function ThreadPane({
     });
   }, [accounts, peerDialogAccountIds]);
 
+  const pinnedMessage = useMemo(() => {
+    if (localPinnedMsgId) {
+      const found = msgById.get(localPinnedMsgId);
+      if (found && !found.deleted_at) return found;
+    }
+    const pinnedList = effectiveMessages.filter((m) => Boolean(m.is_pinned) && !m.deleted_at);
+    return pinnedList.length ? pinnedList[pinnedList.length - 1] : null;
+  }, [effectiveMessages, localPinnedMsgId, msgById]);
+
+  const hasText = composerText.trim().length > 0;
+  const otherPresence = (presenceUsers || []).filter((p) =>
+    selectedDialog ? Number(p.dialog_id) === Number(selectedDialog.id) : false,
+  );
+  const presenceLabel = otherPresence.length
+    ? `${otherPresence[0].user_name} в чате`
+    : "";
+
+  const closeAllOverlays = () => {
+    setContextMenu((cur) => (cur.open ? { ...cur, open: false } : cur));
+    setMacroMenuOpen(false);
+    setAttachMenuOpen(false);
+    setScheduleMenuOpen(false);
+  };
+
   return (
     <section
       id="s05"
-      className={`surface-box pane-col chat-pane inbox-v2-center${dragOver ? " is-dragover" : ""}`}
+      className={`surface-box pane-col chat-pane inbox-v2-center thread-pane${dragOver ? " is-dragover" : ""}`}
       aria-labelledby="s05-title"
       onDragOver={(ev) => {
         ev.preventDefault();
@@ -687,6 +1450,8 @@ export function ThreadPane({
         if (file) await uploadFile(file);
       }}
     >
+      <div className="ambient-glow" aria-hidden="true" />
+
       <div className="pane-head inbox-v2-center-head">
         <div className="row">
           <button
@@ -730,61 +1495,152 @@ export function ThreadPane({
           hidden={threadViewState !== "filled"}
         >
           {selectedDialog && tgLinks ? (
-            <div id="thread-head" className="thread-head">
-              <div className="thread-head-top">
+            <>
+              <header id="thread-head" className="thread-header thread-head">
                 <div
-                  className="thread-title-group thread-title-trigger"
+                  className="thread-peer thread-title-trigger"
                   title="Открыть полный профиль клиента"
                   onClick={onOpenFullProfile}
                 >
-                  <Avatar
+                  <PeerAvatar
                     src={selectedDialog.avatar_url || `/api/dialogs/${selectedDialog.id}/avatar`}
                     name={contactName}
-                    size="md"
-                    tooltip={false}
-                    role="presentation"
-                    aria-hidden="true"
+                    online={Boolean(extDialog?.online)}
                   />
-                  <span
-                    className={`channel-badge ${provider === "whatsapp" ? "channel-wa" : "channel-tg"}`}
-                  >
-                    {provider === "whatsapp" ? "WA" : "TG"}
-                  </span>
-                  <div className="thread-identity">
-                    <div className="thread-identity-name-row">
-                      <h3 className="name">{contactName}</h3>
-                      {currentStageLabel ? (
-                        <Badge variant="info" label={currentStageLabel} />
+                  <div className="thread-peer-meta">
+                    <h3 className="thread-title-h1 name">{contactName}</h3>
+                    <div className="thread-subtitle">
+                      {provider === "whatsapp" ? (
+                        <span className="channel-badge channel-wa">WA</span>
                       ) : null}
-                    </div>
-                    <div className="thread-identity-sub">
-                      <span className="hint">{contactHint}</span>
-                      <span className="hint">·</span>
-                      <span className="hint">{`С аккаунта ${ownerAccLabel}`}</span>
+                      <span>{contactCompany || contactHandle || "Telegram"}</span>
+                      {extDialog?.online ? (
+                        <>
+                          <span>·</span>
+                          <span className="is-online">{extDialog.status_text || "в сети"}</span>
+                        </>
+                      ) : extDialog?.status_text ? (
+                        <>
+                          <span>·</span>
+                          <span>{extDialog.status_text}</span>
+                        </>
+                      ) : null}
+                      {presenceLabel ? (
+                        <>
+                          <span>·</span>
+                          <span className="presence-inline">
+                            <span className="presence-dot" />
+                            {presenceLabel}
+                          </span>
+                        </>
+                      ) : null}
                     </div>
                   </div>
                 </div>
 
-                <div className="thread-head-actions">
-                  {/* Account Picker Popover (native popover="auto", zero role="menu") */}
+                <div className="thread-actions thread-head-controls">
+                  {/* Quiet Stage Selector */}
+                  <div className="thread-hdr-dd-wrap">
+                    <button
+                      type="button"
+                      className="ghost-ctrl"
+                      id="hdrStageBtn"
+                      title="Стадия сделки"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setVideoMenuOpen(false);
+                        setStageMenuOpen((v) => !v);
+                      }}
+                    >
+                      <span className="stage-dot" style={{ background: currentStageColor }} />
+                      <span>{currentStageLabel}</span>
+                      <ChevronDown size={11} aria-hidden="true" />
+                    </button>
+                    {stageMenuOpen ? (
+                      <div className="floating-popover open thread-hdr-popover" role="listbox">
+                        {stages.map((st) => {
+                          const isActive = Boolean(currentStageKey && st.key === currentStageKey);
+                          const stColor = st.color || STAGE_COLOR_MAP[st.key] || "#8E8E93";
+                          return (
+                            <button
+                              key={st.key}
+                              type="button"
+                              className="pop-item"
+                              data-stage-move={st.key}
+                              aria-pressed={isActive ? "true" : "false"}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setStageMenuOpen(false);
+                                onMoveStage(st.key);
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                                <span className="stage-dot" style={{ background: stColor }} />
+                                {st.label}
+                              </span>
+                              {isActive ? <Check size={13} style={{ color: "var(--accent)" }} aria-hidden="true" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* Quiet Videos Status Selector */}
+                  <div className="thread-hdr-dd-wrap">
+                    <button
+                      type="button"
+                      className="ghost-ctrl"
+                      id="hdrVideoBtn"
+                      title="Статус видосов"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setStageMenuOpen(false);
+                        setVideoMenuOpen((v) => !v);
+                      }}
+                    >
+                      <span className="stage-dot" style={{ background: currentVideoMeta.color }} />
+                      <span>{currentVideoMeta.label}</span>
+                      <ChevronDown size={11} aria-hidden="true" />
+                    </button>
+                    {videoMenuOpen ? (
+                      <div className="floating-popover open thread-hdr-popover" role="listbox">
+                        {VIDEO_STATUS_OPTIONS.map((vo) => {
+                          const isActive = vo.key === currentVideoKey;
+                          return (
+                            <button
+                              key={vo.key}
+                              type="button"
+                              className="pop-item"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                handleVideoStatusChange(vo.key);
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                                <span className="stage-dot" style={{ background: vo.color }} />
+                                {vo.label}
+                              </span>
+                              {isActive ? <Check size={13} style={{ color: "var(--accent)" }} aria-hidden="true" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* @ Account Picker & Thread Actions Popover */}
                   <div className="inbox-anchor-wrap">
                     <button
                       type="button"
                       id="inbox-account-picker-btn"
-                      className="btn secondary sm inbox-account-picker-trigger"
+                      className="hdr-icon-btn"
                       popoverTarget="inbox-account-picker-popover"
                       disabled={switchingAccount}
+                      title={`Аккаунт отправки: ${accountDisplayHandle(ownerAcc)} · Действия с чатом`}
+                      aria-label="Аккаунт отправки и действия с чатом"
                     >
-                      <span>{accountDisplayHandle(ownerAcc)}</span>
-                      {ownerQuota ? (
-                        <span className="inbox-quota-mono">
-                          {`${ownerQuota.remaining}/${ownerQuota.limit}`}
-                        </span>
-                      ) : null}
-                      {(selectedDialog.peer_dialogs?.length || 0) > 1 ? (
-                        <Badge variant="blue" label={selectedDialog.peer_dialogs!.length} />
-                      ) : null}
-                      <ChevronDown size={13} aria-hidden="true" />
+                      <AtSign size={15} aria-hidden="true" />
                     </button>
 
                     <div
@@ -795,7 +1651,9 @@ export function ThreadPane({
                     >
                       <div className="inbox-popover-head">
                         <strong>Аккаунт для переписки</strong>
-                        <span className="hint">Переключение сессии для этого клиента</span>
+                        <span className="hint">
+                          Сейчас: {accountDisplayHandle(ownerAcc)}
+                        </span>
                       </div>
                       <div className="inbox-account-picker-list">
                         {sortedPickerAccounts.map((acc) => {
@@ -846,6 +1704,65 @@ export function ThreadPane({
                           );
                         })}
                       </div>
+
+                      <div className="pop-sep" />
+
+                      <a
+                        id="thread-open-tg-btn"
+                        className="pop-item"
+                        href={tgLinks.href}
+                        data-fallback-url={tgLinks.fallbackUrl}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        title={tgLinks.title}
+                        onClick={() => accountPopoverRef.current?.hidePopover?.()}
+                      >
+                        <span>{tgLinks.label}</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        id="mark-unread"
+                        className="pop-item"
+                        onClick={() => {
+                          accountPopoverRef.current?.hidePopover?.();
+                          onMarkUnread();
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                          <MailOpen size={14} aria-hidden="true" />
+                          Пометить непрочитанным
+                        </span>
+                      </button>
+
+                      {onChatState ? (
+                        <button
+                          type="button"
+                          className="pop-item"
+                          onClick={() => {
+                            accountPopoverRef.current?.hidePopover?.();
+                            onChatState(selectedDialog.id, { archived: !extDialog?.archived });
+                          }}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                            <Archive size={14} aria-hidden="true" />
+                            {extDialog?.archived ? "Вернуть из архива" : "В архив"}
+                          </span>
+                        </button>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        id="open-deal-popup-btn"
+                        className="pop-item"
+                        onClick={() => {
+                          accountPopoverRef.current?.hidePopover?.();
+                          onOpenDealPopup();
+                        }}
+                      >
+                        <span>Карточка сделки</span>
+                      </button>
+
                       <div className="inbox-popover-footer">
                         <button
                           type="button"
@@ -862,510 +1779,699 @@ export function ThreadPane({
                     </div>
                   </div>
 
-                  <a
-                    id="thread-open-tg-btn"
-                    className="btn secondary sm thread-open-tg-btn"
-                    href={tgLinks.href}
-                    data-fallback-url={tgLinks.fallbackUrl}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    title={tgLinks.title}
-                  >
-                    {tgLinks.label}
-                  </a>
-
+                  {/* In-thread Search */}
                   <button
                     type="button"
-                    id="open-client-profile-btn"
-                    className="btn primary sm"
-                    onClick={onOpenFullProfile}
+                    id="thread-search-toggle"
+                    className={`hdr-icon-btn${threadSearchOpen ? " active" : ""}`}
+                    title="Поиск в переписке"
+                    aria-label="Поиск в переписке"
+                    onClick={() => {
+                      setThreadSearchOpen((v) => {
+                        const next = !v;
+                        if (next) {
+                          window.setTimeout(() => threadSearchInputRef.current?.focus(), 20);
+                        } else {
+                          setThreadSearchQuery("");
+                        }
+                        return next;
+                      });
+                    }}
                   >
-                    👤 Профиль
+                    <Search size={15} aria-hidden="true" />
                   </button>
 
-                  <button
-                    type="button"
-                    id="open-deal-popup-btn"
-                    className="btn secondary sm"
-                    onClick={onOpenDealPopup}
-                  >
-                    🗂 Карточка и заметки
-                  </button>
-
+                  {/* Toggle Dossier Panel */}
                   <button
                     type="button"
                     id="inbox-toggle-panel-btn"
-                    className="btn ghost sm"
+                    className={`hdr-icon-btn${isClientPanelOpen ? " active" : ""}`}
                     aria-pressed={isClientPanelOpen ? "true" : "false"}
-                    title="Боковая панель клиента"
+                    title="Панель Досье"
+                    aria-label="Показать или скрыть Досье"
                     onClick={onToggleClientPanel}
                   >
-                    <PanelRight size={14} aria-hidden="true" />
+                    <PanelRight size={15} aria-hidden="true" />
                   </button>
 
-                  <div className="inbox-anchor-wrap">
-                    <button
-                      type="button"
-                      id="inbox-shortcuts-btn"
-                      className="btn ghost sm"
-                      popoverTarget="inbox-shortcuts-popover"
-                      title="Горячие клавиши (?)"
-                      aria-label="Горячие клавиши"
-                    >
-                      <SafeKbd keys="?" />
-                    </button>
-                    <div
-                      id="inbox-shortcuts-popover"
-                      ref={shortcutsPopoverRef}
-                      popover="auto"
-                      className="inbox-popover inbox-shortcuts-popover"
-                    >
-                      <div className="inbox-popover-head">
-                        <strong>Быстрые клавиши</strong>
-                      </div>
-                      <ul className="inbox-shortcuts-list">
-                        <li><span>Следующий диалог</span><span><SafeKbd keys="j" /> / <SafeKbd keys="alt+down" /></span></li>
-                        <li><span>Предыдущий диалог</span><span><SafeKbd keys="k" /> / <SafeKbd keys="alt+up" /></span></li>
-                        <li><span>Следующий «Ждёт ответа»</span><SafeKbd keys="e" /></li>
-                        <li><span>Фокус в поиск</span><SafeKbd keys="/" /></li>
-                        <li><span>Быстрый шаблон 1–3</span><SafeKbd keys="mod+1" /></li>
-                        <li><span>Отправить / перенос</span><span><SafeKbd keys="enter" /> / <SafeKbd keys="shift+enter" /></span></li>
-                        <li><span>Отменить ответ/правку</span><SafeKbd keys="esc" /></li>
-                      </ul>
+                  {/* Hidden keyboard shortcuts popover (triggered via '?' shortcut) */}
+                  <div
+                    id="inbox-shortcuts-popover"
+                    ref={shortcutsPopoverRef}
+                    popover="auto"
+                    className="inbox-popover inbox-shortcuts-popover"
+                  >
+                    <div className="inbox-popover-head">
+                      <strong>Быстрые клавиши</strong>
                     </div>
+                    <ul className="inbox-shortcuts-list">
+                      <li><span>Следующий диалог</span><span><SafeKbd keys="j" /> / <SafeKbd keys="alt+down" /></span></li>
+                      <li><span>Предыдущий диалог</span><span><SafeKbd keys="k" /> / <SafeKbd keys="alt+up" /></span></li>
+                      <li><span>Следующий «Ждёт ответа»</span><SafeKbd keys="e" /></li>
+                      <li><span>Фокус в поиск</span><SafeKbd keys="/" /></li>
+                      <li><span>Быстрый шаблон 1–3</span><SafeKbd keys="mod+1" /></li>
+                      <li><span>Отправить / перенос</span><span><SafeKbd keys="enter" /> / <SafeKbd keys="shift+enter" /></span></li>
+                      <li><span>Отменить ответ/правку</span><SafeKbd keys="esc" /></li>
+                    </ul>
                   </div>
                 </div>
-              </div>
+              </header>
 
-              <div
-                id="inbox-stage-bar"
-                className="inbox-stage-bar"
-                role="group"
-                aria-label="Перенос по этапам воронки"
-              >
-                {stages.map((st) => {
-                  const isActive = Boolean(currentStageKey && st.key === currentStageKey);
-                  return (
-                    <button
-                      key={st.key}
-                      type="button"
-                      className={`inbox-stage-pill${isActive ? " is-active" : ""}`}
-                      data-stage-move={st.key}
-                      aria-pressed={isActive ? "true" : "false"}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        onMoveStage(st.key);
-                      }}
-                    >
-                      {st.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+              {/* Inline Thread Search Bar */}
+              {threadSearchOpen ? (
+                <div className="thread-search-bar open" id="threadSearchBar">
+                  <Search size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} aria-hidden="true" />
+                  <input
+                    ref={threadSearchInputRef}
+                    type="text"
+                    id="threadSearchInput"
+                    placeholder="Поиск по сообщениям и Whisper-расшифровкам..."
+                    value={threadSearchQuery}
+                    onChange={(ev) => {
+                      setThreadSearchQuery(ev.target.value);
+                      setThreadSearchCursor(0);
+                    }}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter") {
+                        ev.preventDefault();
+                        jumpSearchMatch(ev.shiftKey ? -1 : 1);
+                      } else if (ev.key === "Escape") {
+                        setThreadSearchOpen(false);
+                        setThreadSearchQuery("");
+                      }
+                    }}
+                  />
+                  <span className="thread-search-count">
+                    {`${searchMatchIds.length} совп.`}
+                  </span>
+                  {searchMatchIds.length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="hdr-icon-btn"
+                        aria-label="Предыдущее совпадение"
+                        onClick={() => jumpSearchMatch(-1)}
+                      >
+                        <ChevronUp size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="hdr-icon-btn"
+                        aria-label="Следующее совпадение"
+                        onClick={() => jumpSearchMatch(1)}
+                      >
+                        <ChevronDown size={14} aria-hidden="true" />
+                      </button>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    onClick={() => {
+                      setThreadSearchOpen(false);
+                      setThreadSearchQuery("");
+                    }}
+                  >
+                    Закрыть
+                  </button>
+                </div>
+              ) : null}
+
+              {/* Slim Pinned Bar (36px) */}
+              {pinnedMessage ? (
+                <div
+                  className="pinned-bar"
+                  id="pinnedBar"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    const pid = Number(pinnedMessage.telegram_message_id || pinnedMessage.id || 0);
+                    if (pid) scrollToQuotedMessage(pid);
+                  }}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter") {
+                      const pid = Number(pinnedMessage.telegram_message_id || pinnedMessage.id || 0);
+                      if (pid) scrollToQuotedMessage(pid);
+                    }
+                  }}
+                >
+                  <div className="pinned-bar-left">
+                    <span className="pinned-line" />
+                    <span className="pinned-text">
+                      <strong>Закреплено</strong>
+                      <span>
+                        {pinnedMessage.text ||
+                          pinnedMessage.transcript_text ||
+                          pinnedMessage.media_filename ||
+                          "Медиасообщение"}
+                      </span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="hdr-icon-btn"
+                    title="Открепить сообщение"
+                    aria-label="Открепить сообщение"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      const pid = Number(pinnedMessage.telegram_message_id || pinnedMessage.id || 0);
+                      if (pid) handleTogglePin(pid, true);
+                    }}
+                  >
+                    <Pin size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+            </>
           ) : null}
 
           <p id="thread-error" className="msg" role="alert" hidden={!threadError}>
             {threadError}
           </p>
 
-          <div className="inbox-v2-feed-wrap">
-            <ol
+          <div className="inbox-v2-feed-wrap messages-scroll-wrap">
+            {hasMoreMessages ? (
+              <div className="load-older-bar">
+                <button
+                  type="button"
+                  className="btn-subtle load-older-btn"
+                  disabled={loadingOlderMessages}
+                  onClick={triggerLoadOlder}
+                >
+                  {loadingOlderMessages ? (
+                    <>
+                      <Loader2 size={13} className="spin" aria-hidden="true" /> Загружаем ранние...
+                    </>
+                  ) : (
+                    "Загрузить ранние сообщения"
+                  )}
+                </button>
+              </div>
+            ) : null}
+
+            <ul
               id="messages"
               ref={msgListRef}
-              className="messages"
+              className="messages messages-scroll"
               onScroll={handleFeedScroll}
             >
-              {messages.map((message, index) => {
+              {feedEntries.map((entry, index) => {
+                if (entry.kind === "note") {
+                  const note = entry.note;
+                  return (
+                    <li key={`note:${note.id}`} className="msg-row note">
+                      <div className="note-card">
+                        <div className="note-header">
+                          <span className="note-author-wrap">
+                            <span className="note-author-initials">
+                              {getInitials(note.author_user || "В")}
+                            </span>
+                            <span>{`${note.author_user || "Влад"} → @команда`}</span>
+                          </span>
+                          <span className="note-meta">
+                            {`Только команда · ${formatBubbleTime(note.created_at) || "сейчас"}`}
+                          </span>
+                        </div>
+                        <div>{note.body}</div>
+                      </div>
+                    </li>
+                  );
+                }
+
+                const message = entry.msg;
                 const key = messageIdentityKey(message);
                 const msgId = message.telegram_message_id || message.id;
+                const numericMsgId = Number(msgId || 0);
                 const isOut = message.direction === "out";
                 const t = formatBubbleTime(message.sent_at);
+
                 const curDay = getDayKey(message.sent_at);
-                const prevDay = index > 0 ? getDayKey(messages[index - 1].sent_at) : "";
+                const prevEntry = index > 0 ? feedEntries[index - 1] : null;
+                const prevStamp =
+                  prevEntry?.kind === "message"
+                    ? prevEntry.msg.sent_at
+                    : prevEntry?.kind === "note"
+                      ? prevEntry.note.created_at
+                      : "";
+                const prevDay = prevStamp ? getDayKey(prevStamp) : "";
                 const showDayDivider = Boolean(curDay && curDay !== prevDay);
+
+                const nextEntry = index + 1 < feedEntries.length ? feedEntries[index + 1] : null;
+                const samePrev =
+                  !showDayDivider &&
+                  prevEntry?.kind === "message" &&
+                  !prevEntry.msg.deleted_at &&
+                  prevEntry.msg.direction === message.direction;
+                const sameNext =
+                  nextEntry?.kind === "message" &&
+                  !nextEntry.msg.deleted_at &&
+                  getDayKey(nextEntry.msg.sent_at) === curDay &&
+                  nextEntry.msg.direction === message.direction;
+
                 const quoted = message.reply_to_telegram_message_id
                   ? msgById.get(Number(message.reply_to_telegram_message_id))
                   : null;
                 const quotedText = quoted
-                  ? quoted.text || (quoted.media_type === "voice" ? "🎤 Голосовое сообщение" : "Вложение")
+                  ? quoted.text ||
+                    quoted.transcript_text ||
+                    (quoted.media_type === "voice"
+                      ? "Голосовое сообщение"
+                      : quoted.media_type === "video_note"
+                        ? "Видеокружок"
+                        : "Вложение")
                   : message.reply_to_telegram_message_id
                     ? `Сообщение #${message.reply_to_telegram_message_id}`
                     : "";
+
                 const mType = String(message.media_type || "").trim().toLowerCase();
-                const mediaUrl =
-                  message.media_url ||
-                  (selectedDialog?.id && msgId
-                    ? `/api/dialogs/${selectedDialog.id}/messages/${msgId}/media`
-                    : "");
+                const isVideoNote = mType === "video_note";
+                const isTransparentMedia = mType === "sticker" || mType === "gif" || mType === "animation";
+                const isDeleted = Boolean(message.deleted_at);
                 const safeHtml = sanitizeMessageHtml(message.formatted_html, message.text);
                 const hasText = Boolean(String(message.text || "").trim());
+                const isSearchHit = Boolean(numericMsgId && searchMatchSet.has(numericMsgId));
+                const isHighlighted =
+                  (highlightedMsgId != null && numericMsgId === highlightedMsgId) || isSearchHit;
+
+                const reactions = Array.isArray(message.reactions) ? message.reactions : [];
+
+                const hoverBarNode =
+                  !isDeleted && !message.localStatus && numericMsgId > 0 ? (
+                    <div className="msg-hover-react-bar">
+                      {TG_QUICK_REACTIONS.map((em) => (
+                        <button
+                          key={em}
+                          type="button"
+                          className="hover-react-btn"
+                          title={`Реакция ${em}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            handleToggleReaction(numericMsgId, em);
+                          }}
+                        >
+                          <span className="tg-emoji">{em}</span>
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="hover-react-btn"
+                        data-more-react={numericMsgId}
+                        title="Ещё реакции"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          const r = ev.currentTarget.getBoundingClientRect();
+                          setEmojiPickerState({
+                            open: true,
+                            mode: "reaction",
+                            targetMsgId: numericMsgId,
+                            anchorRect: {
+                              left: r.left,
+                              top: r.top,
+                              right: r.right,
+                              bottom: r.bottom,
+                            },
+                          });
+                        }}
+                      >
+                        +
+                      </button>
+                    </div>
+                  ) : null;
+
+                const reactionsRowNode =
+                  !isDeleted && reactions.length > 0 && numericMsgId > 0 ? (
+                    <div className="reactions-row">
+                      {reactions.map((r) => (
+                        <button
+                          key={r.emoji}
+                          type="button"
+                          className={`reaction-pill${r.me ? " reacted" : ""}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            handleToggleReaction(numericMsgId, r.emoji);
+                          }}
+                        >
+                          <span className="tg-emoji">{r.emoji}</span>
+                          {r.count > 1 ? (
+                            <span>{r.count}</span>
+                          ) : (
+                            <span
+                              className="react-mini-av"
+                              style={{ background: r.me ? "var(--accent)" : "#4B5563" }}
+                              title={r.me ? "Вы" : contactName}
+                            >
+                              {r.me ? "В" : getInitials(contactName).slice(0, 1)}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null;
+
+                const rowClasses = [
+                  isOut ? "out" : "in",
+                  "msg-row",
+                  samePrev ? "grouped" : "",
+                  sameNext ? "has-next-same" : "",
+                  mType ? `has-media media-${mType}` : "",
+                  message.edited_at ? "is-edited" : "",
+                  isHighlighted ? "is-highlighted flash-highlight" : "",
+                  message.localStatus ? `is-${message.localStatus}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
 
                 return (
                   <li
                     key={key}
                     id={msgId != null ? `msg-row-${msgId}` : undefined}
-                    className={`${isOut ? "out" : "in"}${mType ? ` has-media media-${mType}` : ""}${message.edited_at ? " is-edited" : ""}${highlightedMsgId != null && Number(msgId) === highlightedMsgId ? " is-highlighted" : ""}${message.localStatus ? ` is-${message.localStatus}` : ""}`}
+                    className={rowClasses}
                     data-time={t || undefined}
                     data-message-id={msgId != null ? String(msgId) : undefined}
                     data-edited={message.edited_at ? "true" : undefined}
+                    onContextMenu={(ev) => {
+                      if (isDeleted || message.localStatus) return;
+                      ev.preventDefault();
+                      closeAllOverlays();
+                      setContextMenu({
+                        open: true,
+                        x: ev.clientX,
+                        y: ev.clientY,
+                        message,
+                      });
+                    }}
                   >
                     {showDayDivider ? (
-                      <div className="msg-day-divider" role="separator">
+                      <div className="msg-day-divider date-divider" role="separator">
                         <span>{formatDayDividerLabel(message.sent_at)}</span>
                       </div>
                     ) : null}
 
-                    <ChatMessage sender={isOut ? "user" : "assistant"} density="compact">
-                      <ChatMessageBubble>
-                        {message.reply_to_telegram_message_id ? (
-                          <button
-                            type="button"
-                            className="msg-reply-quote msg-reply-quote-btn"
-                            onClick={() =>
-                              scrollToQuotedMessage(Number(message.reply_to_telegram_message_id))
-                            }
-                          >
-                            <span className="msg-reply-quote-bar" />
-                            <span className="msg-reply-quote-text">{quotedText}</span>
-                          </button>
-                        ) : null}
+                    {isDeleted ? (
+                      <div className="deleted-audit-pill">
+                        {`Удалено (audit-log · ${message.deleted_by || "Влад"})`}
+                      </div>
+                    ) : (
+                      <>
+                        {hoverBarNode}
 
-                        {mType === "voice" || mType === "audio" ? (
-                          <VoiceMessagePlayer dialogId={selectedDialog?.id || 0} message={message} />
-                        ) : mType === "photo" && mediaUrl ? (
-                          <a
-                            href={mediaUrl}
-                            target="_blank"
-                            rel="noreferrer noopener"
-                            className="msg-inline-photo-link"
-                          >
-                            <img src={mediaUrl} alt="" loading="lazy" className="msg-inline-photo" />
-                          </a>
-                        ) : mType === "video_note" ? (
-                          <div className="video-note-bubble" data-media-type="video_note">
-                            <div className="video-note-circle">
-                              <span className="video-note-icon">🎥</span>
-                              <span className="video-note-dur">
-                                {formatVoiceDuration(message.media_duration || message.media_meta?.duration || 10)}
-                              </span>
-                            </div>
-                            <a
-                              href={mediaUrl || "#"}
-                              target="_blank"
-                              rel="noreferrer noopener"
-                              className="media-download-link"
-                            >
-                              Открыть видеокружок ↗
-                            </a>
-                          </div>
-                        ) : mType ? (
-                          <div className={`media-attachment-card is-${mType}`} data-media-type={mType}>
-                            <span className="media-attachment-icon">
-                              {mType === "video" ? "🎬" : "📎"}
-                            </span>
-                            <div className="media-attachment-info">
-                              <strong className="media-attachment-name">
-                                {message.media_filename || message.media_meta?.filename || "Вложение"}
-                              </strong>
-                              <span className="hint">{message.media_mime || "Файл Telegram"}</span>
-                            </div>
-                            <a
-                              href={mediaUrl || "#"}
-                              target="_blank"
-                              rel="noreferrer noopener"
-                              className="btn secondary sm media-download-btn"
-                            >
-                              Открыть
-                            </a>
-                          </div>
-                        ) : null}
-
-                        {hasText || !mType ? (
+                        {isVideoNote ? (
                           <div
-                            className="msg-text"
-                            dangerouslySetInnerHTML={{ __html: safeHtml || "Вложение" }}
-                            onClick={(ev) => {
-                              const target = ev.target as HTMLElement | null;
-                              if (target?.classList?.contains("tg-spoiler")) {
-                                ev.stopPropagation();
-                                target.classList.toggle("is-revealed");
-                              }
+                            onDoubleClick={(ev) => {
+                              if ((ev.target as HTMLElement).closest("button")) return;
+                              if (numericMsgId) handleToggleReaction(numericMsgId, "❤️");
                             }}
-                          />
-                        ) : null}
-
-                        {message.is_snapshot_preview ? (
-                          <div className="meta snapshot-preview-note">
-                            Снимок последнего сообщения · подгружаем полную историю
+                          >
+                            <VideoNotePlayer
+                              dialogId={selectedDialog?.id || 0}
+                              message={message}
+                              timeLabel={t}
+                              isOut={isOut}
+                              onTranscribe={handleTranscribe}
+                            />
                           </div>
-                        ) : null}
+                        ) : (
+                          <div
+                            className={`bubble msg-meta-clear${
+                              mType === "photo" || mType === "album" ? " album-bubble" : ""
+                            }${isTransparentMedia ? " transparent-media-bubble" : ""}`}
+                            onDoubleClick={(ev) => {
+                              const tgt = ev.target as HTMLElement;
+                              if (
+                                tgt.closest("button") ||
+                                tgt.closest("a") ||
+                                tgt.closest(".waveform-bars") ||
+                                tgt.closest(".album-item") ||
+                                tgt.closest(".doc-card")
+                              ) {
+                                return;
+                              }
+                              if (numericMsgId) handleToggleReaction(numericMsgId, "❤️");
+                            }}
+                          >
+                            {message.forwarded_from ? (
+                              <div className="msg-forwarded-hdr">
+                                <Forward size={11} aria-hidden="true" />
+                                <span>{`Переслано от ${message.forwarded_from}`}</span>
+                              </div>
+                            ) : null}
 
-                        <div className="msg-meta">
-                          {!message.localStatus ? (
-                            <span className="msg-actions-inline">
+                            {message.reply_to_telegram_message_id ? (
                               <button
                                 type="button"
-                                className="msg-action-btn msg-reply-btn"
-                                title="Ответить на сообщение"
-                                aria-label="Ответить на сообщение"
-                                onClick={(ev) => {
-                                  ev.stopPropagation();
-                                  onSetEditing(null);
-                                  onSetReplyTo(message);
-                                  textareaRef.current?.focus();
-                                }}
+                                className="reply-quote msg-reply-quote-btn"
+                                onClick={() =>
+                                  scrollToQuotedMessage(Number(message.reply_to_telegram_message_id))
+                                }
                               >
-                                <CornerUpLeft size={11} aria-hidden="true" />
+                                <span className="reply-quote-author">
+                                  {quoted?.direction === "out" ? "Вы" : contactName}
+                                </span>
+                                <span className="reply-quote-text">{quotedText}</span>
                               </button>
-                              {isOut && msgId ? (
+                            ) : null}
+
+                            {mType === "voice" || mType === "audio" ? (
+                              <VoiceMessagePlayer
+                                dialogId={selectedDialog?.id || 0}
+                                message={message}
+                                onTranscribe={handleTranscribe}
+                              />
+                            ) : mType === "photo" || mType === "album" ? (
+                              <PhotoAlbumGrid
+                                dialogId={selectedDialog?.id || 0}
+                                message={message}
+                                onOpenLightbox={(photos, idx) =>
+                                  setLightbox({ open: true, photos, index: idx })
+                                }
+                              />
+                            ) : mType === "video" ? (
+                              <InlineVideoPlayer dialogId={selectedDialog?.id || 0} message={message} />
+                            ) : mType === "sticker" || mType === "gif" || mType === "animation" ? (
+                              <StickerOrGifMedia dialogId={selectedDialog?.id || 0} message={message} />
+                            ) : mType ? (
+                              <DocumentAttachmentCard
+                                dialogId={selectedDialog?.id || 0}
+                                message={message}
+                                onOpenPdfPreview={(payload) =>
+                                  setPdfPreview({ open: true, ...payload })
+                                }
+                              />
+                            ) : null}
+
+                            {hasText || !mType ? (
+                              <div
+                                className={`msg-text${mType === "photo" || mType === "album" ? " msg-caption" : ""}`}
+                                dangerouslySetInnerHTML={{ __html: safeHtml || "Вложение" }}
+                                onClick={(ev) => {
+                                  const target = ev.target as HTMLElement | null;
+                                  if (target?.classList?.contains("tg-spoiler")) {
+                                    ev.stopPropagation();
+                                    target.classList.toggle("is-revealed");
+                                  }
+                                }}
+                              />
+                            ) : null}
+
+                            {message.is_snapshot_preview ? (
+                              <div className="meta snapshot-preview-note">
+                                Снимок последнего сообщения · подгружаем полную историю
+                              </div>
+                            ) : null}
+
+                            <div className="msg-meta">
+                              {!message.localStatus ? (
+                                <span className="msg-actions-inline">
+                                  <button
+                                    type="button"
+                                    className="msg-action-btn msg-reply-btn"
+                                    title="Ответить на сообщение"
+                                    aria-label="Ответить на сообщение"
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      onSetEditing(null);
+                                      onSetReplyTo(message);
+                                      textareaRef.current?.focus();
+                                    }}
+                                  >
+                                    <CornerUpLeft size={11} aria-hidden="true" />
+                                  </button>
+                                  {isOut && msgId ? (
+                                    <button
+                                      type="button"
+                                      className="msg-action-btn msg-edit-btn"
+                                      title="Редактировать сообщение"
+                                      aria-label="Редактировать сообщение"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        onSetReplyTo(null);
+                                        onSetEditing(message);
+                                      }}
+                                    >
+                                      <Pencil size={11} aria-hidden="true" />
+                                    </button>
+                                  ) : null}
+                                  {message.text ? (
+                                    <button
+                                      type="button"
+                                      className="msg-action-btn msg-copy-btn"
+                                      title="Копировать текст"
+                                      aria-label="Копировать текст"
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        copyToClipboard(message.text || "");
+                                        flashToast("Скопировано");
+                                      }}
+                                    >
+                                      <Copy size={11} aria-hidden="true" />
+                                    </button>
+                                  ) : null}
+                                </span>
+                              ) : null}
+
+                              {message.edited_at ? (
+                                <span className="msg-edited-badge" title={`Изменено: ${message.edited_at}`}>
+                                  изменено
+                                </span>
+                              ) : null}
+
+                              {t ? <span className="msg-time">{t}</span> : null}
+
+                              {message.localStatus === "sending" ? (
+                                <span className="msg-local-status hint">Отправка…</span>
+                              ) : message.localStatus === "failed" ? (
                                 <button
                                   type="button"
-                                  className="msg-action-btn msg-edit-btn"
-                                  title="Редактировать сообщение"
-                                  aria-label="Редактировать сообщение"
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    onSetReplyTo(null);
-                                    onSetEditing(message);
-                                  }}
+                                  className="msg-retry-btn"
+                                  onClick={() =>
+                                    onSendText(message.text || "", { tempIdToRetry: message.clientTempId })
+                                  }
                                 >
-                                  <Pencil size={11} aria-hidden="true" />
+                                  <RotateCcw size={11} aria-hidden="true" /> Повторить
                                 </button>
-                              ) : null}
-                              {message.text ? (
-                                <button
-                                  type="button"
-                                  className="msg-action-btn msg-copy-btn"
-                                  title="Копировать текст"
-                                  aria-label="Копировать текст"
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    copyToClipboard(message.text || "");
-                                  }}
+                              ) : isOut ? (
+                                <span
+                                  className={`msg-read-check${message.read_at ? " is-read" : ""}`}
+                                  title={message.read_at ? `Прочитано: ${message.read_at}` : "Отправлено"}
                                 >
-                                  <Copy size={11} aria-hidden="true" />
-                                </button>
+                                  {message.read_at ? (
+                                    <CheckCheck size={13} aria-hidden="true" />
+                                  ) : (
+                                    <Check size={13} aria-hidden="true" />
+                                  )}
+                                </span>
                               ) : null}
-                            </span>
-                          ) : null}
+                            </div>
+                          </div>
+                        )}
 
-                          {message.edited_at ? (
-                            <span className="msg-edited-badge" title={`Изменено: ${message.edited_at}`}>
-                              изменено
-                            </span>
-                          ) : null}
-
-                          {t ? <span className="msg-time">{t}</span> : null}
-
-                          {message.localStatus === "sending" ? (
-                            <span className="msg-local-status hint">Отправка…</span>
-                          ) : message.localStatus === "failed" ? (
-                            <button
-                              type="button"
-                              className="msg-retry-btn"
-                              onClick={() =>
-                                onSendText(message.text || "", { tempIdToRetry: message.clientTempId })
-                              }
-                            >
-                              <RotateCcw size={11} aria-hidden="true" /> Повторить
-                            </button>
-                          ) : isOut ? (
-                            <span
-                              className={`msg-read-check${message.read_at ? " is-read" : ""}`}
-                              title={message.read_at ? `Прочитано: ${message.read_at}` : "Отправлено"}
-                            >
-                              {message.read_at ? (
-                                <CheckCheck size={13} aria-hidden="true" />
-                              ) : (
-                                <Check size={13} aria-hidden="true" />
-                              )}
-                            </span>
-                          ) : null}
-                        </div>
-                      </ChatMessageBubble>
-                    </ChatMessage>
+                        {reactionsRowNode}
+                      </>
+                    )}
                   </li>
                 );
               })}
-            </ol>
+            </ul>
 
-            {unreadBelowCount > 0 ? (
+            {unreadBelowCount > 0 || showScrollBottomBtn ? (
               <button
                 type="button"
                 className="inbox-jump-bottom-pill"
                 onClick={scrollToBottom}
               >
                 <ArrowDown size={13} aria-hidden="true" />
-                {`Новые сообщения (${unreadBelowCount})`}
+                {unreadBelowCount > 0 ? `Новые сообщения (${unreadBelowCount})` : "Вниз"}
               </button>
             ) : null}
           </div>
 
-          <p id="thread-gap" className="hint empty-state" hidden={messages.length > 0}>
+          <p id="thread-gap" className="hint empty-state" hidden={feedEntries.length > 0}>
             Сообщений пока нет
           </p>
 
-          <div
-            id="reply-snippets-bar"
-            className="snippets-bar reply-snippets-bar"
-            aria-label="Быстрые шаблоны для чата"
-          >
-            <div className="snippets-bar-top">
-              <span className="snippets-bar-label">Шаблоны:</span>
-              <div id="reply-snippets-list" className="snippets-chips-row">
-                {snippets.map((snippet) => (
-                  <div
-                    key={snippet.id}
-                    className="snippet-chip"
-                    data-snippet-id={String(snippet.id)}
-                    data-snippet-shortcut={snippet.shortcut}
+          {/* Floating 1-Row Pill Composer */}
+          <div className="composer-wrap">
+            <div className="composer-inner">
+              {localToast || snippetStatus ? (
+                <div
+                  id={snippetStatus ? "snippet-copy-status" : undefined}
+                  className="composer-status-toast"
+                  role="status"
+                >
+                  {localToast || snippetStatus}
+                </div>
+              ) : null}
+
+              {/* Reply / Edit Context Banner */}
+              <div
+                id="reply-context-bar"
+                className={`composer-reply-banner${editingMessage || replyToMessage ? " open" : ""}`}
+                data-context-mode={editingMessage ? "edit" : replyToMessage ? "reply" : undefined}
+                hidden={!editingMessage && !replyToMessage}
+              >
+                <div className="reply-context-body">
+                  <strong id="reply-context-title">
+                    {editingMessage
+                      ? "Редактирование сообщения"
+                      : replyToMessage?.direction === "out"
+                        ? "Ответ на ваше сообщение"
+                        : `Ответ для ${contactName}`}
+                  </strong>
+                  <span id="reply-context-preview" className="hint">
+                    {editingMessage
+                      ? editingMessage.text || "Сообщение"
+                      : replyToMessage?.text || "Голосовое / вложение"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  id="reply-context-cancel"
+                  className="comp-btn"
+                  style={{ width: "26px", height: "26px" }}
+                  aria-label="Отменить"
+                  onClick={() => {
+                    const wasEdit = Boolean(editingMessage);
+                    onSetEditing(null);
+                    onSetReplyTo(null);
+                    if (wasEdit) {
+                      setComposerText(selectedDialog ? readDraft(selectedDialog) : "");
+                    }
+                  }}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+
+              {/* Optional compact formatting strip */}
+              {showFormatBar ? (
+                <div className="composer-format-strip" role="toolbar" aria-label="Форматирование">
+                  <button type="button" className="btn-subtle" onClick={() => applyFormat("bold")}>
+                    <strong>B</strong>
+                  </button>
+                  <button type="button" className="btn-subtle" onClick={() => applyFormat("italic")}>
+                    <em>I</em>
+                  </button>
+                  <button type="button" className="btn-subtle" onClick={() => applyFormat("code")}>
+                    <code>&lt;/&gt;</code>
+                  </button>
+                  <button type="button" className="btn-subtle" onClick={() => applyFormat("quote")}>
+                    ❝
+                  </button>
+                  <button type="button" className="btn-subtle" onClick={() => applyFormat("spoiler")}>
+                    Спойлер
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    onClick={onOpenDealPopup}
+                    title="Открыть карточку сделки"
                   >
-                    <button
-                      type="button"
-                      className="snippet-chip-btn"
-                      data-snippet-id={String(snippet.id)}
-                      data-snippet-shortcut={snippet.shortcut}
-                      title={snippet.body}
-                      onClick={() => applySnippet(snippet)}
-                    >
-                      <code>{snippet.shortcut}</code>
-                      <span>{snippet.title}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="snippet-delete-btn"
-                      data-delete-snippet-id={String(snippet.id)}
-                      data-delete-snippet-shortcut={snippet.shortcut}
-                      title={`Удалить шаблон ${snippet.shortcut}`}
-                      aria-label={`Удалить шаблон ${snippet.shortcut}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        onDeleteSnippet(snippet.id);
-                      }}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div id="reply-snippets-suggest" className="snippets-suggest" hidden={slashMatches.length === 0}>
-              {slashMatches.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="btn ghost sm snippet-suggest-btn"
-                  data-suggest-shortcut={item.shortcut}
-                  onClick={() => applySnippet(item)}
-                >
-                  {`${item.shortcut} · ${item.title}`}
-                </button>
-              ))}
-            </div>
-            <p
-              id="snippet-copy-status"
-              className="hint snippet-copy-status"
-              role="status"
-              hidden={!snippetStatus}
-            >
-              {snippetStatus}
-            </p>
-          </div>
+                    Карточка
+                  </button>
+                </div>
+              ) : null}
 
-          <div
-            id="reply-context-bar"
-            className="reply-context-bar"
-            data-context-mode={editingMessage ? "edit" : replyToMessage ? "reply" : undefined}
-            hidden={!editingMessage && !replyToMessage}
-          >
-            <div className="reply-context-body">
-              <strong id="reply-context-title">
-                {editingMessage
-                  ? "✏️ Редактирование сообщения"
-                  : replyToMessage?.direction === "out"
-                    ? "↩️ Ответ на ваше сообщение"
-                    : "↩️ Ответ клиенту"}
-              </strong>
-              <span id="reply-context-preview" className="hint">
-                {editingMessage
-                  ? editingMessage.text || "Сообщение"
-                  : replyToMessage?.text || "Голосовое / вложение"}
-              </span>
-            </div>
-            <button
-              type="button"
-              id="reply-context-cancel"
-              className="btn ghost sm"
-              aria-label="Отменить"
-              onClick={() => {
-                const wasEdit = Boolean(editingMessage);
-                onSetEditing(null);
-                onSetReplyTo(null);
-                if (wasEdit) {
-                  setComposerText(selectedDialog ? readDraft(selectedDialog) : "");
-                }
-              }}
-            >
-              ×
-            </button>
-          </div>
-
-          <form id="reply-form" className="reply-form" onSubmit={handleSubmit}>
-            <div
-              id="reply-format-bar"
-              className="reply-format-bar"
-              role="toolbar"
-              aria-label="Форматирование и вложения"
-            >
-              <div className="reply-format-group">
-                <button
-                  type="button"
-                  className="btn ghost sm fmt-btn"
-                  data-fmt="bold"
-                  title="Жирный (**текст**)"
-                  onClick={() => applyFormat("bold")}
-                >
-                  <strong>B</strong>
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm fmt-btn"
-                  data-fmt="italic"
-                  title="Курсив (*текст*)"
-                  onClick={() => applyFormat("italic")}
-                >
-                  <em>I</em>
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm fmt-btn"
-                  data-fmt="code"
-                  title="Код (`код`)"
-                  onClick={() => applyFormat("code")}
-                >
-                  <code>&lt;/&gt;</code>
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm fmt-btn"
-                  data-fmt="quote"
-                  title="Цитата (> текст)"
-                  onClick={() => applyFormat("quote")}
-                >
-                  ❝
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm fmt-btn"
-                  data-fmt="spoiler"
-                  title="Спойлер (||скрытый||)"
-                  onClick={() => applyFormat("spoiler")}
-                >
-                  ▒▒
-                </button>
-              </div>
-              <div className="reply-media-group">
+              <form id="reply-form" className="reply-form" onSubmit={(ev) => handleSubmit(ev)}>
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1377,92 +2483,730 @@ export function ThreadPane({
                     ev.target.value = "";
                   }}
                 />
-                <button
-                  type="button"
-                  id="reply-attach-btn"
-                  className="btn secondary sm"
-                  title="Прикрепить файл, фото или аудио"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  📎 Прикрепить файл
-                </button>
-                <button
-                  type="button"
-                  id="reply-voice-btn"
-                  className="btn secondary sm"
-                  data-recording={recording ? "true" : "false"}
-                  title="Записать голосовое сообщение"
-                  onClick={handleVoiceToggle}
-                >
-                  {recording ? "⏹ Отправить ГС" : "🎤 Голосовое"}
-                </button>
-                <span id="reply-voice-timer" className="voice-timer" hidden={!recording}>
-                  {`● ${formatVoiceDuration(recSeconds)}`}
-                </span>
-              </div>
-            </div>
 
-            <label htmlFor="reply-text">Ответ</label>
-            <textarea
-              ref={textareaRef}
-              id="reply-text"
-              name="text"
-              value={composerText}
-              onChange={(ev) => handleTextChange(ev.target.value)}
-              onPaste={handlePaste}
-              onKeyDown={(ev) => {
-                if ((ev.metaKey || ev.ctrlKey) && ["1", "2", "3"].includes(ev.key)) {
-                  const idx = Number(ev.key) - 1;
-                  if (snippets[idx]) {
-                    ev.preventDefault();
-                    applySnippet(snippets[idx]);
-                  }
-                  return;
-                }
-                if (ev.key === "Tab" && slashMatches.length > 0) {
-                  ev.preventDefault();
-                  applySnippet(slashMatches[0]);
-                  return;
-                }
-                if (ev.key === "Enter" && !ev.shiftKey) {
-                  ev.preventDefault();
-                  handleSubmit();
-                  return;
-                }
-                if (ev.key === "Escape" && (editingMessage || replyToMessage)) {
-                  ev.preventDefault();
-                  const wasEdit = Boolean(editingMessage);
-                  onSetEditing(null);
-                  onSetReplyTo(null);
-                  if (wasEdit) {
-                    setComposerText(selectedDialog ? readDraft(selectedDialog) : "");
-                  }
-                }
-              }}
-              placeholder="Напишите сообщение (поддерживается **жирный**, *курсив*, `код`) или введите / для шаблона..."
-            />
+                <div className={`composer-pill${noteMode ? " note-active" : ""}`} id="composerPill">
+                  {recording ? (
+                    <div className="voice-rec-bar open" id="voiceRecBar">
+                      <div className="rec-indicator">
+                        <span className="rec-dot" />
+                        <span id="reply-voice-timer">{formatRecordingTimer(recSeconds)}</span>
+                      </div>
+                      <div className="rec-live-wave" aria-hidden="true">
+                        {liveWaveBars.map((h, idx) => (
+                          <span key={idx} className="rec-live-bar" style={{ height: `${h}%` }} />
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-subtle"
+                        style={{ color: "var(--red)" }}
+                        onClick={() => finishVoiceRecording(false)}
+                      >
+                        Отменить
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-subtle"
+                        onClick={togglePauseVoiceRecording}
+                      >
+                        {recPaused ? "Продолжить" : "Пауза"}
+                      </button>
+                      <button
+                        type="button"
+                        id="reply-voice-btn"
+                        className="btn-primary"
+                        data-recording="true"
+                        onClick={() => finishVoiceRecording(true)}
+                      >
+                        Отправить
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Attach Menu */}
+                      <div className="composer-pop-anchor">
+                        <button
+                          ref={attachBtnRef}
+                          type="button"
+                          id="attachBtn"
+                          className="comp-btn"
+                          title="Прикрепить файл или переключить режим заметки"
+                          aria-label="Прикрепить"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setMacroMenuOpen(false);
+                            setScheduleMenuOpen(false);
+                            setAttachMenuOpen((v) => !v);
+                          }}
+                        >
+                          <Paperclip size={17} aria-hidden="true" />
+                        </button>
+                        {attachMenuOpen ? (
+                          <div className="floating-popover open composer-popover-up-left">
+                            <button
+                              type="button"
+                              className="pop-item"
+                              onClick={() => {
+                                setNoteMode((v) => !v);
+                                setAttachMenuOpen(false);
+                                textareaRef.current?.focus();
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                                <StickyNote size={14} aria-hidden="true" />
+                                {noteMode ? "Обычное сообщение клиенту" : "Внутренняя заметка (@команда)"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="pop-item"
+                              onClick={() => {
+                                setAttachMenuOpen(false);
+                                fileInputRef.current?.click();
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                                <ImageIcon size={14} aria-hidden="true" />
+                                Прикрепить фото / видео / файл
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="pop-item"
+                              onClick={() => {
+                                setAttachMenuOpen(false);
+                                setShowFormatBar((v) => !v);
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                                <Pencil size={14} aria-hidden="true" />
+                                {showFormatBar ? "Скрыть форматирование" : "Форматирование (B / I / Код)"}
+                              </span>
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
 
-            <div className="row">
-              <button
-                type="submit"
-                id="reply-submit-btn"
-                className="btn primary sm"
-                disabled={sending}
-              >
-                {editingMessage ? "Сохранить" : "Отправить"}
-              </button>
-              <button
-                type="button"
-                id="mark-unread"
-                className="btn ghost sm"
-                onClick={onMarkUnread}
-              >
-                Непрочитанное
-              </button>
+                      {noteMode ? (
+                        <button
+                          type="button"
+                          className="note-mode-tag"
+                          title="Выйти из режима внутренней заметки"
+                          onClick={() => {
+                            setNoteMode(false);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <span>Заметка команде</span>
+                          <X size={11} aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      <textarea
+                        ref={textareaRef}
+                        id="reply-text"
+                        name="text"
+                        rows={1}
+                        className="composer-textarea"
+                        value={composerText}
+                        onChange={(ev) => handleTextChange(ev.target.value)}
+                        onPaste={handlePaste}
+                        onKeyDown={(ev) => {
+                          if ((ev.metaKey || ev.ctrlKey) && ["1", "2", "3"].includes(ev.key)) {
+                            const idx = Number(ev.key) - 1;
+                            if (snippets[idx]) {
+                              ev.preventDefault();
+                              applySnippet(snippets[idx]);
+                            }
+                            return;
+                          }
+                          if (ev.key === "Tab" && slashMatches.length > 0) {
+                            ev.preventDefault();
+                            applySnippet(slashMatches[0]);
+                            return;
+                          }
+                          if (ev.key === "Enter" && !ev.shiftKey) {
+                            ev.preventDefault();
+                            handleSubmit();
+                            return;
+                          }
+                          if (ev.key === "Escape" && (editingMessage || replyToMessage || noteMode)) {
+                            ev.preventDefault();
+                            const wasEdit = Boolean(editingMessage);
+                            onSetEditing(null);
+                            onSetReplyTo(null);
+                            setNoteMode(false);
+                            if (wasEdit) {
+                              setComposerText(selectedDialog ? readDraft(selectedDialog) : "");
+                            }
+                          }
+                        }}
+                        placeholder={
+                          noteMode
+                            ? "Внутренняя заметка для команды (@Тим)..."
+                            : "Написать сообщение или / для макросов и заметок..."
+                        }
+                      />
+
+                      {/* Macro / Slash Snippets Popover (ONLY opens on [⚡] click or typing '/') */}
+                      <div className="composer-pop-anchor">
+                        <button
+                          ref={macroBtnRef}
+                          type="button"
+                          id="macroBtn"
+                          className={`comp-btn${macroMenuOpen ? " active" : ""}`}
+                          title="Макрос видосов, сниппеты и заметка (/)"
+                          aria-label="Макросы и сниппеты"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setAttachMenuOpen(false);
+                            setScheduleMenuOpen(false);
+                            setMacroMenuOpen((v) => !v);
+                          }}
+                        >
+                          <Zap size={17} aria-hidden="true" />
+                        </button>
+                        {macroMenuOpen || (composerText.startsWith("/") && !/\s/.test(composerText)) ? (
+                          <div
+                            id="reply-snippets-bar"
+                            className="floating-popover open composer-popover-up-right reply-snippets-popover"
+                            aria-label="Быстрые шаблоны и макросы"
+                            style={{ minWidth: "308px" }}
+                          >
+                            <button
+                              type="button"
+                              className="macro-banner-item"
+                              onClick={handleExecuteVideoMacro}
+                            >
+                              <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--accent)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                                <Zap size={13} aria-hidden="true" /> Отправить пакет видосов
+                              </span>
+                              <span style={{ fontSize: "12px", color: "var(--text-primary)" }}>
+                                Пакет + статус «Видосы отпр.» + Snooze 24ч
+                              </span>
+                            </button>
+                            <div className="pop-sep" />
+                            <button
+                              type="button"
+                              className="pop-item"
+                              onClick={() => {
+                                setNoteMode((v) => !v);
+                                if (composerText === "/") setComposerText("");
+                                setMacroMenuOpen(false);
+                                textareaRef.current?.focus();
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>
+                                <StickyNote size={14} aria-hidden="true" />
+                                {noteMode ? "Обычное сообщение клиенту" : "Внутренняя заметка (@Тим)"}
+                              </span>
+                              <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--amber-muted)" }}>
+                                /note
+                              </span>
+                            </button>
+                            <div className="pop-sep" />
+                            {slashMatches.length > 0 ? (
+                              <div id="reply-snippets-suggest" className="snippets-suggest">
+                                {slashMatches.map((item) => (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    className="pop-item snippet-suggest-btn"
+                                    data-suggest-shortcut={item.shortcut}
+                                    onClick={() => applySnippet(item)}
+                                  >
+                                    <span>{item.title}</span>
+                                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--accent)" }}>
+                                      {item.shortcut}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            ) : (
+                              <div id="reply-snippets-list" className="snippets-popover-list">
+                                {snippets.map((sn) => (
+                                  <div key={sn.id} className="macro-snippet-row" data-snippet-id={String(sn.id)} data-snippet-shortcut={sn.shortcut}>
+                                    <button
+                                      type="button"
+                                      className="pop-item snippet-chip-btn"
+                                      data-snippet-id={String(sn.id)}
+                                      data-snippet-shortcut={sn.shortcut}
+                                      title={sn.body}
+                                      onClick={() => applySnippet(sn)}
+                                    >
+                                      <span>{sn.title}</span>
+                                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--accent)" }}>
+                                        {sn.shortcut}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="snippet-del-mini snippet-delete-btn"
+                                      data-delete-snippet-id={String(sn.id)}
+                                      data-delete-snippet-shortcut={sn.shortcut}
+                                      title={`Удалить шаблон ${sn.shortcut}`}
+                                      aria-label={`Удалить шаблон ${sn.shortcut}`}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        onDeleteSnippet(sn.id);
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {/* Emoji Picker Trigger */}
+                      <button
+                        ref={emojiBtnRef}
+                        type="button"
+                        id="emojiBtn"
+                        className={`comp-btn${emojiPickerState.open && emojiPickerState.mode === "composer" ? " active" : ""}`}
+                        title="Эмодзи Telegram"
+                        aria-label="Эмодзи"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          closeAllOverlays();
+                          const r = ev.currentTarget.getBoundingClientRect();
+                          setEmojiPickerState((cur) =>
+                            cur.open && cur.mode === "composer"
+                              ? { ...cur, open: false }
+                              : {
+                                  open: true,
+                                  mode: "composer",
+                                  targetMsgId: null,
+                                  anchorRect: {
+                                    left: r.left,
+                                    top: r.top,
+                                    right: r.right,
+                                    bottom: r.bottom,
+                                  },
+                                },
+                          );
+                        }}
+                      >
+                        <Smile size={17} aria-hidden="true" />
+                      </button>
+
+                      {/* Voice & Video-Note Triggers (shown when text is empty) */}
+                      {!hasText && !editingMessage ? (
+                        <>
+                          <button
+                            type="button"
+                            id="reply-voice-btn"
+                            className="comp-btn"
+                            data-recording="false"
+                            title="Записать голосовое сообщение"
+                            aria-label="Записать голосовое"
+                            onClick={handleVoiceBtnClick}
+                          >
+                            <Mic size={17} aria-hidden="true" />
+                          </button>
+
+                          <button
+                            type="button"
+                            id="videoRecBtn"
+                            className="comp-btn"
+                            title="Записать видеокружок"
+                            aria-label="Записать видеокружок"
+                            onClick={() => {
+                              closeAllOverlays();
+                              onSendTyping?.("record_round");
+                              setVnoteRecOpen(true);
+                            }}
+                          >
+                            <Video size={17} aria-hidden="true" />
+                          </button>
+                        </>
+                      ) : null}
+
+                      {/* Scheduled Send Popover (when text present) */}
+                      {hasText && !editingMessage && !noteMode ? (
+                        <div className="composer-pop-anchor">
+                          <button
+                            ref={scheduleBtnRef}
+                            type="button"
+                            id="scheduleSendBtn"
+                            className={`comp-btn${scheduleMenuOpen ? " active" : ""}`}
+                            title="Отложенная отправка"
+                            aria-label="Отложенная отправка"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setMacroMenuOpen(false);
+                              setAttachMenuOpen(false);
+                              setScheduleMenuOpen((v) => !v);
+                            }}
+                          >
+                            <Clock size={16} aria-hidden="true" />
+                          </button>
+                          {scheduleMenuOpen ? (
+                            <div className="floating-popover open composer-popover-up-right" style={{ minWidth: "250px" }}>
+                              <div className="schedule-pop-head">
+                                <CalendarClock size={13} aria-hidden="true" />
+                                <span>Отложить отправку</span>
+                              </div>
+                              <button
+                                type="button"
+                                className="pop-item"
+                                onClick={() => handleSubmit(undefined, "when_online")}
+                              >
+                                <span>Когда клиент будет в сети</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="pop-item"
+                                onClick={() =>
+                                  handleSubmit(undefined, new Date(Date.now() + 2 * 3600 * 1000).toISOString())
+                                }
+                              >
+                                <span>Через 2 часа</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="pop-item"
+                                onClick={() => {
+                                  const d = new Date();
+                                  d.setDate(d.getDate() + 1);
+                                  d.setHours(10, 0, 0, 0);
+                                  handleSubmit(undefined, d.toISOString());
+                                }}
+                              >
+                                <span>Завтра в 10:00</span>
+                              </button>
+                              <div className="pop-sep" />
+                              <div className="schedule-custom-row">
+                                <input
+                                  type="datetime-local"
+                                  className="modal-input"
+                                  style={{ height: "28px", fontSize: "12px" }}
+                                  value={customScheduleVal}
+                                  onChange={(ev) => setCustomScheduleVal(ev.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn-primary"
+                                  style={{ height: "28px", padding: "0 10px" }}
+                                  disabled={!customScheduleVal}
+                                  onClick={() => {
+                                    if (!customScheduleVal) return;
+                                    const dt = new Date(customScheduleVal);
+                                    if (!Number.isNaN(dt.getTime())) {
+                                      handleSubmit(undefined, dt.toISOString());
+                                    }
+                                  }}
+                                >
+                                  ОК
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {/* Primary Send / Save Button (always mounted with #reply-submit-btn; long-press opens schedule) */}
+                      <button
+                        type="submit"
+                        id="reply-submit-btn"
+                        className={`send-btn${hasText || editingMessage ? " is-ready" : " is-idle"}`}
+                        disabled={sending}
+                        title={
+                          editingMessage
+                            ? "Сохранить изменения"
+                            : "Отправить (Enter; долгое нажатие — отложить)"
+                        }
+                        aria-label={editingMessage ? "Сохранить" : "Отправить"}
+                        onMouseDown={() => {
+                          if (!hasText || editingMessage || noteMode) return;
+                          window.clearTimeout(sendLongPressTimerRef.current);
+                          sendLongPressTimerRef.current = window.setTimeout(() => {
+                            setScheduleMenuOpen(true);
+                          }, 520);
+                        }}
+                        onMouseUp={() => window.clearTimeout(sendLongPressTimerRef.current)}
+                        onMouseLeave={() => window.clearTimeout(sendLongPressTimerRef.current)}
+                      >
+                        {editingMessage ? (
+                          <Check size={16} aria-hidden="true" />
+                        ) : (
+                          <ArrowUp size={16} aria-hidden="true" />
+                        )}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </form>
             </div>
-          </form>
+          </div>
         </div>
       </div>
+
+      {/* Right-Click Context Menu for Messages */}
+      {contextMenu.open && contextMenu.message ? (
+        <div
+          id="msg-context-menu"
+          className="floating-popover open"
+          style={{
+            left: `${Math.min(contextMenu.x, window.innerWidth - 252)}px`,
+            top: `${Math.min(contextMenu.y, window.innerHeight - 280)}px`,
+            minWidth: "236px",
+          }}
+          onClick={(ev) => ev.stopPropagation()}
+        >
+          {(() => {
+            const cm = contextMenu.message!;
+            const cmId = Number(cm.telegram_message_id || cm.id || 0);
+            const isOutMsg = cm.direction === "out";
+            const isPinned = Boolean(cm.is_pinned || (localPinnedMsgId && localPinnedMsgId === cmId));
+            return (
+              <>
+                <div className="ctx-react-strip">
+                  {["👍", "🔥", "❤️", "😂", "😮", "🙏", "🎉"].map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      className="hover-react-btn"
+                      onClick={() => {
+                        setContextMenu((c) => ({ ...c, open: false }));
+                        if (cmId) handleToggleReaction(cmId, em);
+                      }}
+                    >
+                      <span className="tg-emoji">{em}</span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="hover-react-btn"
+                    data-ctx-more="1"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      const r = ev.currentTarget.getBoundingClientRect();
+                      setContextMenu((c) => ({ ...c, open: false }));
+                      setEmojiPickerState({
+                        open: true,
+                        mode: "reaction",
+                        targetMsgId: cmId,
+                        anchorRect: {
+                          left: r.left,
+                          top: r.top,
+                          right: r.right,
+                          bottom: r.bottom,
+                        },
+                      });
+                    }}
+                  >
+                    +
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className="pop-item"
+                  onClick={() => {
+                    setContextMenu((c) => ({ ...c, open: false }));
+                    onSetEditing(null);
+                    onSetReplyTo(cm);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                    <CornerUpLeft size={14} aria-hidden="true" /> Ответить
+                  </span>
+                </button>
+
+                {isOutMsg && cm.text ? (
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setContextMenu((c) => ({ ...c, open: false }));
+                      onSetReplyTo(null);
+                      onSetEditing(cm);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                      <Pencil size={14} aria-hidden="true" /> Изменить
+                    </span>
+                  </button>
+                ) : null}
+
+                {cmId ? (
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setContextMenu((c) => ({ ...c, open: false }));
+                      openForwardModal(cmId);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                      <Forward size={14} aria-hidden="true" /> Переслать диалогу...
+                    </span>
+                  </button>
+                ) : null}
+
+                {cm.text || cm.transcript_text ? (
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setContextMenu((c) => ({ ...c, open: false }));
+                      copyToClipboard(cm.text || cm.transcript_text || "");
+                      flashToast("Скопировано в буфер");
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                      <Copy size={14} aria-hidden="true" /> Копировать
+                    </span>
+                  </button>
+                ) : null}
+
+                {cmId ? (
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setContextMenu((c) => ({ ...c, open: false }));
+                      handleTogglePin(cmId, isPinned);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                      {isPinned ? <PinOff size={14} aria-hidden="true" /> : <Pin size={14} aria-hidden="true" />}
+                      {isPinned ? "Открепить" : "Закрепить в чате"}
+                    </span>
+                  </button>
+                ) : null}
+
+                {cmId ? (
+                  <>
+                    <div className="pop-sep" />
+                    <button
+                      type="button"
+                      className="pop-item danger"
+                      onClick={() => {
+                        setContextMenu((c) => ({ ...c, open: false }));
+                        handleSoftDelete(cmId);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Trash2 size={14} aria-hidden="true" /> Удалить (audit-log)
+                      </span>
+                    </button>
+                  </>
+                ) : null}
+              </>
+            );
+          })()}
+        </div>
+      ) : null}
+
+      {/* Forward Message Dialog Picker Modal */}
+      {forwardState.open ? (
+        <div
+          className="modal-backdrop open"
+          role="dialog"
+          aria-label="Переслать сообщение"
+          onClick={(ev) => {
+            if (ev.target === ev.currentTarget) setForwardState((c) => ({ ...c, open: false }));
+          }}
+        >
+          <div className="cmd-palette" style={{ width: "420px", padding: "16px", gap: "10px" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: "14.5px" }}>Переслать сообщение</strong>
+              <button
+                type="button"
+                className="comp-btn"
+                aria-label="Закрыть"
+                onClick={() => setForwardState((c) => ({ ...c, open: false }))}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+            <input
+              type="text"
+              className="modal-input"
+              placeholder="Поиск диалога..."
+              value={forwardState.search}
+              onChange={(ev) => setForwardState((c) => ({ ...c, search: ev.target.value }))}
+              autoFocus
+            />
+            <div className="cmd-list" style={{ maxHeight: "260px" }}>
+              {forwardState.dialogs
+                .filter((d) => {
+                  const q = forwardState.search.trim().toLowerCase();
+                  if (!q) return true;
+                  const hay = `${d.name || ""} ${d.title || ""} ${d.username || ""} ${d.lead_company || ""}`.toLowerCase();
+                  return hay.includes(q);
+                })
+                .slice(0, 30)
+                .map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    className="cmd-row"
+                    onClick={() => executeForward(d.id)}
+                  >
+                    <span>{d.name || d.title || d.username || `Диалог #${d.id}`}</span>
+                    <span className="tag-pill">{d.username ? `@${d.username}` : "чат"}</span>
+                  </button>
+                ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Emoji / Reaction Picker Popover */}
+      <EmojiPicker
+        open={emojiPickerState.open}
+        mode={emojiPickerState.mode}
+        anchorRect={emojiPickerState.anchorRect}
+        onSelect={(em) => {
+          if (emojiPickerState.mode === "composer") {
+            insertEmojiAtCursor(em);
+          } else if (emojiPickerState.targetMsgId) {
+            handleToggleReaction(emojiPickerState.targetMsgId, em);
+          }
+        }}
+        onClose={() => setEmojiPickerState((cur) => ({ ...cur, open: false }))}
+      />
+
+      {/* Video Note Camera Recorder Modal */}
+      <VideoNoteRecorderModal
+        open={vnoteRecOpen}
+        onCancel={() => {
+          setVnoteRecOpen(false);
+          onSendTyping?.("cancel");
+        }}
+        onSendBlob={async (blob, mimeType, durationSec) => {
+          const ext = mimeType.includes("mp4") ? "mp4" : "webm";
+          await uploadBlobOrFile(blob, `video-note-${Date.now()}.${ext}`, mimeType, "video_note", durationSec);
+          setVnoteRecOpen(false);
+          onSendTyping?.("cancel");
+          flashToast("Видеокружок отправлен");
+        }}
+      />
+
+      {/* Photo Lightbox */}
+      <PhotoLightbox
+        open={lightbox.open}
+        photos={lightbox.photos}
+        index={lightbox.index}
+        onChangeIndex={(nextIdx) => setLightbox((cur) => ({ ...cur, index: nextIdx }))}
+        onClose={() => setLightbox((cur) => ({ ...cur, open: false }))}
+      />
+
+      {/* PDF Preview Modal */}
+      <PdfPreviewModal
+        open={pdfPreview.open}
+        url={pdfPreview.url}
+        title={pdfPreview.title}
+        meta={pdfPreview.meta}
+        onClose={() => setPdfPreview((cur) => ({ ...cur, open: false }))}
+      />
     </section>
   );
 }

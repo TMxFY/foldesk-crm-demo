@@ -3,8 +3,10 @@ export type Provider = "telegram" | "whatsapp";
 export type InboxMode = "unified" | "all";
 export type SearchMode = "crm" | "telegram";
 export type ChipKey = "waiting" | "our_turn" | "unread" | "muted";
+export type VladQueueKey = "all" | "waiting_videos" | "videos_silent_24h" | "whales" | "unread";
 export type InboxViewState = "loading" | "empty" | "none" | "filled" | "error";
 export type ThreadViewState = "empty" | "loading" | "filled";
+export type ThemeMode = "dark" | "light";
 
 export interface AccountItem {
   id: number;
@@ -65,6 +67,7 @@ export interface LeadItem {
   phone?: string | null;
   provider?: string | null;
   company?: string | null;
+  role?: string | null;
   niche?: string | null;
   status: string;
   amount?: number | null;
@@ -74,15 +77,30 @@ export interface LeadItem {
   next_step?: string | null;
   next_follow_up?: string | null;
   last_contacted?: string | null;
+  folder_id?: number | null;
   folder_name?: string | null;
   airtable_status?: string | null;
   airtable_url?: string | null;
   lead_source?: string | null;
+  scraper_source?: string | null;
+  campaign_name?: string | null;
+  step1_hook?: string | null;
   offer_type?: string | null;
   offer_details?: string | null;
   description?: string | null;
   email?: string | null;
   url?: string | null;
+  website?: string | null;
+  instagram_url?: string | null;
+  telegram_channel?: string | null;
+  video_status?: "none" | "waiting_videos" | "videos_sent" | "videos_silent_24h" | string | null;
+  videos_sent_at?: string | null;
+  who_is_summary?: string | null;
+  who_is?: string | null;
+  snooze_until?: string | null;
+  snooze_cancel_on_reply?: boolean | number | null;
+  call_at?: string | null;
+  call_link?: string | null;
   properties?: LeadProperty[];
   notes?: LeadNoteItem[];
   events?: LeadEventItem[];
@@ -120,13 +138,22 @@ export interface DialogItem {
   provider?: string | null;
   unread_count?: number | null;
   muted?: number | boolean | null;
+  is_pinned_chat?: boolean | number | null;
+  archived?: boolean | number | null;
+  folder_id?: number | null;
+  folder_name?: string | null;
   is_group?: number | boolean | null;
   is_bot?: number | boolean | null;
+  is_online?: boolean | null;
+  typing_status?: string | null;
   last_message_at?: string | null;
   last_message_preview?: string | null;
   last_from_peer?: number | null;
   waiting_our_answer?: boolean | null;
   is_waiting_our_answer?: boolean | null;
+  video_status?: string | null;
+  videos_sent_at?: string | null;
+  snooze_until?: string | null;
   lead_id?: number | null;
   lead_status?: string | null;
   lead_amount?: number | null;
@@ -144,11 +171,15 @@ export interface InboxCounts {
   unread: number;
   muted: number;
   waiting_active?: number;
+  waiting_videos?: number;
+  videos_silent_24h?: number;
+  whales?: number;
 }
 
 export interface InboxResponsePayload {
   dialogs: DialogItem[];
   counts?: InboxCounts | null;
+  queue_counts?: Record<string, number> | null;
   all_counts?: InboxCounts | null;
   raw_counts?: InboxCounts | null;
   workspace_total_dialogs?: number | null;
@@ -158,17 +189,35 @@ export interface InboxResponsePayload {
   search_applied?: boolean;
 }
 
+export interface MessageReaction {
+  emoji: string;
+  count: number;
+  me: boolean;
+  actors?: string[];
+}
+
 export interface MessageItem {
   id: number;
   dialog_id: number;
   telegram_message_id?: number | null;
-  direction: "in" | "out" | string;
+  direction: "in" | "out" | "note" | string;
   text?: string | null;
   formatted_html?: string | null;
   sent_at?: string | null;
   edited_at?: string | null;
   read_at?: string | null;
+  scheduled_at?: string | null;
+  schedule_date?: string | null;
   reply_to_telegram_message_id?: number | null;
+  forwarded_from?: string | null;
+  is_pinned?: boolean | number | null;
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+  transcript_text?: string | null;
+  transcript_status?: "ready" | "pending" | "unavailable" | "error" | string | null;
+  transcript_engine?: string | null;
+  reactions?: MessageReaction[] | null;
+  reactions_json?: string | null;
   media_url?: string | null;
   media_type?: string | null;
   media_mime?: string | null;
@@ -180,6 +229,10 @@ export interface MessageItem {
     filename?: string;
     file_name?: string;
     mime_type?: string;
+    width?: number;
+    height?: number;
+    album_id?: string;
+    [key: string]: unknown;
   } | null;
   is_snapshot_preview?: boolean;
   clientTempId?: string;
@@ -192,7 +245,81 @@ export interface SnippetItem {
   shortcut: string;
   title: string;
   body: string;
+  attachments_json?: string | null;
+  macro_actions_json?: string | null;
   created_at?: string;
+}
+
+export interface InternalNoteItem {
+  id: number;
+  dialog_id: number;
+  lead_id?: number | null;
+  author_user: string;
+  author_avatar?: string | null;
+  body: string;
+  mentions?: string[];
+  mentions_json?: string | null;
+  created_at: string;
+}
+
+export interface NotificationItem {
+  id: number;
+  user_target?: string;
+  kind: string;
+  dialog_id?: number | null;
+  lead_id?: number | null;
+  title: string;
+  body?: string | null;
+  read_at?: string | null;
+  tg_sent_at?: string | null;
+  created_at: string;
+}
+
+export interface PresenceItem {
+  dialog_id: number;
+  user_name: string;
+  action?: string;
+  updated_at: string;
+}
+
+export interface CalendarEventItem {
+  id?: number;
+  uid: string;
+  item_kind: string;
+  title: string;
+  event_type: string;
+  start_at: string;
+  end_at?: string | null;
+  date?: string;
+  all_day?: boolean;
+  lead_id?: number | null;
+  lead_name?: string | null;
+  lead_username?: string | null;
+  lead_company?: string | null;
+  lead_status?: string | null;
+  meet_link?: string | null;
+  notes?: string | null;
+  status?: string;
+  source?: string;
+  color?: string;
+}
+
+export interface TodayFocusData {
+  date?: string;
+  calls?: CalendarEventItem[];
+  silent_24h?: DialogItem[];
+  waiting_videos?: DialogItem[];
+  stats?: Record<string, number>;
+  [key: string]: unknown;
+}
+
+export interface FolderItem {
+  id: number;
+  account_id: number;
+  telegram_folder_id: number;
+  title: string;
+  sync_enabled?: boolean | number;
+  leads_count?: number;
 }
 
 export interface ClientProfileData {
@@ -270,11 +397,18 @@ export interface InboxV2Bridge {
   setAccounts: (accounts: AccountItem[]) => void;
   setLeads: (leads: LeadItem[]) => void;
   setStages: (stages: StageItem[]) => void;
+  setQueue?: (queue: VladQueueKey) => void;
+  setVladQueue?: (queue: VladQueueKey) => void;
+  setFolderId?: (folderId: number | null) => void;
+  toggleNotifications?: () => void;
+  openNotifications?: () => void;
+  openCommandPalette?: () => void;
   getState: () => {
     activeDialogId: number | null;
     mode: InboxMode;
     searchMode: SearchMode;
     sessionFilter: string;
+    activeQueue?: VladQueueKey;
     counts: InboxCounts;
     dialogCount: number;
     liveOk: boolean;

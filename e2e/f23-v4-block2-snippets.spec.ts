@@ -20,18 +20,20 @@ test.afterEach(() => {
 
 test('F23-B2 Quick reply snippets in #s05 substitute {name}/{company}, copy to clipboard, and support add/delete', async ({ page }) => {
   await page.locator('#seed-demo').click();
+  await expect(page.locator('#seed-demo')).not.toHaveAttribute('aria-busy', 'true', { timeout: 10000 });
+  await page.locator('a[data-sheet-link="inbox"]').first().click();
   await expect(page.locator('#dialog-results .dialog').first()).toBeVisible();
 
   // Select dialog for 'Алексей Соколов · TON Labs'
   const alexDialog = page.locator('#dialog-results .dialog').filter({ hasText: 'Алексей Соколов' }).first();
   await alexDialog.click();
   await expect(page.locator('#reply-form')).toBeVisible();
+  await page.locator('#macroBtn').click();
   await expect(page.locator('#reply-snippets-bar')).toBeVisible();
 
-  // 1. Default snippets (/price, /cases, /call) exist in #reply-snippets-list (and #side-snippets-list DOM)
+  // 1. Default snippets (/price, /cases, /call) exist in #reply-snippets-list
   for (const sc of ['/price', '/cases', '/call']) {
     await expect(page.locator(`#reply-snippets-list .snippet-chip-btn[data-snippet-shortcut="${sc}"]`)).toBeVisible();
-    await expect(page.locator(`#side-snippets-list .snippet-chip-btn[data-snippet-shortcut="${sc}"]`)).toHaveCount(1);
   }
 
   // 2. Click /price in #reply-snippets-list -> substitutes {name} and {company}, copies to clipboard, inserts into #reply-text
@@ -65,7 +67,9 @@ test('F23-B2 Quick reply snippets in #s05 substitute {name}/{company}, copy to c
   });
   expect(addRes.ok()).toBeTruthy();
   await page.reload();
+  await page.locator('a[data-sheet-link="inbox"]').first().click();
   await page.locator('#dialog-results .dialog').filter({ hasText: 'Алексей Соколов' }).first().click();
+  await page.locator('#macroBtn').click();
 
   const auditChipReply = page.locator('#reply-snippets-list .snippet-chip-btn[data-snippet-shortcut="/audit"]');
   await expect(auditChipReply).toBeVisible();
@@ -77,14 +81,20 @@ test('F23-B2 Quick reply snippets in #s05 substitute {name}/{company}, copy to c
   expect(copiedCustom).toBe(expectedCustom);
 
   // 5. Delete custom snippet via its delete button in #reply-snippets-list
+  await page.locator('#macroBtn').click();
   await page.locator('#reply-snippets-list .snippet-delete-btn[data-delete-snippet-shortcut="/audit"]').click();
   await expect(auditChipReply).toHaveCount(0);
+  await page.locator('#macroBtn').click();
 
   // 6. Switch session tab to another account (WA session) -> snippet uses that session's conversation (not stale Account #1 dialog)
+  await page.locator('#inbox-account-filter-btn').click();
   const waSessionPill = page.locator('#inbox-session-switcher .inbox-session-pill').filter({ hasText: 'WA' }).first();
   await expect(waSessionPill).toBeVisible();
   await waSessionPill.click();
-  await expect(page.locator('#dialog-results .dialog').filter({ hasText: 'Кирилл Сафонов' }).first()).toBeVisible();
+  const kirillDialog = page.locator('#dialog-results .dialog').filter({ hasText: 'Кирилл Сафонов' }).first();
+  await expect(kirillDialog).toBeVisible();
+  await kirillDialog.click();
+  await page.locator('#macroBtn').click();
   await page.locator('#reply-snippets-list .snippet-chip-btn[data-snippet-shortcut="/price"]').click();
   await expect(page.locator('#reply-text')).toHaveValue(/Кирилл Сафонов/);
   await expect(page.locator('#reply-text')).toHaveValue(/BoxBerry Logistics/);
@@ -92,6 +102,7 @@ test('F23-B2 Quick reply snippets in #s05 substitute {name}/{company}, copy to c
   await expect(page.locator('#reply-text')).not.toHaveValue(/TON Labs/);
 
   // Switch back to all sessions (Telegram account #1)
+  await page.locator('#inbox-account-filter-btn').click();
   await page.locator('#inbox-session-switcher .inbox-session-pill[data-session-filter="all"]').click();
 
   // 7. Create a company-less CRM contact ('Пётр', @petr), search in Telegram mode, and verify fallback substitution
@@ -109,6 +120,7 @@ test('F23-B2 Quick reply snippets in #s05 substitute {name}/{company}, copy to c
     data: { text: 'Добрый день!' },
   });
   expect(petrMsgRes.ok()).toBeTruthy();
+  await page.locator('#inbox-account-filter-btn').click();
   await page.locator('#search-mode [data-mode="telegram"]').click();
   await page.locator('#q').fill('Пётр');
   await page.locator('#search-form button[type="submit"]').click();
@@ -116,6 +128,7 @@ test('F23-B2 Quick reply snippets in #s05 substitute {name}/{company}, copy to c
   await expect(petrDialog).toBeVisible();
   await petrDialog.click();
 
+  await page.locator('#macroBtn').click();
   await page.locator('#reply-snippets-list .snippet-chip-btn[data-snippet-shortcut="/price"]').click();
   await expect(page.locator('#reply-text')).toHaveValue(/Привет, Пётр!/);
   await expect(page.locator('#reply-text')).toHaveValue(/для вашей компании/);

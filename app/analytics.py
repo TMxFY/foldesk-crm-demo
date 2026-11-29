@@ -1378,8 +1378,6 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
         replies_count = replied_dialogs_count + extra_camp_replies
         if camp_sent_count > 0:
             reply_rate_pct = round((camp_replied_count / camp_sent_count) * 100, 1)
-        elif dialogs_count > 0:
-            reply_rate_pct = round((replied_dialogs_count / dialogs_count) * 100, 1)
         else:
             reply_rate_pct = 0.0
 

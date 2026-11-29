@@ -199,3 +199,43 @@ def test_analytics_custom_health_stale_sent_date_and_ui_elements(tmp_path):
         assert 'id="pipeline-analytics-bar"' in index_html
         assert 'id="stat-pipeline-value"' in index_html
         assert 'id="stat-won-value"' in index_html
+
+
+def test_account_reply_rate_is_zero_when_campaign_sent_is_zero(tmp_path):
+    conn = connect(tmp_path / "crm.db")
+    init_db(conn)
+    now = utc_now()
+    today = utc_today()
+
+    conn.execute(
+        """
+        INSERT INTO accounts (
+            id, phone, session_path, status, telegram_username, telegram_name,
+            created_at, health, daily_limit, sent_today, sent_date
+        ) VALUES
+            (1, '+79001110011', 'data/sessions/a1.session', 'connected', 'anna_softugc', 'Anna', ?, 'active', 25, 7, ?)
+        """,
+        (now, today),
+    )
+    conn.execute(
+        """
+        INSERT INTO dialogs (id, account_id, peer_type, peer_id, username, title, last_from_peer, unread_count, last_message_at, created_at, updated_at)
+        VALUES
+            (10, 1, 'user', 9001, 'lead1', 'Lead 1', 1, 0, ?, ?, ?),
+            (11, 1, 'user', 9002, 'lead2', 'Lead 2', 0, 0, ?, ?, ?),
+            (12, 1, 'user', 9003, 'lead3', 'Lead 3', 0, 0, ?, ?, ?),
+            (13, 1, 'user', 9004, 'lead4', 'Lead 4', 0, 0, ?, ?, ?)
+        """,
+        (now, now, now, now, now, now, now, now, now, now, now, now),
+    )
+    conn.commit()
+
+    app = create_app(conn=conn, gateway=None)
+    with TestClient(app) as client:
+        summary = client.get("/api/analytics/summary").json()
+        items = summary["accounts"]["items"]
+        assert len(items) == 1
+        anna = items[0]
+        assert anna["campaign_sent_count"] == 0
+        assert anna["campaign_replied_count"] == 0
+        assert anna["reply_rate_pct"] == 0.0

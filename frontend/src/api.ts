@@ -1,12 +1,19 @@
 import type {
   AccountItem,
+  CalendarEventItem,
   ClientProfileData,
   DialogItem,
+  FolderItem,
   InboxResponsePayload,
+  InternalNoteItem,
   LeadItem,
   MessageItem,
+  MessageReaction,
+  NotificationItem,
+  PresenceItem,
   SnippetItem,
   StageItem,
+  TodayFocusData,
 } from "./types";
 
 export class ApiError extends Error {
@@ -17,24 +24,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiFetch<T = unknown>(
-  path: string,
-  options?: { method?: string; body?: unknown; signal?: AbortSignal },
-): Promise<T> {
-  const method = options?.method || "GET";
-  const headers: Record<string, string> = {};
-  let body: string | undefined;
-  if (options?.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    body = JSON.stringify(options.body);
-  }
-  const resp = await fetch(path, {
-    method,
-    headers,
-    body,
-    credentials: "same-origin",
-    signal: options?.signal,
-  });
+async function parseApiResponse<T>(resp: Response): Promise<T> {
   const text = await resp.text();
   let parsed: unknown = null;
   if (text) {
@@ -58,6 +48,27 @@ export async function apiFetch<T = unknown>(
   return parsed as T;
 }
 
+export async function apiFetch<T = unknown>(
+  path: string,
+  options?: { method?: string; body?: unknown; signal?: AbortSignal },
+): Promise<T> {
+  const method = options?.method || "GET";
+  const headers: Record<string, string> = {};
+  let body: string | undefined;
+  if (options?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(options.body);
+  }
+  const resp = await fetch(path, {
+    method,
+    headers,
+    body,
+    credentials: "same-origin",
+    signal: options?.signal,
+  });
+  return parseApiResponse<T>(resp);
+}
+
 export function normalizeInboxResponse(raw: InboxResponsePayload | DialogItem[]): InboxResponsePayload {
   if (Array.isArray(raw)) {
     return { dialogs: raw };
@@ -65,6 +76,7 @@ export function normalizeInboxResponse(raw: InboxResponsePayload | DialogItem[])
   return {
     dialogs: Array.isArray(raw?.dialogs) ? raw.dialogs : [],
     counts: raw?.counts ?? null,
+    queue_counts: raw?.queue_counts ?? null,
     all_counts: raw?.all_counts ?? null,
     raw_counts: raw?.raw_counts ?? null,
     workspace_total_dialogs: raw?.workspace_total_dialogs ?? raw?.total_dialogs ?? null,
@@ -80,6 +92,8 @@ export async function fetchInbox(params: {
   groupByLead: boolean;
   chips: string[];
   q: string;
+  queue?: string;
+  folderId?: number | null;
 }): Promise<InboxResponsePayload> {
   const qs = new URLSearchParams({
     account_id: params.accountId || "0",
@@ -89,6 +103,8 @@ export async function fetchInbox(params: {
   if (params.groupByLead) qs.set("group_by_lead", "1");
   if (params.chips.length) qs.set("chip", params.chips.join(","));
   if (params.q.trim()) qs.set("q", params.q.trim());
+  if (params.queue && params.queue !== "all") qs.set("queue", params.queue);
+  if (params.folderId != null) qs.set("folder_id", String(params.folderId));
 
   const res = await apiFetch<InboxResponsePayload | DialogItem[]>(`/api/inbox?${qs.toString()}`);
   return normalizeInboxResponse(res);
@@ -123,21 +139,34 @@ export async function syncInboxNow(accountId: number | null): Promise<void> {
   });
 }
 
-export async function fetchDialogMessages(dialogId: number): Promise<MessageItem[]> {
-  const res = await apiFetch<MessageItem[]>(`/api/dialogs/${dialogId}/messages`);
-  return Array.isArray(res) ? res : [];
+export async function fetchDialogMessages(
+  dialogId: number,
+  opts?: { beforeId?: number | null; limit?: number; q?: string },
+): Promise<MessageItem[]> {
+  const qs = new URLSearchParams();
+  if (opts?.beforeId != null) qs.set("before_id", String(opts.beforeId));
+  if (opts?.limit != null) qs.set("limit", String(opts.limit));
+  if (opts?.q && opts.q.trim()) qs.set("q", opts.q.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await apiFetch<MessageItem[] | { messages?: MessageItem[] }>(
+    `/api/dialogs/${dialogId}/messages${suffix}`,
+  );
+  if (Array.isArray(res)) return res;
+  return Array.isArray(res?.messages) ? res.messages : [];
 }
 
 export async function sendDialogMessage(
   dialogId: number,
   text: string,
   replyToMsgId?: number | null,
+  opts?: { schedule_date?: string | null },
 ): Promise<MessageItem> {
   return apiFetch<MessageItem>(`/api/dialogs/${dialogId}/messages`, {
     method: "POST",
     body: {
       text,
       ...(replyToMsgId != null ? { reply_to_msg_id: Number(replyToMsgId) } : {}),
+      ...(opts?.schedule_date ? { schedule_date: opts.schedule_date } : {}),
     },
   });
 }
@@ -163,12 +192,154 @@ export async function sendDialogMedia(
     caption?: string;
     duration?: number;
     reply_to_msg_id?: number | null;
+    schedule_date?: string | null;
   },
 ): Promise<MessageItem> {
   return apiFetch<MessageItem>(`/api/dialogs/${dialogId}/media`, {
     method: "POST",
     body: payload,
   });
+}
+
+export async function sendDialogMediaMultipart(
+  dialogId: number,
+  formData: FormData,
+): Promise<MessageItem> {
+  const tryPost = async (url: string): Promise<Response> =>
+    fetch(url, {
+      method: "POST",
+      body: formData,
+      credentials: "same-origin",
+    });
+
+  let resp = await tryPost(`/api/dialogs/${dialogId}/media/upload`);
+  if (resp.status === 404 || resp.status === 405) {
+    resp = await tryPost(`/api/dialogs/${dialogId}/media`);
+  }
+  return parseApiResponse<MessageItem>(resp);
+}
+
+export async function toggleMessageReaction(
+  dialogId: number,
+  msgId: number,
+  emoji: string,
+): Promise<{ ok?: boolean; reactions?: MessageReaction[] }> {
+  return apiFetch<{ ok?: boolean; reactions?: MessageReaction[] }>(
+    `/api/dialogs/${dialogId}/messages/${msgId}/reactions`,
+    {
+      method: "POST",
+      body: { emoji },
+    },
+  );
+}
+
+export async function forwardDialogMessage(
+  dialogId: number,
+  msgId: number,
+  targetDialogId: number,
+): Promise<MessageItem | { ok: boolean }> {
+  return apiFetch<MessageItem | { ok: boolean }>(
+    `/api/dialogs/${dialogId}/messages/${msgId}/forward`,
+    {
+      method: "POST",
+      body: { target_dialog_id: targetDialogId },
+    },
+  );
+}
+
+export async function deleteDialogMessage(
+  dialogId: number,
+  msgId: number,
+  revoke = true,
+): Promise<{ ok?: boolean; deleted_at?: string; deleted_by?: string }> {
+  return apiFetch<{ ok?: boolean; deleted_at?: string; deleted_by?: string }>(
+    `/api/dialogs/${dialogId}/messages/${msgId}?revoke=${revoke ? 1 : 0}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function pinDialogMessage(
+  dialogId: number,
+  msgId: number,
+  unpin = false,
+): Promise<{ ok?: boolean; is_pinned?: boolean }> {
+  return apiFetch<{ ok?: boolean; is_pinned?: boolean }>(
+    `/api/dialogs/${dialogId}/messages/${msgId}/pin`,
+    {
+      method: "POST",
+      body: { unpin },
+    },
+  );
+}
+
+export async function transcribeDialogMessage(
+  dialogId: number,
+  msgId: number,
+): Promise<{
+  status?: string;
+  transcript_text?: string | null;
+  transcript_status?: string | null;
+  text?: string | null;
+  engine?: string | null;
+}> {
+  return apiFetch(`/api/dialogs/${dialogId}/messages/${msgId}/transcribe`, {
+    method: "POST",
+  });
+}
+
+export async function sendTypingAction(
+  dialogId: number,
+  action: "typing" | "record_audio" | "record_round" | "cancel" = "typing",
+): Promise<void> {
+  try {
+    await apiFetch(`/api/dialogs/${dialogId}/typing`, {
+      method: "POST",
+      body: { action },
+    });
+  } catch {
+    /* non-fatal typing indicator */
+  }
+}
+
+export async function sendPresenceHeartbeat(
+  dialogId: number,
+  action = "viewing",
+): Promise<PresenceItem[]> {
+  try {
+    const res = await apiFetch<PresenceItem[] | { users?: PresenceItem[]; presence?: PresenceItem[] }>(
+      `/api/dialogs/${dialogId}/presence`,
+      {
+        method: "POST",
+        body: { action },
+      },
+    );
+    if (Array.isArray(res)) return res;
+    if (Array.isArray(res?.users)) return res.users;
+    if (Array.isArray(res?.presence)) return res.presence;
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export async function setDialogChatState(
+  dialogId: number,
+  patch: { pinned?: boolean; muted?: boolean | number; archived?: boolean },
+): Promise<Record<string, unknown>> {
+  try {
+    return await apiFetch<Record<string, unknown>>(`/api/dialogs/${dialogId}/state`, {
+      method: "POST",
+      body: patch,
+    });
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
+      return apiFetch<Record<string, unknown>>(`/api/dialogs/${dialogId}`, {
+        method: "PATCH",
+        body: patch,
+      });
+    }
+    throw err;
+  }
 }
 
 export async function markDialogReadApi(dialogId: number): Promise<Record<string, unknown>> {
@@ -180,6 +351,17 @@ export async function markDialogReadApi(dialogId: number): Promise<Record<string
 export async function markDialogUnreadApi(dialogId: number): Promise<Record<string, unknown>> {
   return apiFetch<Record<string, unknown>>(`/api/inbox/dialogs/${dialogId}/unread?crm_only=1`, {
     method: "POST",
+  });
+}
+
+export async function startDirectDialogApi(payload: {
+  handle: string;
+  account_id?: number | null;
+  name?: string | null;
+}): Promise<DialogItem> {
+  return apiFetch<DialogItem>("/api/dialogs/start-direct", {
+    method: "POST",
+    body: payload,
   });
 }
 
@@ -238,6 +420,141 @@ export async function openDialogByLeadApi(payload: {
     method: "POST",
     body: payload,
   });
+}
+
+export async function fetchInternalNotes(dialogId: number): Promise<InternalNoteItem[]> {
+  try {
+    const res = await apiFetch<InternalNoteItem[] | { notes?: InternalNoteItem[] }>(
+      `/api/dialogs/${dialogId}/notes`,
+    );
+    if (Array.isArray(res)) return res;
+    return Array.isArray(res?.notes) ? res.notes : [];
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function createInternalNote(
+  dialogId: number,
+  body: string,
+  mentions?: string[],
+): Promise<InternalNoteItem> {
+  return apiFetch<InternalNoteItem>(`/api/dialogs/${dialogId}/notes`, {
+    method: "POST",
+    body: { body, ...(mentions?.length ? { mentions } : {}) },
+  });
+}
+
+export async function runVideoMacro(
+  leadId: number,
+  dialogId?: number | null,
+): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>(`/api/leads/${leadId}/macros/videos-sent`, {
+    method: "POST",
+    body: dialogId != null ? { dialog_id: dialogId } : {},
+  });
+}
+
+export async function enrichLeadApi(leadId: number): Promise<LeadItem | Record<string, unknown>> {
+  return apiFetch<LeadItem | Record<string, unknown>>(`/api/leads/${leadId}/enrich`, {
+    method: "POST",
+  });
+}
+
+export async function fetchNotifications(unreadOnly = false): Promise<NotificationItem[]> {
+  try {
+    const res = await apiFetch<NotificationItem[] | { notifications?: NotificationItem[]; items?: NotificationItem[] }>(
+      `/api/notifications?unread_only=${unreadOnly ? 1 : 0}`,
+    );
+    if (Array.isArray(res)) return res;
+    if (Array.isArray(res?.notifications)) return res.notifications;
+    if (Array.isArray(res?.items)) return res.items;
+    return [];
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return [];
+    throw err;
+  }
+}
+
+export async function markNotificationsRead(id?: number): Promise<void> {
+  await apiFetch("/api/notifications/read", {
+    method: "POST",
+    body: id != null ? { id } : {},
+  });
+}
+
+export async function fetchCalendar(params?: {
+  start_date?: string;
+  end_date?: string;
+  event_type?: string;
+  lead_id?: number;
+  include_completed?: boolean;
+}): Promise<{ items: CalendarEventItem[]; [key: string]: unknown }> {
+  const qs = new URLSearchParams();
+  if (params?.start_date) qs.set("start_date", params.start_date);
+  if (params?.end_date) qs.set("end_date", params.end_date);
+  if (params?.event_type) qs.set("event_type", params.event_type);
+  if (params?.lead_id != null) qs.set("lead_id", String(params.lead_id));
+  if (params?.include_completed === false) qs.set("include_completed", "0");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await apiFetch<{ items?: CalendarEventItem[] } | CalendarEventItem[]>(
+    `/api/calendar${suffix}`,
+  );
+  if (Array.isArray(res)) return { items: res };
+  return { ...res, items: Array.isArray(res?.items) ? res.items : [] };
+}
+
+export async function createCalendarEvent(payload: {
+  title: string;
+  start_at: string;
+  end_at?: string | null;
+  event_type?: string;
+  all_day?: boolean;
+  lead_id?: number | null;
+  meet_link?: string | null;
+  notes?: string | null;
+  status?: string;
+}): Promise<CalendarEventItem> {
+  return apiFetch<CalendarEventItem>("/api/calendar/events", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function rescheduleCalendarItem(payload: {
+  uid?: string;
+  item_kind?: string;
+  item_id?: number;
+  new_start_at: string;
+  new_end_at?: string | null;
+}): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/api/calendar/reschedule", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function fetchFocusToday(): Promise<TodayFocusData> {
+  try {
+    return await apiFetch<TodayFocusData>("/api/focus/today");
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      return { calls: [], silent_24h: [], waiting_videos: [] };
+    }
+    throw err;
+  }
+}
+
+export async function fetchFoldersApi(accountId?: number): Promise<FolderItem[]> {
+  try {
+    const path = accountId != null ? `/api/accounts/${accountId}/folders` : "/api/folders";
+    const res = await apiFetch<FolderItem[] | { folders?: FolderItem[] }>(path);
+    if (Array.isArray(res)) return res;
+    return Array.isArray(res?.folders) ? res.folders : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchClientProfile(

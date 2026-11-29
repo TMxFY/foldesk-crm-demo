@@ -1579,3 +1579,151 @@ def heal_reply_notifications(conn) -> dict:
         "scrubbed_bot_leads": scrubbed,
         "detached_ineligible_dialogs": detached,
     }
+
+
+def forward_urgent_notification_to_bot(
+    conn,
+    notif_id: int | None = None,
+    *,
+    dialog_id: int | None = None,
+    lead_id: int | None = None,
+    title: str | None = None,
+    body: str | None = None,
+    kind: str | None = None,
+    crm_url: str | None = None,
+    opener=None,
+) -> dict:
+    """Mirror an urgent notification or @mention to the colleague TG bot with Gate C peer guards."""
+    try:
+        if os.getenv("DISABLE_BOT_ALERTS", "").strip() == "1":
+            return {"ok": False, "skipped": "disabled"}
+
+        resolved_notif_id = int(notif_id) if notif_id is not None else None
+        resolved_dialog_id = int(dialog_id) if dialog_id is not None else None
+        resolved_lead_id = int(lead_id) if lead_id is not None else None
+        resolved_title = str(title or "").strip()
+        resolved_body = str(body or "").strip()
+        resolved_kind = str(kind or "urgent").strip().lower() or "urgent"
+
+        with locked_conn(conn):
+            token, chat_id = resolve_colleague_bot_credentials(conn)
+            if not token or not chat_id:
+                return {"ok": False, "skipped": "no_credentials"}
+
+            if conn is not None and resolved_notif_id is not None and _table_exists(conn, "notifications"):
+                nrow = conn.execute(
+                    "SELECT * FROM notifications WHERE id = ?",
+                    (resolved_notif_id,),
+                ).fetchone()
+                if nrow is None:
+                    return {"ok": False, "skipped": "not_found"}
+                if nrow["tg_sent_at"]:
+                    return {"ok": False, "skipped": "already_sent"}
+                if resolved_dialog_id is None and nrow["dialog_id"] is not None:
+                    resolved_dialog_id = int(nrow["dialog_id"])
+                if resolved_lead_id is None and nrow["lead_id"] is not None:
+                    resolved_lead_id = int(nrow["lead_id"])
+                if not resolved_title and nrow["title"]:
+                    resolved_title = str(nrow["title"]).strip()
+                if not resolved_body and nrow["body"]:
+                    resolved_body = str(nrow["body"]).strip()
+                if nrow["kind"]:
+                    resolved_kind = str(nrow["kind"]).strip().lower() or resolved_kind
+
+            resolved_account_id: int | None = None
+            resolved_peer_id: int | None = None
+            dlg_username: str | None = None
+            dlg_phone: str | None = None
+            dlg_is_bot = False
+
+            if conn is not None and (resolved_dialog_id is not None or resolved_lead_id is not None):
+                peek_dlg = _resolve_notify_dialog(
+                    conn,
+                    dialog_id=resolved_dialog_id,
+                    account_id=None,
+                    peer_id=None,
+                    lead_id=resolved_lead_id,
+                )
+                if peek_dlg is not None:
+                    resolved_dialog_id = int(peek_dlg["id"])
+                    if peek_dlg["account_id"] is not None:
+                        resolved_account_id = int(peek_dlg["account_id"])
+                    if peek_dlg["peer_id"] is not None:
+                        resolved_peer_id = int(peek_dlg["peer_id"])
+                    if resolved_lead_id is None and peek_dlg["lead_id"] is not None:
+                        resolved_lead_id = int(peek_dlg["lead_id"])
+                    dlg_username = peek_dlg["username"]
+                    dlg_phone = peek_dlg["phone"]
+                    if "is_bot" in peek_dlg.keys():
+                        dlg_is_bot = bool(peek_dlg["is_bot"])
+
+                inelig, reason = is_ineligible_reply_notify_peer(
+                    conn,
+                    peer_id=resolved_peer_id,
+                    username=dlg_username,
+                    phone=dlg_phone,
+                    account_id=resolved_account_id,
+                    is_bot=dlg_is_bot,
+                )
+                if inelig:
+                    return {"ok": False, "skipped": f"ineligible:{reason}"}
+
+                if resolved_kind != "mention":
+                    backed_ok, back_reason = _check_lead_or_recipient_backing(
+                        conn,
+                        lead_id=resolved_lead_id,
+                        peer_id=resolved_peer_id,
+                        username=dlg_username,
+                        phone=dlg_phone,
+                        require_backing=True,
+                    )
+                    if not backed_ok:
+                        return {"ok": False, "skipped": f"unbacked:{back_reason}"}
+
+        base_url = (crm_url or os.getenv("CRM_PUBLIC_URL") or "https://crm.softugc.com").strip().rstrip("/")
+        if resolved_dialog_id is not None:
+            chat_url = f"{base_url}/?dialog_id={resolved_dialog_id}#inbox"
+        elif resolved_lead_id is not None:
+            chat_url = f"{base_url}/?lead_id={resolved_lead_id}#inbox"
+        else:
+            chat_url = f"{base_url}/#inbox"
+
+        icon = "🔔" if resolved_kind == "mention" else "🚨"
+        header = resolved_title or (
+            "Упоминание в заметке SoftUGC" if resolved_kind == "mention" else "Срочное уведомление SoftUGC"
+        )
+        lines = [f"{icon} {header}"]
+        if resolved_body:
+            lines.append(resolved_body[:500])
+        lines.append(f"Открыть чат: {chat_url}")
+
+        payload: dict = {"chat_id": chat_id, "text": "\n\n".join(lines)}
+        buttons: list[dict] = []
+        if chat_url.startswith("https://"):
+            buttons.append({"text": "💬 Открыть чат в CRM", "url": chat_url})
+        if resolved_dialog_id is not None:
+            buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_dlg:{resolved_dialog_id}"})
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": [buttons]}
+
+        parsed = _post(SEND_URL.format(token=token), payload, opener)
+        result_obj = parsed.get("result") if isinstance(parsed, dict) else None
+        bot_msg_id = result_obj.get("message_id") if isinstance(result_obj, dict) else None
+
+        if conn is not None and resolved_notif_id is not None and _table_exists(conn, "notifications"):
+            with locked_conn(conn):
+                conn.execute(
+                    "UPDATE notifications SET tg_sent_at = ? WHERE id = ?",
+                    (utc_now(), resolved_notif_id),
+                )
+                conn.commit()
+
+        return {
+            "ok": True,
+            "notif_id": resolved_notif_id,
+            "bot_message_id": bot_msg_id,
+            "chat_url": chat_url,
+        }
+    except Exception as exc:
+        logger.warning("forward_urgent_notification_to_bot failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
