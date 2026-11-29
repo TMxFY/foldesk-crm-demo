@@ -1892,7 +1892,13 @@ function renderAccounts() {
   const disconnectedCount = deadAccounts.length;
   const totalDailyPool = activePoolAccounts.reduce((sum, acc) => sum + (Number(acc.daily_limit) || 20), 0);
   if (summaryBar) {
-    summaryBar.textContent = `Активных: ${activePoolAccounts.length} · Неактивных: ${disconnectedCount} · Суточный пул: ${totalDailyPool} сообщ./сут`;
+    summaryBar.replaceChildren(
+      el("span", { className: "accounts-summary-pill is-ok" }, [`Активных: ${activePoolAccounts.length}`]),
+      el("span", { className: "accounts-summary-sep", "aria-hidden": "true" }, [" · "]),
+      el("span", { className: `accounts-summary-pill ${disconnectedCount > 0 ? "is-warn" : ""}`.trim() }, [`Неактивных: ${disconnectedCount}`]),
+      el("span", { className: "accounts-summary-sep", "aria-hidden": "true" }, [" · "]),
+      el("span", { className: "accounts-summary-pill is-pool" }, [`Суточный пул: ${totalDailyPool} сообщ./сут`]),
+    );
     summaryBar.dataset.activeCount = String(activePoolAccounts.length);
     summaryBar.dataset.dailyPool = String(totalDailyPool);
   }
@@ -1932,12 +1938,29 @@ function renderAccounts() {
     const proxyFull = String(account.proxy_location || account.proxy_url || account.proxy || "Auto");
     const proxyShort = shortProxyLabel(account);
 
+    const providerKind = normalizeProvider(account.provider);
+    const initials = String(label || (providerKind === "whatsapp" ? "WA" : "TG"))
+      .replace(/^@+/, "")
+      .trim()
+      .slice(0, 2)
+      .toUpperCase() || (providerKind === "whatsapp" ? "WA" : "TG");
+    const avatarEl = el("span", {
+      className: `account-avatar-badge is-${providerKind}`,
+      "data-conn": connState,
+      "aria-hidden": "true",
+    }, [initials]);
+
     const identityCol = el("div", { className: "account-col-identity" }, [
-      el("span", { className: "conn-dot", "data-conn": connState, "aria-hidden": "true" }, []),
-      channelBadgeEl(account.provider),
-      el("span", { className: "name", title: label }, [label]),
-      subParts.length ? el("span", { className: "hint account-submeta", title: subParts.join(" · ") }, [subParts.join(" · ")]) : null,
-    ].filter(Boolean));
+      avatarEl,
+      el("div", { className: "account-identity-text" }, [
+        el("div", { className: "account-identity-top" }, [
+          el("span", { className: "conn-dot", "data-conn": connState, "aria-hidden": "true" }, []),
+          channelBadgeEl(account.provider),
+          el("span", { className: "name", title: label }, [label]),
+        ]),
+        subParts.length ? el("span", { className: "hint account-submeta", title: subParts.join(" · ") }, [subParts.join(" · ")]) : null,
+      ].filter(Boolean)),
+    ]);
 
     const badgeChildren = [
       el("span", { className: `badge ${connBadgeClass}` }, [connLabel]),
@@ -2022,7 +2045,7 @@ function renderAccounts() {
       actionsWrap.append(
         el("button", {
           type: "button",
-          className: "btn primary sm",
+          className: "btn primary sm account-action-pill",
           "data-resume-account-id": String(account.id),
           onclick: () => resumeLogin(account),
         }, [caption]),
@@ -2032,7 +2055,7 @@ function renderAccounts() {
       actionsWrap.append(
         el("button", {
           type: "button",
-          className: "btn primary sm account-reauth-btn",
+          className: "btn primary sm account-reauth-btn account-action-pill",
           "data-reauth-account-id": String(account.id),
           title: "Переподключить аккаунт (войти заново по коду)",
           onclick: () => openReauthForAccount(account),
@@ -2043,7 +2066,7 @@ function renderAccounts() {
       actionsWrap.append(
         el("button", {
           type: "button",
-          className: "btn secondary sm",
+          className: "btn secondary sm account-action-pill",
           title: "Открыть диалоги в CRM",
           onclick: async () => {
             closeAccountsModal();
@@ -2066,17 +2089,17 @@ function renderAccounts() {
         }, ["Чаты"]),
         el("button", {
           type: "button",
-          className: "btn ghost sm account-reconnect-btn",
+          className: "btn ghost sm account-reconnect-btn account-action-pill",
           title: isSpambotFrozen ? "Проверить статус @SpamBot" : "Переподключить сессию",
-          "aria-label": "Переподключить",
+          "aria-label": isSpambotFrozen ? "Проверить" : "Переподключить",
           onclick: () => reconnectAccount(account),
-        }, ["↻"]),
+        }, [isSpambotFrozen ? "Проверить" : "Переподключить"]),
       );
     }
     actionsWrap.append(
       el("button", {
         type: "button",
-        className: "btn ghost sm danger-text account-delete-btn",
+        className: "btn ghost sm danger-text account-delete-btn account-action-pill",
         "data-delete-account-id": String(account.id),
         title: "Удалить сессию",
         "aria-label": "Удалить сессию",
@@ -7136,6 +7159,28 @@ bindBusy(document.querySelector("#login-form"), async (event) => {
 let uploadedSessionFilename = "";
 let uploadedSessionBase64 = "";
 const sessionArchiveFile = document.querySelector("#session-import-file") || document.querySelector("#session-archive-file");
+const sessionDropzone = document.querySelector(".session-dropzone");
+if (sessionDropzone && sessionArchiveFile) {
+  sessionDropzone.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    sessionDropzone.classList.add("is-dragover");
+  });
+  sessionDropzone.addEventListener("dragleave", () => {
+    sessionDropzone.classList.remove("is-dragover");
+  });
+  sessionDropzone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    sessionDropzone.classList.remove("is-dragover");
+    const files = event.dataTransfer && event.dataTransfer.files;
+    if (!files || !files.length) return;
+    try {
+      sessionArchiveFile.files = files;
+    } catch (_err) {
+      /* ignore readonly files fallback */
+    }
+    sessionArchiveFile.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
 if (sessionArchiveFile) {
   sessionArchiveFile.addEventListener("change", (event) => {
     const file = event.target.files && event.target.files[0];
@@ -14102,7 +14147,7 @@ function bindCrmAuthEvents() {
       });
       if (res && res.user) {
         try {
-          localStorage.setItem("foldesk_crm_user", JSON.stringify(res.user));
+          localStorage.setItem("softugc_crm_user", JSON.stringify(res.user));
         } catch (_err) {
           /* ignore */
         }
@@ -14174,8 +14219,8 @@ function bindCrmAuthEvents() {
       try {
         await api("/api/auth/logout", { method: "POST" });
         try {
-          localStorage.removeItem("foldesk_auth_token");
-          localStorage.removeItem("foldesk_crm_user");
+          localStorage.removeItem("softugc_auth_token");
+          localStorage.removeItem("softugc_crm_user");
         } catch (_err) {
           /* ignore */
         }

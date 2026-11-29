@@ -144,13 +144,16 @@
       <div id="crm-auth-modal" class="surface-subcard mcp-modal-box crm-auth-modal stack" role="dialog" aria-labelledby="crm-auth-modal-title" hidden>
         <div class="popup-box-head">
           <div class="pipeline-title-row">
+            <span class="modal-title-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            </span>
             <strong id="crm-auth-modal-title">Аккаунты сотрудников · Вход и Регистрация в CRM</strong>
             <span id="crm-auth-status-badge" class="badge b-new">Гость</span>
           </div>
           <div class="row">
             <a href="/login" class="btn secondary sm">Открыть страницу /login ↗</a>
             <button type="button" id="modal-logout-btn" class="btn ghost sm" hidden>Выйти из аккаунта</button>
-            <button type="button" id="close-crm-auth-modal-btn" class="btn ghost sm" aria-label="Закрыть окно авторизации">Закрыть ×</button>
+            <button type="button" id="close-crm-auth-modal-btn" class="btn ghost sm modal-close-circle" aria-label="Закрыть окно авторизации">×</button>
           </div>
         </div>
 
@@ -235,10 +238,13 @@
       <div id="mcp-modal-box" class="surface-subcard mcp-modal-box stack" role="dialog" aria-labelledby="mcp-modal-title" hidden>
         <div class="popup-box-head">
           <div class="pipeline-title-row">
+            <span class="modal-title-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </span>
             <strong id="mcp-modal-title">MCP-сервер SoftUGC для AI-агентов</strong>
             <span id="mcp-status-badge" class="badge b-ok">Активен · 13 инструментов · Без отправки в чаты</span>
           </div>
-          <button type="button" id="close-mcp-modal-btn" class="btn ghost sm" aria-label="Закрыть окно MCP">Закрыть ×</button>
+          <button type="button" id="close-mcp-modal-btn" class="btn ghost sm modal-close-circle" aria-label="Закрыть окно MCP">×</button>
         </div>
         <p class="hint">Подключите Claude Desktop, Cursor, Windsurf или своего AI-агента к базе сделок, аналитике, календарю и Airtable по протоколу MCP (чтение всей CRM и переписок + обновление сделок, заметок, задач и созвонов без риска случайной отправки сообщений).</p>
         <div class="mcp-configs-grid">
@@ -681,7 +687,7 @@
               </div>
 
               <div class="auth-mode-tabs" role="tablist" aria-label="Способ подключения аккаунта">
-                <button type="button" class="auth-tab-btn" id="auth-tab-btn-phone" data-auth-tab="phone" role="tab" aria-selected="true">По номеру (Phone Number)</button>
+                <button type="button" class="auth-tab-btn" id="auth-tab-btn-phone" data-auth-tab="phone" role="tab" aria-selected="true">По номеру</button>
                 <button type="button" class="auth-tab-btn" id="auth-tab-btn-session" data-auth-tab="session" role="tab" aria-selected="false">Session + JSON (ZIP)</button>
                 <button type="button" class="auth-tab-btn" id="auth-tab-btn-whatsapp" data-auth-tab="whatsapp" role="tab" aria-selected="false">WhatsApp (QR / Код)</button>
               </div>
@@ -740,7 +746,10 @@
                   </label>
                   <div class="session-dropzone">
                     <label for="session-import-file" class="session-dropzone-label">
-                      <strong>Выберите ZIP-архив или файлы .session + .json</strong>
+                      <span class="session-dropzone-icon" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                      </span>
+                      <strong>Перетащите или выберите ZIP-архив / .session + .json</strong>
                       <span class="hint">Поддерживаются пакеты Telethon / Pyrogram / TData JSON (до 5 МБ на аккаунт)</span>
                     </label>
                     <input id="session-import-file" type="file" accept=".zip,.session,.json" multiple>
@@ -1562,7 +1571,7 @@
         <div class="row">
           <button type="button" id="direct-x-export-csv-btn" class="btn secondary sm">Экспорт CSV</button>
           <button type="button" id="direct-x-export-json-btn" class="btn ghost sm">JSON</button>
-          <button type="button" id="direct-x-leads-close-btn" class="btn ghost sm" aria-label="Закрыть">✕</button>
+          <button type="button" id="direct-x-leads-close-btn" class="btn ghost sm modal-close-circle" aria-label="Закрыть">×</button>
         </div>
       </div>
       <div id="direct-x-leads-body" class="client-profile-body"></div>
@@ -1580,10 +1589,13 @@
     <div class="accounts-modal-shell">
       <div class="accounts-modal-topbar">
         <div class="pipeline-title-row">
+          <span class="modal-title-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          </span>
           <h2 id="accounts-modal-title">Подключение и переподключение аккаунтов</h2>
           <span id="accounts-modal-badge" class="badge b-new">0 / 0</span>
         </div>
-        <button type="button" id="accounts-modal-close-btn" class="btn ghost sm" aria-label="Закрыть окно аккаунтов">Закрыть ×</button>
+        <button type="button" id="accounts-modal-close-btn" class="btn ghost sm modal-close-circle" aria-label="Закрыть окно аккаунтов">×</button>
       </div>
       <div id="accounts-modal-status" class="accounts-modal-status" role="status" aria-live="polite" hidden></div>
       <div id="accounts-modal-slot" class="accounts-modal-body"></div>
@@ -1594,6 +1606,9 @@
     <div class="accounts-modal-shell">
       <div class="accounts-modal-topbar">
         <div class="pipeline-title-row">
+          <span class="modal-title-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </span>
           <h2 id="leadgen-settings-title">Настройки лидгена и шаблоны аутрича</h2>
           <span id="leadgen-status-badge" class="badge b-new">Загрузка…</span>
           <span id="leadgen-stats-badge" class="badge b-new">В CRM: 0</span>
@@ -1602,7 +1617,7 @@
           <button type="button" id="leadgen-sync-campaigns-btn" class="btn secondary sm">Синхронизировать кампании</button>
           <button type="button" id="leadgen-push-now-btn" class="btn secondary sm">Залить лиды</button>
           <button type="button" id="leadgen-save-btn" class="btn primary sm">Сохранить настройки</button>
-          <button type="button" id="leadgen-settings-close-btn" class="btn ghost sm" aria-label="Закрыть настройки лидгена">Закрыть ×</button>
+          <button type="button" id="leadgen-settings-close-btn" class="btn ghost sm modal-close-circle" aria-label="Закрыть настройки лидгена">×</button>
         </div>
       </div>
 
