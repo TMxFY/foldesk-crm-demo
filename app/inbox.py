@@ -67,10 +67,29 @@ _PERSONAL_HYGIENE_ERRORS = PERSONAL_HYGIENE_ERRORS
 
 
 def _ensure_v7_message_columns(conn) -> None:
-    _ensure_v7_schema(conn)
-    _ensure_column(conn, "messages", "media_meta_json", "TEXT")
-    _ensure_column(conn, "messages", "scheduled_at", "TEXT")
-    _ensure_column(conn, "messages", "forwarded_from", "TEXT")
+    try:
+        qrow = conn.execute("PRAGMA query_only").fetchone()
+        if qrow and int(qrow[0] or 0):
+            return
+    except sqlite3.Error:
+        pass
+    msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    has_tables = len(
+        conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('internal_notes','media_snippets','notifications','dialog_presence')"
+        ).fetchall()
+    ) >= 4
+    if has_tables and {"transcript_text", "reactions_json", "deleted_at", "is_pinned", "media_meta_json", "scheduled_at", "forwarded_from"}.issubset(msg_cols):
+        return
+    try:
+        _ensure_v7_schema(conn)
+        _ensure_column(conn, "messages", "media_meta_json", "TEXT")
+        _ensure_column(conn, "messages", "scheduled_at", "TEXT")
+        _ensure_column(conn, "messages", "forwarded_from", "TEXT")
+    except sqlite3.OperationalError as exc:
+        if "readonly" in str(exc).lower():
+            return
+        raise
 
 
 def _extract_media_meta_json(item: dict) -> str | None:

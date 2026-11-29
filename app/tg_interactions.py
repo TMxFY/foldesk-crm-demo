@@ -63,96 +63,120 @@ def _parse_iso_dt(value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _is_readonly_sqlite(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute("PRAGMA query_only").fetchone()
+        if row and int(row[0] or 0):
+            return True
+    except sqlite3.Error:
+        return False
+    return False
+
+
 def _ensure_v7_schema(conn: sqlite3.Connection) -> None:
+    if _is_readonly_sqlite(conn):
+        return
     was_in_tx = bool(getattr(conn, "in_transaction", False))
-    _ensure_column(conn, "leads", "video_status", "TEXT DEFAULT 'none'")
-    _ensure_column(conn, "leads", "videos_sent_at", "TEXT")
-    _ensure_column(conn, "leads", "who_is_summary", "TEXT")
-    _ensure_column(conn, "leads", "snooze_until", "TEXT")
-    _ensure_column(conn, "leads", "snooze_cancel_on_reply", "INTEGER DEFAULT 1")
+    try:
+        _ensure_column(conn, "leads", "video_status", "TEXT DEFAULT 'none'")
+        _ensure_column(conn, "leads", "videos_sent_at", "TEXT")
+        _ensure_column(conn, "leads", "who_is_summary", "TEXT")
+        _ensure_column(conn, "leads", "snooze_until", "TEXT")
+        _ensure_column(conn, "leads", "snooze_cancel_on_reply", "INTEGER DEFAULT 1")
 
-    _ensure_column(conn, "messages", "transcript_text", "TEXT")
-    _ensure_column(conn, "messages", "transcript_status", "TEXT")
-    _ensure_column(conn, "messages", "transcript_engine", "TEXT")
-    _ensure_column(conn, "messages", "reactions_json", "TEXT")
-    _ensure_column(conn, "messages", "deleted_at", "TEXT")
-    _ensure_column(conn, "messages", "deleted_by", "TEXT")
-    _ensure_column(conn, "messages", "is_pinned", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "messages", "transcript_text", "TEXT")
+        _ensure_column(conn, "messages", "transcript_status", "TEXT")
+        _ensure_column(conn, "messages", "transcript_engine", "TEXT")
+        _ensure_column(conn, "messages", "reactions_json", "TEXT")
+        _ensure_column(conn, "messages", "deleted_at", "TEXT")
+        _ensure_column(conn, "messages", "deleted_by", "TEXT")
+        _ensure_column(conn, "messages", "is_pinned", "INTEGER DEFAULT 0")
 
-    _ensure_column(conn, "dialogs", "is_pinned_chat", "INTEGER DEFAULT 0")
-    _ensure_column(conn, "dialogs", "archived", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "dialogs", "is_pinned_chat", "INTEGER DEFAULT 0")
+        _ensure_column(conn, "dialogs", "archived", "INTEGER DEFAULT 0")
 
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS internal_notes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            dialog_id INTEGER NOT NULL,
-            lead_id INTEGER,
-            author_user TEXT NOT NULL,
-            body TEXT NOT NULL,
-            mentions_json TEXT,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_internal_notes_dialog
-            ON internal_notes(dialog_id, created_at);
-
-        CREATE TABLE IF NOT EXISTS media_snippets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            shortcut TEXT NOT NULL UNIQUE,
-            title TEXT NOT NULL,
-            body TEXT NOT NULL,
-            attachments_json TEXT,
-            macro_actions_json TEXT,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS notifications (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_target TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            dialog_id INTEGER,
-            lead_id INTEGER,
-            title TEXT NOT NULL,
-            body TEXT,
-            read_at TEXT,
-            tg_sent_at TEXT,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_notifications_target_read
-            ON notifications(user_target, read_at, created_at);
-
-        CREATE TABLE IF NOT EXISTS dialog_presence (
-            dialog_id INTEGER PRIMARY KEY,
-            user_name TEXT NOT NULL,
-            action TEXT NOT NULL DEFAULT 'viewing',
-            updated_at TEXT NOT NULL
-        );
-        """
-    )
-
-    has_snippets = conn.execute("SELECT 1 FROM media_snippets LIMIT 1").fetchone()
-    if has_snippets is None:
-        now = utc_now()
-        for shortcut, title, body, attachments, macro_actions in _DEFAULT_MEDIA_SNIPPETS:
-            conn.execute(
+        existing_tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('internal_notes','media_snippets','notifications','dialog_presence')"
+            ).fetchall()
+        }
+        if len(existing_tables) < 4:
+            conn.executescript(
                 """
-                INSERT OR IGNORE INTO media_snippets
-                    (shortcut, title, body, attachments_json, macro_actions_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    shortcut,
-                    title,
-                    body,
-                    json.dumps(attachments, ensure_ascii=False),
-                    json.dumps(macro_actions, ensure_ascii=False) if macro_actions is not None else None,
-                    now,
-                ),
+                CREATE TABLE IF NOT EXISTS internal_notes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dialog_id INTEGER NOT NULL,
+                    lead_id INTEGER,
+                    author_user TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    mentions_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_internal_notes_dialog
+                    ON internal_notes(dialog_id, created_at);
+
+                CREATE TABLE IF NOT EXISTS media_snippets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    shortcut TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    attachments_json TEXT,
+                    macro_actions_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_target TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    dialog_id INTEGER,
+                    lead_id INTEGER,
+                    title TEXT NOT NULL,
+                    body TEXT,
+                    read_at TEXT,
+                    tg_sent_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notifications_target_read
+                    ON notifications(user_target, read_at, created_at);
+
+                CREATE TABLE IF NOT EXISTS dialog_presence (
+                    dialog_id INTEGER PRIMARY KEY,
+                    user_name TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT 'viewing',
+                    updated_at TEXT NOT NULL
+                );
+                """
             )
-    if not was_in_tx and conn.in_transaction:
-        conn.commit()
+
+        has_snippets = conn.execute("SELECT 1 FROM media_snippets LIMIT 1").fetchone()
+        if has_snippets is None:
+            now = utc_now()
+            for shortcut, title, body, attachments, macro_actions in _DEFAULT_MEDIA_SNIPPETS:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO media_snippets
+                        (shortcut, title, body, attachments_json, macro_actions_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        shortcut,
+                        title,
+                        body,
+                        json.dumps(attachments, ensure_ascii=False),
+                        json.dumps(macro_actions, ensure_ascii=False) if macro_actions is not None else None,
+                        now,
+                    ),
+                )
+        if not was_in_tx and conn.in_transaction:
+            conn.commit()
+    except sqlite3.OperationalError as exc:
+        if "readonly" in str(exc).lower():
+            return
+        raise
 
 
 def _find_dialog_message(conn: sqlite3.Connection, dialog_id: int, msg_id: int) -> sqlite3.Row:

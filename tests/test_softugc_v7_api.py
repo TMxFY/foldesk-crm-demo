@@ -546,3 +546,36 @@ def test_notes_notifications_macro_snooze_queues_presence_and_enrich(v7_client, 
     assert enriched["instagram"] == "https://instagram.com/glowskin"
     assert "glowskin.example" in (enriched["website"] or "")
     assert enriched["who_is_summary"] is not None
+
+
+def test_list_messages_works_on_readonly_sqlite_connection(tmp_path: Path):
+    import sqlite3
+    from app.inbox import list_messages
+
+    db_file = tmp_path / "ro_audit.db"
+    rw_conn = connect(db_file)
+    init_db(rw_conn)
+    now = utc_now()
+    rw_conn.execute(
+        "INSERT INTO accounts (id, phone, session_path, status, created_at, updated_at) VALUES (1, '+10000000001', 's1.session', 'connected', ?, ?)",
+        (now, now),
+    )
+    rw_conn.execute(
+        "INSERT INTO dialogs (id, account_id, peer_id, peer_type, title, username, unread_count, created_at, updated_at) VALUES (1, 1, 1001, 'user', 'RO Lead', 'rolead', 0, ?, ?)",
+        (now, now),
+    )
+    rw_conn.execute(
+        "INSERT INTO messages (id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at) VALUES (1, 1, 11, 'in', 'hello ro', ?, ?, ?)",
+        (now, now, now),
+    )
+    rw_conn.commit()
+    rw_conn.close()
+
+    ro_conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    ro_conn.row_factory = sqlite3.Row
+    try:
+        rows = list_messages(ro_conn, 1, limit=10)
+        assert len(rows) == 1
+        assert rows[0]["text"] == "hello ro"
+    finally:
+        ro_conn.close()
