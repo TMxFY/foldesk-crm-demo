@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "@astryxdesign/core/astryx.css";
 import "@astryxdesign/theme-neutral/theme.css";
 import "./styles/inbox-v2.css";
+import { CalendarApp } from "./components/CalendarApp";
 import { InboxApp } from "./components/InboxApp";
 
 function mountInboxV2() {
@@ -40,8 +41,35 @@ function mountInboxV2() {
   );
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", mountInboxV2, { once: true });
-} else {
+function mountCalendarV7() {
+  const host = document.getElementById("calendar-v7-host");
+  if (!host || host.dataset.calendarV7 === "mounted") return;
+  host.dataset.calendarV7 = "mounted";
+
+  let mountPoint = document.getElementById("calendar-v7-root");
+  if (!mountPoint) {
+    mountPoint = document.createElement("div");
+    mountPoint.id = "calendar-v7-root";
+    mountPoint.className = "calendar-v7-root";
+    mountPoint.style.height = "100%";
+    mountPoint.style.width = "100%";
+    host.appendChild(mountPoint);
+  }
+
+  createRoot(mountPoint).render(
+    <StrictMode>
+      <CalendarApp />
+    </StrictMode>,
+  );
+}
+
+function mountAll() {
   mountInboxV2();
+  mountCalendarV7();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", mountAll, { once: true });
+} else {
+  mountAll();
 }
