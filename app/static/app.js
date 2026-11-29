@@ -946,7 +946,10 @@ function activateSheet(sheetId, forceSheetMode) {
   navLinks.forEach((item) => item.removeAttribute("aria-current"));
   const matching = navLinks.find((item) => item.dataset.sheetLink === sheetId);
   if (matching) matching.setAttribute("aria-current", "page");
+  const railCalBtn = document.querySelector("#rail-calendar-btn");
+  if (railCalBtn) railCalBtn.classList.toggle("active", sheetId === "calendar");
   syncSheetVisibility();
+  window.dispatchEvent(new CustomEvent("softugc:sheet-changed", { detail: { sheet: sheetId } }));
 }
 
 function setView(selector, status) {
@@ -5543,8 +5546,10 @@ function renderBoard() {
   const quickSearchEl = document.querySelector("#pipeline-quick-search");
   const quickQuery = quickSearchEl ? String(quickSearchEl.value || "").trim().toLowerCase() : "";
   const board = document.querySelector("#board");
-  board.replaceChildren();
-  board.style.setProperty("--stage-cols", String(Math.max(1, STATUSES.length)));
+  if (!window.__PIPELINE_V7_ACTIVE__ && board) {
+    board.replaceChildren();
+    board.style.setProperty("--stage-cols", String(Math.max(1, STATUSES.length)));
+  }
 
   const allLeads = state.leads || [];
   let waitingCount = 0;
@@ -5595,6 +5600,10 @@ function renderBoard() {
   hydrateLeadsTopKpis(state.analytics, state.accounts);
   syncQuickWaitingCount(waitingCount);
   if (typeof syncVladQueueCountsFromLeads === "function") syncVladQueueCountsFromLeads();
+  if (window.__PIPELINE_V7_ACTIVE__) {
+    window.dispatchEvent(new CustomEvent("softugc:leads-updated"));
+    return;
+  }
 
   const counterStrip = document.querySelector("#pipeline-counter-strip");
   if (counterStrip) {
@@ -8696,6 +8705,10 @@ popupOpenMap.forEach(([selector, kind]) => {
   const btn = document.querySelector(selector);
   if (!btn) return;
   btn.addEventListener("click", () => {
+    if (selector === "#open-builder-popup" && window.__OUTREACH_V7_ACTIVE__) {
+      window.dispatchEvent(new CustomEvent("softugc:open-new-campaign"));
+      return;
+    }
     if (selector === "#open-login-popup") {
       clearReauthBanner();
       resetAccountAuthFormState();
@@ -9603,6 +9616,10 @@ function renderAnalytics(data) {
   setText("#analytics-kpi-reply-rate", replyRate);
   setText("#analytics-kpi-reply-rate-sub", `Ответили: ${outreach.replied || 0} из ${outreach.sent || 0}`);
   hydrateLeadsTopKpis(summary, state.accounts);
+  if (window.__ANALYTICS_V7_ACTIVE__) {
+    window.dispatchEvent(new CustomEvent("softugc:analytics-updated"));
+    return;
+  }
 
   const convStrip = document.querySelector("#pipeline-conversion-strip");
   if (convStrip) {
@@ -15066,10 +15083,14 @@ async function openCampaignDryRunModal(campaign) {
 
 function renderOutreachCampaigns() {
   const list = document.querySelector("#campaign-list");
-  if (!list) return;
   fillCsvCampaignSelect();
   updateWorkspaceStats();
   renderOutreachKpiGrid();
+  if (window.__OUTREACH_V7_ACTIVE__) {
+    window.dispatchEvent(new CustomEvent("softugc:campaigns-updated"));
+    return;
+  }
+  if (!list) return;
 
   if (!state.campaigns.length) {
     list.replaceChildren();
@@ -16017,34 +16038,8 @@ function applyInboxSegmentFilter(segKey) {
 }
 
 function ensureInboxV2SegmentToolbar() {
-  const host = document.querySelector("#inbox-v2-host");
-  if (!host || host.dataset.inboxV2 !== "mounted") return;
-  if (document.querySelector("#inbox-v2-segment-toolbar")) return;
-  const root = document.querySelector("#inbox-v2-root");
-  const bar = el("div", {
-    id: "inbox-v2-segment-toolbar",
-    className: "inbox-v2-segment-toolbar",
-    role: "region",
-    "aria-label": "Сегменты входящих",
-  }, [
-    el("span", { className: "inbox-v2-segment-toolbar-label" }, ["Сегмент:"]),
-    el("div", { className: "segment-filter-bar", role: "group", "aria-label": "Фильтр входящих по сегменту" },
-      SEGMENT_PILL_OPTIONS.map(([segVal, segTitle]) => (
-        el("button", {
-          type: "button",
-          className: `chip seg-filter-pill${normalizeLeadSegment(state.inboxSegmentFilter) === segVal ? " is-active" : ""}`,
-          "data-inbox-v2-segment": segVal,
-          "aria-pressed": normalizeLeadSegment(state.inboxSegmentFilter) === segVal ? "true" : "false",
-          onclick: () => applyInboxSegmentFilter(segVal),
-        }, [segTitle])
-      )),
-    ),
-  ]);
-  if (root && root.parentElement === host) {
-    host.insertBefore(bar, root);
-  } else {
-    host.prepend(bar);
-  }
+  const existing = document.querySelector("#inbox-v2-segment-toolbar");
+  if (existing) existing.remove();
 }
 
 function installInboxSegmentFetchBridge() {

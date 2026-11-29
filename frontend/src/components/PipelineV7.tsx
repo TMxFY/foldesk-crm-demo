@@ -1,0 +1,1147 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Plus, Search, X } from "lucide-react";
+import {
+  addLeadNoteApi,
+  apiFetch,
+  createLeadApi,
+  fetchClientProfile,
+  fetchLeadsApi,
+  fetchStagesApi,
+  patchLeadApi,
+} from "../api";
+import type { ClientProfileData, LeadItem, StageItem } from "../types";
+import { formatMoney, formatShortTime, getInitials, safeHref } from "../utils/format";
+
+type PipeLead = LeadItem & {
+  avatar_url?: string | null;
+  last_message_preview?: string | null;
+  last_message_at?: string | null;
+  segment?: string | null;
+  is_waiting_our_answer?: boolean;
+};
+
+type PipeMode = "kanban" | "table";
+type PipeFilter = "all" | "waiting_videos" | "videos_silent_24h" | "calls";
+
+const PRIMARY_STAGE_KEYS = ["new", "talking", "call_scheduled", "waiting", "won"] as const;
+
+const STAGE_META_FALLBACK: Record<string, { label: string; color: string }> = {
+  new: { label: "Лид", color: "#8E8E93" },
+  talking: { label: "Разговор", color: "#38BDF8" },
+  call_scheduled: { label: "Созвон назначен", color: "#1E7CF5" },
+  waiting: { label: "Ждём", color: "#E5B842" },
+  on_hold: { label: "На паузе", color: "#636366" },
+  won: { label: "Выигран", color: "#30D158" },
+  lost: { label: "Проигран", color: "#FF453A" },
+};
+
+const VIDEO_STATUS_OPTIONS = [
+  { key: "none", label: "Не задано" },
+  { key: "waiting_videos", label: "Ждёт видосы" },
+  { key: "videos_sent", label: "Видосы отпр." },
+  { key: "videos_silent_24h", label: "Тишина >24ч" },
+];
+
+const AVATAR_PALETTE = [
+  "#2D323E",
+  "#2A3342",
+  "#2B3835",
+  "#342E42",
+  "#3A312C",
+  "#263646",
+];
+
+function avatarColorFor(lead: PipeLead): string {
+  const idNum = Number(lead.id) || 0;
+  return AVATAR_PALETTE[Math.abs(idNum) % AVATAR_PALETTE.length];
+}
+
+function parseLeadAmount(lead: PipeLead): number {
+  const raw = lead.amount ?? lead.monthly_value ?? 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+
+function normalizeHandle(raw: string | null | undefined): string {
+  const clean = String(raw || "").trim().replace(/^@+/, "");
+  return clean ? `@${clean}` : "";
+}
+
+function getLeadPreview(lead: PipeLead): string {
+  const candidates = [
+    lead.last_message_preview,
+    lead.note,
+    lead.next_step,
+    lead.who_is_summary,
+    lead.who_is,
+    lead.description,
+  ];
+  for (const c of candidates) {
+    const t = String(c || "").trim();
+    if (t) return t;
+  }
+  return "Нет последних сообщений";
+}
+
+function renderVideoChip(videoStatus: string | null | undefined) {
+  if (videoStatus === "waiting_videos") {
+    return <span className="status-chip-sm warn">Ждёт видосы</span>;
+  }
+  if (videoStatus === "videos_silent_24h") {
+    return <span className="status-chip-sm danger">Тишина &gt;24ч</span>;
+  }
+  if (videoStatus === "videos_sent") {
+    return <span className="status-chip-sm ok">Видосы отпр.</span>;
+  }
+  return null;
+}
+
+function normalizeWebsiteHref(raw: string | null | undefined): string | undefined {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return undefined;
+  const withProto = /^https?:\/\//i.test(trimmed) || trimmed.startsWith("/") ? trimmed : `https://${trimmed}`;
+  return safeHref(withProto);
+}
+
+function normalizeSocialHref(raw: string | null | undefined, kind: "tg" | "ig"): string | undefined {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return undefined;
+  if (/^https?:\/\//i.test(trimmed) || /^tg:/i.test(trimmed)) {
+    return safeHref(trimmed);
+  }
+  const handle = trimmed.replace(/^@+/, "").replace(/^\/+/, "");
+  if (!handle) return undefined;
+  if (kind === "tg") return safeHref(`https://t.me/${encodeURIComponent(handle)}`);
+  return safeHref(`https://instagram.com/${encodeURIComponent(handle)}`);
+}
+
+export function PipelineV7() {
+  const [leads, setLeads] = useState<PipeLead[]>([]);
+  const [stages, setStages] = useState<StageItem[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [mode, setMode] = useState<PipeMode>("kanban");
+  const [filter, setFilter] = useState<PipeFilter>("all");
+  const [query, setQuery] = useState<string>("");
+  const [dragLeadId, setDragLeadId] = useState<number | null>(null);
+  const [dragOverStage, setDragOverStage] = useState<string | null>(null);
+
+  // 460px Apple Lead Drawer state
+  const [drawerLeadId, setDrawerLeadId] = useState<number | null>(null);
+  const [drawerProfile, setDrawerProfile] = useState<ClientProfileData | null>(null);
+  const [drawerLoading, setDrawerLoading] = useState<boolean>(false);
+  const [budgetDraft, setBudgetDraft] = useState<string>("");
+  const [whoIsDraft, setWhoIsDraft] = useState<string>("");
+  const [noteDraft, setNoteDraft] = useState<string>("");
+  const [savingNote, setSavingNote] = useState<boolean>(false);
+
+  // New deal modal state
+  const [newOpen, setNewOpen] = useState<boolean>(false);
+  const [newName, setNewName] = useState<string>("");
+  const [newHandle, setNewHandle] = useState<string>("");
+  const [newCompany, setNewCompany] = useState<string>("");
+  const [newAmount, setNewAmount] = useState<string>("4500");
+  const [newNote, setNewNote] = useState<string>("");
+  const [creating, setCreating] = useState<boolean>(false);
+
+  const profileReqSeq = useRef(0);
+
+  const showToast = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
+    window.__CRM_BRIDGE__?.showToast?.(msg, kind);
+  }, []);
+
+  const loadData = useCallback(async () => {
+    try {
+      const [leadsRes, stagesRes] = await Promise.all([
+        fetchLeadsApi(),
+        fetchStagesApi().catch(() => []),
+      ]);
+      setLeads(Array.isArray(leadsRes) ? (leadsRes as PipeLead[]) : []);
+      if (Array.isArray(stagesRes) && stagesRes.length) {
+        setStages(stagesRes);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Не удалось загрузить воронку", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void loadData();
+    const onLeadsUpdated = () => {
+      void loadData();
+    };
+    const onSheetChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sheet?: string }>).detail;
+      if (detail?.sheet === "leads" || detail?.sheet === "s07" || detail?.sheet === "pipeline") {
+        void loadData();
+      }
+    };
+    window.addEventListener("softugc:leads-updated", onLeadsUpdated);
+    window.addEventListener("softugc:sheet-changed", onSheetChanged);
+    return () => {
+      window.removeEventListener("softugc:leads-updated", onLeadsUpdated);
+      window.removeEventListener("softugc:sheet-changed", onSheetChanged);
+    };
+  }, [loadData]);
+
+  // Build ordered columns matching v3-c1-pipeline-dark.png (5 primary + any custom stages)
+  const columns = useMemo(() => {
+    const byKey = new Map<string, StageItem>();
+    for (const s of stages) {
+      if (s?.key) byKey.set(s.key, s);
+    }
+    const result: Array<{ key: string; label: string; color: string }> = [];
+    const seen = new Set<string>();
+    for (const k of PRIMARY_STAGE_KEYS) {
+      const st = byKey.get(k);
+      const fb = STAGE_META_FALLBACK[k];
+      result.push({
+        key: k,
+        label: st?.label || fb.label,
+        color: st?.color || fb.color,
+      });
+      seen.add(k);
+    }
+    for (const st of stages) {
+      if (!st?.key || seen.has(st.key)) continue;
+      if (st.key === "on_hold" || st.key === "lost") {
+        const hasCards = leads.some((l) => l.status === st.key);
+        if (!hasCards) continue;
+      }
+      const fb = STAGE_META_FALLBACK[st.key];
+      result.push({
+        key: st.key,
+        label: st.label || fb?.label || st.key,
+        color: st.color || fb?.color || "#8E8E93",
+      });
+      seen.add(st.key);
+    }
+    return result;
+  }, [stages, leads]);
+
+  const allStageOptions = useMemo(() => {
+    const out: Array<{ key: string; label: string; color: string }> = [];
+    const seen = new Set<string>();
+    for (const col of columns) {
+      out.push(col);
+      seen.add(col.key);
+    }
+    for (const [k, meta] of Object.entries(STAGE_META_FALLBACK)) {
+      if (!seen.has(k)) {
+        out.push({ key: k, label: meta.label, color: meta.color });
+        seen.add(k);
+      }
+    }
+    return out;
+  }, [columns]);
+
+  const filteredLeads = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return leads.filter((l) => {
+      if (filter === "waiting_videos" && l.video_status !== "waiting_videos") return false;
+      if (filter === "videos_silent_24h" && l.video_status !== "videos_silent_24h") return false;
+      if (
+        filter === "calls" &&
+        l.status !== "call_scheduled" &&
+        !String(l.call_at || "").trim() &&
+        !String(l.airtable_status || "").toLowerCase().includes("call")
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [l.name, l.company, l.username, l.phone, l.niche, l.lead_source]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [leads, filter, query]);
+
+  const totalPoolMoney = useMemo(
+    () => leads.filter((l) => l.status !== "lost").reduce((s, l) => s + parseLeadAmount(l), 0),
+    [leads],
+  );
+
+  const counts = useMemo(
+    () => ({
+      all: leads.length,
+      waiting_videos: leads.filter((l) => l.video_status === "waiting_videos").length,
+      videos_silent_24h: leads.filter((l) => l.video_status === "videos_silent_24h").length,
+      calls: leads.filter(
+        (l) =>
+          l.status === "call_scheduled" ||
+          Boolean(String(l.call_at || "").trim()) ||
+          String(l.airtable_status || "").toLowerCase().includes("call"),
+      ).length,
+    }),
+    [leads],
+  );
+
+  const drawerLead = useMemo(
+    () => leads.find((l) => Number(l.id) === Number(drawerLeadId)) || null,
+    [leads, drawerLeadId],
+  );
+
+  const openDrawer = useCallback(async (lead: PipeLead) => {
+    const lid = Number(lead.id);
+    setDrawerLeadId(lid);
+    setBudgetDraft(String(parseLeadAmount(lead)));
+    setWhoIsDraft(String(lead.who_is_summary || lead.who_is || lead.role || ""));
+    setNoteDraft("");
+    setDrawerProfile(null);
+    setDrawerLoading(true);
+    const seq = ++profileReqSeq.current;
+    try {
+      const prof = await fetchClientProfile(lead.dialog_id ?? null, lid);
+      if (seq === profileReqSeq.current) {
+        setDrawerProfile(prof);
+        if (prof?.lead) {
+          setWhoIsDraft((prev) =>
+            prev || String(prof.lead?.who_is_summary || prof.lead?.who_is || prof.lead?.role || ""),
+          );
+        }
+      }
+    } catch {
+      /* fallback to lead row fields */
+    } finally {
+      if (seq === profileReqSeq.current) {
+        setDrawerLoading(false);
+      }
+    }
+  }, []);
+
+  const closeDrawer = useCallback(() => {
+    setDrawerLeadId(null);
+    setDrawerProfile(null);
+  }, []);
+
+  useEffect(() => {
+    if (drawerLeadId == null) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") closeDrawer();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawerLeadId, closeDrawer]);
+
+  const handlePatchLead = useCallback(
+    async (leadId: number, patch: Record<string, unknown>, toastMsg?: string) => {
+      setLeads((prev) =>
+        prev.map((item) => (Number(item.id) === Number(leadId) ? { ...item, ...patch } : item)),
+      );
+      try {
+        const updated = await patchLeadApi(leadId, patch);
+        setLeads((prev) =>
+          prev.map((item) =>
+            Number(item.id) === Number(leadId) ? { ...item, ...(updated as PipeLead) } : item,
+          ),
+        );
+        window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
+        if (toastMsg) showToast(toastMsg, "ok");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Ошибка сохранения сделки", "error");
+        void loadData();
+      }
+    },
+    [loadData, showToast],
+  );
+
+  const handleAddStage = useCallback(async () => {
+    const raw = window.prompt("Название новой стадии воронки:");
+    const label = String(raw || "").trim();
+    if (!label) return;
+    try {
+      await apiFetch("/api/pipeline/stages", {
+        method: "POST",
+        body: { label },
+      });
+      await loadData();
+      showToast(`Стадия «${label}» добавлена`, "ok");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Не удалось добавить стадию", "error");
+    }
+  }, [loadData, showToast]);
+
+  const handleRenameStage = useCallback(
+    async (stageKey: string, currentLabel: string) => {
+      const raw = window.prompt("Новое название стадии:", currentLabel);
+      const label = String(raw || "").trim();
+      if (!label || label === currentLabel) return;
+      try {
+        await apiFetch(`/api/pipeline/stages/${encodeURIComponent(stageKey)}`, {
+          method: "PATCH",
+          body: { label },
+        });
+        await loadData();
+        showToast(`Стадия переименована в «${label}»`, "ok");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Не удалось переименовать стадию", "error");
+      }
+    },
+    [loadData, showToast],
+  );
+
+  const handleCreateLead = useCallback(
+    async (ev: React.FormEvent) => {
+      ev.preventDefault();
+      if (!newName.trim() && !newHandle.trim()) return;
+      setCreating(true);
+      try {
+        const amountNum = Number(String(newAmount).replace(/[^\d.]/g, "")) || 0;
+        const created = await createLeadApi({
+          name: newName.trim() || newHandle.trim().replace(/^@+/, ""),
+          username: newHandle.trim().replace(/^@+/, "") || null,
+          company: newCompany.trim() || null,
+          amount: amountNum,
+          status: "new",
+          note: newNote.trim() || null,
+        });
+        setLeads((prev) => [created as PipeLead, ...prev]);
+        window.__CRM_BRIDGE__?.onLeadUpdated?.(created);
+        setNewOpen(false);
+        setNewName("");
+        setNewHandle("");
+        setNewCompany("");
+        setNewAmount("4500");
+        setNewNote("");
+        showToast("Сделка создана", "ok");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Не удалось создать сделку", "error");
+      } finally {
+        setCreating(false);
+      }
+    },
+    [newName, newHandle, newCompany, newAmount, newNote, showToast],
+  );
+
+  const handleOpenChat = useCallback(
+    async (lead: PipeLead) => {
+      closeDrawer();
+      window.__CRM_BRIDGE__?.switchSheet?.("inbox");
+      const bridge = window.__INBOX_V2_BRIDGE__;
+      if (bridge) {
+        if (lead.dialog_id && typeof bridge.selectDialogById === "function") {
+          await bridge.selectDialogById(lead.dialog_id);
+          return;
+        }
+        if (typeof bridge.openLeadDialog === "function") {
+          await bridge.openLeadDialog(lead);
+          return;
+        }
+      }
+      showToast("Открыт раздел Входящие", "ok");
+    },
+    [closeDrawer, showToast],
+  );
+
+  const handleAddDrawerNote = useCallback(
+    async (ev: React.FormEvent) => {
+      ev.preventDefault();
+      if (!drawerLead || !noteDraft.trim()) return;
+      setSavingNote(true);
+      const text = noteDraft.trim();
+      try {
+        await addLeadNoteApi(drawerLead.id, text);
+        setNoteDraft("");
+        const prof = await fetchClientProfile(drawerLead.dialog_id ?? null, drawerLead.id).catch(() => null);
+        if (prof) setDrawerProfile(prof);
+        showToast("Заметка сохранена", "ok");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Не удалось сохранить заметку", "error");
+      } finally {
+        setSavingNote(false);
+      }
+    },
+    [drawerLead, noteDraft, showToast],
+  );
+
+  const stageLabelFor = useCallback(
+    (key: string) => {
+      const found = allStageOptions.find((s) => s.key === key);
+      return found || { key, label: key, color: "#8E8E93" };
+    },
+    [allStageOptions],
+  );
+
+  const effDrawerLead: PipeLead | null = drawerProfile?.lead
+    ? { ...drawerLead, ...(drawerProfile.lead as PipeLead) }
+    : drawerLead;
+  const drawerTg = drawerProfile?.telegram_profile || null;
+  const drawerOutreach = Array.isArray(drawerProfile?.outreach) ? drawerProfile.outreach[0] : null;
+  const drawerRecentMessages = Array.isArray(drawerProfile?.recent_messages)
+    ? drawerProfile.recent_messages.slice(-4)
+    : [];
+  const drawerNotes = Array.isArray(effDrawerLead?.notes) ? effDrawerLead.notes.slice(0, 3) : [];
+
+  const drawerWebsiteHref = normalizeWebsiteHref(effDrawerLead?.website || effDrawerLead?.url);
+  const drawerIgHref = normalizeSocialHref(effDrawerLead?.instagram_url, "ig");
+  const drawerTgChannelHref = normalizeSocialHref(
+    effDrawerLead?.telegram_channel || drawerTg?.personal_channel,
+    "tg",
+  );
+  const drawerAvatarUrl = safeHref(effDrawerLead?.avatar_url || drawerTg?.avatar_url);
+
+  return (
+    <div className="v7-subview-root">
+      {/* 1. HEADER */}
+      <header className="subview-header">
+        <div className="subview-title-group">
+          <div className="subview-title-row">
+            <h2 className="subview-title">Воронка сделок SoftUGC</h2>
+            <span className="tag-pill" id="leads-summary-pill">
+              {leads.length} сделок · {formatMoney(totalPoolMoney)}/мес
+            </span>
+          </div>
+          <div className="subview-subtitle">
+            Синхронизация с Airtable · Клик по карточке открывает досье лида и быстрый переход в переписку
+          </div>
+        </div>
+
+        <div className="subview-controls">
+          <div className="mini-search">
+            <Search size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Поиск по лиду..."
+              aria-label="Поиск по лиду"
+            />
+          </div>
+
+          <div className="seg-control" id="leads-view-toggle" role="group" aria-label="Вид воронки">
+            <button
+              type="button"
+              id="leads-view-kanban-btn"
+              data-leads-subview="kanban"
+              className={`seg-btn ${mode === "kanban" ? "active" : ""}`}
+              aria-pressed={mode === "kanban"}
+              onClick={() => setMode("kanban")}
+            >
+              Канбан
+            </button>
+            <button
+              type="button"
+              id="leads-view-table-btn"
+              data-leads-subview="table"
+              className={`seg-btn ${mode === "table" ? "active" : ""}`}
+              aria-pressed={mode === "table"}
+              onClick={() => setMode("table")}
+            >
+              Таблица
+            </button>
+          </div>
+
+          <button
+            type="button"
+            id="add-stage-btn"
+            className="btn-subtle"
+            onClick={() => void handleAddStage()}
+            title="Добавить стадию"
+          >
+            + Стадия
+          </button>
+
+          <button
+            type="button"
+            id="open-lead-popup-board"
+            className="btn-primary v7-btn-primary"
+            onClick={() => setNewOpen(true)}
+          >
+            <Plus size={14} />
+            <span>Новая сделка</span>
+          </button>
+        </div>
+      </header>
+
+      {/* 2. BODY */}
+      <div className="subview-scroll">
+        <div className="chip-bar" style={{ marginBottom: 16 }}>
+          <button
+            type="button"
+            className={`chip-filter ${filter === "all" ? "active" : ""}`}
+            onClick={() => setFilter("all")}
+          >
+            Все сделки ({counts.all})
+          </button>
+          <button
+            type="button"
+            className={`chip-filter ${filter === "waiting_videos" ? "active" : ""}`}
+            onClick={() => setFilter("waiting_videos")}
+          >
+            Ждут видосы ({counts.waiting_videos})
+          </button>
+          <button
+            type="button"
+            className={`chip-filter ${filter === "videos_silent_24h" ? "active" : ""}`}
+            onClick={() => setFilter("videos_silent_24h")}
+          >
+            Тишина &gt;24ч ({counts.videos_silent_24h})
+          </button>
+          <button
+            type="button"
+            className={`chip-filter ${filter === "calls" ? "active" : ""}`}
+            onClick={() => setFilter("calls")}
+          >
+            С созвоном ({counts.calls})
+          </button>
+        </div>
+
+        {loading && !leads.length ? (
+          <div className="v7-empty-hint">Загрузка воронки сделок…</div>
+        ) : mode === "kanban" ? (
+          <div
+            id="board"
+            className="kanban-grid-5"
+            style={{
+              gridTemplateColumns: `repeat(${Math.max(5, columns.length)}, minmax(220px, 1fr))`,
+            }}
+            role="region"
+            aria-label="Доска воронки"
+          >
+            {columns.map((col) => {
+              const items = filteredLeads.filter((l) => (l.status || "new") === col.key);
+              const colSum = items.reduce((s, l) => s + parseLeadAmount(l), 0);
+              const isDragOver = dragOverStage === col.key;
+              return (
+                <div
+                  key={col.key}
+                  className={`kanban-col col ${isDragOver ? "is-drag-over" : ""}`}
+                  data-stage={col.key}
+                  onDragOver={(ev) => {
+                    ev.preventDefault();
+                    if (dragOverStage !== col.key) setDragOverStage(col.key);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverStage === col.key) setDragOverStage(null);
+                  }}
+                  onDrop={(ev) => {
+                    ev.preventDefault();
+                    setDragOverStage(null);
+                    const rawId = ev.dataTransfer?.getData("text/plain") || String(dragLeadId || "");
+                    const lid = Number(rawId);
+                    setDragLeadId(null);
+                    if (!lid) return;
+                    const targetLead = leads.find((x) => Number(x.id) === lid);
+                    if (!targetLead || targetLead.status === col.key) return;
+                    void handlePatchLead(lid, { status: col.key }, `Стадия: ${col.label}`);
+                  }}
+                >
+                  <header className="kanban-col-head">
+                    <span className="kanban-col-title-wrap">
+                      <span
+                        className="stage-dot"
+                        data-stage={col.key}
+                        data-stage-color={col.color}
+                        style={{ background: col.color }}
+                        aria-hidden="true"
+                      />
+                      <h3
+                        className="kanban-col-title"
+                        onDoubleClick={() => void handleRenameStage(col.key, col.label)}
+                        title="Двойной клик — переименовать стадию"
+                      >
+                        {col.label}
+                      </h3>
+                      <span className="col-count kanban-col-count" data-col-count={items.length}>
+                        {items.length}
+                      </span>
+                    </span>
+                    <span className="col-sum kanban-col-sum" data-col-sum={colSum}>
+                      {formatMoney(colSum)}
+                    </span>
+                  </header>
+
+                  {items.length ? (
+                    items.map((lead) => {
+                      const amt = parseLeadAmount(lead);
+                      const photo = safeHref(lead.avatar_url);
+                      const displayName = lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
+                      const subLabel =
+                        lead.company || normalizeHandle(lead.username) || lead.niche || "Telegram CRM";
+                      const vChip = renderVideoChip(lead.video_status);
+                      const timeLabel = formatShortTime(lead.last_message_at || lead.last_contacted);
+                      return (
+                        <button
+                          key={lead.id}
+                          type="button"
+                          className="kanban-card lead-card"
+                          data-lead-id={lead.id}
+                          data-status={lead.status}
+                          data-amount={amt}
+                          draggable
+                          onDragStart={(ev) => {
+                            setDragLeadId(lead.id);
+                            ev.dataTransfer?.setData("text/plain", String(lead.id));
+                          }}
+                          onDragEnd={() => {
+                            setDragLeadId(null);
+                            setDragOverStage(null);
+                          }}
+                          onClick={() => void openDrawer(lead)}
+                        >
+                          <div className="kanban-card-top">
+                            <div className="kanban-lead-row">
+                              <div
+                                className="avatar-xs"
+                                style={photo ? undefined : { background: avatarColorFor(lead) }}
+                              >
+                                {photo ? (
+                                  <img src={photo} alt={displayName} />
+                                ) : (
+                                  getInitials(displayName)
+                                )}
+                              </div>
+                              <div className="kanban-lead-text">
+                                <div className="kanban-lead-name">{displayName}</div>
+                                <div className="kanban-lead-company">{subLabel}</div>
+                              </div>
+                            </div>
+                            <span className="card-amount kanban-card-amount" data-card-amount={amt}>
+                              {formatMoney(amt, lead.currency || "USD")}
+                            </span>
+                          </div>
+
+                          <div className="kanban-card-meta">
+                            {vChip || (
+                              <span className="kanban-card-source">
+                                {lead.lead_source || "Telegram CRM"}
+                              </span>
+                            )}
+                            <span className="kanban-card-time">{timeLabel || "—"}</span>
+                          </div>
+
+                          <div className="kanban-card-preview">{getLeadPreview(lead)}</div>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="kanban-empty-col">Нет сделок</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="crm-table-wrap">
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>Лид и компания</th>
+                  <th>Стадия (Airtable)</th>
+                  <th>Статус видосов</th>
+                  <th>Бюджет</th>
+                  <th>Созвон / Snooze</th>
+                  <th>Источник</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredLeads.map((lead) => {
+                  const st = stageLabelFor(lead.status || "new");
+                  const amt = parseLeadAmount(lead);
+                  const photo = safeHref(lead.avatar_url);
+                  const displayName = lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
+                  const handle = normalizeHandle(lead.username);
+                  return (
+                    <tr key={lead.id} onClick={() => void openDrawer(lead)}>
+                      <td>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                          <div
+                            className="avatar-xs"
+                            style={photo ? undefined : { background: avatarColorFor(lead) }}
+                          >
+                            {photo ? <img src={photo} alt={displayName} /> : getInitials(displayName)}
+                          </div>
+                          <div>
+                            <div style={{ fontWeight: 600 }}>{displayName}</div>
+                            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              {[lead.company, handle].filter(Boolean).join(" · ") || "—"}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span className="stage-dot" style={{ background: st.color }} />
+                          {st.label}
+                        </span>
+                      </td>
+                      <td>{renderVideoChip(lead.video_status) || <span style={{ color: "var(--text-muted)" }}>—</span>}</td>
+                      <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
+                        {formatMoney(amt, lead.currency || "USD")}
+                      </td>
+                      <td style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                        {lead.call_at ? formatShortTime(lead.call_at) : "Назначить созвон"}
+                      </td>
+                      <td style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        {lead.lead_source || "Telegram CRM"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 3. 460px APPLE LEAD DRAWER */}
+      {effDrawerLead ? (
+        <div
+          className="drawer-backdrop open"
+          onClick={(ev) => {
+            if (ev.target === ev.currentTarget) closeDrawer();
+          }}
+        >
+          <aside className="lead-drawer" role="dialog" aria-label="Карточка лида">
+            <div className="drawer-head">
+              <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+                <div
+                  className="v7-drawer-avatar"
+                  style={drawerAvatarUrl ? undefined : { background: avatarColorFor(effDrawerLead) }}
+                >
+                  {drawerAvatarUrl ? (
+                    <img
+                      src={drawerAvatarUrl}
+                      alt={effDrawerLead.name || "Лид"}
+                    />
+                  ) : (
+                    getInitials(effDrawerLead.name || effDrawerLead.username)
+                  )}
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div className="v7-drawer-title">
+                    {effDrawerLead.name || normalizeHandle(effDrawerLead.username) || `Лид #${effDrawerLead.id}`}
+                  </div>
+                  <div className="v7-drawer-sub">
+                    {[normalizeHandle(effDrawerLead.username || drawerTg?.username), effDrawerLead.company]
+                      .filter(Boolean)
+                      .join(" · ") || "Telegram CRM"}
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-primary v7-btn-primary"
+                  onClick={() => void handleOpenChat(effDrawerLead)}
+                >
+                  Открыть переписку
+                </button>
+                <button
+                  type="button"
+                  className="v7-icon-close"
+                  aria-label="Закрыть карточку"
+                  onClick={closeDrawer}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            <div className="drawer-body" id="lead-card">
+              <div className="drawer-section">
+                <span className="dossier-sec-title">Параметры сделки</span>
+                <div className="prop-rows">
+                  <div className="prop-row">
+                    <span className="prop-label">Стадия</span>
+                    <div className="prop-val">
+                      <select
+                        className="prop-select"
+                        aria-label="Статус"
+                        value={effDrawerLead.status || "new"}
+                        onChange={(ev) =>
+                          void handlePatchLead(effDrawerLead.id, { status: ev.target.value }, "Стадия обновлена")
+                        }
+                      >
+                        {allStageOptions.map((st) => (
+                          <option key={st.key} value={st.key}>
+                            {st.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="prop-row">
+                    <span className="prop-label">Видосы</span>
+                    <div className="prop-val">
+                      <select
+                        className="prop-select"
+                        aria-label="Статус видосов"
+                        value={effDrawerLead.video_status || "none"}
+                        onChange={(ev) =>
+                          void handlePatchLead(
+                            effDrawerLead.id,
+                            { video_status: ev.target.value },
+                            "Статус видосов обновлён",
+                          )
+                        }
+                      >
+                        {VIDEO_STATUS_OPTIONS.map((v) => (
+                          <option key={v.key} value={v.key}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="prop-row">
+                    <span className="prop-label">Бюджет</span>
+                    <div className="prop-val">
+                      <input
+                        className="prop-input lead-amount-input"
+                        type="text"
+                        inputMode="numeric"
+                        aria-label="Бюджет"
+                        value={budgetDraft}
+                        onChange={(ev) => setBudgetDraft(ev.target.value)}
+                        onBlur={() => {
+                          const parsed = Number(String(budgetDraft).replace(/[^\d]/g, "")) || 0;
+                          if (parsed !== parseLeadAmount(effDrawerLead)) {
+                            void handlePatchLead(effDrawerLead.id, { amount: parsed }, `Бюджет: ${formatMoney(parsed)}`);
+                          }
+                        }}
+                        onKeyDown={(ev) => {
+                          if (ev.key === "Enter") {
+                            (ev.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="prop-row">
+                    <span className="prop-label">Созвон</span>
+                    <button
+                      type="button"
+                      className="prop-val v7-link-btn"
+                      onClick={() => {
+                        closeDrawer();
+                        window.__CRM_BRIDGE__?.switchSheet?.("calendar");
+                      }}
+                    >
+                      {effDrawerLead.call_at ? formatShortTime(effDrawerLead.call_at) : "Назначить созвон"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="drawer-section">
+                <span className="dossier-sec-title">Кто это</span>
+                <textarea
+                  className="who-is-editor"
+                  rows={3}
+                  placeholder="Краткое досье лида: роль, боли, объём роликов…"
+                  value={whoIsDraft}
+                  onChange={(ev) => setWhoIsDraft(ev.target.value)}
+                  onBlur={() => {
+                    const current = String(effDrawerLead.who_is_summary || effDrawerLead.who_is || "");
+                    if (whoIsDraft.trim() !== current.trim()) {
+                      void handlePatchLead(
+                        effDrawerLead.id,
+                        { who_is_summary: whoIsDraft.trim() },
+                        "Досье «Кто это» сохранено",
+                      );
+                    }
+                  }}
+                />
+              </div>
+
+              <div className="drawer-section">
+                <span className="dossier-sec-title">Как нашёлся лид</span>
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                  {[
+                    effDrawerLead.lead_source || "Telegram CRM",
+                    effDrawerLead.scraper_source,
+                    effDrawerLead.campaign_name || drawerOutreach?.campaign_name,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+                {(effDrawerLead.step1_hook || drawerOutreach?.hook) ? (
+                  <div className="hook-quote">
+                    {effDrawerLead.step1_hook || drawerOutreach?.hook}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="drawer-section">
+                <span className="dossier-sec-title">Компания и ссылки</span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, fontSize: 12.5 }}>
+                  {drawerWebsiteHref ? (
+                    <a
+                      className="dossier-link"
+                      href={drawerWebsiteHref}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {String(effDrawerLead.website || effDrawerLead.url || "").replace(/^https?:\/\//i, "")}
+                    </a>
+                  ) : null}
+                  {drawerIgHref ? (
+                    <a className="dossier-link" href={drawerIgHref} target="_blank" rel="noreferrer">
+                      IG: {effDrawerLead.instagram_url}
+                    </a>
+                  ) : effDrawerLead.instagram_url ? (
+                    <span style={{ color: "var(--text-secondary)" }}>IG: {effDrawerLead.instagram_url}</span>
+                  ) : null}
+                  {drawerTgChannelHref ? (
+                    <a className="dossier-link" href={drawerTgChannelHref} target="_blank" rel="noreferrer">
+                      TG: {effDrawerLead.telegram_channel || drawerTg?.personal_channel}
+                    </a>
+                  ) : null}
+                  {!drawerWebsiteHref && !drawerIgHref && !drawerTgChannelHref ? (
+                    <span style={{ color: "var(--text-muted)" }}>Ссылки не указаны</span>
+                  ) : null}
+                </div>
+                {effDrawerLead.description || drawerTg?.bio ? (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    {effDrawerLead.description || drawerTg?.bio}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="drawer-section">
+                <span className="dossier-sec-title">Последние сообщения</span>
+                {drawerLoading ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Загрузка истории…</div>
+                ) : null}
+                {drawerNotes.map((n) => (
+                  <div key={`note-${n.id}`} className="drawer-msg-preview">
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        marginBottom: 3,
+                      }}
+                    >
+                      <strong style={{ color: "var(--amber-muted)" }}>Заметка</strong>
+                      <span>{formatShortTime(n.created_at)}</span>
+                    </div>
+                    <div>{n.body}</div>
+                  </div>
+                ))}
+                {drawerRecentMessages.map((m, idx) => {
+                  const dir = String(m.direction || "in");
+                  const senderLabel =
+                    dir === "note" ? "Заметка" : dir === "out" ? "Вы" : effDrawerLead.name || "Лид";
+                  const senderColor =
+                    dir === "note"
+                      ? "var(--amber-muted)"
+                      : dir === "out"
+                        ? "var(--accent)"
+                        : "var(--text-primary)";
+                  return (
+                    <div key={`msg-${String(m.id ?? idx)}`} className="drawer-msg-preview">
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                          marginBottom: 3,
+                        }}
+                      >
+                        <strong style={{ color: senderColor }}>{senderLabel}</strong>
+                        <span>{formatShortTime(String(m.sent_at || ""))}</span>
+                      </div>
+                      <div>{String(m.text || (m.media_type ? `[${m.media_type}]` : "Медиа"))}</div>
+                    </div>
+                  );
+                })}
+                {!drawerLoading && !drawerNotes.length && !drawerRecentMessages.length ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>Сообщений пока нет</div>
+                ) : null}
+
+                <form className="v7-drawer-note-form" onSubmit={(ev) => void handleAddDrawerNote(ev)}>
+                  <input
+                    type="text"
+                    className="prop-input"
+                    placeholder="Добавить заметку по сделке..."
+                    value={noteDraft}
+                    onChange={(ev) => setNoteDraft(ev.target.value)}
+                  />
+                  <button type="submit" className="btn-subtle" disabled={savingNote || !noteDraft.trim()}>
+                    {savingNote ? "…" : "Сохранить"}
+                  </button>
+                </form>
+              </div>
+            </div>
+          </aside>
+        </div>
+      ) : null}
+
+      {/* 4. NEW DEAL MODAL */}
+      {newOpen ? (
+        <div
+          className="modal-backdrop open"
+          onClick={(ev) => {
+            if (ev.target === ev.currentTarget) setNewOpen(false);
+          }}
+        >
+          <form className="cmd-palette v7-modal-card" onSubmit={(ev) => void handleCreateLead(ev)}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: 15, fontWeight: 600 }}>Новая сделка SoftUGC</strong>
+              <button
+                type="button"
+                className="v7-icon-close"
+                aria-label="Закрыть"
+                onClick={() => setNewOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <input
+                className="modal-input"
+                placeholder="Имя контакта (например: Марина Соколова)"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                autoFocus
+              />
+              <input
+                className="modal-input"
+                placeholder="@username или телефон"
+                value={newHandle}
+                onChange={(e) => setNewHandle(e.target.value)}
+              />
+              <input
+                className="modal-input"
+                placeholder="Компания / бренд"
+                value={newCompany}
+                onChange={(e) => setNewCompany(e.target.value)}
+              />
+              <input
+                className="modal-input"
+                type="number"
+                placeholder="Бюджет ($/мес)"
+                value={newAmount}
+                onChange={(e) => setNewAmount(e.target.value)}
+              />
+              <textarea
+                className="who-is-editor"
+                rows={2}
+                placeholder="Контекст сделки..."
+                value={newNote}
+                onChange={(e) => setNewNote(e.target.value)}
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn-subtle" onClick={() => setNewOpen(false)}>
+                Отмена
+              </button>
+              <button type="submit" className="btn-primary v7-btn-primary" disabled={creating}>
+                {creating ? "Создание…" : "Создать сделку"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+    </div>
+  );
+}
