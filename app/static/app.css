@@ -8174,3 +8174,898 @@ dialog.leadgen-settings-modal {
     padding-top: 0;
   }
 }
+
+/* =========================================================================
+ * SoftUGC CRM v2.1 — Apple macOS Sequoia × Telegram Native Shell & Views
+ * ========================================================================= */
+:root,
+html[data-theme="dark"] {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+
+  --bg-rail: #0D0E11;
+  --bg-list: #121318;
+  --bg-canvas: #0A0B0E;
+  --bg-dossier: #121318;
+  --bg-surface: rgba(255, 255, 255, 0.045);
+  --bg-surface-hover: rgba(255, 255, 255, 0.08);
+  --bg-surface-active: rgba(255, 255, 255, 0.11);
+  --bg-header: rgba(10, 11, 14, 0.78);
+  --bg-popover: rgba(24, 26, 32, 0.92);
+  --bg-modal: #16181E;
+
+  --accent: #1E7CF5;
+  --accent-hover: #358BF8;
+  --accent-soft: rgba(30, 124, 245, 0.15);
+  --accent-soft-2: rgba(30, 124, 245, 0.24);
+  --on-accent: #FFFFFF;
+
+  --text-primary: #F5F6FA;
+  --text-secondary: #9A9FAA;
+  --text-muted: #6C727F;
+
+  --hairline: rgba(255, 255, 255, 0.06);
+  --hairline-strong: rgba(255, 255, 255, 0.11);
+
+  --green: #30D158;
+  --green-soft: rgba(48, 209, 88, 0.14);
+  --amber: #FFD60A;
+  --amber-muted: #E5B842;
+  --amber-soft: rgba(255, 214, 10, 0.12);
+  --red: #FF453A;
+  --red-soft: rgba(255, 69, 58, 0.14);
+
+  --rail-badge-bg: rgba(255, 255, 255, 0.09);
+  --rail-badge-text: #C8CDD6;
+  --shadow-popover: 0 20px 50px rgba(0, 0, 0, 0.55), 0 0 0 0.5px rgba(255, 255, 255, 0.11);
+  --rail-w: 56px;
+
+  /* Map legacy Astryx tokens to Obsidian Dark */
+  --bg: #0A0B0E;
+  --surface: #121318;
+  --sunken: #1B1D24;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-emphasized: rgba(255, 255, 255, 0.15);
+  --text: #F5F6FA;
+  --fill-muted: rgba(255, 255, 255, 0.09);
+  --fill-muted-hover: rgba(255, 255, 255, 0.14);
+  --success: #30D158;
+  --success-soft: rgba(48, 209, 88, 0.14);
+  --warning: #E5B842;
+  --warning-soft: rgba(255, 214, 10, 0.12);
+  --danger: #FF453A;
+  --danger-soft: rgba(255, 69, 58, 0.14);
+  --bezel-low: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+html[data-theme="light"] {
+  --bg-rail: #F5F5F7;
+  --bg-list: #FFFFFF;
+  --bg-canvas: #F5F5F7;
+  --bg-dossier: #FFFFFF;
+  --bg-surface: rgba(0, 0, 0, 0.04);
+  --bg-surface-hover: rgba(0, 0, 0, 0.065);
+  --bg-surface-active: rgba(0, 0, 0, 0.085);
+  --bg-header: rgba(245, 245, 247, 0.82);
+  --bg-popover: rgba(255, 255, 255, 0.94);
+  --bg-modal: #FFFFFF;
+
+  --accent: #007AFF;
+  --accent-hover: #0066D6;
+  --accent-soft: rgba(0, 122, 255, 0.11);
+  --accent-soft-2: rgba(0, 122, 255, 0.18);
+  --on-accent: #FFFFFF;
+
+  --text-primary: #1D1D1F;
+  --text-secondary: #6E6E73;
+  --text-muted: #8E8E93;
+
+  --hairline: #ECECEF;
+  --hairline-strong: rgba(0, 0, 0, 0.11);
+
+  --green: #28CD41;
+  --green-soft: rgba(40, 205, 65, 0.12);
+  --amber: #D97706;
+  --amber-muted: #B45309;
+  --amber-soft: rgba(217, 119, 6, 0.11);
+  --red: #FF3B30;
+  --red-soft: rgba(255, 59, 48, 0.10);
+
+  --rail-badge-bg: rgba(0, 0, 0, 0.06);
+  --rail-badge-text: #48484A;
+  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.09);
+
+  /* Map legacy Astryx tokens to Apple Light */
+  --bg: #F5F5F7;
+  --surface: #FFFFFF;
+  --sunken: #EFEFF2;
+  --border: #E2E2E6;
+  --border-emphasized: #C8C8CE;
+  --text: #1D1D1F;
+  --fill-muted: rgba(0, 0, 0, 0.06);
+  --fill-muted-hover: rgba(0, 0, 0, 0.10);
+  --success: #28CD41;
+  --success-soft: rgba(40, 205, 65, 0.12);
+  --warning: #B45309;
+  --warning-soft: rgba(217, 119, 6, 0.11);
+  --danger: #FF3B30;
+  --danger-soft: rgba(255, 59, 48, 0.10);
+  --bezel-low: inset 0 0 0 1px rgba(0, 0, 0, 0.05);
+}
+
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* ==================== 1. 56px LEFT ICON RAIL ==================== */
+.app-frame {
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  min-height: 100vh;
+  background: var(--bg-canvas);
+}
+
+#crm-rail.sidebar.left-rail {
+  width: var(--rail-w);
+  min-width: var(--rail-w);
+  height: 100vh;
+  position: sticky;
+  top: 0;
+  padding: 12px 0;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  z-index: 40;
+  overflow: visible;
+  user-select: none;
+}
+
+#crm-rail .ws-header {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  margin-bottom: 10px;
+}
+
+#crm-rail .brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+#crm-rail .brand-mark:hover {
+  transform: scale(1.06);
+}
+
+#crm-rail .nav {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  gap: 4px;
+}
+
+#crm-rail .nav-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  gap: 4px;
+}
+
+#crm-rail .nav a,
+#crm-rail .rail-icon-btn {
+  width: 38px;
+  height: 36px;
+  padding: 0;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  position: relative;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+
+#crm-rail .nav a svg,
+#crm-rail .rail-icon-btn svg {
+  color: inherit;
+  flex-shrink: 0;
+}
+
+#crm-rail .nav a:hover,
+#crm-rail .rail-icon-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+#crm-rail .nav a[aria-current="page"],
+#crm-rail .rail-icon-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#crm-rail .nav a[aria-current="page"]::before,
+#crm-rail .rail-icon-btn.active::before {
+  content: "";
+  position: absolute;
+  left: -9px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+}
+
+.rail-calendar-section {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 2px;
+}
+
+.rail-divider {
+  width: 20px;
+  height: 1px;
+  background: var(--hairline-strong);
+  margin: 8px 0;
+  flex-shrink: 0;
+}
+
+.rail-queues {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  overflow-y: auto;
+  overflow-x: visible;
+  padding: 2px 0;
+}
+
+.queue-btn {
+  width: 38px;
+  height: 36px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  position: relative;
+  cursor: pointer;
+  transition: background 150ms ease, color 150ms ease;
+}
+.queue-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.queue-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.queue-counter {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 99px;
+  background: var(--rail-badge-bg);
+  color: var(--rail-badge-text);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.queue-btn.active .queue-counter {
+  background: var(--accent-soft-2);
+  color: var(--accent);
+}
+.queue-btn.urgent .queue-counter {
+  background: var(--amber-soft);
+  color: var(--amber-muted);
+}
+
+.rail-bottom {
+  margin-top: auto;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.notif-dot {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--bg-rail);
+}
+
+.rail-accounts-btn .rail-acc-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  box-shadow: 0 0 0 2px var(--bg-rail);
+}
+.rail-accounts-btn.is-ok .rail-acc-dot {
+  background: var(--green);
+}
+.rail-accounts-btn.is-warn .rail-acc-dot {
+  background: var(--amber);
+}
+.rail-accounts-btn.is-ok::before {
+  display: none !important;
+}
+
+.rail-user-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-surface-active);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  margin-top: 2px;
+  cursor: pointer;
+  transition: transform 150ms ease, border-color 150ms ease;
+}
+.rail-user-btn:hover {
+  transform: scale(1.06);
+  border-color: var(--accent);
+}
+.rail-user-btn::after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  right: -1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 2px var(--bg-rail);
+}
+
+.rail-tooltip {
+  position: fixed;
+  left: 64px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--bg-popover);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 320;
+  opacity: 0;
+  transform: translateX(-4px);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.rail-tooltip.visible {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.rail-notif-popover {
+  position: fixed;
+  left: 66px;
+  bottom: 64px;
+  width: 320px;
+  max-height: 420px;
+  border-radius: 14px;
+  background: var(--bg-popover);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  box-shadow: var(--shadow-popover);
+  border: 1px solid var(--hairline-strong);
+  z-index: 310;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.rail-notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+.rail-notif-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  max-height: 360px;
+  padding: 6px;
+  gap: 4px;
+}
+.rail-notif-item {
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+}
+.rail-notif-item:hover {
+  background: var(--bg-surface-hover);
+}
+.rail-notif-item.is-unread {
+  background: var(--accent-soft);
+}
+
+/* ==================== 2. ZERO-PX TOPBAR & FULLSCREEN WORKSPACE ==================== */
+.workspace[data-view-mode="sheet"] {
+  padding: 0;
+  gap: 0;
+  background: var(--bg-canvas);
+  min-height: 100vh;
+}
+
+.workspace[data-view-mode="sheet"] .topbar {
+  display: none !important;
+  height: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+}
+
+.workspace[data-view-mode="sheet"][data-active-sheet="inbox"] {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.workspace[data-view-mode="sheet"][data-active-sheet="inbox"] #inbox-v2-host,
+.workspace[data-view-mode="sheet"][data-active-sheet="inbox"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]) {
+  height: 100vh !important;
+  min-height: 100vh !important;
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.workspace[data-view-mode="sheet"] .inbox-v2-segment-toolbar {
+  padding: 6px 14px;
+  background: var(--bg-header);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-bottom: 1px solid var(--hairline);
+}
+
+html[data-theme="dark"] .surface-box {
+  box-shadow: var(--bezel-low);
+}
+
+/* ==================== 3. SHARED SUBVIEW HEADER & SEGMENTED CONTROLS ==================== */
+.subview-header {
+  padding: 16px 28px 14px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-header);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-top: 0;
+}
+
+.subview-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.subview-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.subview-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+.subview-subtitle {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.seg-control {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  gap: 2px;
+}
+
+.tag-pill {
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: var(--font-mono);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.chip-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.chip-filter {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease, border-color 130ms ease;
+}
+.chip-filter:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+.chip-filter.active {
+  background: var(--accent-soft);
+  border-color: rgba(30, 124, 245, 0.35);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.status-chip-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--bg-surface-active);
+  color: var(--text-secondary);
+}
+.status-chip-sm.warn { background: var(--amber-soft); color: var(--amber-muted); }
+.status-chip-sm.danger { background: var(--red-soft); color: var(--red); }
+.status-chip-sm.ok { background: var(--green-soft); color: var(--green); }
+
+/* ==================== 4. LEADS (ВОРОНКА СДЕЛОК) v2.1 ==================== */
+.leads-filters-stack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.workspace[data-view-mode="sheet"] #s07.pipeline-section,
+.workspace[data-view-mode="sheet"] #leads {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 16px 28px 28px;
+  border-radius: 0;
+}
+
+.workspace[data-view-mode="sheet"] #s07 .col {
+  background: var(--bg-list);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  padding: 12px;
+  gap: 9px;
+}
+
+.workspace[data-view-mode="sheet"] #s07 .col header {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.workspace[data-view-mode="sheet"] #s07 .lead-card {
+  background: var(--bg-surface);
+  border: 1px solid transparent;
+  border-radius: 11px;
+  padding: 11px 12px;
+  transition: background 130ms ease, border-color 130ms ease, transform 120ms ease;
+}
+.workspace[data-view-mode="sheet"] #s07 .lead-card:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--hairline-strong);
+  transform: translateY(-1px);
+}
+.workspace[data-view-mode="sheet"] #s07 .lead-card .card-amount {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.workspace[data-view-mode="sheet"] #leads .table-wrap {
+  background: var(--bg-list);
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+}
+
+/* ==================== 5. 460PX LEAD INSPECTOR DRAWER ==================== */
+.client-profile-drawer {
+  width: 460px;
+  max-width: 94vw;
+  background: var(--bg-list);
+  border-left: 1px solid var(--hairline-strong);
+  box-shadow: -18px 0 48px rgba(0, 0, 0, 0.42);
+}
+
+.client-profile-topbar {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-list);
+}
+
+.client-profile-deal-host {
+  border-top: 1px solid var(--hairline);
+  padding: 0 18px 24px;
+}
+
+.client-profile-deal-host #s09 {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 14px 0 0;
+  margin: 0;
+}
+.client-profile-deal-host #s09 > .pane-head {
+  display: flex;
+  padding: 4px 0 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+.client-profile-deal-host .sheet-only-btn {
+  display: inline-flex !important;
+}
+
+/* ==================== 6. OUTREACH (РАССЫЛКИ SOFTUGC) v2.1 ==================== */
+.workspace[data-view-mode="sheet"] #outreach.outreach-section {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  border-radius: 0;
+}
+
+.workspace[data-view-mode="sheet"] #outreach-campaigns-pane,
+.workspace[data-view-mode="sheet"] #outreach-accounts-pane {
+  padding: 18px 28px 28px;
+}
+
+.kpi-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+@media (max-width: 1020px) {
+  .kpi-grid-4 {
+    grid-template-columns: repeat(2, minmax(160px, 1fr));
+  }
+}
+
+.kpi-card {
+  padding: 14px 16px;
+  border-radius: 13px;
+  background: var(--bg-list);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.kpi-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.kpi-val {
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.workspace[data-view-mode="sheet"] .campaign-card.campaign-cell {
+  background: var(--bg-list);
+  border: 1px solid var(--hairline);
+  border-radius: 13px;
+}
+.workspace[data-view-mode="sheet"] .campaign-cell-progress-fill {
+  background: var(--accent);
+}
+
+.dry-run-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 6, 8, 0.54);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  z-index: 260;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.dry-run-card {
+  width: min(680px, 95vw);
+  max-height: 85vh;
+  overflow-y: auto;
+  background: var(--bg-list);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-popover);
+  border-radius: 16px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dry-run-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dry-run-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dry-run-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dry-run-msg {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+/* ==================== 7. CALENDAR & ANALYTICS v2.1 ==================== */
+#sheet-calendar {
+  width: 100%;
+  min-height: 100vh;
+  background: var(--bg-canvas);
+}
+
+.workspace[data-view-mode="sheet"] #analytics.analytics-section {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 18px 28px 28px;
+  border-radius: 0;
+}
+.workspace[data-view-mode="sheet"] #analytics .surface-subcard,
+.workspace[data-view-mode="sheet"] #analytics .pipeline-kpi-card {
+  background: var(--bg-list);
+  border: 1px solid var(--hairline);
+  border-radius: 13px;
+}
+.workspace[data-view-mode="sheet"] #analytics .pipeline-kpi-value,
+.workspace[data-view-mode="sheet"] #analytics .analytics-mini-kpi strong {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 640px) {
+  .app-frame {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  #crm-rail.sidebar.left-rail {
+    width: 100%;
+    min-width: 0;
+    height: 48px;
+    position: sticky;
+    top: 0;
+    flex-direction: row;
+    justify-content: space-between;
+    padding: 0 12px;
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline);
+    z-index: 50;
+  }
+  #crm-rail .ws-header {
+    margin-bottom: 0;
+  }
+  #crm-rail .nav,
+  #crm-rail .rail-calendar-section,
+  #crm-rail .rail-divider,
+  #crm-rail .rail-queues {
+    display: none;
+  }
+  #crm-rail .rail-bottom {
+    margin-top: 0;
+    padding-top: 0;
+    width: auto;
+    flex-direction: row;
+    gap: 4px;
+  }
+  #crm-rail .rail-user-btn {
+    margin-top: 0;
+  }
+  .workspace[data-view-mode="sheet"] #s07.pipeline-section,
+  .workspace[data-view-mode="sheet"] #leads,
+  .workspace[data-view-mode="sheet"] #outreach-campaigns-pane,
+  .workspace[data-view-mode="sheet"] #outreach-accounts-pane,
+  .workspace[data-view-mode="sheet"] #analytics.analytics-section {
+    padding: 12px 14px 72px;
+  }
+  .subview-header {
+    padding: 12px 14px;
+  }
+}

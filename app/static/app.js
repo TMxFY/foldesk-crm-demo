@@ -121,7 +121,7 @@ const SAMPLE_CSV = [
 ].join("\n");
 
 const workspaceMain = document.querySelector("#workspace-main");
-const initialViewMode = (workspaceMain && workspaceMain.dataset.viewMode) || "all";
+const initialViewMode = (workspaceMain && workspaceMain.dataset.viewMode) || "sheet";
 
 const state = {
   mode: "crm",
@@ -130,6 +130,11 @@ const state = {
   viewMode: initialViewMode,
   activeSheet: (workspaceMain && workspaceMain.dataset.activeSheet) || "leads",
   leadsSubView: "kanban",
+  leadsQuickFilter: "all",
+  activeVladQueue: "all",
+  theme: document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark",
+  notifications: [],
+  unreadNotifCount: 0,
   leadsSegmentFilter: "",
   inboxSegmentFilter: "",
   manualSocialQueue: [],
@@ -467,17 +472,26 @@ function updateAccountsModalTriggers(activeCount = null, totalCount = null, dead
 
   const topbarBtn = document.querySelector("#open-accounts-modal-btn");
   if (topbarBtn) {
+    const labelNode = topbarBtn.querySelector("#open-accounts-modal-label");
     topbarBtn.classList.remove("primary", "secondary", "is-warn", "is-ok");
+    let accLabel = "";
     if (total === 0) {
-      topbarBtn.textContent = "Подключить аккаунт";
+      accLabel = "Подключить аккаунт";
       topbarBtn.classList.add("primary");
     } else if (deadLen > 0) {
-      topbarBtn.textContent = `Аккаунты ${active}/${total} · ⚠ ${deadLen}`;
+      accLabel = `Аккаунты ${active}/${total} · ⚠ ${deadLen}`;
       topbarBtn.classList.add("secondary", "is-warn");
     } else {
-      topbarBtn.textContent = `Аккаунты ${active}/${total}`;
+      accLabel = `Аккаунты ${active}/${total}`;
       topbarBtn.classList.add("secondary", "is-ok");
     }
+    if (labelNode) {
+      labelNode.textContent = accLabel;
+    } else {
+      topbarBtn.textContent = accLabel;
+    }
+    topbarBtn.setAttribute("data-tip", accLabel);
+    topbarBtn.setAttribute("aria-label", accLabel);
   }
 
   const modalBadge = document.querySelector("#accounts-modal-badge");
@@ -660,10 +674,14 @@ function closeSheetPopup() {
     if (fromLeadsBox) fromLeadsBox.hidden = true;
     return;
   }
+  const cpModal = document.querySelector("#client-profile-modal");
+  if (cpModal && !cpModal.hidden) {
+    closeClientProfile();
+  }
   if (!state.activePopup && state.activeSheet !== "s09") return;
   state.activePopup = null;
   if (state.activeSheet === "s09") {
-    state.activeSheet = "s07";
+    state.activeSheet = "leads";
   }
   syncSheetVisibility();
 }
@@ -709,6 +727,14 @@ function syncSheetVisibility(opts = {}) {
     if (item.dataset.sheetLink === active) item.setAttribute("aria-current", "page");
     else item.removeAttribute("aria-current");
   });
+
+  const railCalBtn = document.querySelector("#rail-calendar-btn");
+  if (railCalBtn) {
+    const isCal = active === "calendar";
+    railCalBtn.classList.toggle("active", isCal);
+    if (isCal) railCalBtn.setAttribute("aria-current", "page");
+    else railCalBtn.removeAttribute("aria-current");
+  }
 
   const bottomNav = document.querySelector("#miniapp-bottom-nav");
   if (bottomNav) {
@@ -778,11 +804,17 @@ function syncSheetVisibility(opts = {}) {
     }
     if (digest) digest.hidden = true;
     if (accounts) accounts.hidden = false;
-    if (calendarSec) calendarSec.hidden = active !== "calendar";
+    const sheetCalAll = document.querySelector("#sheet-calendar");
+    const calV7HostAll = document.querySelector("#calendar-v7-host");
+    const calV7MountedAll = Boolean(
+      window.__CALENDAR_V7_ACTIVE__ || (calV7HostAll && calV7HostAll.children && calV7HostAll.children.length > 0),
+    );
+    if (sheetCalAll) sheetCalAll.hidden = active !== "calendar";
+    if (calendarSec) calendarSec.hidden = active !== "calendar" || calV7MountedAll;
     if (analyticsSec) analyticsSec.hidden = false;
     if (crmProps) crmProps.hidden = active !== "crm-properties";
     if (funnelSec) funnelSec.hidden = true;
-    if (active === "calendar" && !state.calendarLoaded) {
+    if (active === "calendar" && !calV7MountedAll && !state.calendarLoaded) {
       state.calendarLoaded = true;
       loadCalendar().catch(() => {});
     }
@@ -838,9 +870,15 @@ function syncSheetVisibility(opts = {}) {
     }
   }
 
+  const sheetCalendar = document.querySelector("#sheet-calendar");
+  const calV7Host = document.querySelector("#calendar-v7-host");
+  const calV7Mounted = Boolean(
+    window.__CALENDAR_V7_ACTIVE__ || (calV7Host && calV7Host.children && calV7Host.children.length > 0),
+  );
   if (digest) digest.hidden = true;
   if (crmProps) crmProps.hidden = active !== "crm-properties";
-  if (calendarSec) calendarSec.hidden = active !== "calendar";
+  if (sheetCalendar) sheetCalendar.hidden = active !== "calendar";
+  if (calendarSec) calendarSec.hidden = active !== "calendar" || calV7Mounted;
   if (analyticsSec) analyticsSec.hidden = active !== "analytics";
   if (funnelSec) funnelSec.hidden = true;
 
@@ -849,7 +887,7 @@ function syncSheetVisibility(opts = {}) {
   }
   if (typeof syncBulkHostContainer === "function") syncBulkHostContainer();
 
-  if (active === "calendar" && !state.calendarLoaded) {
+  if (active === "calendar" && !calV7Mounted && !state.calendarLoaded) {
     state.calendarLoaded = true;
     loadCalendar().catch(() => {});
   }
@@ -891,6 +929,10 @@ function activateSheet(sheetId, forceSheetMode) {
   }
   state.activePopup = null;
   state.activeSheet = sheetId;
+  const openCpModal = document.querySelector("#client-profile-modal");
+  if (openCpModal && !openCpModal.hidden) {
+    closeClientProfile();
+  }
   if (forceSheetMode) {
     state.viewMode = "sheet";
   }
@@ -5543,8 +5585,10 @@ function renderBoard() {
   setBoardKpi("#analytics-kpi-won-sub", `${wonLeadsCount} выиграно · всего ${totalLeadsCount}`);
   setBoardKpi("#analytics-kpi-win-rate", boardWinRate);
   setBoardKpi("#analytics-kpi-win-rate-sub", `Общий объём: ${boardTotalVal}`);
+  setBoardKpi("#leads-summary-pill", `${totalLeadsCount} сделок · ${boardPipelineVal}`);
   hydrateLeadsTopKpis(state.analytics, state.accounts);
   syncQuickWaitingCount(waitingCount);
+  if (typeof syncVladQueueCountsFromLeads === "function") syncVladQueueCountsFromLeads();
 
   const counterStrip = document.querySelector("#pipeline-counter-strip");
   if (counterStrip) {
@@ -5573,11 +5617,19 @@ function renderBoard() {
   }
 
   const segFilter = normalizeLeadSegment(state.leadsSegmentFilter);
+  const quickFilter = state.leadsQuickFilter || "all";
+  const matchesQuickDealFilter = (lead) => {
+    if (quickFilter === "waiting_videos") return String(lead.video_status || "") === "waiting_videos";
+    if (quickFilter === "videos_silent_24h") return String(lead.video_status || "") === "videos_silent_24h";
+    if (quickFilter === "calls") return String(lead.status || "") === "call_scheduled" || String(lead.airtable_status || "").toLowerCase().includes("call");
+    return true;
+  };
   STATUSES.forEach(([value, label]) => {
     const cards = state.leads.filter((lead) => {
       if (lead.status !== value) return false;
       if (stage && stage !== value) return false;
       if (segFilter && normalizeLeadSegment(lead.segment) !== segFilter) return false;
+      if (!matchesQuickDealFilter(lead)) return false;
       if (folderId && String(lead.folder_id || "") !== folderId) return false;
       if (channel && normalizeProvider(lead.provider || "telegram") !== channel) return false;
       if (!matchFollowupFilter(lead, followup)) return false;
@@ -5618,9 +5670,18 @@ function renderBoard() {
           bodyNodes.push(el("span", { className: "card-step" }, [cleanPreview]));
         }
         const folderTitle = folderTitleById(lead.folder_id);
+        const vStatus = String(lead.video_status || "");
+        const videoBadge = vStatus === "waiting_videos"
+          ? el("span", { className: "status-chip-sm warn" }, ["Ждёт видосы"])
+          : (vStatus === "videos_silent_24h"
+            ? el("span", { className: "status-chip-sm danger" }, ["Тишина >24ч"])
+            : (vStatus === "videos_sent"
+              ? el("span", { className: "status-chip-sm ok" }, ["Видосы отпр."])
+              : null));
         const tagNodes = [
           channelBadgeEl(provider),
           segmentBadgeEl(lead.segment),
+          videoBadge,
           el("span", { className: "card-amount", "data-card-amount": String(amt) }, [amtText]),
         ].filter(Boolean);
         if (folderTitle) {
@@ -5693,7 +5754,7 @@ function renderBoard() {
             renderBoard();
             if (state.viewMode === "sheet") {
               event.preventDefault();
-              openSheetPopup("card");
+              openClientProfile({ leadId: lead.id });
             }
           },
         }, [
@@ -5887,11 +5948,15 @@ function renderLeadTable() {
   body.replaceChildren();
   const { status, folderId, channel, followup } = pipelineFilters();
   const segFilter = normalizeLeadSegment(state.leadsSegmentFilter);
+  const quickFilter = state.leadsQuickFilter || "all";
   const quickSearchInput = document.querySelector("#leads-quick-search");
   const quickQ = quickSearchInput ? String(quickSearchInput.value || "").trim().toLowerCase() : "";
   const filteredLeads = state.leads.filter((lead) => {
     if (status && lead.status !== status) return false;
     if (segFilter && normalizeLeadSegment(lead.segment) !== segFilter) return false;
+    if (quickFilter === "waiting_videos" && String(lead.video_status || "") !== "waiting_videos") return false;
+    if (quickFilter === "videos_silent_24h" && String(lead.video_status || "") !== "videos_silent_24h") return false;
+    if (quickFilter === "calls" && String(lead.status || "") !== "call_scheduled" && !String(lead.airtable_status || "").toLowerCase().includes("call")) return false;
     if (folderId && String(lead.folder_id || "") !== String(folderId)) return false;
     if (channel && normalizeProvider(lead.provider || "telegram") !== channel) return false;
     if (!matchFollowupFilter(lead, followup)) return false;
@@ -5976,7 +6041,7 @@ function renderLeadTable() {
         state.selectedLeadId = lead.id;
         renderCard();
         renderBoard();
-        if (state.viewMode === "sheet") openSheetPopup("card");
+        if (state.viewMode === "sheet") openClientProfile({ leadId: lead.id });
       },
     }, [
       bulkCell,
@@ -8745,8 +8810,7 @@ document.addEventListener("keydown", (event) => {
 window.addEventListener("hashchange", () => {
   const target = sheetFromHash(window.location.hash);
   if (target) {
-    state.activeSheet = target;
-    syncSheetVisibility();
+    activateSheet(target);
   }
 });
 
@@ -10806,11 +10870,31 @@ function registerCrmBridge() {
     openAccountsModal(opts) {
       return openAccountsModal(opts);
     },
+    setTheme(nextTheme) {
+      return setCrmTheme(nextTheme);
+    },
+    getTheme() {
+      return state.theme || "dark";
+    },
+    setVladQueue(queueKey) {
+      return applyVladQueueFilter(queueKey);
+    },
+    getVladQueue() {
+      return state.activeVladQueue || "all";
+    },
+    setVladQueueCounts(counts) {
+      return applyVladQueueCounts(counts);
+    },
+    openNotifications() {
+      return toggleRailNotificationsPopover();
+    },
     getBootData() {
       return {
         accounts: Array.isArray(state.accounts) ? state.accounts : [],
         leads: Array.isArray(state.leads) ? state.leads : [],
         stages: getStagesForBridge(),
+        theme: state.theme || "dark",
+        vladQueue: state.activeVladQueue || "all",
       };
     },
   };
@@ -13835,7 +13919,19 @@ function renderCrmAuthUI(authData) {
 
   ["#crm-user-btn", "#sidebar-user-btn"].forEach((sel) => {
     const btn = document.querySelector(sel);
-    if (btn) btn.textContent = labelText;
+    if (!btn) return;
+    const lblNode = btn.querySelector("#crm-user-btn-label");
+    if (lblNode) {
+      lblNode.textContent = labelText;
+      const avNode = btn.querySelector("#crm-user-avatar");
+      if (avNode) {
+        const rawName = String((user && (user.display_name || user.username)) || "").trim();
+        avNode.textContent = isAuthed && rawName ? rawName[0].toUpperCase() : "👤";
+      }
+      btn.setAttribute("data-tip", isAuthed ? `${user.display_name || user.username} (@${user.username})` : "Войти / Регистрация");
+    } else {
+      btn.textContent = labelText;
+    }
   });
 
   const badge = document.querySelector("#crm-auth-status-badge");
@@ -14810,6 +14906,16 @@ function buildCampaignCellCard(campaign) {
           {
             type: "button",
             className: "btn secondary sm",
+            "data-dryrun-campaign": String(campaign.id),
+            onclick: () => openCampaignDryRunModal(campaign),
+          },
+          ["Dry-Run"],
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn secondary sm",
             "data-run-campaign": String(campaign.id),
             onclick: (e) => runCampaignStep(campaign.id, e.currentTarget),
           },
@@ -14838,11 +14944,109 @@ function buildCampaignCellCard(campaign) {
   ]);
 }
 
+function renderOutreachKpiGrid() {
+  const host = document.querySelector("#outreach-kpi-grid");
+  if (!host) return;
+  const camps = Array.isArray(state.campaigns) ? state.campaigns : [];
+  const accs = Array.isArray(state.accounts) ? state.accounts : [];
+  const healthyAccs = accs.filter(isAccountPoolActive);
+  const totalSentToday = accs.reduce((sum, a) => sum + (Number(a.sent_today) || 0), 0);
+  const totalDailyLimit = (healthyAccs.length ? healthyAccs : accs).reduce(
+    (sum, a) => sum + (Number(a.daily_limit) || 20),
+    0,
+  );
+  let totalQueued = 0;
+  let totalSent = 0;
+  let totalReplied = 0;
+  camps.forEach((c) => {
+    const st = classifyCampaignStatus(c);
+    totalQueued += st.queued;
+    totalSent += st.sent;
+    totalReplied += st.replied;
+  });
+  const replyRate = totalSent > 0 ? `${((totalReplied / totalSent) * 100).toFixed(1).replace(/\.0$/, "")}%` : "0%";
+  const card = (label, val, sub) => el("div", { className: "kpi-card" }, [
+    el("span", { className: "kpi-label" }, [label]),
+    el("strong", { className: "kpi-val" }, [val]),
+    el("span", { className: "kpi-sub" }, [sub]),
+  ]);
+  host.replaceChildren(
+    card("Отправлено сегодня", `${totalSentToday} / ${totalDailyLimit}`, `Лимит на ${healthyAccs.length || accs.length} акк.`),
+    card("Очередь свежих (Step 0)", String(totalQueued), "Только новые нетронутые лиды"),
+    card("Средний Reply Rate", replyRate, `Ответили ${totalReplied} из ${totalSent}`),
+    card("Аккаунты (TG + WA)", `${healthyAccs.length} / ${accs.length}`, "Активные сессии пула"),
+  );
+}
+
+async function openCampaignDryRunModal(campaign) {
+  const modal = document.querySelector("#dry-run-modal");
+  if (!modal || !campaign) return;
+  modal.hidden = false;
+  modal.replaceChildren(
+    el("div", { className: "dry-run-card" }, [
+      el("div", { className: "dry-run-head" }, [
+        el("strong", {}, [`Dry-Run проверка · ${campaign.name}`]),
+        el("button", { type: "button", className: "btn ghost sm", onclick: () => { modal.hidden = true; } }, ["Закрыть ×"]),
+      ]),
+      el("p", { className: "hint" }, ["Загрузка превью 3–5 свежих получателей (Rule 5, без отправки)..."]),
+    ]),
+  );
+  try {
+    const res = await api(`/api/campaigns/${encodeURIComponent(String(campaign.id))}/run`, {
+      method: "POST",
+      body: { dry_run: true },
+    });
+    const previews = Array.isArray(res && res.previews) ? res.previews : [];
+    const violations = Array.isArray(res && res.violations) ? res.violations : [];
+    modal.replaceChildren(
+      el("div", { className: "dry-run-card" }, [
+        el("div", { className: "dry-run-head" }, [
+          el("div", { className: "stack" }, [
+            el("strong", {}, [`Dry-Run проверка · Rule 5 (${previews.length} лидов)`]),
+            el("span", { className: "hint" }, [`${campaign.name} · Бренд: ${res.brand || "SoftUGC"} · Мутаций БД нет`]),
+          ]),
+          el("button", { type: "button", className: "btn ghost sm", onclick: () => { modal.hidden = true; } }, ["Закрыть ×"]),
+        ]),
+        el("div", { className: "row" }, [
+          el("span", { className: `badge ${violations.length ? "b-bad" : "b-ok"}` }, [
+            violations.length ? `Нарушения: ${violations.length}` : "✓ Бренд SoftUGC · Step == 0 · Step 1 до follow-up",
+          ]),
+          el("span", { className: "badge b-new" }, [`Свежих в очереди: ${res.fresh_untouched_count ?? previews.length}`]),
+        ]),
+        violations.length
+          ? el("div", { className: "dry-run-violations" }, violations.map((v) => el("p", { className: "msg" }, [v.message || v.code])))
+          : null,
+        previews.length
+          ? el("div", { className: "dry-run-list" }, previews.map((p, idx) => el("div", { className: "dry-run-row" }, [
+            el("div", { className: "row" }, [
+              el("strong", {}, [`${idx + 1}. ${p.name || p.username || `Лид #${p.recipient_id}`}${p.company ? ` · ${p.company}` : ""}`]),
+              p.username ? el("span", { className: "hint" }, [`@${String(p.username).replace(/^@+/, "")}`]) : null,
+              el("span", { className: "badge b-ok" }, [`step == ${p.current_step ?? 0}`]),
+            ].filter(Boolean)),
+            el("p", { className: "dry-run-msg" }, [p.message_text || "—"]),
+          ])))
+          : el("p", { className: "hint empty-state" }, ["Нет свежих получателей для превью."]),
+      ].filter(Boolean)),
+    );
+  } catch (error) {
+    modal.replaceChildren(
+      el("div", { className: "dry-run-card" }, [
+        el("div", { className: "dry-run-head" }, [
+          el("strong", {}, [`Dry-Run · ${campaign.name}`]),
+          el("button", { type: "button", className: "btn ghost sm", onclick: () => { modal.hidden = true; } }, ["Закрыть ×"]),
+        ]),
+        el("p", { className: "msg" }, [error.message || "Dry-Run не прошёл проверку"]),
+      ]),
+    );
+  }
+}
+
 function renderOutreachCampaigns() {
   const list = document.querySelector("#campaign-list");
   if (!list) return;
   fillCsvCampaignSelect();
   updateWorkspaceStats();
+  renderOutreachKpiGrid();
 
   if (!state.campaigns.length) {
     list.replaceChildren();
@@ -15188,8 +15392,25 @@ function bindOutreachFilterEvents() {
 let clientProfileToken = 0;
 let clientProfileTarget = { leadId: null, dialogId: null };
 
+function _restoreS09FromProfileDrawer() {
+  const s09 = document.querySelector("#s09");
+  const main = document.querySelector("#workspace-main");
+  const funnelEl = document.querySelector("#funnel");
+  const dealHost = document.querySelector("#client-profile-deal-host");
+  if (dealHost) dealHost.hidden = true;
+  if (s09 && dealHost && dealHost.contains(s09) && main) {
+    if (funnelEl && funnelEl.parentElement === main) {
+      main.insertBefore(s09, funnelEl);
+    } else {
+      main.append(s09);
+    }
+    s09.hidden = true;
+  }
+}
+
 function closeClientProfile() {
   ++clientProfileToken;
+  _restoreS09FromProfileDrawer();
   const modal = document.querySelector("#client-profile-modal");
   if (!modal) return;
   modal.hidden = true;
@@ -15273,35 +15494,43 @@ function renderClientProfileBody(data) {
     ].filter(Boolean)),
   ]);
 
+  const openChatAction = async () => {
+    closeClientProfile();
+    if (isInboxV2Active() && window.__INBOX_V2_BRIDGE__) {
+      activateSheet("inbox");
+      if (primaryDialogObj && primaryDialogObj.id && typeof window.__INBOX_V2_BRIDGE__.selectDialogById === "function") {
+        await window.__INBOX_V2_BRIDGE__.selectDialogById(primaryDialogObj.id);
+      } else if (lead && typeof window.__INBOX_V2_BRIDGE__.openLeadDialog === "function") {
+        await window.__INBOX_V2_BRIDGE__.openLeadDialog(lead);
+      } else if (primaryDialogObj && typeof window.__INBOX_V2_BRIDGE__.openLeadDialog === "function") {
+        await window.__INBOX_V2_BRIDGE__.openLeadDialog({ ...primaryDialogObj, dialog_id: primaryDialogObj.id });
+      }
+      return;
+    }
+    if (primaryDialogObj) {
+      upsertDialog(primaryDialogObj);
+      activateSheet("inbox");
+      await selectDialog(primaryDialogObj, { markRead: false });
+    } else if (lead) {
+      await openChat(lead);
+    } else {
+      toast("Диалог не найден", "error");
+    }
+  };
+
+  const topOpenChatBtn = document.querySelector("#client-profile-open-chat-btn");
+  if (topOpenChatBtn) {
+    topOpenChatBtn.hidden = !(primaryDialogObj || lead);
+    topOpenChatBtn.onclick = openChatAction;
+  }
+
   // Action bar
   const actionButtons = [
     el("button", {
       type: "button",
       className: "btn primary sm",
-      onclick: async () => {
-        closeClientProfile();
-        if (isInboxV2Active() && window.__INBOX_V2_BRIDGE__) {
-          activateSheet("inbox");
-          if (primaryDialogObj && primaryDialogObj.id && typeof window.__INBOX_V2_BRIDGE__.selectDialogById === "function") {
-            await window.__INBOX_V2_BRIDGE__.selectDialogById(primaryDialogObj.id);
-          } else if (lead && typeof window.__INBOX_V2_BRIDGE__.openLeadDialog === "function") {
-            await window.__INBOX_V2_BRIDGE__.openLeadDialog(lead);
-          } else if (primaryDialogObj && typeof window.__INBOX_V2_BRIDGE__.openLeadDialog === "function") {
-            await window.__INBOX_V2_BRIDGE__.openLeadDialog({ ...primaryDialogObj, dialog_id: primaryDialogObj.id });
-          }
-          return;
-        }
-        if (primaryDialogObj) {
-          upsertDialog(primaryDialogObj);
-          activateSheet("inbox");
-          await selectDialog(primaryDialogObj, { markRead: false });
-        } else if (lead) {
-          await openChat(lead);
-        } else {
-          toast("Диалог не найден", "error");
-        }
-      },
-    }, ["💬 Открыть чат"]),
+      onclick: openChatAction,
+    }, ["Открыть переписку"]),
   ];
   if (lead) {
     actionButtons.push(
@@ -15586,6 +15815,8 @@ function renderClientProfileBody(data) {
 async function openClientProfile({ leadId = null, dialogId = null, refresh = false } = {}) {
   const modal = document.querySelector("#client-profile-modal");
   const body = document.querySelector("#client-profile-body");
+  const dealHost = document.querySelector("#client-profile-deal-host");
+  const s09 = document.querySelector("#s09");
   if (!modal || !body) return;
   if (leadId == null && dialogId == null) return;
   if (typeof closeDealInspectorPopup === "function") closeDealInspectorPopup();
@@ -15593,6 +15824,17 @@ async function openClientProfile({ leadId = null, dialogId = null, refresh = fal
   clientProfileTarget = { leadId, dialogId };
   const reqToken = ++clientProfileToken;
   modal.hidden = false;
+  if (leadId != null && state.viewMode === "sheet" && dealHost && s09) {
+    state.selectedLeadId = Number(leadId);
+    if (!dealHost.contains(s09)) {
+      dealHost.append(s09);
+    }
+    s09.hidden = false;
+    dealHost.hidden = false;
+    renderCard();
+  } else if (dealHost) {
+    _restoreS09FromProfileDrawer();
+  }
   body.replaceChildren(
     el("div", { className: "skeleton", "aria-hidden": "true" }, [
       el("span", { className: "sk" }),
@@ -16862,6 +17104,193 @@ function bindOutreachV2Events() {
   document.querySelector("#campaign-tpl-save-btn")?.addEventListener("click", (e) => saveCampaignTemplates(e.currentTarget));
 }
 
+function setCrmTheme(nextTheme) {
+  const theme = nextTheme === "light" ? "light" : "dark";
+  state.theme = theme;
+  document.documentElement.setAttribute("data-theme", theme);
+  try {
+    localStorage.setItem("softugc_theme", theme);
+  } catch (_err) { /* ignore */ }
+  const sun = document.querySelector("#theme-icon-sun");
+  const moon = document.querySelector("#theme-icon-moon");
+  if (sun) sun.hidden = theme === "light";
+  if (moon) moon.hidden = theme === "dark";
+  window.dispatchEvent(new CustomEvent("softugc:theme-change", { detail: { theme } }));
+  return theme;
+}
+
+function applyVladQueueCounts(counts = {}) {
+  const keys = ["all", "waiting_videos", "videos_silent_24h", "whales"];
+  keys.forEach((k) => {
+    const node = document.querySelector(`[data-queue-count="${k}"]`);
+    if (!node) return;
+    const val = Number(counts[k] ?? 0);
+    node.textContent = String(val);
+    node.hidden = val <= 0 || k === "all";
+  });
+}
+
+function syncVladQueueCountsFromLeads() {
+  const leads = Array.isArray(state.leads) ? state.leads : [];
+  const counts = {
+    all: leads.length,
+    waiting_videos: leads.filter((l) => String(l.video_status || "") === "waiting_videos").length,
+    videos_silent_24h: leads.filter((l) => String(l.video_status || "") === "videos_silent_24h").length,
+    whales: leads.filter((l) => String(l.segment || "").toLowerCase() === "whale" || leadAmount(l) >= 5000).length,
+  };
+  applyVladQueueCounts(counts);
+}
+
+function applyVladQueueFilter(queueKey = "all") {
+  const valid = new Set(["all", "waiting_videos", "videos_silent_24h", "whales"]);
+  const queue = valid.has(queueKey) ? queueKey : "all";
+  state.activeVladQueue = queue;
+  document.querySelectorAll("#rail-queues [data-vlad-queue]").forEach((btn) => {
+    const act = btn.getAttribute("data-vlad-queue") === queue;
+    btn.classList.toggle("active", act);
+    btn.setAttribute("aria-pressed", act ? "true" : "false");
+  });
+  activateSheet("inbox", true);
+  if (window.__INBOX_V2_BRIDGE__ && typeof window.__INBOX_V2_BRIDGE__.setVladQueue === "function") {
+    window.__INBOX_V2_BRIDGE__.setVladQueue(queue);
+  }
+  window.dispatchEvent(new CustomEvent("softugc:vlad-queue", { detail: { queue } }));
+  return queue;
+}
+
+async function toggleRailNotificationsPopover() {
+  if (window.__INBOX_V2_BRIDGE__ && typeof window.__INBOX_V2_BRIDGE__.openNotifications === "function") {
+    window.__INBOX_V2_BRIDGE__.openNotifications();
+    return;
+  }
+  const pop = document.querySelector("#rail-notif-popover");
+  if (!pop) return;
+  if (!pop.hidden) {
+    pop.hidden = true;
+    return;
+  }
+  pop.hidden = false;
+  pop.replaceChildren(
+    el("div", { className: "rail-notif-head" }, [
+      el("strong", {}, ["Уведомления"]),
+      el("button", { type: "button", className: "btn ghost sm", onclick: () => { pop.hidden = true; } }, ["×"]),
+    ]),
+    el("p", { className: "hint", style: "padding:10px 12px" }, ["Загрузка уведомлений..."]),
+  );
+  try {
+    const data = await api("/api/notifications");
+    const items = Array.isArray(data && data.notifications) ? data.notifications : (Array.isArray(data) ? data : []);
+    state.notifications = items;
+    const unread = items.filter((n) => !n.read_at).length;
+    const dot = document.querySelector("#rail-notif-dot");
+    if (dot) dot.hidden = unread === 0;
+    const listEl = items.length
+      ? el("div", { className: "rail-notif-list" }, items.map((n) => el("button", {
+        type: "button",
+        className: `rail-notif-item${n.read_at ? "" : " is-unread"}`,
+        onclick: async () => {
+          pop.hidden = true;
+          try { await api("/api/notifications/read", { method: "POST", body: { id: n.id } }); } catch (_e) {}
+          if (n.dialog_id && window.__INBOX_V2_BRIDGE__?.selectDialogById) {
+            activateSheet("inbox", true);
+            window.__INBOX_V2_BRIDGE__.selectDialogById(n.dialog_id);
+          } else if (n.lead_id) {
+            openClientProfile({ leadId: n.lead_id, dialogId: n.dialog_id || null });
+          }
+        },
+      }, [
+        el("strong", {}, [n.title || "Событие"]),
+        n.body ? el("span", { className: "hint" }, [n.body]) : null,
+      ].filter(Boolean))))
+      : el("p", { className: "hint", style: "padding:12px" }, ["Новых уведомлений нет"]);
+    pop.replaceChildren(
+      el("div", { className: "rail-notif-head" }, [
+        el("strong", {}, ["Уведомления"]),
+        items.length ? el("button", {
+          type: "button",
+          className: "btn ghost sm",
+          onclick: async () => {
+            try { await api("/api/notifications/read", { method: "POST", body: {} }); } catch (_e) {}
+            if (dot) dot.hidden = true;
+            pop.hidden = true;
+          },
+        }, ["Прочитать все"]) : null,
+      ].filter(Boolean)),
+      listEl,
+    );
+  } catch (_err) {
+    pop.replaceChildren(
+      el("div", { className: "rail-notif-head" }, [
+        el("strong", {}, ["Уведомления"]),
+        el("button", { type: "button", className: "btn ghost sm", onclick: () => { pop.hidden = true; } }, ["×"]),
+      ]),
+      el("p", { className: "hint", style: "padding:12px" }, ["Новых уведомлений нет"]),
+    );
+  }
+}
+
+function bindThemeAndRailControls() {
+  setCrmTheme(state.theme);
+  document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {
+    setCrmTheme(state.theme === "dark" ? "light" : "dark");
+  });
+  document.querySelector("#rail-brand-btn")?.addEventListener("click", () => {
+    activateSheet("inbox", true);
+  });
+  document.querySelector("#rail-calendar-btn")?.addEventListener("click", () => {
+    activateSheet("calendar", true);
+  });
+  document.querySelector("#rail-queues")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-vlad-queue]");
+    if (!btn) return;
+    applyVladQueueFilter(btn.getAttribute("data-vlad-queue") || "all");
+  });
+  document.querySelector("#rail-notif-btn")?.addEventListener("click", () => {
+    toggleRailNotificationsPopover();
+  });
+  document.addEventListener("click", (event) => {
+    const pop = document.querySelector("#rail-notif-popover");
+    if (pop && !pop.hidden && !event.target.closest("#rail-notif-popover") && !event.target.closest("#rail-notif-btn")) {
+      pop.hidden = true;
+    }
+  });
+  document.querySelector("#dry-run-modal")?.addEventListener("click", (event) => {
+    if (event.target && event.target.id === "dry-run-modal") {
+      event.target.hidden = true;
+    }
+  });
+
+  const tip = document.querySelector("#rail-tooltip");
+  if (tip) {
+    document.querySelectorAll("#crm-rail [data-tip]").forEach((node) => {
+      node.addEventListener("mouseenter", () => {
+        const text = node.getAttribute("data-tip") || "";
+        if (!text) return;
+        const rect = node.getBoundingClientRect();
+        tip.textContent = text;
+        tip.style.top = `${Math.round(rect.top + rect.height / 2 - 14)}px`;
+        tip.classList.add("visible");
+      });
+      node.addEventListener("mouseleave", () => tip.classList.remove("visible"));
+      node.addEventListener("click", () => tip.classList.remove("visible"));
+    });
+  }
+
+  document.querySelector("#leads-video-pills")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-leads-quick]");
+    if (!btn) return;
+    const qf = btn.getAttribute("data-leads-quick") || "all";
+    state.leadsQuickFilter = qf;
+    document.querySelectorAll("#leads-video-pills [data-leads-quick]").forEach((b) => {
+      const act = b.getAttribute("data-leads-quick") === qf;
+      b.classList.toggle("active", act);
+      b.setAttribute("aria-pressed", act ? "true" : "false");
+    });
+    renderBoard();
+    renderLeadTable();
+  });
+}
+
 installInboxSegmentFetchBridge();
 setupInboxV2SegmentIntegration();
 bindOutreachV2Events();
@@ -16870,6 +17299,7 @@ bindLeadgenEvents();
 bindFunnelEvents();
 bindOutreachFilterEvents();
 bindCrmAuthEvents();
+bindThemeAndRailControls();
 initTelegramMiniApp();
 
 boot();
