@@ -3427,7 +3427,7 @@ function renderFullCampaignCards(onlyCampaignId = null) {
 
 async function loadCampaigns() {
   try {
-    state.campaigns = await api("/api/campaigns");
+    state.campaigns = await api("/api/campaigns?include_recipients=0");
     if (!state.csvHeaders.length) {
       const withHeaders = (state.campaigns || []).find((c) => Array.isArray(c.csv_headers) && c.csv_headers.length);
       if (withHeaders) {
@@ -4666,6 +4666,7 @@ function renderThread() {
       );
     }
 
+    const isRead = Boolean(message.is_read || message.read_at);
     const metaChildren = [
       el("span", { className: "msg-actions-inline" }, actionButtons),
       message.edited_at
@@ -4674,9 +4675,9 @@ function renderThread() {
       t ? el("span", { className: "msg-time" }, [t]) : null,
       isOut
         ? el("span", {
-          className: `msg-read-check${message.read_at ? " is-read" : ""}`,
-          title: message.read_at ? `Прочитано: ${message.read_at}` : "Отправлено",
-        }, [message.read_at ? "✓✓" : "✓"])
+          className: `msg-read-check${isRead ? " is-read" : ""}`,
+          title: message.read_at ? `Прочитано: ${message.read_at}` : isRead ? "Прочитано" : "Отправлено",
+        }, [isRead ? "✓✓" : "✓"])
         : null,
     ].filter(Boolean);
 
@@ -11058,61 +11059,52 @@ async function boot() {
     }
     setView("#card-view", "empty");
     let initialLeadsFailed = false;
-    try {
-      await loadLeads("");
-    } catch (error) {
-      if (mySeq !== bootSeq) return;
-      initialLeadsFailed = true;
-      failRegion("#leads-view", "#leads-error", error);
-      const boardErr1 = document.querySelector("#board-error");
-      if (boardErr1) boardErr1.textContent = error.message;
-      setView("#board-view", "error");
-    }
+    await Promise.all([
+      loadLeads("").catch((error) => {
+        if (mySeq !== bootSeq) return;
+        initialLeadsFailed = true;
+        failRegion("#leads-view", "#leads-error", error);
+        const boardErr1 = document.querySelector("#board-error");
+        if (boardErr1) boardErr1.textContent = error.message;
+        setView("#board-view", "error");
+      }),
+      loadOperator().catch((error) => {
+        if (mySeq !== bootSeq) return;
+        showOperator(error.message || "Нет BOT_TOKEN", "alert");
+      }),
+      loadAccounts()
+        .then(() => {
+          if (mySeq !== bootSeq) return;
+          hydrateLeadsTopKpis(state.analytics, state.accounts);
+        })
+        .catch((error) => {
+          if (mySeq !== bootSeq) return;
+          failRegion("#accounts-view", "#accounts-error", error);
+        }),
+    ]);
     if (mySeq !== bootSeq) return;
-    try {
-      await loadOperator();
-    } catch (error) {
-      if (mySeq !== bootSeq) return;
-      showOperator(error.message || "Нет BOT_TOKEN", "alert");
-    }
-    if (mySeq !== bootSeq) return;
-    try {
-      await loadAccounts();
-      if (mySeq !== bootSeq) return;
-      hydrateLeadsTopKpis(state.analytics, state.accounts);
-    } catch (error) {
-      if (mySeq !== bootSeq) return;
-      failRegion("#accounts-view", "#accounts-error", error);
-    }
-    if (mySeq !== bootSeq) return;
-    try {
-      await loadInbox({ fromBoot: true });
-    } catch (error) {
-      if (mySeq !== bootSeq) return;
-      closeInboxLive();
-      state.inbox = "error";
-      const node = document.querySelector("#inbox-error");
-      if (node) node.textContent = error.message;
-      if (!isInboxV2Active()) setView("#inbox-view", "error");
-    }
-    if (mySeq !== bootSeq) return;
-    try {
-      await loadViews();
-    } catch (error) {
-      if (mySeq !== bootSeq) return;
-      toast(error.message, "error");
-    }
-    if (mySeq !== bootSeq) return;
-    try {
-      await loadReminders();
-    } catch (error) {
-      if (mySeq !== bootSeq) return;
-      failRegion("#digest-view", "#digest-error", error);
-    }
-    if (mySeq !== bootSeq) return;
-    try {
-      await loadCampaigns();
-    } catch (_error) { /* рассылки могут загрузиться позже */ }
+    hydrateLeadsTopKpis(state.analytics, state.accounts);
+
+    await Promise.all([
+      loadInbox({ fromBoot: true }).catch((error) => {
+        if (mySeq !== bootSeq) return;
+        closeInboxLive();
+        state.inbox = "error";
+        const node = document.querySelector("#inbox-error");
+        if (node) node.textContent = error.message;
+        if (!isInboxV2Active()) setView("#inbox-view", "error");
+      }),
+      loadViews().catch((error) => {
+        if (mySeq !== bootSeq) return;
+        toast(error.message, "error");
+      }),
+      loadReminders().catch((error) => {
+        if (mySeq !== bootSeq) return;
+        failRegion("#digest-view", "#digest-error", error);
+      }),
+      loadCampaigns().catch(() => { /* рассылки могут загрузиться позже */ }),
+      loadSnippets(),
+    ]);
     if (mySeq !== bootSeq) return;
     if (state.activeSheet === "outreach" || state.viewMode !== "sheet") {
       if (!state.outreachScheduleLoaded) {
@@ -11129,8 +11121,6 @@ async function boot() {
       state.crmPropsLoaded = true;
       loadCrmProperties().catch(() => {});
     }
-    await loadSnippets();
-    if (mySeq !== bootSeq) return;
     await analyticsPromise;
     if (mySeq !== bootSeq) return;
     if (initialLeadsFailed) {

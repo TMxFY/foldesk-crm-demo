@@ -2817,7 +2817,7 @@ def _classify_outreach_send_error(exc: Exception) -> tuple[str, str]:
     return ("recipient_error", "active")
 
 
-def get_campaign(conn, campaign_id: int) -> dict:
+def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> dict:
     row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
     if row is None:
         raise LookupError("campaign")
@@ -2825,7 +2825,8 @@ def get_campaign(conn, campaign_id: int) -> dict:
     if not camp:
         raise LookupError("campaign")
     account_ids = _parse_account_ids(camp.get("account_id"), camp.get("account_ids_json"))
-    _sync_campaign_replies(conn, campaign_id, account_ids[0] if len(account_ids) == 1 else None)
+    if include_recipients:
+        _sync_campaign_replies(conn, campaign_id, account_ids[0] if len(account_ids) == 1 else None)
 
     accounts_list = []
     acc_name_map = {}
@@ -2853,28 +2854,6 @@ def get_campaign(conn, campaign_id: int) -> dict:
             if int(s_item.get("step_order") or 0) == 3:
                 s_item["image_url"] = None
 
-    lead_cols = _table_columns_set(conn, "leads")
-    extra_lead_select = ""
-    if "segment" in lead_cols:
-        extra_lead_select += ", l.segment AS lead_segment"
-    if "language" in lead_cols:
-        extra_lead_select += ", l.language AS lead_language"
-    if "pool_usd" in lead_cols:
-        extra_lead_select += ", l.pool_usd AS lead_pool_usd"
-    if "company_domain" in lead_cols:
-        extra_lead_select += ", l.company_domain AS lead_company_domain"
-    rec_rows = conn.execute(
-        f"""
-        SELECT cr.*, l.niche AS lead_niche{extra_lead_select}
-        FROM campaign_recipients cr
-        LEFT JOIN leads l ON l.id = cr.lead_id
-        WHERE cr.campaign_id = ?
-        ORDER BY cr.id
-        """,
-        (campaign_id,),
-    ).fetchall()
-    now_iso = utc_now()
-    recipients = []
     seen_csv_headers: list[str] = []
     seen_csv_headers_set: set[str] = set()
     try:
@@ -2888,133 +2867,181 @@ def get_campaign(conn, campaign_id: int) -> dict:
     except Exception:
         pass
 
-    out_by_lead_id: dict[int, str] = {}
-    out_by_peer_id: dict[int, str] = {}
-    out_by_uname: dict[str, str] = {}
-    out_by_phone: dict[str, str] = {}
-    for drow in conn.execute(
-        """
-        SELECT d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
-               (
-                   SELECT m.text FROM messages m
-                   WHERE m.dialog_id = d.id AND m.direction = 'out'
-                   ORDER BY m.sent_at DESC, m.id DESC
-                   LIMIT 1
-               ) AS last_out_text
-        FROM dialogs d
-        WHERE d.peer_type = 'user'
-        ORDER BY d.last_message_at DESC, d.id DESC
-        """
-    ).fetchall():
-        txt = drow["last_out_text"]
-        if not txt:
-            continue
-        d_lid = safe_int(drow["lead_id"])
-        if d_lid is not None:
-            out_by_lead_id.setdefault(d_lid, txt)
-        d_pid = safe_int(drow["peer_id"])
-        if d_pid is not None:
-            out_by_peer_id.setdefault(d_pid, txt)
-        if drow["uname"]:
-            out_by_uname.setdefault(str(drow["uname"]).strip().lower(), txt)
-        if drow["phone"]:
-            out_by_phone.setdefault(str(drow["phone"]).strip(), txt)
-
-    for r in rec_rows:
-        rd = as_dict(r)
-        if not rd:
-            continue
-        extra_fields = _extract_extra_fields(rd)
-        rd["extra_fields"] = extra_fields
-        for hk in extra_fields.keys():
-            hks = str(hk or "").strip()
-            if hks and hks not in seen_csv_headers_set:
-                seen_csv_headers_set.add(hks)
-                seen_csv_headers.append(hks)
-        assigned_id_int = safe_int(rd.get("sent_account_id")) or safe_int(
-            rd.get("assigned_account_id")
-        )
-        rd["error"] = rd.get("error_text")
-        if assigned_id_int is not None:
-            if assigned_id_int not in acc_name_map:
-                try:
-                    ap = public_account(load_account(conn, assigned_id_int))
-                    acc_name_map[assigned_id_int] = (
-                        ap.get("telegram_name")
-                        or ap.get("telegram_username")
-                        or ap.get("phone")
-                        or f"Аккаунт #{assigned_id_int}"
-                    )
-                except LookupError:
-                    acc_name_map[assigned_id_int] = None
-            rd["assigned_account_name"] = acc_name_map.get(assigned_id_int)
-        else:
-            rd["assigned_account_name"] = None
-
-        cur_step = safe_int(rd.get("current_step"), 0) or 0
-        status = rd.get("status")
-        last_sent_at = rd.get("last_sent_at")
-        if status in ("pending", "in_progress") and cur_step < len(steps):
-            rd["next_step_order"] = cur_step + 1
-            next_delay = safe_int(steps[cur_step].get("delay_hours"), 0) or 0
-            rd["next_delay_hours"] = next_delay
-        else:
-            rd["next_step_order"] = None
-            rd["next_delay_hours"] = None
-
-        if status == "in_progress" and last_sent_at and cur_step < len(steps):
-            next_delay = safe_int(steps[cur_step].get("delay_hours"), 0) or 0
-            if next_delay > 0:
-                rd["next_followup_at"] = _add_hours_iso(last_sent_at, next_delay)
-            else:
-                rd["next_followup_at"] = last_sent_at
-        else:
-            rd["next_followup_at"] = None
-
-        if status == "pending":
-            rd["followup_due"] = True
-        elif status == "in_progress" and rd.get("next_followup_at"):
-            rd["followup_due"] = str(rd["next_followup_at"]) <= now_iso
-        else:
-            rd["followup_due"] = False
-
-        # Compute last_sent_text from messages or rendered step
-        last_sent_text = None
-        rec_lid = safe_int(rd.get("lead_id"))
-        if rec_lid is not None:
-            last_sent_text = out_by_lead_id.get(rec_lid)
-        rec_tuid = safe_int(rd.get("telegram_user_id"))
-        if not last_sent_text and rec_tuid is not None:
-            last_sent_text = out_by_peer_id.get(rec_tuid)
-        if not last_sent_text and rd.get("username"):
-            last_sent_text = out_by_uname.get(str(rd["username"]).strip().lower())
-        if not last_sent_text and rd.get("phone"):
-            last_sent_text = out_by_phone.get(str(rd["phone"]).strip())
-        if last_sent_text is None and cur_step >= 1 and cur_step - 1 < len(steps):
-            prev_idx = cur_step - 1
-            prev_step_ctx = _attach_campaign_meta_to_step(
-                steps[prev_idx],
-                camp,
-                provider="whatsapp" if camp_is_wa else None,
-            )
-            last_sent_text = _render_step_text(
-                prev_step_ctx, prev_idx, rd, campaign_name=camp.get("name")
-            )
-        rd["last_sent_text"] = last_sent_text
-
-        recipients.append(rd)
-
     today = utc_today()
-    pending_count = sum(1 for r in recipients if r["status"] == "pending")
-    in_progress_count = sum(1 for r in recipients if r["status"] == "in_progress")
-    completed_count = sum(1 for r in recipients if r["status"] == "completed")
-    replied_count = sum(1 for r in recipients if r["status"] == "replied")
-    failed_count = sum(1 for r in recipients if r["status"] == "failed")
-    sent_today = sum(
-        1
-        for r in recipients
-        if (r.get("last_sent_at") or "").startswith(today)
-    )
+    recipients: list[dict] = []
+    if not include_recipients:
+        agg = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_recipients,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count,
+                SUM(CASE WHEN status = 'replied' THEN 1 ELSE 0 END) AS replied_count,
+                SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+                SUM(CASE WHEN last_sent_at LIKE ? THEN 1 ELSE 0 END) AS sent_today
+            FROM campaign_recipients
+            WHERE campaign_id = ?
+            """,
+            (f"{today}%", campaign_id),
+        ).fetchone()
+        total_recipients = int((agg["total_recipients"] if agg else 0) or 0)
+        pending_count = int((agg["pending_count"] if agg else 0) or 0)
+        in_progress_count = int((agg["in_progress_count"] if agg else 0) or 0)
+        completed_count = int((agg["completed_count"] if agg else 0) or 0)
+        replied_count = int((agg["replied_count"] if agg else 0) or 0)
+        failed_count = int((agg["failed_count"] if agg else 0) or 0)
+        sent_today = int((agg["sent_today"] if agg else 0) or 0)
+    else:
+        lead_cols = _table_columns_set(conn, "leads")
+        extra_lead_select = ""
+        if "segment" in lead_cols:
+            extra_lead_select += ", l.segment AS lead_segment"
+        if "language" in lead_cols:
+            extra_lead_select += ", l.language AS lead_language"
+        if "pool_usd" in lead_cols:
+            extra_lead_select += ", l.pool_usd AS lead_pool_usd"
+        if "company_domain" in lead_cols:
+            extra_lead_select += ", l.company_domain AS lead_company_domain"
+        rec_rows = conn.execute(
+            f"""
+            SELECT cr.*, l.niche AS lead_niche{extra_lead_select}
+            FROM campaign_recipients cr
+            LEFT JOIN leads l ON l.id = cr.lead_id
+            WHERE cr.campaign_id = ?
+            ORDER BY cr.id
+            """,
+            (campaign_id,),
+        ).fetchall()
+        now_iso = utc_now()
+
+        out_by_lead_id: dict[int, str] = {}
+        out_by_peer_id: dict[int, str] = {}
+        out_by_uname: dict[str, str] = {}
+        out_by_phone: dict[str, str] = {}
+        for drow in conn.execute(
+            """
+            SELECT d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
+                   (
+                       SELECT m.text FROM messages m
+                       WHERE m.dialog_id = d.id AND m.direction = 'out'
+                       ORDER BY m.sent_at DESC, m.id DESC
+                       LIMIT 1
+                   ) AS last_out_text
+            FROM dialogs d
+            WHERE d.peer_type = 'user'
+            ORDER BY d.last_message_at DESC, d.id DESC
+            """
+        ).fetchall():
+            txt = drow["last_out_text"]
+            if not txt:
+                continue
+            d_lid = safe_int(drow["lead_id"])
+            if d_lid is not None:
+                out_by_lead_id.setdefault(d_lid, txt)
+            d_pid = safe_int(drow["peer_id"])
+            if d_pid is not None:
+                out_by_peer_id.setdefault(d_pid, txt)
+            if drow["uname"]:
+                out_by_uname.setdefault(str(drow["uname"]).strip().lower(), txt)
+            if drow["phone"]:
+                out_by_phone.setdefault(str(drow["phone"]).strip(), txt)
+
+        for r in rec_rows:
+            rd = as_dict(r)
+            if not rd:
+                continue
+            extra_fields = _extract_extra_fields(rd)
+            rd["extra_fields"] = extra_fields
+            for hk in extra_fields.keys():
+                hks = str(hk or "").strip()
+                if hks and hks not in seen_csv_headers_set:
+                    seen_csv_headers_set.add(hks)
+                    seen_csv_headers.append(hks)
+            assigned_id_int = safe_int(rd.get("sent_account_id")) or safe_int(
+                rd.get("assigned_account_id")
+            )
+            rd["error"] = rd.get("error_text")
+            if assigned_id_int is not None:
+                if assigned_id_int not in acc_name_map:
+                    try:
+                        ap = public_account(load_account(conn, assigned_id_int))
+                        acc_name_map[assigned_id_int] = (
+                            ap.get("telegram_name")
+                            or ap.get("telegram_username")
+                            or ap.get("phone")
+                            or f"Аккаунт #{assigned_id_int}"
+                        )
+                    except LookupError:
+                        acc_name_map[assigned_id_int] = None
+                rd["assigned_account_name"] = acc_name_map.get(assigned_id_int)
+            else:
+                rd["assigned_account_name"] = None
+
+            cur_step = safe_int(rd.get("current_step"), 0) or 0
+            status = rd.get("status")
+            last_sent_at = rd.get("last_sent_at")
+            if status in ("pending", "in_progress") and cur_step < len(steps):
+                rd["next_step_order"] = cur_step + 1
+                next_delay = safe_int(steps[cur_step].get("delay_hours"), 0) or 0
+                rd["next_delay_hours"] = next_delay
+            else:
+                rd["next_step_order"] = None
+                rd["next_delay_hours"] = None
+
+            if status == "in_progress" and last_sent_at and cur_step < len(steps):
+                next_delay = safe_int(steps[cur_step].get("delay_hours"), 0) or 0
+                if next_delay > 0:
+                    rd["next_followup_at"] = _add_hours_iso(last_sent_at, next_delay)
+                else:
+                    rd["next_followup_at"] = last_sent_at
+            else:
+                rd["next_followup_at"] = None
+
+            if status == "pending":
+                rd["followup_due"] = True
+            elif status == "in_progress" and rd.get("next_followup_at"):
+                rd["followup_due"] = str(rd["next_followup_at"]) <= now_iso
+            else:
+                rd["followup_due"] = False
+
+            # Compute last_sent_text from messages or rendered step
+            last_sent_text = None
+            rec_lid = safe_int(rd.get("lead_id"))
+            if rec_lid is not None:
+                last_sent_text = out_by_lead_id.get(rec_lid)
+            rec_tuid = safe_int(rd.get("telegram_user_id"))
+            if not last_sent_text and rec_tuid is not None:
+                last_sent_text = out_by_peer_id.get(rec_tuid)
+            if not last_sent_text and rd.get("username"):
+                last_sent_text = out_by_uname.get(str(rd["username"]).strip().lower())
+            if not last_sent_text and rd.get("phone"):
+                last_sent_text = out_by_phone.get(str(rd["phone"]).strip())
+            if last_sent_text is None and cur_step >= 1 and cur_step - 1 < len(steps):
+                prev_idx = cur_step - 1
+                prev_step_ctx = _attach_campaign_meta_to_step(
+                    steps[prev_idx],
+                    camp,
+                    provider="whatsapp" if camp_is_wa else None,
+                )
+                last_sent_text = _render_step_text(
+                    prev_step_ctx, prev_idx, rd, campaign_name=camp.get("name")
+                )
+            rd["last_sent_text"] = last_sent_text
+
+            recipients.append(rd)
+
+        total_recipients = len(recipients)
+        pending_count = sum(1 for r in recipients if r["status"] == "pending")
+        in_progress_count = sum(1 for r in recipients if r["status"] == "in_progress")
+        completed_count = sum(1 for r in recipients if r["status"] == "completed")
+        replied_count = sum(1 for r in recipients if r["status"] == "replied")
+        failed_count = sum(1 for r in recipients if r["status"] == "failed")
+        sent_today = sum(
+            1
+            for r in recipients
+            if (r.get("last_sent_at") or "").startswith(today)
+        )
 
     try:
         raw_sources = json.loads(camp.get("leadgen_sources_json") or "[]")
@@ -3039,7 +3066,7 @@ def get_campaign(conn, campaign_id: int) -> dict:
     camp["steps"] = steps
     camp["recipients"] = recipients
     camp["csv_headers"] = seen_csv_headers
-    camp["total_recipients"] = len(recipients)
+    camp["total_recipients"] = total_recipients
     camp["pending_count"] = pending_count
     camp["in_progress_count"] = in_progress_count
     camp["completed_count"] = completed_count
@@ -3052,7 +3079,7 @@ def get_campaign(conn, campaign_id: int) -> dict:
     return camp
 
 
-def list_campaigns(conn) -> list:
+def list_campaigns(conn, *, include_recipients: bool = True) -> list:
     rows = conn.execute("SELECT id FROM campaigns ORDER BY id DESC").fetchall()
     out = []
     for row in rows:
@@ -3060,7 +3087,7 @@ def list_campaigns(conn) -> list:
         if cid is None:
             continue
         try:
-            out.append(get_campaign(conn, cid))
+            out.append(get_campaign(conn, cid, include_recipients=include_recipients))
         except LookupError:
             continue
     return out

@@ -579,3 +579,207 @@ def test_list_messages_works_on_readonly_sqlite_connection(tmp_path: Path):
         assert rows[0]["text"] == "hello ro"
     finally:
         ro_conn.close()
+
+
+def test_read_outbox_message_is_read_and_inbox_last_message_is_read(v7_client):
+    client, conn, _, _ = v7_client
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (304, 201, 8004, 'out', 'Ещё одно исходящее после ответа', '2026-11-28T10:15:00', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        "UPDATE dialogs SET read_outbox_max_id = 8003, last_from_peer = 0 WHERE id = 201"
+    )
+    conn.commit()
+
+    r_msgs = client.get("/api/dialogs/201/messages?fast=1")
+    assert r_msgs.status_code == 200, r_msgs.text
+    by_tg_id = {m["telegram_message_id"]: m for m in r_msgs.json()}
+    assert by_tg_id[8001]["is_read"] is True
+    assert by_tg_id[8001]["read_at"] is None
+    assert by_tg_id[8002]["is_read"] is True
+    assert by_tg_id[8003]["is_read"] is True
+    assert by_tg_id[8003]["read_at"] is None
+    assert by_tg_id[8004]["is_read"] is False
+    assert by_tg_id[8004]["read_at"] is None
+
+    r_inbox = client.get("/api/inbox?crm_only=1")
+    assert r_inbox.status_code == 200, r_inbox.text
+    dlg_201 = next(d for d in r_inbox.json() if d["id"] == 201)
+    assert dlg_201["read_outbox_max_id"] == 8003
+    assert dlg_201["last_message_is_read"] is False
+
+    conn.execute("UPDATE dialogs SET read_outbox_max_id = 8004 WHERE id = 201")
+    conn.commit()
+
+    r_inbox2 = client.get("/api/inbox?crm_only=1")
+    assert r_inbox2.status_code == 200
+    dlg_201_after = next(d for d in r_inbox2.json() if d["id"] == 201)
+    assert dlg_201_after["read_outbox_max_id"] == 8004
+    assert dlg_201_after["last_message_is_read"] is True
+
+    r_msgs2 = client.get("/api/dialogs/201/messages?fast=1")
+    assert r_msgs2.status_code == 200
+    by_tg_id2 = {m["telegram_message_id"]: m for m in r_msgs2.json()}
+    assert by_tg_id2[8004]["is_read"] is True
+    assert by_tg_id2[8004]["read_at"] is None
+
+
+def test_dialog_messages_fast_returns_cached_without_awaiting_gateway(v7_client):
+    import asyncio
+    import time
+
+    client, _, gw, _ = v7_client
+    fetch_calls = 0
+
+    async def _slow_fetch(session_path: str, peer_id: int, limit: int = 50):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        await asyncio.sleep(0.25)
+        return []
+
+    gw.fetch_messages = _slow_fetch
+
+    t0 = time.monotonic()
+    resp = client.get("/api/dialogs/201/messages?fast=1")
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    cached_tg_ids = [
+        m["telegram_message_id"] for m in data if m.get("telegram_message_id") is not None
+    ]
+    assert cached_tg_ids == [8001, 8002, 8003]
+    assert elapsed < 0.2
+
+    # Second fast call inside 60s cooldown must not start another background fetch
+    resp2 = client.get("/api/dialogs/201/messages?fast=1")
+    assert resp2.status_code == 200
+    assert [
+        m["telegram_message_id"]
+        for m in resp2.json()
+        if m.get("telegram_message_id") is not None
+    ] == [8001, 8002, 8003]
+    time.sleep(0.3)
+    assert fetch_calls <= 1
+
+
+def test_campaigns_include_recipients_flag(v7_client):
+    client, conn, _, _ = v7_client
+    now = utc_now()
+    r_camp = client.post(
+        "/api/campaigns",
+        json={
+            "name": "Perf Flag Campaign",
+            "account_id": 1,
+            "daily_limit": 25,
+            "steps": [{"step_order": 1, "delay_hours": 0, "template_text": "Привет!"}],
+        },
+    )
+    assert r_camp.status_code == 200, r_camp.text
+    cid = r_camp.json()["id"]
+
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, name,
+            status, current_step, last_sent_at, created_at, updated_at
+        ) VALUES
+            (?, 101, 700101, 'alice_brand', 'Alice Brand', 'pending', 0, NULL, ?, ?),
+            (?, 102, 700102, 'bob_ecom', 'Bob Ecom', 'replied', 1, ?, ?, ?),
+            (?, NULL, 700103, 'carol_ugc', 'Carol UGC', 'in_progress', 1, ?, ?, ?)
+        """,
+        (cid, now, now, cid, now, now, now, cid, now, now, now),
+    )
+    conn.commit()
+
+    r_fast = client.get("/api/campaigns?include_recipients=0")
+    assert r_fast.status_code == 200, r_fast.text
+    camp_fast = next(c for c in r_fast.json() if c["id"] == cid)
+    assert camp_fast["recipients"] == []
+    assert camp_fast["total_recipients"] == 3
+    assert camp_fast["pending_count"] == 1
+    assert camp_fast["replied_count"] == 1
+    assert camp_fast["sent_today"] == 2
+
+    r_full = client.get("/api/campaigns")
+    assert r_full.status_code == 200, r_full.text
+    camp_full = next(c for c in r_full.json() if c["id"] == cid)
+    assert len(camp_full["recipients"]) == 3
+
+
+def test_cloud_persistence_skips_presence_typing_and_enforces_vps_cooldown(
+    v7_client, monkeypatch
+):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from app.cloud_persistence import schedule_cloud_backup
+
+    client, _, _, _ = v7_client
+    backup_calls: list[object] = []
+    monkeypatch.setattr(
+        "app.cloud_persistence.schedule_cloud_backup",
+        lambda app, delay_seconds=1.5: backup_calls.append(app),
+    )
+
+    seq_before = int(getattr(client.app.state, "_db_write_seq", 0))
+    assert client.post("/api/dialogs/201/typing", json={"action": "typing"}).status_code == 200
+    assert (
+        client.post(
+            "/api/dialogs/201/presence",
+            json={"action": "viewing", "user_name": "Влад"},
+        ).status_code
+        == 200
+    )
+    assert backup_calls == []
+    assert int(getattr(client.app.state, "_db_write_seq", 0)) == seq_before
+
+    assert (
+        client.post("/api/dialogs/201/chat-state", json={"pinned": True}).status_code
+        == 200
+    )
+    assert len(backup_calls) == 1
+    assert int(getattr(client.app.state, "_db_write_seq", 0)) == seq_before + 1
+
+    # Verify real schedule_cloud_backup enforces 300s VPS cooldown
+    monkeypatch.delenv("CLOUD_BACKUP_MIN_INTERVAL_SEC", raising=False)
+    monkeypatch.setattr("app.cloud_persistence.is_ephemeral_runtime", lambda: False)
+    monkeypatch.setattr("app.cloud_persistence.is_vps_runtime", lambda: True)
+    monkeypatch.setattr(
+        "app.main.should_enable_live_tg_runtime", lambda *_args, **_kwargs: True
+    )
+    monkeypatch.setattr(
+        "app.cloud_persistence.check_tg_runtime_lease_owned", lambda *_: False
+    )
+
+    recorded_waits: list[float] = []
+    orig_sleep = asyncio.sleep
+
+    async def _fake_sleep(sec):
+        recorded_waits.append(float(sec))
+        await orig_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    async def _run_cooldown_check():
+        fake_app = SimpleNamespace(
+            state=SimpleNamespace(
+                tg_lease_ready=True,
+                conn=None,
+                gateway=None,
+                cloud_backup_task=None,
+                _last_cloud_backup_mono=time.monotonic(),
+            )
+        )
+        schedule_cloud_backup(fake_app, delay_seconds=1.5)
+        assert fake_app.state.cloud_backup_task is not None
+        await fake_app.state.cloud_backup_task
+
+    asyncio.run(_run_cooldown_check())
+    assert len(recorded_waits) == 1
+    assert recorded_waits[0] >= 295.0

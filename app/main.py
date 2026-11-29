@@ -2302,6 +2302,21 @@ async def start_account_watch(app, account_id: int) -> None:
                     int(peer_id),
                     int(outbox_max),
                 )
+
+                def _load_updated_outbox_dialog():
+                    row = app.state.conn.execute(
+                        "SELECT id FROM dialogs WHERE account_id = ? AND peer_type = 'user' AND peer_id = ? LIMIT 1",
+                        (int(account_id), int(peer_id)),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    return _load_dialog_public(app.state.conn, int(row["id"]))
+
+                updated_dialog = await _run_db_sync(
+                    app.state.conn, _load_updated_outbox_dialog
+                )
+                if isinstance(updated_dialog, dict):
+                    app.state.inbox_hub.publish(account_id, updated_dialog)
             except Exception:
                 pass
         inbox_max = payload.get("read_inbox_max_id")
@@ -3136,6 +3151,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     app.state._batch_scrape_jobs = []
     app.state._batch_scrape_tasks = set()
     app.state._batch_scrape_runner = None
+    app.state._db_write_seq = 0
     app.state._needs_initial_session_backup = needs_initial_session_backup
     if needs_initial_session_backup:
         from app.cloud_persistence import schedule_cloud_backup
@@ -3150,7 +3166,11 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             and response.status_code < 400
             and not request.url.path.startswith("/api/test")
             and not request.url.path.startswith("/api/auth/")
+            and not request.url.path.endswith(("/presence", "/typing"))
         ):
+            request.app.state._db_write_seq = (
+                int(getattr(request.app.state, "_db_write_seq", 0)) + 1
+            )
             from app.cloud_persistence import schedule_cloud_backup
 
             schedule_cloud_backup(request.app)
@@ -5256,6 +5276,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         before_id: int | None = None,
         limit: int = 50,
         q: str | None = None,
+        fast: int = 0,
     ):
         conn = request.app.state.conn
         cap = max(1, min(int(limit or 50), 200))
@@ -5273,7 +5294,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             ).fetchone()
             tg_id, tg_hash = _resolve_tg_creds(conn)
         has_tg_creds = bool(tg_id and tg_hash)
-        if (
+        is_demo_or_offline = bool(
             demo_row
             and (
                 str(demo_row["session_path"] or "").startswith("data/sessions/demo")
@@ -5286,8 +5307,128 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             and demo_row["status"] == "connected"
             and demo_row["peer_type"] == "user"
             and not int(demo_row["is_group"] or 0)
-        ):
+        )
+        if is_demo_or_offline:
             return _call(list_messages, conn, dialog_id, cap)
+        if int(fast or 0) == 1:
+            cached = _call(list_messages, conn, dialog_id, cap)
+            if cached:
+                refresh_at = getattr(request.app.state, "_thread_bg_refresh_at", None)
+                if refresh_at is None:
+                    refresh_at = {}
+                    request.app.state._thread_bg_refresh_at = refresh_at
+                inflight = getattr(
+                    request.app.state, "_thread_bg_refresh_inflight", None
+                )
+                if inflight is None:
+                    inflight = set()
+                    request.app.state._thread_bg_refresh_inflight = inflight
+                bg_tasks = getattr(
+                    request.app.state, "_thread_bg_refresh_tasks", None
+                )
+                if bg_tasks is None:
+                    bg_tasks = set()
+                    request.app.state._thread_bg_refresh_tasks = bg_tasks
+
+                now_mono = time.monotonic()
+                last_ts = refresh_at.get(dialog_id)
+                cooldown_ok = last_ts is None or (now_mono - float(last_ts)) >= 60.0
+                is_live_user_dialog = bool(
+                    demo_row
+                    and demo_row["status"] == "connected"
+                    and demo_row["peer_type"] == "user"
+                    and not int(demo_row["is_group"] or 0)
+                    and not str(demo_row["session_path"] or "").startswith(
+                        "data/sessions/demo"
+                    )
+                )
+                if dialog_id not in inflight and cooldown_ok and is_live_user_dialog:
+                    provider = str(demo_row["provider"] or "telegram").strip().lower()
+                    bg_gateway = None
+                    try:
+                        bg_gateway = (
+                            _gateway_for_provider(request, "whatsapp")
+                            if provider == "whatsapp"
+                            else _gateway(request)
+                        )
+                    except HTTPException:
+                        bg_gateway = None
+                    if bg_gateway is not None:
+                        prev_count = len(cached)
+                        prev_max_tg = max(
+                            (int(m.get("telegram_message_id") or 0) for m in cached),
+                            default=0,
+                        )
+                        with locked_conn(conn):
+                            dlg_state = conn.execute(
+                                "SELECT * FROM dialogs WHERE id = ?",
+                                (dialog_id,),
+                            ).fetchone()
+                        prev_outbox_max = (
+                            int(as_dict(dlg_state).get("read_outbox_max_id") or 0)
+                            if dlg_state is not None
+                            else 0
+                        )
+                        account_id = int(demo_row["account_id"])
+                        inflight.add(dialog_id)
+                        refresh_at[dialog_id] = now_mono
+
+                        async def _bg_refresh_thread():
+                            try:
+                                refreshed = await get_thread(
+                                    conn, dialog_id, bg_gateway, cap
+                                )
+                                refresh_at[dialog_id] = time.monotonic()
+                                new_count = (
+                                    len(refreshed) if isinstance(refreshed, list) else 0
+                                )
+                                new_max_tg = (
+                                    max(
+                                        (
+                                            int(m.get("telegram_message_id") or 0)
+                                            for m in refreshed
+                                        ),
+                                        default=0,
+                                    )
+                                    if isinstance(refreshed, list)
+                                    else 0
+                                )
+                                with locked_conn(conn):
+                                    cur_dlg = conn.execute(
+                                        "SELECT * FROM dialogs WHERE id = ?",
+                                        (dialog_id,),
+                                    ).fetchone()
+                                    cur_outbox_max = (
+                                        int(
+                                            as_dict(cur_dlg).get("read_outbox_max_id")
+                                            or 0
+                                        )
+                                        if cur_dlg is not None
+                                        else 0
+                                    )
+                                    changed = (
+                                        new_count != prev_count
+                                        or new_max_tg != prev_max_tg
+                                        or cur_outbox_max != prev_outbox_max
+                                    )
+                                    updated_dlg = (
+                                        _load_dialog_public(conn, dialog_id)
+                                        if changed
+                                        else None
+                                    )
+                                if isinstance(updated_dlg, dict):
+                                    request.app.state.inbox_hub.publish(
+                                        account_id, updated_dlg
+                                    )
+                            except Exception:
+                                pass
+                            finally:
+                                inflight.discard(dialog_id)
+
+                        task = asyncio.create_task(_bg_refresh_thread())
+                        bg_tasks.add(task)
+                        task.add_done_callback(bg_tasks.discard)
+                return cached
         if demo_row and str(demo_row["provider"] or "telegram").strip().lower() == "whatsapp":
             gateway = _gateway_for_provider(request, "whatsapp")
             return await _call_async(get_thread, conn, dialog_id, gateway, cap)
@@ -6050,8 +6191,12 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
 
     @app.get("/api/campaigns")
-    def campaigns_list(request: Request):
-        camps = _call(list_campaigns, request.app.state.conn)
+    def campaigns_list(request: Request, include_recipients: bool = True):
+        camps = _call(
+            list_campaigns,
+            request.app.state.conn,
+            include_recipients=include_recipients,
+        )
         if isinstance(camps, list):
             for c in camps:
                 if isinstance(c, dict):
@@ -6227,8 +6372,25 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
 
     @app.get("/api/analytics/summary")
-    def analytics_summary(request: Request, period: str = "30d"):
-        return _call(get_analytics_summary, request.app.state.conn, period=period)
+    def analytics_summary(request: Request, period: str = "30d", fresh: int = 0):
+        cache = getattr(request.app.state, "_analytics_summary_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            request.app.state._analytics_summary_cache = cache
+        db_write_seq = int(getattr(request.app.state, "_db_write_seq", 0))
+        cache_key = (str(period or "30d"), db_write_seq)
+        now_mono = time.monotonic()
+        if int(fresh or 0) != 1:
+            entry = cache.get(cache_key)
+            if entry is not None:
+                cached_at, cached_payload = entry
+                if (now_mono - float(cached_at)) < 20.0:
+                    return cached_payload
+        payload = _call(get_analytics_summary, request.app.state.conn, period=period)
+        for k in [key for key in cache if key[1] != db_write_seq]:
+            cache.pop(k, None)
+        cache[cache_key] = (now_mono, payload)
+        return payload
 
     @app.get("/api/analytics/deep-outreach")
     def analytics_deep_outreach(

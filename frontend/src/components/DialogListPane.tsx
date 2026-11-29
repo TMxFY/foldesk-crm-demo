@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Avatar } from "@astryxdesign/core/Avatar";
 import {
   Archive,
   BellOff,
+  Check,
   CheckCheck,
   Filter,
   Folder,
@@ -32,7 +33,6 @@ import {
   formatShortTime,
   isAccountDead,
   isDialogWaitingOurAnswer,
-  matchLeadForDialog,
   normalizeDialogStamp,
   normalizeProvider,
 } from "../utils/format";
@@ -303,6 +303,71 @@ export function DialogListPane({
     };
   }, [accountPopOpen, contextMenu]);
 
+  const leadLookup = useMemo(() => {
+    const byId = new Map<number, ExtLeadItem>();
+    const byUsername = new Map<string, ExtLeadItem>();
+    const byPhoneDigits = new Map<string, ExtLeadItem>();
+    const byTgId = new Map<number, ExtLeadItem[]>();
+    for (const raw of leads) {
+      const lead = raw as ExtLeadItem;
+      if (lead.id != null && !byId.has(Number(lead.id))) {
+        byId.set(Number(lead.id), lead);
+      }
+      const cleanUser = String(lead.username || "").replace(/^@+/, "").toLowerCase();
+      if (cleanUser && !byUsername.has(cleanUser)) {
+        byUsername.set(cleanUser, lead);
+      }
+      const phoneDigits = String(lead.phone || "").replace(/\D+/g, "");
+      if (phoneDigits && !byPhoneDigits.has(phoneDigits)) {
+        byPhoneDigits.set(phoneDigits, lead);
+      }
+      if (lead.telegram_user_id != null) {
+        const tgId = Number(lead.telegram_user_id);
+        const bucket = byTgId.get(tgId);
+        if (bucket) bucket.push(lead);
+        else byTgId.set(tgId, [lead]);
+      }
+    }
+    return { byId, byUsername, byPhoneDigits, byTgId };
+  }, [leads]);
+
+  const lookupLeadForDialog = useCallback(
+    (dialog: DialogItem | null | undefined): ExtLeadItem | null => {
+      if (!dialog) return null;
+      if (dialog.lead_id) {
+        const byIdMatch = leadLookup.byId.get(Number(dialog.lead_id));
+        if (byIdMatch) return byIdMatch;
+      }
+      const dlgTgId = dialog.telegram_user_id ?? dialog.peer_id;
+      if (dlgTgId != null) {
+        const candidates = leadLookup.byTgId.get(Number(dlgTgId));
+        if (candidates) {
+          const matched = candidates.find(
+            (lead) =>
+              !(
+                lead.account_id &&
+                dialog.account_id &&
+                Number(lead.account_id) !== Number(dialog.account_id)
+              ),
+          );
+          if (matched) return matched;
+        }
+      }
+      const cleanUser = String(dialog.username || "").replace(/^@+/, "").toLowerCase();
+      if (cleanUser) {
+        const byUserMatch = leadLookup.byUsername.get(cleanUser);
+        if (byUserMatch) return byUserMatch;
+      }
+      const phoneDigits = String(dialog.phone || "").replace(/\D+/g, "");
+      if (phoneDigits) {
+        const byPhoneMatch = leadLookup.byPhoneDigits.get(phoneDigits);
+        if (byPhoneMatch) return byPhoneMatch;
+      }
+      return null;
+    },
+    [leadLookup],
+  );
+
   const visibleFilteredDialogs = useMemo(() => {
     const extDialogs = dialogs as ExtDialogItem[];
     const list = extDialogs.filter((rawDlg) => {
@@ -310,7 +375,7 @@ export function DialogListPane({
       const isArchived = patch?.archived ?? Boolean(rawDlg.archived);
       if (isArchived && !showArchived) return false;
 
-      const lead = matchLeadForDialog(rawDlg, leads) as ExtLeadItem | null;
+      const lead = lookupLeadForDialog(rawDlg);
 
       // Active Vlad queue from left rail
       if (activeQueue === "waiting_videos") {
@@ -353,8 +418,8 @@ export function DialogListPane({
     activeQueue,
     activeTab,
     dialogs,
-    leads,
     localChatPatches,
+    lookupLeadForDialog,
     selectedFolderId,
     showArchived,
   ]);
@@ -1007,7 +1072,7 @@ export function DialogListPane({
               : provider === "whatsapp" && dialog.phone
                 ? dialog.phone
                 : "без ника";
-            const lead = matchLeadForDialog(dialog, leads) as ExtLeadItem | null;
+            const lead = lookupLeadForDialog(dialog);
             const isDraft = hasDraftForDialog(dialog);
             const previewRaw = dialog.last_message_preview || userHandle;
             const previewText =
@@ -1091,13 +1156,36 @@ export function DialogListPane({
                           />
                         ) : null}
                       </span>
-                      {timeLabel ? (
-                        <time
-                          className="chat-time dialog-time-stamp"
-                          dateTime={dialog.last_message_at || ""}
-                        >
-                          {timeLabel}
-                        </time>
+                      {timeLabel ||
+                      (Number(dialog.last_from_peer || 0) === 0 &&
+                        Boolean(dialog.last_message_preview)) ? (
+                        <span className="chat-row-meta-right">
+                          {Number(dialog.last_from_peer || 0) === 0 &&
+                          Boolean(dialog.last_message_preview) ? (
+                            <span
+                              className={`chat-read-check${dialog.last_message_is_read ? " is-read" : ""}`}
+                              title={
+                                dialog.last_message_is_read
+                                  ? "Прочитано собеседником"
+                                  : "Отправлено (не прочитано)"
+                              }
+                            >
+                              {dialog.last_message_is_read ? (
+                                <CheckCheck size={13} strokeWidth={2.2} aria-hidden="true" />
+                              ) : (
+                                <Check size={12} strokeWidth={2} aria-hidden="true" />
+                              )}
+                            </span>
+                          ) : null}
+                          {timeLabel ? (
+                            <time
+                              className="chat-time dialog-time-stamp"
+                              dateTime={dialog.last_message_at || ""}
+                            >
+                              {timeLabel}
+                            </time>
+                          ) : null}
+                        </span>
                       ) : null}
                     </span>
 

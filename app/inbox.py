@@ -447,6 +447,8 @@ def _public(row) -> dict:
         "last_message_at": data["last_message_at"],
         "last_message_preview": data["last_message_preview"],
         "last_from_peer": data["last_from_peer"],
+        "read_outbox_max_id": int(data.get("read_outbox_max_id") or 0),
+        "last_message_is_read": bool(data.get("last_message_is_read")) if "last_message_is_read" in data else False,
         "lead_id": resolved_lead_id,
         "avatar_url": f"/api/dialogs/{data['id']}/avatar",
     }
@@ -2701,6 +2703,45 @@ def _filter_crm_only_rows(conn, rows: list[dict]) -> list[dict]:
     return filtered
 
 
+def _attach_last_message_is_read(conn, dialogs: list[dict]) -> None:
+    """Populate last_message_is_read cleanly in one batched SQL query per 400 dialogs."""
+    if not dialogs:
+        return
+    out_dlg_ids = sorted(
+        {
+            int(d["id"])
+            for d in dialogs
+            if d.get("id") is not None
+            and int(d.get("last_from_peer") or 0) == 0
+            and int(d.get("read_outbox_max_id") or 0) > 0
+        }
+    )
+    max_out_by_dlg: dict[int, int] = {}
+    for start in range(0, len(out_dlg_ids), 400):
+        chunk = out_dlg_ids[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            for row in conn.execute(
+                f"""
+                SELECT dialog_id, MAX(COALESCE(telegram_message_id, 0)) AS max_out_tg_id
+                FROM messages
+                WHERE direction = 'out' AND dialog_id IN ({ph})
+                GROUP BY dialog_id
+                """,
+                chunk,
+            ).fetchall():
+                max_out_by_dlg[int(row["dialog_id"])] = int(row["max_out_tg_id"] or 0)
+        except sqlite3.OperationalError:
+            pass
+    for d in dialogs:
+        outbox_max = int(d.get("read_outbox_max_id") or 0)
+        if int(d.get("last_from_peer") or 0) == 0 and outbox_max > 0:
+            max_out_tg = max_out_by_dlg.get(int(d["id"]), 0)
+            d["last_message_is_read"] = bool(max_out_tg > 0 and max_out_tg <= outbox_max)
+        else:
+            d["last_message_is_read"] = False
+
+
 def _query_inbox_rows(
     conn,
     account_id: int | None = None,
@@ -2743,6 +2784,7 @@ def _query_inbox_rows(
 
     if crm_only:
         found = _filter_crm_only_rows(conn, found)
+    _attach_last_message_is_read(conn, found)
 
     raw_status = (status or "").strip()
     if raw_status:
@@ -3162,6 +3204,8 @@ def list_unified_inbox(
                 "last_message_at": r.get("last_message_at"),
                 "last_from_peer": int(r.get("last_from_peer") or 0),
                 "unread_count": int(r.get("unread_count") or 0),
+                "read_outbox_max_id": int(r.get("read_outbox_max_id") or 0),
+                "last_message_is_read": bool(r.get("last_message_is_read")),
                 "is_waiting_our_answer": bool(w),
             }
             for r, w in peers_with_waiting
@@ -3174,6 +3218,8 @@ def list_unified_inbox(
         grouped["unread_count"] = sum(
             int(p["unread_count"] or 0) for p in peer_dialogs
         )
+        grouped["read_outbox_max_id"] = int(primary_row.get("read_outbox_max_id") or 0)
+        grouped["last_message_is_read"] = bool(primary_row.get("last_message_is_read"))
         grouped["is_waiting_our_answer"] = any(
             bool(p["is_waiting_our_answer"]) for p in peer_dialogs
         )
@@ -3263,6 +3309,7 @@ def _load_dialog_public(conn, dialog_id: int) -> dict:
         raise LookupError("dialog")
     out = _public(row)
     _resolve_missing_lead_status_by_phone(conn, [out])
+    _attach_last_message_is_read(conn, [out])
     return out
 
 
@@ -3626,11 +3673,13 @@ def list_messages(
 ) -> list:
     _ensure_v7_message_columns(conn)
     dialog = conn.execute(
-        "SELECT id, last_message_at, last_message_preview, last_from_peer FROM dialogs WHERE id = ?",
+        "SELECT * FROM dialogs WHERE id = ?",
         (dialog_id,),
     ).fetchone()
     if dialog is None:
         raise LookupError("dialog")
+    dialog_dict = as_dict(dialog)
+    read_outbox_max_id = int(dialog_dict.get("read_outbox_max_id") or 0)
 
     clauses = ["dialog_id = ?"]
     params: list = [dialog_id]
@@ -3715,6 +3764,22 @@ def list_messages(
     if limit is not None:
         cap = max(0, int(limit))
         out = out[-cap:] if cap > 0 else []
+    last_in_idx = max(
+        (i for i, m in enumerate(out) if m.get("direction") == "in"),
+        default=-1,
+    )
+    for idx, m in enumerate(out):
+        if m.get("direction") == "out":
+            tg_id = int(m.get("telegram_message_id") or 0)
+            read_by_outbox = bool(
+                read_outbox_max_id > 0 and tg_id > 0 and tg_id <= read_outbox_max_id
+            )
+            read_by_later_reply = bool(last_in_idx > idx)
+            real_read_at = m.get("read_at") or None
+            m["read_at"] = real_read_at
+            m["is_read"] = bool(real_read_at or read_by_outbox or read_by_later_reply)
+        else:
+            m["is_read"] = True
     return out
 
 

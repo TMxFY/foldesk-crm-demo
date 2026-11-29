@@ -141,12 +141,13 @@ export async function syncInboxNow(accountId: number | null): Promise<void> {
 
 export async function fetchDialogMessages(
   dialogId: number,
-  opts?: { beforeId?: number | null; limit?: number; q?: string },
+  opts?: { beforeId?: number | null; limit?: number; q?: string; fast?: boolean },
 ): Promise<MessageItem[]> {
   const qs = new URLSearchParams();
   if (opts?.beforeId != null) qs.set("before_id", String(opts.beforeId));
   if (opts?.limit != null) qs.set("limit", String(opts.limit));
   if (opts?.q && opts.q.trim()) qs.set("q", opts.q.trim());
+  if (opts?.fast) qs.set("fast", "1");
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const res = await apiFetch<MessageItem[] | { messages?: MessageItem[] }>(
     `/api/dialogs/${dialogId}/messages${suffix}`,

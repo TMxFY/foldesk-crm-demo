@@ -116,6 +116,8 @@ export interface PeerDialogSummary {
   last_from_peer?: number;
   unread_count?: number;
   is_waiting_our_answer?: boolean;
+  read_outbox_max_id?: number;
+  last_message_is_read?: boolean;
 }
 
 export interface DialogItem {
@@ -149,6 +151,8 @@ export interface DialogItem {
   last_message_at?: string | null;
   last_message_preview?: string | null;
   last_from_peer?: number | null;
+  read_outbox_max_id?: number;
+  last_message_is_read?: boolean;
   waiting_our_answer?: boolean | null;
   is_waiting_our_answer?: boolean | null;
   video_status?: string | null;
@@ -206,6 +210,7 @@ export interface MessageItem {
   sent_at?: string | null;
   edited_at?: string | null;
   read_at?: string | null;
+  is_read?: boolean;
   scheduled_at?: string | null;
   schedule_date?: string | null;
   reply_to_telegram_message_id?: number | null;
