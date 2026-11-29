@@ -295,10 +295,105 @@ def _extract_message_entities(msg) -> list[dict]:
     return out
 
 
+_SCHEDULE_WHEN_ONLINE = 0x7FFFFFFE
+
+
+def _parse_schedule_date(schedule_date):
+    if schedule_date is None:
+        return None
+    if isinstance(schedule_date, datetime):
+        if schedule_date.tzinfo is None:
+            return schedule_date.replace(tzinfo=timezone.utc)
+        return schedule_date
+    if isinstance(schedule_date, (int, float)):
+        if int(schedule_date) == _SCHEDULE_WHEN_ONLINE:
+            return _SCHEDULE_WHEN_ONLINE
+        return datetime.fromtimestamp(float(schedule_date), tz=timezone.utc)
+    raw = str(schedule_date).strip()
+    if not raw:
+        return None
+    if raw.lower() in ("when_online", "when-online", "online"):
+        return _SCHEDULE_WHEN_ONLINE
+    norm = f"{raw[:-1]}+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError as exc:
+        raise GatewayError("Некорректная дата отложенной отправки") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _format_schedule_date_label(parsed) -> str | None:
+    if parsed is None:
+        return None
+    if parsed == _SCHEDULE_WHEN_ONLINE:
+        return "when_online"
+    if isinstance(parsed, datetime):
+        return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    return str(parsed)
+
+
+def _decode_tg_waveform(raw_waveform, bars: int = 36) -> list[int] | None:
+    if raw_waveform is None or bars <= 0:
+        return None
+    samples: list[float] = []
+    if isinstance(raw_waveform, (list, tuple)):
+        for item in raw_waveform:
+            try:
+                samples.append(float(item))
+            except (TypeError, ValueError):
+                continue
+        if not samples:
+            return None
+        max_val = max(samples)
+        scale_100 = max_val <= 31.0 and all(0.0 <= s <= 31.0 for s in samples)
+        out: list[int] = []
+        for idx in range(bars):
+            start = (idx * len(samples)) // bars
+            end = ((idx + 1) * len(samples)) // bars
+            if end <= start:
+                val = samples[min(len(samples) - 1, start)]
+            else:
+                val = max(samples[start:end])
+            scaled = 15 + round((val / 31.0) * 85) if scale_100 else round(val)
+            out.append(max(15, min(100, int(scaled))))
+        return out
+    if isinstance(raw_waveform, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw_waveform)
+        if not raw_bytes:
+            return None
+        n_samples = (len(raw_bytes) * 8) // 5
+        if n_samples <= 0:
+            return None
+        unpacked: list[int] = []
+        for idx in range(n_samples):
+            bit_offset = idx * 5
+            byte_idx = bit_offset // 8
+            shift = bit_offset % 8
+            val = raw_bytes[byte_idx] >> shift
+            if shift > 3 and byte_idx + 1 < len(raw_bytes):
+                val |= raw_bytes[byte_idx + 1] << (8 - shift)
+            unpacked.append(val & 0x1F)
+        out = []
+        for b in range(bars):
+            start = (b * len(unpacked)) // bars
+            end = ((b + 1) * len(unpacked)) // bars
+            if end <= start:
+                sample_val = unpacked[min(len(unpacked) - 1, start)]
+            else:
+                sample_val = max(unpacked[start:end])
+            scaled = 15 + round((sample_val / 31.0) * 85)
+            out.append(max(15, min(100, int(scaled))))
+        return out
+    return None
+
+
 def _extract_message_media(msg) -> dict:
     media_type = getattr(msg, "media_type", None) or None
     media_mime = getattr(msg, "media_mime", None) or None
     media_filename = getattr(msg, "media_filename", None) or None
+    media_waveform = _decode_tg_waveform(getattr(msg, "media_waveform", None))
     media_duration = getattr(msg, "media_duration", None)
     if media_duration is not None:
         try:
@@ -306,10 +401,14 @@ def _extract_message_media(msg) -> dict:
         except (TypeError, ValueError):
             media_duration = None
 
-    if getattr(msg, "voice", None):
+    if getattr(msg, "sticker", None):
+        media_type = "sticker"
+    elif getattr(msg, "voice", None):
         media_type = "voice"
     elif getattr(msg, "video_note", None):
         media_type = "video_note"
+    elif getattr(msg, "gif", None):
+        media_type = media_type or "gif"
     elif getattr(msg, "photo", None) or getattr(getattr(msg, "media", None), "__class__", None).__name__ == "MessageMediaPhoto":
         media_type = media_type or "photo"
         media_mime = media_mime or "image/jpeg"
@@ -320,14 +419,20 @@ def _extract_message_media(msg) -> dict:
             media_mime = getattr(doc, "mime_type", None) or None
         for attr in getattr(doc, "attributes", None) or []:
             cls_name = attr.__class__.__name__
-            if getattr(attr, "voice", False):
+            if cls_name == "DocumentAttributeSticker" or hasattr(attr, "stickerset"):
+                media_type = "sticker"
+            elif cls_name == "DocumentAttributeAnimated" and media_type != "sticker":
+                media_type = "gif"
+            elif getattr(attr, "voice", False) and media_type != "sticker":
                 media_type = "voice"
-            elif getattr(attr, "round_message", False):
+            elif getattr(attr, "round_message", False) and media_type != "sticker":
                 media_type = "video_note"
             elif cls_name == "DocumentAttributeAudio" and not media_type:
                 media_type = "audio"
             elif cls_name == "DocumentAttributeVideo" and not media_type:
                 media_type = "video"
+            if media_waveform is None and getattr(attr, "waveform", None):
+                media_waveform = _decode_tg_waveform(getattr(attr, "waveform", None))
             if getattr(attr, "duration", None) is not None and media_duration is None:
                 try:
                     media_duration = int(round(float(getattr(attr, "duration"))))
@@ -335,8 +440,14 @@ def _extract_message_media(msg) -> dict:
                     pass
             if getattr(attr, "file_name", None) and not media_filename:
                 media_filename = str(getattr(attr, "file_name"))
+        lower_fname = (media_filename or "").strip().lower()
+        lower_mime = (media_mime or "").strip().lower()
         if not media_type:
-            if getattr(msg, "audio", None):
+            if lower_mime == "application/x-tgsticker" or lower_fname.endswith(".tgs"):
+                media_type = "sticker"
+            elif lower_mime == "image/gif":
+                media_type = "gif"
+            elif getattr(msg, "audio", None):
                 media_type = "audio"
             elif getattr(msg, "video", None):
                 media_type = "video"
@@ -377,6 +488,7 @@ def _extract_message_media(msg) -> dict:
         "media_mime": media_mime,
         "media_filename": media_filename,
         "media_duration": media_duration,
+        "media_waveform": media_waveform,
     }
 
 
@@ -403,7 +515,15 @@ class TelegramGateway(ABC):
     async def search_dialogs(self, session_path: str, query: str, limit: int = 30) -> list:
         """User dialogs only. A query starting with @ resolves that username."""
 
-    async def send_message(self, session_path: str, peer_id: int, text: str, reply_to=None) -> dict:
+    async def send_message(
+        self,
+        session_path: str,
+        peer_id: int,
+        text: str,
+        reply_to=None,
+        image_path: str | None = None,
+        schedule_date=None,
+    ) -> dict:
         raise GatewayError("Отправка не подключена")
 
     async def send_message_by_phone(
@@ -432,8 +552,34 @@ class TelegramGateway(ABC):
         caption: str = "",
         reply_to=None,
         duration: int | None = None,
+        schedule_date=None,
     ) -> dict:
         raise GatewayError("Отправка медиа не подключена")
+
+    async def send_reaction(
+        self, session_path: str, peer_id, msg_id: int, emoji: str | None
+    ) -> dict:
+        raise GatewayError("Реакции не подключены")
+
+    async def forward_message(
+        self, session_path: str, from_peer_id, msg_id: int, to_peer_id
+    ) -> dict:
+        raise GatewayError("Пересылка не подключена")
+
+    async def delete_message(
+        self, session_path: str, peer_id, msg_id: int, revoke: bool = True
+    ) -> dict:
+        raise GatewayError("Удаление не подключено")
+
+    async def pin_message(
+        self, session_path: str, peer_id, msg_id: int, unpin: bool = False
+    ) -> dict:
+        raise GatewayError("Закрепление не подключено")
+
+    async def send_typing_action(
+        self, session_path: str, peer_id, action: str = "typing"
+    ) -> dict:
+        raise GatewayError("Статус набора не подключён")
 
     async def download_message_media(
         self, session_path: str, peer_id, telegram_message_id: int, dest_path: str
@@ -2689,6 +2835,10 @@ class TelethonGateway(TelegramGateway):
                         preview = "[Видео]"
                     elif mt == "audio":
                         preview = "[Аудио]"
+                    elif mt == "sticker":
+                        preview = "[Стикер]"
+                    elif mt in ("gif", "animation"):
+                        preview = "[GIF]"
                     else:
                         fname = str(media_info.get("media_filename") or "").strip()
                         preview = f"[Файл: {fname}]"[:120] if fname else "[Документ]"
@@ -2766,6 +2916,59 @@ class TelethonGateway(TelegramGateway):
                 break
         return found
 
+    @staticmethod
+    def _normalize_peer_target(peer_id):
+        if isinstance(peer_id, int) or str(peer_id).lstrip("-").isdigit():
+            return int(peer_id)
+        return str(peer_id).strip()
+
+    async def _run_peer_rpc(
+        self,
+        session_path: str,
+        peer_id,
+        call_fn,
+        *,
+        timeout_msg: str,
+        error_msg: str,
+    ):
+        target = self._normalize_peer_target(peer_id)
+        async with self._session_lock(session_path):
+            client, owned = await self._open(session_path)
+            try:
+                try:
+                    return await asyncio.wait_for(
+                        call_fn(client, target), timeout=self._rpc_timeout
+                    )
+                except Exception as first_exc:
+                    if (
+                        isinstance(target, int)
+                        and "could not find the input entity" in str(first_exc).casefold()
+                        and session_path not in self._warmed_dialogs
+                    ):
+                        try:
+                            await asyncio.wait_for(
+                                client.get_dialogs(limit=150), timeout=self._rpc_timeout
+                            )
+                            self._warmed_dialogs.add(session_path)
+                        except Exception:
+                            pass
+                        return await asyncio.wait_for(
+                            call_fn(client, target), timeout=self._rpc_timeout
+                        )
+                    raise
+            except GatewayError:
+                raise
+            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                await self._drop_zombie_client_unlocked(session_path)
+                raise GatewayError(str(exc) or timeout_msg) from exc
+            except Exception as exc:
+                if _classify_session_error(exc).get("health") in ("unauthorized", "banned", "frozen"):
+                    await self._evict_client_unlocked(session_path)
+                raise GatewayError(str(exc) or error_msg) from exc
+            finally:
+                if owned:
+                    await self._close(session_path)
+
     async def send_message(
         self,
         session_path: str,
@@ -2773,19 +2976,21 @@ class TelethonGateway(TelegramGateway):
         text: str,
         reply_to=None,
         image_path: str | None = None,
+        schedule_date=None,
     ) -> dict:
         body = (text or "").strip()
         clean_img = (image_path or "").strip() or None
         if not body and not clean_img:
             raise GatewayError("Напишите сообщение")
+        parsed_schedule = _parse_schedule_date(schedule_date)
+        schedule_label = _format_schedule_date_label(parsed_schedule)
         async with self._session_lock(session_path):
             client, owned = await self._open(session_path)
             try:
-                kwargs = {"reply_to": int(reply_to)} if reply_to else {}
-                if isinstance(peer_id, int) or str(peer_id).lstrip("-").isdigit():
-                    target = int(peer_id)
-                else:
-                    target = str(peer_id).strip()
+                kwargs: dict = {"reply_to": int(reply_to)} if reply_to else {}
+                if parsed_schedule is not None:
+                    kwargs["schedule"] = parsed_schedule
+                target = self._normalize_peer_target(peer_id)
                 async def _do_send():
                     if clean_img:
                         from app.db import resolve_outreach_media
@@ -2835,6 +3040,7 @@ class TelethonGateway(TelegramGateway):
                 "image_url": clean_img,
                 "sent_at": _stamp(getattr(msg, "date", None)),
                 "direction": "out",
+                "schedule_date": schedule_label,
             }
 
     async def send_message_by_phone(
@@ -3001,19 +3207,18 @@ class TelethonGateway(TelegramGateway):
         caption: str = "",
         reply_to=None,
         duration: int | None = None,
+        schedule_date=None,
     ) -> dict:
         clean_path = str(file_path or "").strip()
         if not clean_path:
             raise GatewayError("Выберите файл для отправки")
         body = (caption or "").strip()
+        parsed_schedule = _parse_schedule_date(schedule_date)
+        schedule_label = _format_schedule_date_label(parsed_schedule)
         async with self._session_lock(session_path):
             client, owned = await self._open(session_path)
             try:
-                target = (
-                    int(peer_id)
-                    if isinstance(peer_id, int) or str(peer_id).lstrip("-").isdigit()
-                    else str(peer_id).strip()
-                )
+                target = self._normalize_peer_target(peer_id)
                 kwargs: dict = {
                     "caption": body or None,
                     "voice_note": media_type == "voice",
@@ -3021,6 +3226,8 @@ class TelethonGateway(TelegramGateway):
                 }
                 if reply_to:
                     kwargs["reply_to"] = int(reply_to)
+                if parsed_schedule is not None:
+                    kwargs["schedule"] = parsed_schedule
 
                 async def _do_send_media():
                     return await client.send_file(target, clean_path, **kwargs)
@@ -3063,7 +3270,172 @@ class TelethonGateway(TelegramGateway):
                 "sent_at": _stamp(getattr(msg, "date", None)),
                 "direction": "out",
                 "reply_to_telegram_message_id": int(reply_to) if reply_to else None,
+                "schedule_date": schedule_label,
             }
+
+    async def send_reaction(
+        self, session_path: str, peer_id, msg_id: int, emoji: str | None
+    ) -> dict:
+        from telethon.tl.functions.messages import SendReactionRequest
+        from telethon.tl.types import ReactionEmoji
+
+        clean_emoji = str(emoji).strip() if emoji and str(emoji).strip() else None
+        reaction = [ReactionEmoji(emoticon=clean_emoji)] if clean_emoji else []
+
+        async def _call(client, target):
+            entity = await client.get_input_entity(target)
+            await client(
+                SendReactionRequest(
+                    peer=entity,
+                    msg_id=int(msg_id),
+                    reaction=reaction,
+                )
+            )
+            return target
+
+        target = await self._run_peer_rpc(
+            session_path,
+            peer_id,
+            _call,
+            timeout_msg="Таймаут отправки реакции в Telegram",
+            error_msg="Не удалось поставить реакцию",
+        )
+        return {
+            "peer_id": target,
+            "telegram_message_id": int(msg_id),
+            "emoji": clean_emoji,
+            "ok": True,
+        }
+
+    async def forward_message(
+        self, session_path: str, from_peer_id, msg_id: int, to_peer_id
+    ) -> dict:
+        from telethon.tl.functions.messages import ForwardMessagesRequest
+
+        to_target = self._normalize_peer_target(to_peer_id)
+
+        async def _call(client, from_target):
+            from_entity = await client.get_input_entity(from_target)
+            to_entity = await client.get_input_entity(to_target)
+            res = await client(
+                ForwardMessagesRequest(
+                    from_peer=from_entity,
+                    id=[int(msg_id)],
+                    to_peer=to_entity,
+                )
+            )
+            new_id = None
+            for upd in getattr(res, "updates", None) or ():
+                cand_id = getattr(upd, "id", None)
+                if cand_id is None and getattr(upd, "message", None) is not None:
+                    cand_id = getattr(upd.message, "id", None)
+                if cand_id is not None:
+                    new_id = int(cand_id)
+                    break
+            return {
+                "telegram_message_id": new_id,
+                "from_peer_id": from_target,
+                "to_peer_id": to_target,
+                "source_message_id": int(msg_id),
+                "sent_at": utc_now(),
+                "direction": "out",
+                "ok": True,
+            }
+
+        return await self._run_peer_rpc(
+            session_path,
+            from_peer_id,
+            _call,
+            timeout_msg="Таймаут пересылки сообщения в Telegram",
+            error_msg="Не удалось переслать сообщение",
+        )
+
+    async def delete_message(
+        self, session_path: str, peer_id, msg_id: int, revoke: bool = True
+    ) -> dict:
+        async def _call(client, target):
+            await client.delete_messages(target, [int(msg_id)], revoke=bool(revoke))
+            return target
+
+        target = await self._run_peer_rpc(
+            session_path,
+            peer_id,
+            _call,
+            timeout_msg="Таймаут удаления сообщения в Telegram",
+            error_msg="Не удалось удалить сообщение",
+        )
+        return {
+            "peer_id": target,
+            "telegram_message_id": int(msg_id),
+            "revoke": bool(revoke),
+            "deleted": True,
+            "ok": True,
+        }
+
+    async def pin_message(
+        self, session_path: str, peer_id, msg_id: int, unpin: bool = False
+    ) -> dict:
+        async def _call(client, target):
+            if unpin:
+                await client.unpin_message(target, int(msg_id))
+            else:
+                await client.pin_message(target, int(msg_id))
+            return target
+
+        target = await self._run_peer_rpc(
+            session_path,
+            peer_id,
+            _call,
+            timeout_msg="Таймаут закрепления сообщения в Telegram",
+            error_msg="Не удалось закрепить сообщение",
+        )
+        return {
+            "peer_id": target,
+            "telegram_message_id": int(msg_id),
+            "unpin": bool(unpin),
+            "is_pinned": not bool(unpin),
+            "ok": True,
+        }
+
+    async def send_typing_action(
+        self, session_path: str, peer_id, action: str = "typing"
+    ) -> dict:
+        from telethon.tl.functions.messages import SetTypingRequest
+        from telethon.tl.types import (
+            SendMessageCancelAction,
+            SendMessageRecordAudioAction,
+            SendMessageRecordRoundAction,
+            SendMessageTypingAction,
+        )
+
+        action_map = {
+            "typing": SendMessageTypingAction,
+            "record_audio": SendMessageRecordAudioAction,
+            "record_round": SendMessageRecordRoundAction,
+            "cancel": SendMessageCancelAction,
+        }
+        clean_action = str(action or "typing").strip().lower()
+        tl_cls = action_map.get(clean_action)
+        if tl_cls is None:
+            raise GatewayError(f"Неподдерживаемое действие набора: {action}")
+
+        async def _call(client, target):
+            entity = await client.get_input_entity(target)
+            await client(SetTypingRequest(peer=entity, action=tl_cls()))
+            return target
+
+        target = await self._run_peer_rpc(
+            session_path,
+            peer_id,
+            _call,
+            timeout_msg="Таймаут отправки статуса набора",
+            error_msg="Не удалось отправить статус набора",
+        )
+        return {
+            "peer_id": target,
+            "action": clean_action,
+            "ok": True,
+        }
 
     async def download_message_media(
         self, session_path: str, peer_id, telegram_message_id: int, dest_path: str
@@ -3098,6 +3470,7 @@ class TelethonGateway(TelegramGateway):
                     "media_mime": media_info["media_mime"],
                     "media_filename": media_info["media_filename"] or Path(str(saved)).name,
                     "media_duration": media_info["media_duration"],
+                    "media_waveform": media_info.get("media_waveform"),
                 }
             except Exception:
                 return None
@@ -3566,6 +3939,7 @@ class TelethonGateway(TelegramGateway):
                     "media_mime": media_info["media_mime"],
                     "media_filename": media_info["media_filename"],
                     "media_duration": media_info["media_duration"],
+                    "media_waveform": media_info.get("media_waveform"),
                     "entities": entities,
                     "entities_json": entities_json,
                     "formatted_html": render_formatted_html(text, entities),
@@ -3682,6 +4056,7 @@ class TelethonGateway(TelegramGateway):
             "media_mime": media_info["media_mime"],
             "media_filename": media_info["media_filename"],
             "media_duration": media_info["media_duration"],
+            "media_waveform": media_info.get("media_waveform"),
             "entities": entities,
             "entities_json": entities_json,
             "formatted_html": render_formatted_html(text, entities),
@@ -4150,6 +4525,13 @@ class FakeGateway(TelegramGateway):
         self._read_backlog = {}
         self._outgoing_backlog = {}
         self.read_acks = []
+        self.reactions = []
+        self.reaction_state = {}
+        self.forwarded = []
+        self.deleted = []
+        self.pinned = []
+        self.pinned_state = {}
+        self.typing_actions = []
         self._loop = None
 
     @staticmethod
@@ -4469,6 +4851,12 @@ class FakeGateway(TelegramGateway):
                 break
         return matched
 
+    @staticmethod
+    def _peer_key(peer_id):
+        if isinstance(peer_id, int) or str(peer_id).lstrip("-").isdigit():
+            return int(peer_id)
+        return str(peer_id).strip()
+
     async def send_message(
         self,
         session_path: str,
@@ -4476,15 +4864,15 @@ class FakeGateway(TelegramGateway):
         text: str,
         reply_to=None,
         image_path: str | None = None,
+        schedule_date=None,
     ) -> dict:
         body = (text or "").strip()
         clean_img = (image_path or "").strip() or None
         if not body and not clean_img:
             raise GatewayError("Напишите сообщение")
-        if isinstance(peer_id, int) or str(peer_id).lstrip("-").isdigit():
-            peer_key = int(peer_id)
-        else:
-            peer_key = str(peer_id).strip()
+        parsed_schedule = _parse_schedule_date(schedule_date)
+        schedule_label = _format_schedule_date_label(parsed_schedule)
+        peer_key = self._peer_key(peer_id)
         self._message_seq += 1
         used = {
             int(row.get("telegram_message_id") or 0)
@@ -4500,6 +4888,7 @@ class FakeGateway(TelegramGateway):
                 "image_path": clean_img,
                 "reply_to": reply_to,
                 "session_path": session_path,
+                "schedule_date": schedule_label,
             }
         )
         record = {
@@ -4509,6 +4898,7 @@ class FakeGateway(TelegramGateway):
             "sent_at": utc_now(),
             "direction": "out",
             "reply_to_telegram_message_id": int(reply_to) if reply_to else None,
+            "schedule_date": schedule_label,
         }
         self.history.setdefault(peer_key, []).append(dict(record))
         return record
@@ -4636,16 +5026,15 @@ class FakeGateway(TelegramGateway):
         caption: str = "",
         reply_to=None,
         duration: int | None = None,
+        schedule_date=None,
     ) -> dict:
         clean_path = str(file_path or "").strip()
         if not clean_path:
             raise GatewayError("Выберите файл для отправки")
         body = (caption or "").strip()
-        peer_key = (
-            int(peer_id)
-            if isinstance(peer_id, int) or str(peer_id).lstrip("-").isdigit()
-            else str(peer_id).strip()
-        )
+        parsed_schedule = _parse_schedule_date(schedule_date)
+        schedule_label = _format_schedule_date_label(parsed_schedule)
+        peer_key = self._peer_key(peer_id)
         self._message_seq += 1
         used = {
             int(row.get("telegram_message_id") or 0)
@@ -4663,6 +5052,7 @@ class FakeGateway(TelegramGateway):
             "sent_at": sent_at,
             "direction": "out",
             "reply_to_telegram_message_id": int(reply_to) if reply_to else None,
+            "schedule_date": schedule_label,
         }
         self.sent.append(
             {
@@ -4673,10 +5063,168 @@ class FakeGateway(TelegramGateway):
                 "file_path": clean_path,
                 "reply_to": reply_to,
                 "session_path": session_path,
+                "schedule_date": schedule_label,
             }
         )
         self.history.setdefault(peer_key, []).append(dict(record))
         return record
+
+    async def send_reaction(
+        self, session_path: str, peer_id, msg_id: int, emoji: str | None
+    ) -> dict:
+        peer_key = self._peer_key(peer_id)
+        target_mid = int(msg_id)
+        clean_emoji = str(emoji).strip() if emoji and str(emoji).strip() else None
+        self.reaction_state[(peer_key, target_mid)] = clean_emoji
+        self.reactions.append(
+            {
+                "session_path": session_path,
+                "peer_id": peer_key,
+                "msg_id": target_mid,
+                "emoji": clean_emoji,
+            }
+        )
+        for row in self.history.get(peer_key, []):
+            if int(row.get("telegram_message_id") or 0) == target_mid:
+                if clean_emoji:
+                    row["reactions"] = [{"emoji": clean_emoji, "count": 1, "me": True}]
+                else:
+                    row["reactions"] = []
+                break
+        return {
+            "peer_id": peer_key,
+            "telegram_message_id": target_mid,
+            "emoji": clean_emoji,
+            "ok": True,
+        }
+
+    async def forward_message(
+        self, session_path: str, from_peer_id, msg_id: int, to_peer_id
+    ) -> dict:
+        from_key = self._peer_key(from_peer_id)
+        to_key = self._peer_key(to_peer_id)
+        source_mid = int(msg_id)
+        source_row = None
+        for row in self.history.get(from_key, []):
+            if int(row.get("telegram_message_id") or 0) == source_mid:
+                source_row = row
+                break
+        self._message_seq += 1
+        used = {
+            int(row.get("telegram_message_id") or 0)
+            for row in self.history.get(to_key, [])
+        }
+        while self._message_seq in used:
+            self._message_seq += 1
+        sent_at = utc_now()
+        copied_text = (source_row.get("text") if source_row else "") or ""
+        record = {
+            "telegram_message_id": self._message_seq,
+            "text": copied_text,
+            "media_type": source_row.get("media_type") if source_row else None,
+            "media_mime": source_row.get("media_mime") if source_row else None,
+            "media_filename": source_row.get("media_filename") if source_row else None,
+            "media_duration": source_row.get("media_duration") if source_row else None,
+            "file_path": source_row.get("file_path") if source_row else None,
+            "forwarded_from": from_key,
+            "sent_at": sent_at,
+            "direction": "out",
+        }
+        self.history.setdefault(to_key, []).append(dict(record))
+        self.forwarded.append(
+            {
+                "session_path": session_path,
+                "from_peer_id": from_key,
+                "to_peer_id": to_key,
+                "source_message_id": source_mid,
+                "telegram_message_id": self._message_seq,
+            }
+        )
+        return {
+            "telegram_message_id": self._message_seq,
+            "from_peer_id": from_key,
+            "to_peer_id": to_key,
+            "source_message_id": source_mid,
+            "text": copied_text,
+            "sent_at": sent_at,
+            "direction": "out",
+            "ok": True,
+        }
+
+    async def delete_message(
+        self, session_path: str, peer_id, msg_id: int, revoke: bool = True
+    ) -> dict:
+        peer_key = self._peer_key(peer_id)
+        target_mid = int(msg_id)
+        self.deleted.append(
+            {
+                "session_path": session_path,
+                "peer_id": peer_key,
+                "msg_id": target_mid,
+                "revoke": bool(revoke),
+            }
+        )
+        if peer_key in self.history:
+            self.history[peer_key] = [
+                row
+                for row in self.history[peer_key]
+                if int(row.get("telegram_message_id") or 0) != target_mid
+            ]
+        return {
+            "peer_id": peer_key,
+            "telegram_message_id": target_mid,
+            "revoke": bool(revoke),
+            "deleted": True,
+            "ok": True,
+        }
+
+    async def pin_message(
+        self, session_path: str, peer_id, msg_id: int, unpin: bool = False
+    ) -> dict:
+        peer_key = self._peer_key(peer_id)
+        target_mid = int(msg_id)
+        is_pinned = not bool(unpin)
+        self.pinned_state[(peer_key, target_mid)] = is_pinned
+        self.pinned.append(
+            {
+                "session_path": session_path,
+                "peer_id": peer_key,
+                "msg_id": target_mid,
+                "unpin": bool(unpin),
+                "is_pinned": is_pinned,
+            }
+        )
+        for row in self.history.get(peer_key, []):
+            if int(row.get("telegram_message_id") or 0) == target_mid:
+                row["is_pinned"] = is_pinned
+                break
+        return {
+            "peer_id": peer_key,
+            "telegram_message_id": target_mid,
+            "unpin": bool(unpin),
+            "is_pinned": is_pinned,
+            "ok": True,
+        }
+
+    async def send_typing_action(
+        self, session_path: str, peer_id, action: str = "typing"
+    ) -> dict:
+        clean_action = str(action or "typing").strip().lower()
+        if clean_action not in ("typing", "record_audio", "record_round", "cancel"):
+            raise GatewayError(f"Неподдерживаемое действие набора: {action}")
+        peer_key = self._peer_key(peer_id)
+        self.typing_actions.append(
+            {
+                "session_path": session_path,
+                "peer_id": peer_key,
+                "action": clean_action,
+            }
+        )
+        return {
+            "peer_id": peer_key,
+            "action": clean_action,
+            "ok": True,
+        }
 
     async def download_message_media(
         self, session_path: str, peer_id, telegram_message_id: int, dest_path: str
