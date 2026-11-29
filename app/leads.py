@@ -275,6 +275,12 @@ def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | N
         data["last_message_preview"] = None
         data["last_from_peer"] = None
 
+    eff_dialog_id = data.get("dialog_id")
+    if eff_dialog_id is not None and not data.get("avatar_url"):
+        data["avatar_url"] = f"/api/dialogs/{int(eff_dialog_id)}/avatar"
+    elif "avatar_url" not in data:
+        data["avatar_url"] = None
+
     # 3. Account info
     if acc_id is not None:
         if cache is not None:

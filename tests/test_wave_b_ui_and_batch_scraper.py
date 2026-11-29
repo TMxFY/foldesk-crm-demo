@@ -624,6 +624,7 @@ const {{ chromium }} = require('playwright');
   if (!loginRes.ok()) throw new Error('Login failed');
 
   await page.goto('{base_url}/#outreach', {{ waitUntil: 'domcontentloaded' }});
+  await page.locator('#outreach-leadgen-health-toggle').click();
   await page.locator('#leadgen-health-strip').waitFor({{ state: 'visible', timeout: 15000 }});
   await page.locator('#open-leadgen-funnel-btn').waitFor({{ state: 'visible' }});
 

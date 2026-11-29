@@ -231,6 +231,7 @@ const {{ chromium }} = require('playwright');
   // 4. Test Calendar (direct sheet hash, lazy-loaded when activated)
   await page.evaluate(() => {{ window.location.hash = '#calendar'; }});
   await page.locator('#calendar').waitFor({{ state: 'visible' }});
+  await page.locator('#cal-new-event-btn').click();
   await page.locator('#cal-ev-title').fill('Демо созвон по AI UGC');
   await page.locator('#cal-ev-type').selectOption('call');
   await page.locator('#cal-ev-start').fill('2026-11-15T15:00');
@@ -238,6 +239,7 @@ const {{ chromium }} = require('playwright');
   await page.locator('#cal-ev-link').fill('https://meet.google.com/ugc-demo');
   await page.locator('#cal-ev-submit-btn').click();
 
+  await page.locator('#cal-view-switch button[data-cal-view="month"]').click();
   const createdChip = page.locator('#calendar-grid-container .cal-item-chip').filter({{ hasText: 'Демо созвон по AI UGC' }}).first();
   await createdChip.waitFor({{ state: 'visible' }});
   const chipUid = await createdChip.getAttribute('data-cal-uid');

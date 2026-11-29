@@ -253,7 +253,7 @@ export function CalendarApp() {
   const [themeMode, setThemeMode] = useState<"dark" | "light">(getThemeFromDom);
   const [cursorDate, setCursorDate] = useState<string>(() => toIsoDate(new Date()));
   const [weekOffset, setWeekOffset] = useState(0);
-  const [viewMode, setViewMode] = useState<"month" | "week" | "day" | "agenda">("month");
+  const [viewMode, setViewMode] = useState<"month" | "week" | "day" | "agenda">("week");
   const [typeFilter, setTypeFilter] = useState<"all" | "call" | "followup" | "deadline">("all");
 
   const [items, setItems] = useState<CalendarApiItem[]>([]);
@@ -265,16 +265,10 @@ export function CalendarApp() {
   const [loading, setLoading] = useState(false);
 
   const [selectedEvent, setSelectedEvent] = useState<CalendarApiItem | null>(null);
-  const [newCallOpen, setNewCallOpen] = useState(false);
-  const [newCallLeadId, setNewCallLeadId] = useState<string>("");
-  const [newCallDate, setNewCallDate] = useState<string>(() => toIsoDate(new Date()));
-  const [newCallHour, setNewCallHour] = useState<string>("16");
-  const [newCallTitle, setNewCallTitle] = useState<string>("Разбор кейсов SoftUGC и пилот");
-  const [newCallMeet, setNewCallMeet] = useState<string>("");
-  const [newCallNotes, setNewCallNotes] = useState<string>("");
-  const [savingCall, setSavingCall] = useState(false);
 
-  // Quick inline event creation bar (#calendar-event-form)
+  // Collapsible event creation panel (#calendar-event-form), toggled by #cal-new-event-btn
+  const [quickFormOpen, setQuickFormOpen] = useState(false);
+  const [quickLeadId, setQuickLeadId] = useState<string>("");
   const [quickTitle, setQuickTitle] = useState("");
   const [quickType, setQuickType] = useState("call");
   const [quickStart, setQuickStart] = useState(() => `${toIsoDate(new Date())}T14:00`);
@@ -449,44 +443,6 @@ export function CalendarApp() {
     }
   };
 
-  const handleCreateCall = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (savingCall || !newCallTitle.trim()) return;
-    setSavingCall(true);
-    try {
-      const hh = String(Number(newCallHour) || 16).padStart(2, "0");
-      const hhEnd = String(Math.min(23, (Number(newCallHour) || 16) + 1)).padStart(2, "0");
-      const startAt = `${newCallDate}T${hh}:00:00`;
-      const endAt = `${newCallDate}T${hhEnd}:00:00`;
-      const leadIdNum = newCallLeadId ? Number(newCallLeadId) : null;
-      await apiFetch("/api/calendar/events", {
-        method: "POST",
-        body: {
-          title: newCallTitle.trim(),
-          start_at: startAt,
-          end_at: endAt,
-          event_type: "call",
-          all_day: false,
-          lead_id: leadIdNum,
-          meet_link: newCallMeet.trim() || null,
-          notes: newCallNotes.trim() || null,
-          status: "scheduled",
-        },
-      });
-      setNewCallOpen(false);
-      setNewCallNotes("");
-      await loadCalendarData();
-      window.__CRM_BRIDGE__?.showToast?.("Созвон запланирован", "ok");
-    } catch (err) {
-      window.__CRM_BRIDGE__?.showToast?.(
-        err instanceof Error ? err.message : "Не удалось создать созвон",
-        "error",
-      );
-    } finally {
-      setSavingCall(false);
-    }
-  };
-
   const handleQuickCreate = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (savingQuick || !quickTitle.trim()) return;
@@ -496,6 +452,7 @@ export function CalendarApp() {
       const endVal = quickEnd.trim() || `${startVal.slice(0, 10)}T14:30`;
       const normStart = startVal.length === 16 ? `${startVal}:00` : startVal;
       const normEnd = endVal.length === 16 ? `${endVal}:00` : endVal;
+      const leadIdNum = quickLeadId ? Number(quickLeadId) : null;
       const created = await apiFetch<CalendarApiItem>("/api/calendar/events", {
         method: "POST",
         body: {
@@ -504,6 +461,7 @@ export function CalendarApp() {
           end_at: normEnd,
           event_type: quickType || "call",
           all_day: false,
+          lead_id: leadIdNum,
           meet_link: quickLink.trim() || null,
           status: "scheduled",
         },
@@ -518,6 +476,8 @@ export function CalendarApp() {
       }
       setQuickTitle("");
       setQuickLink("");
+      setQuickLeadId("");
+      setQuickFormOpen(false);
       await loadCalendarData();
       window.__CRM_BRIDGE__?.showToast?.("Событие добавлено в календарь", "ok");
     } catch (err) {
@@ -622,7 +582,12 @@ export function CalendarApp() {
   }, [filteredItems, focusData]);
 
   const silentLeads = useMemo(() => {
+    const isClosed = (l: ExtLeadItem) => {
+      const st = String(l.status || "").trim().toLowerCase();
+      return st === "won" || st === "lost";
+    };
     const explicit = leads.filter((l) => {
+      if (isClosed(l)) return false;
       if (l.video_status === "videos_silent_24h") return true;
       if (l.video_status === "videos_sent" && l.videos_sent_at) {
         const ms = Date.parse(normalizeDialogStamp(l.videos_sent_at));
@@ -631,11 +596,17 @@ export function CalendarApp() {
       return false;
     });
     if (explicit.length > 0) return explicit.slice(0, 6);
-    return (focusData?.stale_leads || []).slice(0, 5);
+    return (focusData?.stale_leads || []).filter((l) => !isClosed(l)).slice(0, 5);
   }, [focusData?.stale_leads, leads]);
 
   const waitingVideosLeads = useMemo(
-    () => leads.filter((l) => l.video_status === "waiting_videos").slice(0, 6),
+    () =>
+      leads
+        .filter((l) => {
+          const st = String(l.status || "").trim().toLowerCase();
+          return l.video_status === "waiting_videos" && st !== "won" && st !== "lost";
+        })
+        .slice(0, 6),
     [leads],
   );
 
@@ -753,14 +724,19 @@ export function CalendarApp() {
 
             <button
               type="button"
-              id="cal-new-call-btn"
+              id="cal-new-event-btn"
               className="btn-primary"
+              aria-expanded={quickFormOpen}
               onClick={() => {
-                setNewCallDate(mskNow.dateStr || weekDates[0].iso);
-                if (!newCallLeadId && leads[0]?.id) {
-                  setNewCallLeadId(String(leads[0].id));
-                }
-                setNewCallOpen(true);
+                setQuickFormOpen((open) => {
+                  const next = !open;
+                  if (next) {
+                    const base = mskNow.dateStr || weekDates[0]?.iso || toIsoDate(new Date());
+                    setQuickStart((prev) => prev || `${base}T14:00`);
+                    setQuickEnd((prev) => prev || `${base}T14:30`);
+                  }
+                  return next;
+                });
               }}
             >
               <Plus size={14} aria-hidden="true" /> Новый созвон
@@ -770,84 +746,130 @@ export function CalendarApp() {
 
         {/* Scrollable Content */}
         <div className="subview-scroll">
-          <form
-            id="calendar-event-form"
-            onSubmit={handleQuickCreate}
-            style={{
-              display: "grid",
-              gridTemplateColumns: "minmax(170px, 1.5fr) 120px 165px 165px minmax(140px, 1fr) auto",
-              gap: "8px",
-              alignItems: "center",
-              marginBottom: "14px",
-              padding: "10px 12px",
-              borderRadius: "10px",
-              border: "1px solid var(--hairline)",
-              background: "var(--bg-list, rgba(255,255,255,0.03))",
-            }}
-          >
-            <input
-              id="cal-ev-title"
-              name="title"
-              type="text"
-              className="modal-input"
-              style={{ height: "32px", fontSize: "12.5px" }}
-              placeholder="Название созвона / события..."
-              value={quickTitle}
-              onChange={(ev) => setQuickTitle(ev.target.value)}
-              required
-            />
-            <select
-              id="cal-ev-type"
-              name="event_type"
-              className="modal-input"
-              style={{ height: "32px", fontSize: "12.5px" }}
-              value={quickType}
-              onChange={(ev) => setQuickType(ev.target.value)}
+          {quickFormOpen ? (
+            <form
+              id="calendar-event-form"
+              onSubmit={handleQuickCreate}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "10px",
+                marginBottom: "14px",
+                padding: "12px 14px",
+                borderRadius: "12px",
+                border: "1px solid var(--hairline)",
+                background: "var(--bg-list, rgba(255,255,255,0.03))",
+              }}
             >
-              <option value="call">Созвон</option>
-              <option value="meeting">Встреча</option>
-              <option value="followup">Follow-up</option>
-              <option value="task_deadline">Дедлайн</option>
-            </select>
-            <input
-              id="cal-ev-start"
-              name="start_at"
-              type="datetime-local"
-              className="modal-input"
-              style={{ height: "32px", fontSize: "12px" }}
-              value={quickStart}
-              onChange={(ev) => setQuickStart(ev.target.value)}
-              required
-            />
-            <input
-              id="cal-ev-end"
-              name="end_at"
-              type="datetime-local"
-              className="modal-input"
-              style={{ height: "32px", fontSize: "12px" }}
-              value={quickEnd}
-              onChange={(ev) => setQuickEnd(ev.target.value)}
-            />
-            <input
-              id="cal-ev-link"
-              name="meet_link"
-              type="text"
-              className="modal-input"
-              style={{ height: "32px", fontSize: "12.5px" }}
-              placeholder="Ссылка Meet / Zoom"
-              value={quickLink}
-              onChange={(ev) => setQuickLink(ev.target.value)}
-            />
-            <button
-              type="submit"
-              id="cal-ev-submit-btn"
-              className="btn-primary"
-              disabled={savingQuick}
-              style={{ height: "32px", whiteSpace: "nowrap" }}
-            >
-              {savingQuick ? "..." : "+ Добавить"}
-            </button>
-          </form>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                <strong
+                  style={{
+                    fontSize: "13px",
+                    fontWeight: 600,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                  }}
+                >
+                  <CalendarDays size={15} aria-hidden="true" /> Новый созвон / событие
+                </strong>
+                <button
+                  type="button"
+                  className="comp-btn"
+                  aria-label="Закрыть форму"
+                  onClick={() => setQuickFormOpen(false)}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "minmax(160px, 1.4fr) 115px 160px 160px minmax(130px, 1fr) minmax(130px, 1fr) auto",
+                  gap: "8px",
+                  alignItems: "center",
+                }}
+              >
+                <input
+                  id="cal-ev-title"
+                  name="title"
+                  type="text"
+                  className="modal-input"
+                  style={{ height: "32px", fontSize: "12.5px" }}
+                  placeholder="Название созвона / события..."
+                  value={quickTitle}
+                  onChange={(ev) => setQuickTitle(ev.target.value)}
+                  required
+                  autoFocus
+                />
+                <select
+                  id="cal-ev-type"
+                  name="event_type"
+                  className="modal-input"
+                  style={{ height: "32px", fontSize: "12.5px" }}
+                  value={quickType}
+                  onChange={(ev) => setQuickType(ev.target.value)}
+                >
+                  <option value="call">Созвон</option>
+                  <option value="meeting">Встреча</option>
+                  <option value="followup">Follow-up</option>
+                  <option value="task_deadline">Дедлайн</option>
+                </select>
+                <input
+                  id="cal-ev-start"
+                  name="start_at"
+                  type="datetime-local"
+                  className="modal-input"
+                  style={{ height: "32px", fontSize: "12px" }}
+                  value={quickStart}
+                  onChange={(ev) => setQuickStart(ev.target.value)}
+                  required
+                />
+                <input
+                  id="cal-ev-end"
+                  name="end_at"
+                  type="datetime-local"
+                  className="modal-input"
+                  style={{ height: "32px", fontSize: "12px" }}
+                  value={quickEnd}
+                  onChange={(ev) => setQuickEnd(ev.target.value)}
+                />
+                <input
+                  id="cal-ev-link"
+                  name="meet_link"
+                  type="text"
+                  className="modal-input"
+                  style={{ height: "32px", fontSize: "12.5px" }}
+                  placeholder="Ссылка Meet / Zoom"
+                  value={quickLink}
+                  onChange={(ev) => setQuickLink(ev.target.value)}
+                />
+                <select
+                  aria-label="Лид"
+                  className="modal-input"
+                  style={{ height: "32px", fontSize: "12.5px" }}
+                  value={quickLeadId}
+                  onChange={(ev) => setQuickLeadId(ev.target.value)}
+                >
+                  <option value="">Без лида</option>
+                  {leads.map((l) => (
+                    <option key={l.id} value={String(l.id)}>
+                      {(l.name || l.username || `Лид #${l.id}`) + (l.company ? ` · ${l.company}` : "")}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  id="cal-ev-submit-btn"
+                  className="btn-primary"
+                  disabled={savingQuick}
+                  style={{ height: "32px", whiteSpace: "nowrap" }}
+                >
+                  {savingQuick ? "..." : "+ Добавить"}
+                </button>
+              </div>
+            </form>
+          ) : null}
 
           <div className="chip-bar" style={{ marginBottom: "16px" }}>
             <button
@@ -1528,116 +1550,6 @@ export function CalendarApp() {
           </div>
         ) : null}
 
-        {/* + New Call Modal */}
-        {newCallOpen ? (
-          <div
-            className="modal-backdrop open"
-            onMouseDown={(ev) => {
-              if (ev.target === ev.currentTarget) setNewCallOpen(false);
-            }}
-          >
-            <form
-              className="cmd-palette"
-              style={{ width: "440px", padding: "20px", gap: "14px" }}
-              onSubmit={handleCreateCall}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <strong
-                  style={{
-                    fontSize: "15px",
-                    fontWeight: 600,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "7px",
-                  }}
-                >
-                  <CalendarDays size={16} aria-hidden="true" /> Новый созвон с лидом
-                </strong>
-                <button
-                  type="button"
-                  className="comp-btn"
-                  aria-label="Закрыть"
-                  onClick={() => setNewCallOpen(false)}
-                >
-                  <X size={16} aria-hidden="true" />
-                </button>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                <select
-                  className="modal-input"
-                  value={newCallLeadId}
-                  onChange={(ev) => setNewCallLeadId(ev.target.value)}
-                >
-                  <option value="">Без привязки к лиду</option>
-                  {leads.map((l) => (
-                    <option key={l.id} value={String(l.id)}>
-                      {(l.name || l.username || `Лид #${l.id}`) +
-                        (l.company ? ` · ${l.company}` : "")}
-                    </option>
-                  ))}
-                </select>
-
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-                  <input
-                    type="date"
-                    className="modal-input"
-                    value={newCallDate}
-                    onChange={(ev) => setNewCallDate(ev.target.value)}
-                    required
-                  />
-                  <select
-                    className="modal-input"
-                    value={newCallHour}
-                    onChange={(ev) => setNewCallHour(ev.target.value)}
-                  >
-                    {HOURS.map((h) => (
-                      <option key={h} value={String(h)}>
-                        {String(h).padStart(2, "0")}:00 MSK
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <input
-                  type="text"
-                  className="modal-input"
-                  value={newCallTitle}
-                  onChange={(ev) => setNewCallTitle(ev.target.value)}
-                  placeholder="Тема созвона"
-                  required
-                />
-                <input
-                  type="text"
-                  className="modal-input"
-                  value={newCallMeet}
-                  onChange={(ev) => setNewCallMeet(ev.target.value)}
-                  placeholder="Ссылка на Meet / Zoom (необязательно)"
-                />
-                <input
-                  type="text"
-                  className="modal-input"
-                  value={newCallNotes}
-                  onChange={(ev) => setNewCallNotes(ev.target.value)}
-                  placeholder="Комментарий к созвону"
-                />
-              </div>
-
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-                <button
-                  type="button"
-                  className="btn-subtle"
-                  onClick={() => setNewCallOpen(false)}
-                >
-                  Отмена
-                </button>
-                <button type="submit" className="btn-primary" disabled={savingCall}>
-                  {savingCall ? "Сохраняем..." : "Запланировать созвон"}
-                </button>
-              </div>
-            </form>
-          </div>
-        ) : null}
       </div>
     </Theme>
   );

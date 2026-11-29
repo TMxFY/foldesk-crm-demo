@@ -2692,6 +2692,44 @@ li:hover .msg-row .msg-hover-react-bar {
   resize: vertical;
   outline: none;
 }
+.lead-drawer .drawer-body textarea.who-is-editor {
+  margin-left: -8px;
+  width: calc(100% + 16px);
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  transition: background 130ms ease, border-color 130ms ease;
+}
+.lead-drawer .drawer-body textarea.who-is-editor:hover {
+  background: var(--bg-surface);
+  border-color: var(--hairline);
+}
+.lead-drawer .drawer-body textarea.who-is-editor:focus {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: none;
+}
+.lead-drawer .drawer-body .prop-row input.lead-amount-input,
+.lead-drawer .drawer-body .prop-row input.prop-input,
+.lead-drawer .drawer-body .prop-row select.prop-select {
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.lead-drawer .drawer-body .prop-row input.lead-amount-input:hover,
+.lead-drawer .drawer-body .prop-row input.prop-input:hover,
+.lead-drawer .drawer-body .prop-row select.prop-select:hover {
+  background: var(--bg-surface);
+  border-color: var(--hairline);
+}
+.lead-drawer .drawer-body .prop-row input.lead-amount-input:focus,
+.lead-drawer .drawer-body .prop-row input.prop-input:focus,
+.lead-drawer .drawer-body .prop-row select.prop-select:focus {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: none;
+}
 
 .prop-rows {
   display: flex;
@@ -3416,10 +3454,34 @@ html[data-theme="light"] .cal-event-card.type-deadline { background: #E3F6E8; }
   font-weight: 500;
   background: var(--bg-surface-active);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .status-chip-sm.warn { background: var(--amber-soft); color: var(--amber-muted); }
 .status-chip-sm.danger { background: var(--red-soft); color: var(--red); }
 .status-chip-sm.ok { background: var(--green-soft); color: var(--green); }
+
+.v7-health-toggle-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.v7-health-toggle-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 130ms ease, color 130ms ease, border-color 130ms ease;
+}
+.v7-health-toggle-btn:hover {
+  background: var(--bg-surface);
+  border-color: var(--hairline);
+  color: var(--text-secondary);
+}
 
 .tag-pill {
   padding: 2px 8px;

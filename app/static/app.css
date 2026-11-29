@@ -8786,6 +8786,8 @@ html[data-theme="dark"] .surface-box {
   font-weight: 500;
   background: var(--bg-surface-active);
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .status-chip-sm.warn { background: var(--amber-soft); color: var(--amber-muted); }
 .status-chip-sm.danger { background: var(--red-soft); color: var(--red); }
@@ -9588,24 +9590,34 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   color: var(--text-primary);
 }
 .prop-select,
-.prop-input {
+.prop-input,
+.lead-drawer .drawer-body .prop-row input.lead-amount-input,
+.lead-drawer .drawer-body .prop-row input.prop-input,
+.lead-drawer .drawer-body .prop-row select.prop-select {
   width: 100%;
   height: 28px;
   padding: 0 8px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
+  box-shadow: none;
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 500;
 }
 .prop-select:hover,
-.prop-input:hover {
+.prop-input:hover,
+.lead-drawer .drawer-body .prop-row input.lead-amount-input:hover,
+.lead-drawer .drawer-body .prop-row input.prop-input:hover,
+.lead-drawer .drawer-body .prop-row select.prop-select:hover {
   background: var(--bg-surface);
   border-color: var(--hairline);
 }
 .prop-select:focus,
-.prop-input:focus {
+.prop-input:focus,
+.lead-drawer .drawer-body .prop-row input.lead-amount-input:focus,
+.lead-drawer .drawer-body .prop-row input.prop-input:focus,
+.lead-drawer .drawer-body .prop-row select.prop-select:focus {
   background: var(--bg-surface);
   border-color: var(--accent);
   box-shadow: none;
@@ -9633,6 +9645,23 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   font-size: 12.5px;
   line-height: 1.45;
   resize: vertical;
+}
+.lead-drawer .drawer-body textarea.who-is-editor {
+  margin-left: -8px;
+  width: calc(100% + 16px);
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.lead-drawer .drawer-body textarea.who-is-editor:hover {
+  background: var(--bg-surface);
+  border-color: var(--hairline);
+}
+.lead-drawer .drawer-body textarea.who-is-editor:focus {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  box-shadow: none;
 }
 .hook-quote {
   padding: 9px 12px;
@@ -9827,6 +9856,9 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   background: var(--bg-list);
   border: 1px solid var(--hairline);
   order: 2;
+}
+#outreach:not(.show-health-strip) #outreach-campaigns-pane:has(#outreach-v7-root) #leadgen-health-strip {
+  display: none;
 }
 .workspace[data-view-mode="sheet"] #outreach-campaigns-pane:has(#outreach-v7-root) {
   display: flex;

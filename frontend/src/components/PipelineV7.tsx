@@ -56,6 +56,39 @@ function avatarColorFor(lead: PipeLead): string {
   return AVATAR_PALETTE[Math.abs(idNum) % AVATAR_PALETTE.length];
 }
 
+function LeadAvatar({
+  src,
+  name,
+  fallbackColor,
+  className = "avatar-xs",
+}: {
+  src?: string;
+  name: string;
+  fallbackColor: string;
+  className?: string;
+}) {
+  const [broken, setBroken] = useState(false);
+
+  useEffect(() => {
+    setBroken(false);
+  }, [src]);
+
+  const showImg = Boolean(src) && !broken;
+  return (
+    <div
+      className={className}
+      aria-hidden="true"
+      style={showImg ? undefined : { background: fallbackColor }}
+    >
+      {showImg ? (
+        <img src={src} alt="" role="presentation" onError={() => setBroken(true)} />
+      ) : (
+        getInitials(name)
+      )}
+    </div>
+  );
+}
+
 function parseLeadAmount(lead: PipeLead): number {
   const raw = lead.amount ?? lead.monthly_value ?? 0;
   const n = Number(raw);
@@ -118,6 +151,7 @@ function normalizeSocialHref(raw: string | null | undefined, kind: "tg" | "ig"):
 export function PipelineV7() {
   const [leads, setLeads] = useState<PipeLead[]>([]);
   const [stages, setStages] = useState<StageItem[]>([]);
+  const [inboxMap, setInboxMap] = useState<Record<number, { dialogId: number; avatarUrl?: string }>>({});
   const [loading, setLoading] = useState<boolean>(true);
   const [mode, setMode] = useState<PipeMode>("kanban");
   const [filter, setFilter] = useState<PipeFilter>("all");
@@ -151,14 +185,30 @@ export function PipelineV7() {
 
   const loadData = useCallback(async () => {
     try {
-      const [leadsRes, stagesRes] = await Promise.all([
+      const [leadsRes, stagesRes, inboxRes] = await Promise.all([
         fetchLeadsApi(),
         fetchStagesApi().catch(() => []),
+        apiFetch<{ dialogs?: Array<{ id?: number; lead_id?: number | null; avatar_url?: string | null }> }>(
+          "/api/inbox?limit=200&crm_only=1",
+        ).catch(() => null),
       ]);
       setLeads(Array.isArray(leadsRes) ? (leadsRes as PipeLead[]) : []);
       if (Array.isArray(stagesRes) && stagesRes.length) {
         setStages(stagesRes);
       }
+      const nextMap: Record<number, { dialogId: number; avatarUrl?: string }> = {};
+      const dialogs = Array.isArray(inboxRes?.dialogs) ? inboxRes.dialogs : [];
+      for (const dlg of dialogs) {
+        const lid = Number(dlg?.lead_id);
+        const did = Number(dlg?.id);
+        if (lid > 0 && did > 0 && !nextMap[lid]) {
+          nextMap[lid] = {
+            dialogId: did,
+            avatarUrl: typeof dlg?.avatar_url === "string" ? dlg.avatar_url : undefined,
+          };
+        }
+      }
+      setInboxMap(nextMap);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Не удалось загрузить воронку", "error");
     } finally {
@@ -490,7 +540,21 @@ export function PipelineV7() {
     effDrawerLead?.telegram_channel || drawerTg?.personal_channel,
     "tg",
   );
-  const drawerAvatarUrl = safeHref(effDrawerLead?.avatar_url || drawerTg?.avatar_url);
+  const resolveLeadAvatar = useCallback(
+    (lead: PipeLead): string | undefined => {
+      const direct = safeHref(lead.avatar_url);
+      if (direct) return direct;
+      const mapped = inboxMap[Number(lead.id)];
+      const mappedHref = safeHref(mapped?.avatarUrl);
+      if (mappedHref) return mappedHref;
+      const effDialogId = lead.dialog_id ?? mapped?.dialogId;
+      return effDialogId ? `/api/dialogs/${effDialogId}/avatar` : undefined;
+    },
+    [inboxMap],
+  );
+
+  const drawerAvatarUrl =
+    (effDrawerLead ? resolveLeadAvatar(effDrawerLead) : undefined) || safeHref(drawerTg?.avatar_url);
 
   return (
     <div className="v7-subview-root">
@@ -666,7 +730,7 @@ export function PipelineV7() {
                   {items.length ? (
                     items.map((lead) => {
                       const amt = parseLeadAmount(lead);
-                      const photo = safeHref(lead.avatar_url);
+                      const photo = resolveLeadAvatar(lead);
                       const displayName = lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
                       const subLabel =
                         lead.company || normalizeHandle(lead.username) || lead.niche || "Telegram CRM";
@@ -693,16 +757,11 @@ export function PipelineV7() {
                         >
                           <div className="kanban-card-top">
                             <div className="kanban-lead-row">
-                              <div
-                                className="avatar-xs"
-                                style={photo ? undefined : { background: avatarColorFor(lead) }}
-                              >
-                                {photo ? (
-                                  <img src={photo} alt={displayName} />
-                                ) : (
-                                  getInitials(displayName)
-                                )}
-                              </div>
+                              <LeadAvatar
+                                src={photo}
+                                name={displayName}
+                                fallbackColor={avatarColorFor(lead)}
+                              />
                               <div className="kanban-lead-text">
                                 <div className="kanban-lead-name">{displayName}</div>
                                 <div className="kanban-lead-company">{subLabel}</div>
@@ -750,19 +809,18 @@ export function PipelineV7() {
                 {filteredLeads.map((lead) => {
                   const st = stageLabelFor(lead.status || "new");
                   const amt = parseLeadAmount(lead);
-                  const photo = safeHref(lead.avatar_url);
+                  const photo = resolveLeadAvatar(lead);
                   const displayName = lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
                   const handle = normalizeHandle(lead.username);
                   return (
                     <tr key={lead.id} onClick={() => void openDrawer(lead)}>
                       <td>
                         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                          <div
-                            className="avatar-xs"
-                            style={photo ? undefined : { background: avatarColorFor(lead) }}
-                          >
-                            {photo ? <img src={photo} alt={displayName} /> : getInitials(displayName)}
-                          </div>
+                          <LeadAvatar
+                            src={photo}
+                            name={displayName}
+                            fallbackColor={avatarColorFor(lead)}
+                          />
                           <div>
                             <div style={{ fontWeight: 600 }}>{displayName}</div>
                             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
@@ -807,19 +865,12 @@ export function PipelineV7() {
           <aside className="lead-drawer" role="dialog" aria-label="Карточка лида">
             <div className="drawer-head">
               <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-                <div
+                <LeadAvatar
                   className="v7-drawer-avatar"
-                  style={drawerAvatarUrl ? undefined : { background: avatarColorFor(effDrawerLead) }}
-                >
-                  {drawerAvatarUrl ? (
-                    <img
-                      src={drawerAvatarUrl}
-                      alt={effDrawerLead.name || "Лид"}
-                    />
-                  ) : (
-                    getInitials(effDrawerLead.name || effDrawerLead.username)
-                  )}
-                </div>
+                  src={drawerAvatarUrl}
+                  name={effDrawerLead.name || effDrawerLead.username || `Лид #${effDrawerLead.id}`}
+                  fallbackColor={avatarColorFor(effDrawerLead)}
+                />
                 <div style={{ minWidth: 0 }}>
                   <div className="v7-drawer-title">
                     {effDrawerLead.name || normalizeHandle(effDrawerLead.username) || `Лид #${effDrawerLead.id}`}

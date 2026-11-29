@@ -442,6 +442,7 @@ const {{ chromium }} = require('playwright');
 
   // 6. Outreach -> Leadgen Health Strip (starvation + Direct X drawer) & Accounts pool math (frozen excluded + NodeMaven badge)
   await page.locator('a[data-sheet-link="outreach"]').first().click();
+  await page.locator('#outreach-leadgen-health-toggle').click();
   await page.locator('#leadgen-health-strip').waitFor({{ state: 'visible' }});
   const starvedPill = page.locator('#leadgen-health-campaigns .leadgen-health-pill[data-starved="true"]');
   await starvedPill.waitFor({{ state: 'visible' }});

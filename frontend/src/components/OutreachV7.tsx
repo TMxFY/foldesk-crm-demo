@@ -132,6 +132,7 @@ export function OutreachV7() {
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [showHealthStrip, setShowHealthStrip] = useState<boolean>(false);
 
   const [dryRun, setDryRun] = useState<DryRunModalState>({
     open: false,
@@ -173,6 +174,15 @@ export function OutreachV7() {
       setLoading(false);
     }
   }, [showToast]);
+
+  useEffect(() => {
+    const outreachEl = document.getElementById("outreach");
+    if (!outreachEl) return;
+    outreachEl.classList.toggle("show-health-strip", showHealthStrip);
+    return () => {
+      outreachEl.classList.remove("show-health-strip");
+    };
+  }, [showHealthStrip]);
 
   useEffect(() => {
     void loadData();
@@ -540,6 +550,18 @@ export function OutreachV7() {
           ) : null}
         </div>
       )}
+
+      <div className="v7-health-toggle-row">
+        <button
+          type="button"
+          id="outreach-leadgen-health-toggle"
+          className="v7-health-toggle-btn"
+          aria-expanded={showHealthStrip}
+          onClick={() => setShowHealthStrip((v) => !v)}
+        >
+          {showHealthStrip ? "Скрыть телеметрию лидгена" : "⋯ Телеметрия лидгена"}
+        </button>
+      </div>
 
       {/* Rule 5 Dry-Run Modal */}
       {dryRun.open ? (
