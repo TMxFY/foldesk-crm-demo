@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import json
 import math
 from pathlib import Path
 from typing import Any, TypedDict
@@ -813,6 +814,52 @@ def init_db(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_enrichment_ledger_day_provider
             ON enrichment_ledger(day, provider);
+
+        CREATE TABLE IF NOT EXISTS internal_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dialog_id INTEGER NOT NULL,
+            lead_id INTEGER,
+            author_user TEXT NOT NULL,
+            body TEXT NOT NULL,
+            mentions_json TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_internal_notes_dialog
+            ON internal_notes(dialog_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS media_snippets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shortcut TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            attachments_json TEXT,
+            macro_actions_json TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_target TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            dialog_id INTEGER,
+            lead_id INTEGER,
+            title TEXT NOT NULL,
+            body TEXT,
+            read_at TEXT,
+            tg_sent_at TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_notifications_target
+            ON notifications(user_target, read_at, created_at);
+
+        CREATE TABLE IF NOT EXISTS dialog_presence (
+            dialog_id INTEGER PRIMARY KEY,
+            user_name TEXT NOT NULL,
+            action TEXT NOT NULL DEFAULT 'viewing',
+            updated_at TEXT NOT NULL
+        );
         """
     )
     _migrate(conn)
@@ -925,6 +972,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "leads", "secondary_contact_json", "TEXT")
     _ensure_column(conn, "leads", "manual_action_url", "TEXT")
     _ensure_column(conn, "leads", "manual_draft_text", "TEXT")
+    _ensure_column(conn, "leads", "video_status", "TEXT DEFAULT 'none'")
+    _ensure_column(conn, "leads", "videos_sent_at", "TEXT")
+    _ensure_column(conn, "leads", "who_is_summary", "TEXT")
+    _ensure_column(conn, "leads", "snooze_until", "TEXT")
+    _ensure_column(conn, "leads", "snooze_cancel_on_reply", "INTEGER DEFAULT 1")
     _ensure_column(conn, "accounts", "health", "TEXT")
     _ensure_column(conn, "accounts", "last_error", "TEXT")
     _ensure_column(conn, "accounts", "updated_at", "TEXT")
@@ -951,6 +1003,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "dialogs", "last_read_at", "TEXT")
     _ensure_column(conn, "dialogs", "read_inbox_max_id", "INTEGER DEFAULT 0")
     _ensure_column(conn, "dialogs", "reply_turn_seq", "INTEGER DEFAULT 0")
+    _ensure_column(conn, "dialogs", "is_pinned_chat", "INTEGER DEFAULT 0")
+    _ensure_column(conn, "dialogs", "archived", "INTEGER DEFAULT 0")
     _ensure_column(conn, "messages", "external_message_id", "TEXT")
     _ensure_column(conn, "messages", "media_url", "TEXT")
     _ensure_column(conn, "messages", "media_type", "TEXT")
@@ -960,6 +1014,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "messages", "entities_json", "TEXT")
     _ensure_column(conn, "messages", "formatted_html", "TEXT")
     _ensure_column(conn, "messages", "edited_at", "TEXT")
+    _ensure_column(conn, "messages", "transcript_text", "TEXT")
+    _ensure_column(conn, "messages", "transcript_status", "TEXT")
+    _ensure_column(conn, "messages", "transcript_engine", "TEXT")
+    _ensure_column(conn, "messages", "reactions_json", "TEXT")
+    _ensure_column(conn, "messages", "deleted_at", "TEXT")
+    _ensure_column(conn, "messages", "deleted_by", "TEXT")
+    _ensure_column(conn, "messages", "is_pinned", "INTEGER DEFAULT 0")
     from app.digest import (
         ensure_bot_reply_notifications_table,
         ensure_dialog_notify_columns,
@@ -1095,6 +1156,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
             from app.snippets import seed_default_snippets
 
             seed_default_snippets(conn)
+    media_snippets_count = conn.execute("SELECT COUNT(*) FROM media_snippets").fetchone()[0]
+    if media_snippets_count == 0:
+        seed_default_media_snippets(conn)
     if not is_ephemeral_runtime():
         dead_sessions_fixed = conn.execute(
             "SELECT 1 FROM kv_settings WHERE key = 'purge_dead_tg_sessions_v1'"
@@ -2983,5 +3047,89 @@ def list_enrichment_spend_summary(
         "hits": total_hits,
         "by_provider": by_provider,
     }
+
+
+DEFAULT_MEDIA_SNIPPETS: tuple[dict[str, Any], ...] = (
+    {
+        "shortcut": "/videos-macro",
+        "title": "Отправить пакет видосов + статус videos_sent + Snooze 24ч",
+        "body": (
+            "Привет, {name}! Отправляю подборку роликов SoftUGC — живые примеры форматов, "
+            "которые сейчас дают максимальный охват и заявки. "
+            "Видео-папка: https://drive.google.com/drive/folders/1EhiDsB4E4AJ6sgpn5_TcXBk0ObHyw212 . "
+            "Посмотрите пару примеров и напишите, какой формат лучше зайдёт для {company}."
+        ),
+        "attachments": [],
+        "macro_actions": {
+            "set_video_status": "videos_sent",
+            "snooze_hours": 24,
+            "snooze_cancel_on_reply": True,
+        },
+    },
+    {
+        "shortcut": "/cases",
+        "title": "Кейсы SoftUGC (gutz156 + kurilozakutilo)",
+        "body": (
+            "Актуальные кейсы SoftUGC:\n"
+            "• gutz156 (faceless под США): 183,5 млн просмотров за 90 дней, 241K подписчиков с нуля, "
+            "94,8% холодный охват, $30K/мес выручки.\n"
+            "• kurilozakutilo (под ключ): 90 AI-роликов/мес, охваты ×2, просмотры ×3, 0 часов владельца на контент.\n"
+            "Витрина и PDF: https://tmxfy.github.io/"
+        ),
+        "attachments": [],
+        "macro_actions": None,
+    },
+    {
+        "shortcut": "/pricing",
+        "title": "Тарифы SoftUGC",
+        "body": (
+            "Привет, {name}! По формату работы SoftUGC для {company}:\n"
+            "• Пилотный пакет — от $1,500/мес (поток AI UGC / Reels под ключ с тестом гипотез).\n"
+            "• Выделенный продакшен-конвейер — от $2,800/мес (полный цикл с командой и аналитикой).\n"
+            "Какой вариант ближе для старта?"
+        ),
+        "attachments": [],
+        "macro_actions": None,
+    },
+    {
+        "shortcut": "/call",
+        "title": "Созвон 15 мин (SoftUGC)",
+        "body": (
+            "Привет, {name}! Предлагаю созвониться на 10–15 минут: покажу на примере {company}, "
+            "как устроен конвейер SoftUGC и какие ролики сейчас быстрее всего окупаются. "
+            "Когда удобнее — сегодня после 15:00 или завтра утром?"
+        ),
+        "attachments": [],
+        "macro_actions": None,
+    },
+)
+
+
+def seed_default_media_snippets(conn: sqlite3.Connection) -> None:
+    """Idempotently seed default SoftUGC media snippets when media_snippets is empty."""
+    now = utc_now()
+    for item in DEFAULT_MEDIA_SNIPPETS:
+        macro_val = (
+            json.dumps(item["macro_actions"], ensure_ascii=False)
+            if item.get("macro_actions") is not None
+            else None
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO media_snippets (
+                shortcut, title, body, attachments_json, macro_actions_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item["shortcut"],
+                item["title"],
+                item["body"],
+                json.dumps(item.get("attachments") or [], ensure_ascii=False),
+                macro_val,
+                now,
+            ),
+        )
+    conn.commit()
+
 
 
