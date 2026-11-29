@@ -6,7 +6,6 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
-  AtSign,
   CalendarClock,
   Check,
   CheckCheck,
@@ -186,7 +185,12 @@ export interface ThreadPaneProps {
     meta?: { media_type?: string; filename?: string; duration?: number },
   ) => Promise<boolean>;
   onSendTyping?: (action: "typing" | "record_audio" | "record_round" | "cancel") => void;
-  onChatState?: (patch: { pinned?: boolean; muted?: boolean; archived?: boolean }) => Promise<void> | void;
+  onChatState?: (
+    dialogIdOrPatch:
+      | number
+      | { pinned?: boolean; muted?: boolean; archived?: boolean },
+    maybePatch?: { pinned?: boolean; muted?: boolean; archived?: boolean },
+  ) => Promise<void> | void;
 }
 
 const VIDEO_STATUS_OPTIONS = [
@@ -1341,16 +1345,19 @@ export function ThreadPane({
       selectedLead,
     );
     const leadId = selectedLead?.id ?? selectedDialog.lead_id ?? null;
-    if (onRunVideoMacro) {
-      await onRunVideoMacro(leadId, selectedDialog.id);
-    } else {
-      await onSendText(macroText);
-      if (leadId) {
+    const sendOutcome = await onSendText(macroText);
+    if (sendOutcome === "rejected") return;
+    if (leadId) {
+      if (onRunVideoMacro) {
+        await onRunVideoMacro(leadId, selectedDialog.id);
+      } else {
         await safeApiJson(`/api/leads/${leadId}/macros/videos-sent`, "POST", { snooze_hours: 24 });
       }
+      setLocalVideoStatus("videos_sent");
+      flashToast("Макрос выполнен: видосы отправлены + Snooze 24ч");
+    } else {
+      flashToast("Шаблон видосов отправлен в чат");
     }
-    setLocalVideoStatus("videos_sent");
-    flashToast("Макрос выполнен: видосы отправлены + Snooze 24ч");
   };
 
   const msgById = useMemo(() => {
@@ -1490,48 +1497,159 @@ export function ThreadPane({
           {selectedDialog && tgLinks ? (
             <>
               <header id="thread-head" className="thread-header thread-head">
-                <div
-                  className="thread-peer thread-title-trigger"
-                  title="Открыть полный профиль клиента"
-                  onClick={onOpenFullProfile}
-                >
-                  <PeerAvatar
-                    src={selectedDialog.avatar_url || `/api/dialogs/${selectedDialog.id}/avatar`}
-                    name={contactName}
-                    online={Boolean(extDialog?.online)}
-                  />
-                  <div className="thread-peer-meta">
-                    <h3 className="thread-title-h1 name">{contactName}</h3>
-                    <div className="thread-subtitle">
-                      {provider === "whatsapp" ? (
-                        <span className="channel-badge channel-wa">WA</span>
-                      ) : null}
-                      <span>{contactCompany || contactHandle || "Telegram"}</span>
-                      {extDialog?.online ? (
-                        <>
-                          <span>·</span>
-                          <span className="is-online">{extDialog.status_text || "в сети"}</span>
-                        </>
-                      ) : extDialog?.status_text ? (
-                        <>
-                          <span>·</span>
-                          <span>{extDialog.status_text}</span>
-                        </>
-                      ) : null}
-                      {presenceLabel ? (
-                        <>
-                          <span>·</span>
-                          <span className="presence-inline">
-                            <span className="presence-dot" />
-                            {presenceLabel}
-                          </span>
-                        </>
-                      ) : null}
+                <div className="thread-head-top">
+                  <div
+                    className="thread-peer thread-title-trigger"
+                    title="Открыть полный профиль клиента"
+                    onClick={onOpenFullProfile}
+                  >
+                    <PeerAvatar
+                      src={selectedDialog.avatar_url || `/api/dialogs/${selectedDialog.id}/avatar`}
+                      name={contactName}
+                      online={Boolean(extDialog?.online)}
+                    />
+                    <div className="thread-peer-meta">
+                      <h3 className="thread-title-h1 name">{contactName}</h3>
+                      <div className="thread-subtitle">
+                        {provider === "whatsapp" ? (
+                          <span className="channel-badge channel-wa">WA</span>
+                        ) : null}
+                        <span>{contactCompany || contactHandle || "Telegram"}</span>
+                        {extDialog?.online ? (
+                          <>
+                            <span>·</span>
+                            <span className="is-online">{extDialog.status_text || "в сети"}</span>
+                          </>
+                        ) : extDialog?.status_text ? (
+                          <>
+                            <span>·</span>
+                            <span>{extDialog.status_text}</span>
+                          </>
+                        ) : null}
+                        {presenceLabel ? (
+                          <>
+                            <span>·</span>
+                            <span className="presence-inline">
+                              <span className="presence-dot" />
+                              {presenceLabel}
+                            </span>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="thread-head-utils">
+                    {/* Open in Telegram */}
+                    <a
+                      id="thread-open-tg-btn"
+                      className="hdr-icon-btn"
+                      href={tgLinks.href}
+                      data-fallback-url={tgLinks.fallbackUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      title={tgLinks.title}
+                      aria-label={tgLinks.label}
+                    >
+                      {tgLinks.label}
+                    </a>
+
+                    {/* In-thread Search */}
+                    <button
+                      type="button"
+                      id="thread-search-toggle"
+                      className={`hdr-icon-btn${threadSearchOpen ? " active" : ""}`}
+                      title="Поиск в переписке"
+                      aria-label="Поиск в переписке"
+                      onClick={() => {
+                        setThreadSearchOpen((v) => {
+                          const next = !v;
+                          if (next) {
+                            window.setTimeout(() => threadSearchInputRef.current?.focus(), 20);
+                          } else {
+                            setThreadSearchQuery("");
+                          }
+                          return next;
+                        });
+                      }}
+                    >
+                      <Search size={15} aria-hidden="true" />
+                    </button>
+
+                    {/* Mark Unread */}
+                    <button
+                      type="button"
+                      id="mark-unread"
+                      className="hdr-icon-btn"
+                      title="Пометить непрочитанным"
+                      aria-label="Пометить непрочитанным"
+                      onClick={onMarkUnread}
+                    >
+                      <MailOpen size={15} aria-hidden="true" />
+                    </button>
+
+                    {/* Archive Chat if callback/route supported */}
+                    {onChatState ? (
+                      <button
+                        type="button"
+                        className="hdr-icon-btn"
+                        title={extDialog?.archived ? "Вернуть из архива" : "В архив"}
+                        aria-label="В архив"
+                        onClick={() => onChatState(selectedDialog.id, { archived: !extDialog?.archived })}
+                      >
+                        <Archive size={15} aria-hidden="true" />
+                      </button>
+                    ) : null}
+
+                    {/* Toggle Dossier Panel */}
+                    <button
+                      type="button"
+                      id="inbox-toggle-panel-btn"
+                      className={`hdr-icon-btn${isClientPanelOpen ? " active" : ""}`}
+                      aria-pressed={isClientPanelOpen ? "true" : "false"}
+                      title="Панель Досье"
+                      aria-label="Показать или скрыть Досье"
+                      onClick={onToggleClientPanel}
+                    >
+                      <PanelRight size={15} aria-hidden="true" />
+                    </button>
+
+                    {/* Compact Shortcuts Popover (supports ? shortcut from InboxApp) */}
+                    <div className="inbox-anchor-wrap">
+                      <button
+                        type="button"
+                        id="inbox-shortcuts-btn"
+                        className="hdr-icon-btn"
+                        popoverTarget="inbox-shortcuts-popover"
+                        title="Горячие клавиши (?)"
+                        aria-label="Горячие клавиши"
+                      >
+                        <SafeKbd keys="?" />
+                      </button>
+                      <div
+                        id="inbox-shortcuts-popover"
+                        ref={shortcutsPopoverRef}
+                        popover="auto"
+                        className="inbox-popover inbox-shortcuts-popover"
+                      >
+                        <div className="inbox-popover-head">
+                          <strong>Быстрые клавиши</strong>
+                        </div>
+                        <ul className="inbox-shortcuts-list">
+                          <li><span>Следующий диалог</span><span><SafeKbd keys="j" /> / <SafeKbd keys="alt+down" /></span></li>
+                          <li><span>Предыдущий диалог</span><span><SafeKbd keys="k" /> / <SafeKbd keys="alt+up" /></span></li>
+                          <li><span>Следующий «Ждёт ответа»</span><SafeKbd keys="e" /></li>
+                          <li><span>Фокус в поиск</span><SafeKbd keys="/" /></li>
+                          <li><span>Быстрый шаблон 1–3</span><SafeKbd keys="mod+1" /></li>
+                          <li><span>Отправить / перенос</span><span><SafeKbd keys="enter" /> / <SafeKbd keys="shift+enter" /></span></li>
+                          <li><span>Отменить ответ/правку</span><SafeKbd keys="esc" /></li>
+                        </ul>
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                <div className="thread-actions">
+                <div className="thread-actions thread-head-controls">
                   {/* Quiet Stage Selector */}
                   <div className="thread-hdr-dd-wrap">
                     <button
@@ -1632,8 +1750,9 @@ export function ThreadPane({
                       disabled={switchingAccount}
                       title={`Аккаунт отправки: ${accountDisplayHandle(ownerAcc)}`}
                     >
-                      <AtSign size={13} aria-hidden="true" />
-                      <span>{accountDisplayHandle(ownerAcc)}</span>
+                      <span className="inbox-account-picker-handle">
+                        {accountDisplayHandle(ownerAcc)}
+                      </span>
                       {ownerQuota ? (
                         <span className="inbox-quota-mono">
                           {`${ownerQuota.remaining}/${ownerQuota.limit}`}
@@ -1720,68 +1839,6 @@ export function ThreadPane({
                     </div>
                   </div>
 
-                  {/* In-thread Search */}
-                  <button
-                    type="button"
-                    id="thread-search-toggle"
-                    className={`hdr-icon-btn${threadSearchOpen ? " active" : ""}`}
-                    title="Поиск в переписке"
-                    aria-label="Поиск в переписке"
-                    onClick={() => {
-                      setThreadSearchOpen((v) => {
-                        const next = !v;
-                        if (next) {
-                          window.setTimeout(() => threadSearchInputRef.current?.focus(), 20);
-                        } else {
-                          setThreadSearchQuery("");
-                        }
-                        return next;
-                      });
-                    }}
-                  >
-                    <Search size={16} aria-hidden="true" />
-                  </button>
-
-                  {/* Mark Unread */}
-                  <button
-                    type="button"
-                    id="mark-unread"
-                    className="hdr-icon-btn"
-                    title="Пометить непрочитанным"
-                    aria-label="Пометить непрочитанным"
-                    onClick={onMarkUnread}
-                  >
-                    <MailOpen size={15} aria-hidden="true" />
-                  </button>
-
-                  {/* Archive Chat if callback/route supported */}
-                  {onChatState ? (
-                    <button
-                      type="button"
-                      className="hdr-icon-btn"
-                      title={extDialog?.archived ? "Вернуть из архива" : "В архив"}
-                      aria-label="В архив"
-                      onClick={() => onChatState({ archived: !extDialog?.archived })}
-                    >
-                      <Archive size={15} aria-hidden="true" />
-                    </button>
-                  ) : null}
-
-                  {/* Open in Telegram */}
-                  <a
-                    id="thread-open-tg-btn"
-                    className="hdr-icon-btn"
-                    href={tgLinks.href}
-                    data-fallback-url={tgLinks.fallbackUrl}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    title={tgLinks.title}
-                    aria-label={tgLinks.label}
-                    style={{ width: "auto", padding: "0 8px", fontSize: "11.5px", fontWeight: 500, whiteSpace: "nowrap" }}
-                  >
-                    {tgLinks.label}
-                  </a>
-
                   {/* Open Deal Popup / Timeline Card */}
                   <button
                     type="button"
@@ -1790,56 +1847,9 @@ export function ThreadPane({
                     title="Карточка сделки и история"
                     aria-label="Карточка сделки и история"
                     onClick={onOpenDealPopup}
-                    style={{ width: "auto", padding: "0 8px", fontSize: "12px", fontWeight: 500 }}
                   >
                     Сделка
                   </button>
-
-                  {/* Toggle Dossier Panel */}
-                  <button
-                    type="button"
-                    id="inbox-toggle-panel-btn"
-                    className={`hdr-icon-btn${isClientPanelOpen ? " active" : ""}`}
-                    aria-pressed={isClientPanelOpen ? "true" : "false"}
-                    title="Панель Досье"
-                    aria-label="Показать или скрыть Досье"
-                    onClick={onToggleClientPanel}
-                  >
-                    <PanelRight size={16} aria-hidden="true" />
-                  </button>
-
-                  {/* Hidden/Compact Shortcuts Popover (supports ? shortcut from InboxApp) */}
-                  <div className="inbox-anchor-wrap">
-                    <button
-                      type="button"
-                      id="inbox-shortcuts-btn"
-                      className="hdr-icon-btn"
-                      popoverTarget="inbox-shortcuts-popover"
-                      title="Горячие клавиши (?)"
-                      aria-label="Горячие клавиши"
-                    >
-                      <SafeKbd keys="?" />
-                    </button>
-                    <div
-                      id="inbox-shortcuts-popover"
-                      ref={shortcutsPopoverRef}
-                      popover="auto"
-                      className="inbox-popover inbox-shortcuts-popover"
-                    >
-                      <div className="inbox-popover-head">
-                        <strong>Быстрые клавиши</strong>
-                      </div>
-                      <ul className="inbox-shortcuts-list">
-                        <li><span>Следующий диалог</span><span><SafeKbd keys="j" /> / <SafeKbd keys="alt+down" /></span></li>
-                        <li><span>Предыдущий диалог</span><span><SafeKbd keys="k" /> / <SafeKbd keys="alt+up" /></span></li>
-                        <li><span>Следующий «Ждёт ответа»</span><SafeKbd keys="e" /></li>
-                        <li><span>Фокус в поиск</span><SafeKbd keys="/" /></li>
-                        <li><span>Быстрый шаблон 1–3</span><SafeKbd keys="mod+1" /></li>
-                        <li><span>Отправить / перенос</span><span><SafeKbd keys="enter" /> / <SafeKbd keys="shift+enter" /></span></li>
-                        <li><span>Отменить ответ/правку</span><SafeKbd keys="esc" /></li>
-                      </ul>
-                    </div>
-                  </div>
                 </div>
               </header>
 

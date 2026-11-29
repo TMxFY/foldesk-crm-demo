@@ -8874,10 +8874,27 @@ html[data-theme="dark"] .surface-box {
   margin: 0;
 }
 .client-profile-deal-host #s09 > .pane-head {
-  display: flex;
-  padding: 4px 0 10px;
-  margin-bottom: 10px;
-  border-bottom: 1px solid var(--hairline);
+  display: none !important;
+}
+.client-profile-deal-host .card-head-bar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.client-profile-deal-host .card-quick-actions,
+.client-profile-deal-host .s09-actions {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+}
+.client-profile-deal-host .card-quick-actions .btn,
+.client-profile-deal-host .s09-actions .btn {
+  white-space: nowrap;
+  justify-content: center;
+  padding-inline: 6px;
+  font-size: 11.5px;
+  min-width: 0;
 }
 .client-profile-deal-host .sheet-only-btn {
   display: inline-flex !important;

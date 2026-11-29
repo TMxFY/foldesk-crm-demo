@@ -9979,7 +9979,9 @@ function renderStatsExecutiveBlocks(summary) {
             ]),
             el("td", { className: "num" }, [`${acc.sent_today} / ${acc.daily_limit}`]),
             el("td", { className: "num" }, [String(acc.campaign_sent_count || 0)]),
-            el("td", { className: "num" }, [`${acc.campaign_replied_count || 0} (${acc.reply_rate_pct || 0}%)`]),
+            el("td", { className: "num" }, [
+              `${acc.campaign_replied_count || 0} (${Number(acc.campaign_sent_count || 0) > 0 ? (acc.reply_rate_pct || 0) : 0}%)`,
+            ]),
             el("td", { className: "num" }, [String(acc.waiting_our_answer || 0)]),
           ]))),
         ]),
@@ -17172,17 +17174,30 @@ function applyVladQueueFilter(queueKey = "all") {
     btn.setAttribute("aria-pressed", act ? "true" : "false");
   });
   activateSheet("inbox", true);
-  if (window.__INBOX_V2_BRIDGE__ && typeof window.__INBOX_V2_BRIDGE__.setVladQueue === "function") {
-    window.__INBOX_V2_BRIDGE__.setVladQueue(queue);
+  const bridge = window.__INBOX_V2_BRIDGE__;
+  if (bridge) {
+    if (typeof bridge.setQueue === "function") {
+      bridge.setQueue(queue);
+    } else if (typeof bridge.setVladQueue === "function") {
+      bridge.setVladQueue(queue);
+    }
   }
+  window.dispatchEvent(new CustomEvent("softugc:queue-change", { detail: { queue } }));
   window.dispatchEvent(new CustomEvent("softugc:vlad-queue", { detail: { queue } }));
   return queue;
 }
 
 async function toggleRailNotificationsPopover() {
-  if (window.__INBOX_V2_BRIDGE__ && typeof window.__INBOX_V2_BRIDGE__.openNotifications === "function") {
-    window.__INBOX_V2_BRIDGE__.openNotifications();
-    return;
+  const bridge = window.__INBOX_V2_BRIDGE__;
+  if (bridge) {
+    if (typeof bridge.toggleNotifications === "function") {
+      bridge.toggleNotifications();
+      return;
+    }
+    if (typeof bridge.openNotifications === "function") {
+      bridge.openNotifications();
+      return;
+    }
   }
   const pop = document.querySelector("#rail-notif-popover");
   if (!pop) return;
@@ -17268,6 +17283,10 @@ function bindThemeAndRailControls() {
   });
   document.querySelector("#rail-notif-btn")?.addEventListener("click", () => {
     toggleRailNotificationsPopover();
+  });
+  window.addEventListener("softugc:queue-counts", (event) => {
+    const counts = (event && event.detail) || {};
+    applyVladQueueCounts(counts);
   });
   document.addEventListener("click", (event) => {
     const pop = document.querySelector("#rail-notif-popover");

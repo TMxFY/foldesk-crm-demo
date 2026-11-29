@@ -40,6 +40,12 @@ export const ACCOUNT_HEALTH_META: Record<string, { label: string; tone: "ok" | "
   frozen: { label: "Заморожен", tone: "bad" },
 };
 
+export function safeHref(url?: string | null): string | undefined {
+  const clean = String(url || "").trim();
+  if (!clean) return undefined;
+  return /^(https?:|tg:|mailto:|\/(?!\/))/i.test(clean) ? clean : undefined;
+}
+
 export function normalizeProvider(raw: string | null | undefined): Provider {
   return String(raw || "").trim().toLowerCase() === "whatsapp" ? "whatsapp" : "telegram";
 }

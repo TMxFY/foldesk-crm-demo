@@ -398,7 +398,11 @@ export interface InboxV2Bridge {
   setLeads: (leads: LeadItem[]) => void;
   setStages: (stages: StageItem[]) => void;
   setQueue?: (queue: VladQueueKey) => void;
+  setVladQueue?: (queue: VladQueueKey) => void;
   setFolderId?: (folderId: number | null) => void;
+  toggleNotifications?: () => void;
+  openNotifications?: () => void;
+  openCommandPalette?: () => void;
   getState: () => {
     activeDialogId: number | null;
     mode: InboxMode;

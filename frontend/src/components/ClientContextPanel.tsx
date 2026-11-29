@@ -27,6 +27,7 @@ import {
   formatVoiceDuration,
   normalizeDialogStamp,
   renderSnippetTemplate,
+  safeHref,
 } from "../utils/format";
 
 export interface InternalNoteRecord {
@@ -629,17 +630,20 @@ export function ClientContextPanel({
                         }}
                       >
                         <span>{airtableStatus || "Не синхр."}</span>
-                        {airtableUrl ? (
-                          <a
-                            href={airtableUrl}
-                            target="_blank"
-                            rel="noreferrer noopener"
-                            aria-label="Открыть в Airtable"
-                            style={{ color: "var(--accent, #1E7CF5)", display: "inline-flex" }}
-                          >
-                            <ExternalLink size={12} aria-hidden="true" />
-                          </a>
-                        ) : null}
+                        {(() => {
+                          const safeAirtableHref = safeHref(airtableUrl);
+                          return safeAirtableHref ? (
+                            <a
+                              href={safeAirtableHref}
+                              target="_blank"
+                              rel="noreferrer noopener"
+                              aria-label="Открыть в Airtable"
+                              style={{ color: "var(--accent, #1E7CF5)", display: "inline-flex" }}
+                            >
+                              <ExternalLink size={12} aria-hidden="true" />
+                            </a>
+                          ) : null;
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -700,22 +704,30 @@ export function ClientContextPanel({
                     <div className="prop-row">
                       <span className="prop-label">Сайт</span>
                       <span className="prop-val">
-                        {websiteUrl ? (
-                          <a
-                            className="dossier-link"
-                            href={
-                              websiteUrl.startsWith("http")
-                                ? websiteUrl
-                                : `https://${websiteUrl}`
-                            }
-                            target="_blank"
-                            rel="noreferrer noopener"
-                          >
-                            {websiteUrl.replace(/^https?:\/\//, "")}
-                          </a>
-                        ) : (
-                          <span style={{ color: "var(--text-muted, #6C727F)" }}>—</span>
-                        )}
+                        {(() => {
+                          const normalizedWeb =
+                            websiteUrl && !/^[a-z]+:/i.test(websiteUrl)
+                              ? `https://${websiteUrl}`
+                              : websiteUrl;
+                          const webHref = safeHref(normalizedWeb);
+                          if (webHref) {
+                            return (
+                              <a
+                                className="dossier-link"
+                                href={webHref}
+                                target="_blank"
+                                rel="noreferrer noopener"
+                              >
+                                {websiteUrl.replace(/^https?:\/\//, "")}
+                              </a>
+                            );
+                          }
+                          return (
+                            <span style={{ color: "var(--text-muted, #6C727F)" }}>
+                              {websiteUrl || "—"}
+                            </span>
+                          );
+                        })()}
                       </span>
                     </div>
                     <div className="prop-row">
@@ -937,39 +949,51 @@ export function ClientContextPanel({
                   </span>
                   {mediaBuckets.docs.length > 0 ? (
                     <div>
-                      {mediaBuckets.docs.map((doc) => (
-                        <a
-                          key={doc.id}
-                          href={doc.url}
-                          target="_blank"
-                          rel="noreferrer noopener"
-                          className="flat-list-row"
-                          style={{ textDecoration: "none" }}
-                        >
-                          <span
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "7px",
-                            }}
+                      {mediaBuckets.docs.map((doc) => {
+                        const docHref = safeHref(doc.url);
+                        const docContent = (
+                          <>
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "7px",
+                              }}
+                            >
+                              <FileText size={14} aria-hidden="true" />
+                              {doc.filename}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: "11.5px",
+                                color: "var(--text-muted, #6C727F)",
+                                fontFamily: "var(--font-mono, monospace)",
+                              }}
+                            >
+                              {doc.time}
+                            </span>
+                          </>
+                        );
+                        return docHref ? (
+                          <a
+                            key={doc.id}
+                            href={docHref}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            className="flat-list-row"
+                            style={{ textDecoration: "none" }}
                           >
-                            <FileText size={14} aria-hidden="true" />
-                            {doc.filename}
+                            {docContent}
+                          </a>
+                        ) : (
+                          <span key={doc.id} className="flat-list-row">
+                            {docContent}
                           </span>
-                          <span
-                            style={{
-                              fontSize: "11.5px",
-                              color: "var(--text-muted, #6C727F)",
-                              fontFamily: "var(--font-mono, monospace)",
-                            }}
-                          >
-                            {doc.time}
-                          </span>
-                        </a>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <span style={{ fontSize: "12.5px", color: "var(--text-muted, #6C727F)" }}>
@@ -1159,9 +1183,8 @@ export function ClientContextPanel({
           {onCreateSnippet ? (
             <form
               id="snippet-create-form"
-              className="snippet-create-form"
+              className="snippet-create-form snippet-add-form"
               aria-label="Добавить быстрый шаблон"
-              style={{ display: "flex", gap: "4px", flexWrap: "wrap" }}
               onSubmit={async (ev) => {
                 ev.preventDefault();
                 if (!scShortcut.trim() || !scTitle.trim() || !scBody.trim() || savingSnippet) return;
@@ -1184,8 +1207,7 @@ export function ClientContextPanel({
                 id="snippet-shortcut"
                 name="shortcut"
                 type="text"
-                className="modal-input"
-                style={{ height: "24px", fontSize: "11px", width: "74px" }}
+                className="modal-input snippet-input-shortcut"
                 autoComplete="off"
                 placeholder="/demo"
                 value={scShortcut}
@@ -1195,32 +1217,31 @@ export function ClientContextPanel({
                 id="snippet-title"
                 name="title"
                 type="text"
-                className="modal-input"
-                style={{ height: "24px", fontSize: "11px", width: "86px" }}
+                className="modal-input snippet-input-title"
                 autoComplete="off"
                 placeholder="Название"
                 value={scTitle}
                 onChange={(ev) => setScTitle(ev.target.value)}
               />
-              <input
-                id="snippet-body"
-                name="body"
-                type="text"
-                className="modal-input"
-                style={{ height: "24px", fontSize: "11px", flex: 1, minWidth: "90px" }}
-                autoComplete="off"
-                placeholder="Текст шаблона..."
-                value={scBody}
-                onChange={(ev) => setScBody(ev.target.value)}
-              />
-              <button
-                type="submit"
-                className="btn-subtle"
-                disabled={savingSnippet}
-                style={{ height: "24px", fontSize: "11px", padding: "0 7px" }}
-              >
-                +
-              </button>
+              <div className="snippet-body-row">
+                <input
+                  id="snippet-body"
+                  name="body"
+                  type="text"
+                  className="modal-input snippet-input-body"
+                  autoComplete="off"
+                  placeholder="Текст шаблона..."
+                  value={scBody}
+                  onChange={(ev) => setScBody(ev.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-subtle snippet-add-submit"
+                  disabled={savingSnippet}
+                >
+                  +
+                </button>
+              </div>
             </form>
           ) : null}
         </div>

@@ -380,6 +380,39 @@ const {{ chromium }} = require('playwright');
   if (!pickerBtnAfter.includes('@tim_sales')) {{
     throw new Error(`Expected Account Picker button to update to @tim_sales, got ${{pickerBtnAfter}}`);
   }}
+  if (pickerBtnAfter.includes('@ @')) {{
+    throw new Error(`Account Picker button has duplicate @ @ artifact: ${{pickerBtnAfter}}`);
+  }}
+  const headOverflow1440 = await page.evaluate(() => {{
+    const h = document.querySelector('#thread-head');
+    if (!h) return {{ missing: true }};
+    return {{ scrollW: h.scrollWidth, clientW: h.clientWidth }};
+  }});
+  if (headOverflow1440.missing || headOverflow1440.scrollW > headOverflow1440.clientW + 2) {{
+    throw new Error(`#thread-head overflow at 1440px: ${{JSON.stringify(headOverflow1440)}}`);
+  }}
+  await page.setViewportSize({{ width: 1280, height: 800 }});
+  await page.waitForTimeout(120);
+  const headOverflow1280 = await page.evaluate(() => {{
+    const h = document.querySelector('#thread-head');
+    const tg = document.querySelector('#thread-open-tg-btn');
+    const deal = document.querySelector('#open-deal-popup-btn');
+    if (!h || !tg || !deal) return {{ missing: true }};
+    const hr = h.getBoundingClientRect();
+    const tr = tg.getBoundingClientRect();
+    const dr = deal.getBoundingClientRect();
+    return {{
+      scrollW: h.scrollWidth,
+      clientW: h.clientWidth,
+      tgClipped: tr.right > hr.right + 1 || tg.scrollWidth > tg.clientWidth + 1,
+      dealClipped: dr.right > hr.right + 1,
+    }};
+  }});
+  if (headOverflow1280.missing || headOverflow1280.scrollW > headOverflow1280.clientW + 2 || headOverflow1280.tgClipped || headOverflow1280.dealClipped) {{
+    throw new Error(`#thread-head overflow/clipping at 1280px: ${{JSON.stringify(headOverflow1280)}}`);
+  }}
+  await page.setViewportSize({{ width: 1440, height: 900 }});
+  await page.waitForTimeout(100);
 
   // 6. Draft persistence across dialog switching + Черновик badge
   const draftText = 'Черновик предложения по UGC';
@@ -498,6 +531,41 @@ const {{ chromium }} = require('playwright');
   const shortcutsOpen = await page.locator('#inbox-shortcuts-popover').evaluate((el) => el.matches(':popover-open'));
   if (!shortcutsOpen) throw new Error('Keyboard ? did not open #inbox-shortcuts-popover');
   await page.keyboard.press('?');
+
+  // 9b. Audit r1 checks: Internal Note submit + Rail Notifications + Rail Vlad Queue + Archive state call
+  await page.locator('#attachBtn').click();
+  await page.locator('#s05 .pop-item').filter({{ hasText: 'Внутренняя заметка' }}).first().click();
+  await page.locator('#s05 .note-mode-tag').waitFor({{ state: 'visible', timeout: 5000 }});
+  const intNotePromise = page.waitForResponse((res) =>
+    /\\/api\\/dialogs\\/\\d+\\/notes$/.test(new URL(res.url()).pathname) && res.request().method() === 'POST'
+  );
+  await page.locator('#reply-text').fill('Внутренняя заметка аудит-проверки');
+  await page.locator('#reply-submit-btn').click();
+  const intNoteRes = await intNotePromise;
+  if (intNoteRes.status() !== 200) throw new Error(`Internal note POST failed with ${{intNoteRes.status()}}`);
+  await page.locator('#messages .note-card').filter({{ hasText: 'Внутренняя заметка аудит-проверки' }}).waitFor({{ state: 'visible', timeout: 5000 }});
+
+  await page.locator('#rail-notif-btn').click();
+  await page.locator('#inbox-notifications-popover').waitFor({{ state: 'visible', timeout: 5000 }});
+  await page.keyboard.press('Escape');
+
+  await page.locator('#rail-queues [data-vlad-queue="whales"]').click();
+  await page.waitForFunction(() => window.__INBOX_V2_BRIDGE__?.getState?.().activeQueue === 'whales', {{ timeout: 5000 }});
+  await page.locator('#rail-queues [data-vlad-queue="all"]').click();
+  await page.waitForFunction(() => window.__INBOX_V2_BRIDGE__?.getState?.().activeQueue === 'all', {{ timeout: 5000 }});
+
+  const archiveBtn = page.locator('#thread-head button[aria-label="В архив"]');
+  const archiveReqPromise = page.waitForResponse((res) =>
+    /\\/api\\/dialogs\\/\\d+\\/(?:state|chat-state)$/.test(new URL(res.url()).pathname)
+  );
+  await archiveBtn.click();
+  const archiveRes = await archiveReqPromise;
+  if (archiveRes.status() !== 200) throw new Error(`Archive chat-state failed with ${{archiveRes.status()}}`);
+  const unarchiveReqPromise = page.waitForResponse((res) =>
+    /\\/api\\/dialogs\\/\\d+\\/(?:state|chat-state)$/.test(new URL(res.url()).pathname)
+  );
+  await archiveBtn.click();
+  await unarchiveReqPromise;
 
   // 10. Tabs Рассылки (Аккаунты full names unclipped at 1440px) & Статистика (zero CSS regression)
   await page.locator('a[data-sheet-link="outreach"]').first().click();

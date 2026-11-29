@@ -27,24 +27,35 @@ const RESOLVED_THEME = ((themeMod as Record<string, unknown>).softugcTheme ??
 type ExtStoreShape = ReturnType<typeof useInboxStore> & {
   activeQueue?: string;
   setActiveQueue?: (queue: string) => void;
+  handleSelectQueue?: (queue: string) => Promise<void> | void;
+  allDialogs?: DialogItem[];
   internalNotes?: InternalNoteRecord[];
   mediaSnippets?: SnippetItem[];
   notifications?: NotificationFeedItem[];
   presenceUsers?: Array<Record<string, unknown>>;
   hasMoreMessages?: boolean;
+  loadingOlderMessages?: boolean;
   handleLoadOlderMessages?: () => Promise<void>;
   handleReactMessage?: (msgId: number, emoji: string) => Promise<void>;
   handleForwardMessage?: (msgId: number, targetDialogId: number) => Promise<void>;
   handleDeleteMessage?: (msgId: number, revoke?: boolean) => Promise<void>;
   handlePinMessage?: (msgId: number, unpin?: boolean) => Promise<void>;
   handleTranscribeMessage?: (msgId: number) => Promise<void>;
-  handleAddInternalNote?: (dialogId: number, body: string) => Promise<void>;
+  handleAddInternalNote?: (
+    arg1: number | string,
+    arg2?: string | string[],
+    arg3?: string[],
+  ) => Promise<unknown>;
   handleRunVideoMacro?: (leadId: number) => Promise<void>;
   handleEnrichLead?: (leadId: number) => Promise<void>;
   handleChatState?: (
-    dialogId: number,
-    patch: Record<string, unknown>,
+    dialogIdOrPatch: number | Record<string, unknown>,
+    maybePatch?: Record<string, unknown>,
   ) => Promise<void>;
+  handleSendScheduledText?: (
+    text: string,
+    scheduleDate: string,
+  ) => Promise<"sent" | "failed-bubble" | "rejected">;
   handleMarkAllNotifsRead?: (notifId?: number) => Promise<void>;
 };
 
@@ -86,7 +97,11 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
   const setActiveQueue = useCallback(
     (nextQueue: string) => {
       setLocalQueue(nextQueue);
-      store.setActiveQueue?.(nextQueue);
+      if (typeof store.handleSelectQueue === "function") {
+        store.handleSelectQueue(nextQueue);
+      } else {
+        store.setActiveQueue?.(nextQueue);
+      }
       window.dispatchEvent(
         new CustomEvent("softugc:active-queue-updated", { detail: { queue: nextQueue } }),
       );
@@ -258,8 +273,10 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
     if (window.__INBOX_V2_BRIDGE__) {
       const bridgeObj = window.__INBOX_V2_BRIDGE__ as unknown as Record<string, unknown>;
       bridgeObj.setQueue = setActiveQueue;
+      bridgeObj.setVladQueue = setActiveQueue;
       bridgeObj.openCommandPalette = () => setCmdOpen(true);
       bridgeObj.toggleNotifications = () => setNotifOpen((v) => !v);
+      bridgeObj.openNotifications = () => setNotifOpen((v) => !v);
     }
     if (window.__CRM_BRIDGE__) {
       const crmBridge = window.__CRM_BRIDGE__ as unknown as Record<string, unknown>;
@@ -485,10 +502,12 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
 
   // Extra props passed dynamically so ThreadPane works across both origin/main and merged fe-messenger
   const threadExtraProps: Record<string, unknown> = {
+    allDialogs: store.allDialogs ?? store.visibleDialogs,
     internalNotes,
     mediaSnippets,
     presenceUsers: store.presenceUsers,
     hasMoreMessages: store.hasMoreMessages,
+    loadingOlderMessages: store.loadingOlderMessages,
     onLoadOlderMessages: store.handleLoadOlderMessages,
     onReactMessage: store.handleReactMessage,
     onForwardMessage: store.handleForwardMessage,
@@ -498,6 +517,15 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
     onAddInternalNote: store.handleAddInternalNote,
     onRunVideoMacro: store.handleRunVideoMacro ?? handleRunVideoMacro,
     onChatState: store.handleChatState,
+    onSendMediaMultipart: store.handleSendMediaMultipart,
+    onSendScheduledText:
+      store.handleSendScheduledText ??
+      (store.handleSendText
+        ? (text: string, scheduleDate: string) =>
+            store.handleSendText(text, { schedule_date: scheduleDate })
+        : undefined),
+    onSendTyping: store.handleSendTyping,
+    onPatchLeadField: store.handlePatchLeadField,
   };
 
   const mergedSnippets = useMemo(() => {

@@ -1659,6 +1659,16 @@ export function useInboxStore() {
     [accounts, editingMessage, replyToMessage, selectedDialog],
   );
 
+  const handleSendScheduledText = useCallback(
+    async (
+      text: string,
+      scheduleDate: string,
+    ): Promise<"sent" | "failed-bubble" | "rejected"> => {
+      return handleSendText(text, { schedule_date: scheduleDate });
+    },
+    [handleSendText],
+  );
+
   const handleSendMedia = useCallback(
     async (payload: {
       media_type: string;
@@ -1943,14 +1953,21 @@ export function useInboxStore() {
   );
 
   const handleAddInternalNote = useCallback(
-    async (body: string, mentions?: string[]): Promise<InternalNoteItem | null> => {
-      const dlg = selectedDialog;
-      if (!dlg?.id || !body.trim()) return null;
+    async (
+      arg1: number | string,
+      arg2?: string | string[],
+      arg3?: string[],
+    ): Promise<InternalNoteItem | null> => {
+      const targetDialogId = typeof arg1 === "number" ? arg1 : selectedDialog?.id;
+      const rawBody = typeof arg1 === "number" ? (typeof arg2 === "string" ? arg2 : "") : arg1;
+      const mentions = typeof arg1 === "number" ? arg3 : Array.isArray(arg2) ? arg2 : undefined;
+      const clean = String(rawBody || "").trim();
+      if (!targetDialogId || !clean) return null;
       try {
-        const created = await createInternalNote(dlg.id, body.trim(), mentions);
+        const created = await createInternalNote(targetDialogId, clean, mentions);
         setInternalNotesByDialog((prev) => ({
           ...prev,
-          [dlg.id]: [...(prev[dlg.id] || []), created],
+          [targetDialogId]: [...(prev[targetDialogId] || []), created],
         }));
         notifyToast("Внутренняя заметка добавлена", "ok");
         return created;
@@ -2047,9 +2064,15 @@ export function useInboxStore() {
 
   const handleChatState = useCallback(
     async (
-      dialogId: number,
-      patch: { pinned?: boolean; muted?: boolean | number; archived?: boolean },
+      dialogIdOrPatch:
+        | number
+        | { pinned?: boolean; muted?: boolean | number; archived?: boolean },
+      maybePatch?: { pinned?: boolean; muted?: boolean | number; archived?: boolean },
     ) => {
+      const isPatchFirst = typeof dialogIdOrPatch === "object" && dialogIdOrPatch !== null;
+      const dialogId = isPatchFirst ? selectedDialog?.id : dialogIdOrPatch;
+      const patch = isPatchFirst ? dialogIdOrPatch : maybePatch || {};
+      if (!dialogId) return;
       setDialogsById((prev) => {
         const cur = prev[dialogId];
         if (!cur) return prev;
@@ -2076,7 +2099,7 @@ export function useInboxStore() {
         notifyToast(err instanceof Error ? err.message : "Не удалось обновить чат", "error");
       }
     },
-    [],
+    [selectedDialog?.id],
   );
 
   const handleMarkAllNotifsRead = useCallback(async (id?: number) => {
@@ -2485,6 +2508,9 @@ export function useInboxStore() {
       setQueue: (queue: VladQueueKey) => {
         handleSelectQueue(queue);
       },
+      setVladQueue: (queue: VladQueueKey) => {
+        handleSelectQueue(queue);
+      },
       setFolderId: (folderId: number | null) => {
         handleSelectFolder(folderId);
       },
@@ -2534,6 +2560,11 @@ export function useInboxStore() {
     [draftKeys],
   );
 
+  const allDialogs = useMemo(
+    () => (allDialogsPool.length ? allDialogsPool : visibleDialogs),
+    [allDialogsPool, visibleDialogs],
+  );
+
   return {
     accounts,
     connectedAccounts,
@@ -2551,6 +2582,7 @@ export function useInboxStore() {
     query,
     telegramSubmittedQuery,
     visibleDialogs,
+    allDialogs,
     inboxViewState: effectiveInboxViewState,
     inboxError,
     counts,
@@ -2590,6 +2622,7 @@ export function useInboxStore() {
     handleSyncNow,
     handleLoadOlderMessages,
     handleSendText,
+    handleSendScheduledText,
     handleSendMedia,
     handleSendMediaMultipart,
     handleReactMessage,

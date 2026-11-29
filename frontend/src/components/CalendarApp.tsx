@@ -4,7 +4,7 @@ import { CalendarDays, Clock, Copy, ExternalLink, MessageSquare, Plus, X } from 
 import { apiFetch, fetchLeadsApi, patchLeadApi } from "../api";
 import * as themeMod from "../theme";
 import type { LeadItem } from "../types";
-import { formatMoney, normalizeDialogStamp } from "../utils/format";
+import { formatMoney, normalizeDialogStamp, safeHref } from "../utils/format";
 
 type ExtLeadItem = LeadItem & {
   video_status?: string | null;
@@ -1173,17 +1173,20 @@ export function CalendarApp() {
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                            {ev.meet_link ? (
-                              <a
-                                className="btn-primary"
-                                style={{ textDecoration: "none", height: "28px", fontSize: "12px" }}
-                                href={ev.meet_link}
-                                target="_blank"
-                                rel="noreferrer noopener"
-                              >
-                                Войти в Meet
-                              </a>
-                            ) : null}
+                            {(() => {
+                              const meetHref = safeHref(ev.meet_link);
+                              return meetHref ? (
+                                <a
+                                  className="btn-primary"
+                                  style={{ textDecoration: "none", height: "28px", fontSize: "12px" }}
+                                  href={meetHref}
+                                  target="_blank"
+                                  rel="noreferrer noopener"
+                                >
+                                  Войти в Meet
+                                </a>
+                              ) : null;
+                            })()}
                             {ev.lead_id != null ? (
                               <button
                                 type="button"
@@ -1243,22 +1246,25 @@ export function CalendarApp() {
                           {call.date} · {call.time} MSK
                         </div>
                         <div style={{ display: "flex", gap: "6px", marginTop: "2px" }}>
-                          {call.meet ? (
-                            <a
-                              className="btn-primary"
-                              style={{
-                                textDecoration: "none",
-                                height: "25px",
-                                fontSize: "11.5px",
-                                padding: "0 9px",
-                              }}
-                              href={call.meet}
-                              target="_blank"
-                              rel="noreferrer noopener"
-                            >
-                              Meet
-                            </a>
-                          ) : null}
+                          {(() => {
+                            const callMeetHref = safeHref(call.meet);
+                            return callMeetHref ? (
+                              <a
+                                className="btn-primary"
+                                style={{
+                                  textDecoration: "none",
+                                  height: "25px",
+                                  fontSize: "11.5px",
+                                  padding: "0 9px",
+                                }}
+                                href={callMeetHref}
+                                target="_blank"
+                                rel="noreferrer noopener"
+                              >
+                                Meet
+                              </a>
+                            ) : null;
+                          })()}
                           {call.leadId != null ? (
                             <button
                               type="button"
@@ -1439,16 +1445,25 @@ export function CalendarApp() {
                       gap: "8px",
                     }}
                   >
-                    <a
-                      className="dossier-link"
-                      href={selectedEvent.meet_link}
-                      target="_blank"
-                      rel="noreferrer noopener"
-                      style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
-                    >
-                      {selectedEvent.meet_link}
-                      <ExternalLink size={11} aria-hidden="true" />
-                    </a>
+                    {(() => {
+                      const selectedMeetHref = safeHref(selectedEvent.meet_link);
+                      return selectedMeetHref ? (
+                        <a
+                          className="dossier-link"
+                          href={selectedMeetHref}
+                          target="_blank"
+                          rel="noreferrer noopener"
+                          style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
+                        >
+                          {selectedEvent.meet_link}
+                          <ExternalLink size={11} aria-hidden="true" />
+                        </a>
+                      ) : (
+                        <span className="dossier-link" style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                          {selectedEvent.meet_link}
+                        </span>
+                      );
+                    })()}
                     <button
                       type="button"
                       className="btn-subtle"
