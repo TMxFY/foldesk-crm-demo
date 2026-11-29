@@ -349,3 +349,56 @@ def test_arabic_campaign_draft_and_preview_outreach_batch_strict(tmp_path: Path)
             assert not _CYRILLIC_RE.search(item["message_text"])
     finally:
         conn.close()
+
+
+def test_mcp_ingest_gcc_arabic_campaign_does_not_raise_language_mismatch(tmp_path: Path) -> None:
+    from app.mcp_server import call_mcp_tool_handler
+
+    conn = connect(tmp_path / "gcc_mcp_ingest.db")
+    init_db(conn)
+    try:
+        camp = create_campaign(
+            conn,
+            name="GCC / MENA — TG",
+            daily_limit=30,
+            status="draft",
+            segment="gcc_mena",
+            language="ar",
+            copy_profile="gcc_mena_ar",
+            steps=[
+                {"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"},
+                {"step_order": 2, "delay_hours": 24, "template_text": "{step2_text}"},
+                {"step_order": 3, "delay_hours": 72, "template_text": "{step3_text}"},
+            ],
+        )
+        res = call_mcp_tool_handler(
+            conn,
+            "ingest_discovered_leads",
+            {
+                "campaign_id": camp["id"],
+                "enroll_in_campaign": True,
+                "leads": [
+                    {
+                        "username": "noor_clinic_sa",
+                        "name": "سالم",
+                        "company": "عيادة النور",
+                        "website": "https://noorclinic.sa",
+                        "segment": "gcc_mena",
+                        "language": "en",
+                    }
+                ],
+            },
+        )
+        assert res["enrolled_in_campaign"] == 1
+        rec = conn.execute(
+            "SELECT status, step1_text FROM campaign_recipients WHERE campaign_id = ? AND username = ?",
+            (camp["id"], "noor_clinic_sa"),
+        ).fetchone()
+        assert rec is not None
+        assert rec["status"] == "pending"
+        assert rec["step1_text"]
+        assert check_copy_language(rec["step1_text"], "ar")[0] is True
+        assert not _CYRILLIC_RE.search(rec["step1_text"])
+        assert "creatoros" not in rec["step1_text"].lower()
+    finally:
+        conn.close()

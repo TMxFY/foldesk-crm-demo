@@ -2404,7 +2404,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
         explicit_v2_keys: set[str] = set()
         if str(item.get("segment") or "").strip():
             explicit_v2_keys.add("segment")
-        if str(item.get("language") or "").strip().lower() in ("ru", "en"):
+        if str(item.get("language") or "").strip().lower() in ("ru", "en", "ar"):
             explicit_v2_keys.add("language")
         if item.get("exclude_from_airtable") is not None:
             explicit_v2_keys.add("exclude_from_airtable")
@@ -2510,7 +2510,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
             effective_segment = camp_segment
 
         explicit_item_lang = str(item.get("language") or "").strip().lower()
-        effective_language = explicit_item_lang if explicit_item_lang in ("ru", "en") else detected_language
+        effective_language = explicit_item_lang if explicit_item_lang in ("ru", "en", "ar") else detected_language
 
         camp_exclude = int((target_camp_dict or {}).get("exclude_from_airtable") or inferred_camp_v2.get("exclude_from_airtable") or 0)
         item_exclude = int(bool(item.get("exclude_from_airtable")))
@@ -3147,9 +3147,11 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                 expected_copy_lang: str = (
                     "ru"
                     if resolved_profile in ("vacancy_ru", "ru_expert")
+                    else "ar"
+                    if resolved_profile == "gcc_mena_ar"
                     else "en"
-                    if resolved_profile in ("whale_mass", "vacancy_en")
-                    else (target_camp_lang if target_camp_lang in ("ru", "en") else effective_language)
+                    if resolved_profile in ("whale_mass", "vacancy_en", "gcc_mena_en")
+                    else (target_camp_lang if target_camp_lang in ("ru", "en", "ar") else effective_language)
                 )
                 seq = build_outreach_sequence(
                     {
@@ -3186,14 +3188,14 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                 )
                 if raw_s1 is not None and raw_s1_str and not whale_revshare_leak:
                     step1_text, error_reason = _clean_step1_text(raw_s1, company, is_b2b=False)
-                    if not error_reason and step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en"):
+                    if not error_reason and step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en", "ar"):
                         lang_ok, lang_reason = check_copy_language(step1_text, expected_copy_lang)  # type: ignore[arg-type]
                         if not lang_ok:
                             error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"
                 else:
                     step1_text = seq.step1_text
                     error_reason = None
-                    if step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en"):
+                    if step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en", "ar"):
                         lang_ok, lang_reason = check_copy_language(step1_text, expected_copy_lang)  # type: ignore[arg-type]
                         if not lang_ok:
                             error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"

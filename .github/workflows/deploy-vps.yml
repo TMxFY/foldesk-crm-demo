@@ -71,10 +71,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy to Contabo VPS (169.58.145.85) with rollback guard
+      - name: Deploy to Contabo VPS (5.183.35.229) with rollback guard
         uses: appleboy/ssh-action@v1.2.0
         with:
-          host: ${{ vars.SERVER_HOST || '169.58.145.85' }}
+          host: ${{ vars.SERVER_HOST || '5.183.35.229' }}
           username: ${{ vars.SERVER_USER || 'root' }}
           port: ${{ vars.SERVER_PORT || 22 }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
