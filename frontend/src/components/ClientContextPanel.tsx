@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Avatar } from "@astryxdesign/core/Avatar";
 import {
-  ArrowUpRight,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
@@ -26,7 +25,6 @@ import {
   formatShortTime,
   formatVoiceDuration,
   normalizeDialogStamp,
-  renderSnippetTemplate,
   safeHref,
 } from "../utils/format";
 
@@ -105,7 +103,6 @@ export function ClientContextPanel({
   selectedLead,
   selectedProfile,
   stages,
-  snippets = [],
   messages = [],
   internalNotes = [],
   onClose,
@@ -113,8 +110,6 @@ export function ClientContextPanel({
   onCreateLead,
   onPatchLeadField,
   onAddNote,
-  onCreateSnippet,
-  onApplySnippetText,
   onEnrichLead,
   onOpenCalendar,
 }: ClientContextPanelProps) {
@@ -124,13 +119,10 @@ export function ClientContextPanel({
   const [savingWhoIs, setSavingWhoIs] = useState(false);
 
   const [amountInput, setAmountInput] = useState("");
+  const [amountFocused, setAmountFocused] = useState(false);
   const [noteInput, setNoteInput] = useState("");
   const [savingNote, setSavingNote] = useState(false);
   const [enriching, setEnriching] = useState(false);
-  const [scShortcut, setScShortcut] = useState("");
-  const [scTitle, setScTitle] = useState("");
-  const [scBody, setScBody] = useState("");
-  const [savingSnippet, setSavingSnippet] = useState(false);
 
   const [lightboxState, setLightboxState] = useState<{
     photos: Array<{ src: string; caption: string }>;
@@ -184,14 +176,23 @@ export function ClientContextPanel({
     "";
   const leadSource =
     effectiveLead?.lead_source || extraOutreach.source || "Telegram CRM";
-  const scraperOrCampaign =
-    extraOutreach.scraper || primaryOutreach?.campaign_name || "Прямой контакт";
+  const scraperName =
+    effectiveLead?.scraper_source || extraOutreach.scraper || "Прямой контакт";
+  const campaignName =
+    effectiveLead?.campaign_name || primaryOutreach?.campaign_name || "—";
   const step1Hook =
-    primaryOutreach?.hook || effectiveLead?.offer_details || "";
+    effectiveLead?.step1_hook || primaryOutreach?.hook || effectiveLead?.offer_details || "";
 
   const displayName = effectiveLead?.name || selectedDialog?.name || "Без имени";
-  const displayRole = [company, niche].filter(Boolean).join(" · ") ||
-    (selectedDialog?.username ? `@${selectedDialog.username.replace(/^@+/, "")}` : "Контакт CRM");
+  const roleParts = [effectiveLead?.role, company].filter(Boolean);
+  const displayRole = roleParts.length
+    ? roleParts.join(" · ")
+    : niche ||
+      (selectedDialog?.username ? `@${selectedDialog.username.replace(/^@+/, "")}` : "Контакт CRM");
+  const formattedAmount =
+    effectiveLead?.amount != null && Number(effectiveLead.amount) > 0
+      ? `$${Number(effectiveLead.amount).toLocaleString("en-US")}`
+      : "$0";
   const avatarSrc =
     selectedProfile?.telegram_profile?.avatar_url ||
     selectedDialog?.avatar_url ||
@@ -339,16 +340,18 @@ export function ClientContextPanel({
               История
             </button>
           </div>
-          <button
-            type="button"
-            id="close-deal-popup-btn"
-            className="ghost-btn"
-            onClick={onClose}
-            aria-label="Скрыть панель клиента"
-            style={{ alignSelf: "center", padding: "0 6px" }}
-          >
-            <X size={14} aria-hidden="true" />
-          </button>
+          {isPopupMode ? (
+            <button
+              type="button"
+              id="close-deal-popup-btn"
+              className="ghost-btn"
+              onClick={onClose}
+              aria-label="Скрыть панель клиента"
+              style={{ alignSelf: "center", padding: "0 6px" }}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
 
         <div id="side-view" className="dossier-scroll" data-state={sideState}>
@@ -394,8 +397,18 @@ export function ClientContextPanel({
               <div>
                 {/* 1. Profile Header + Editable "Кто это" */}
                 <section className="dossier-section">
-                  <div className="dossier-profile-head">
-                    <div className="avatar" aria-hidden="true">
+                  <div
+                    className="dossier-profile-head"
+                    role="button"
+                    tabIndex={0}
+                    title="Открыть полную карточку"
+                    onClick={onOpenFullProfile}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter") onOpenFullProfile();
+                    }}
+                    style={{ cursor: "pointer" }}
+                  >
+                    <div className="avatar avatar-lg" aria-hidden="true">
                       <Avatar
                         src={avatarSrc}
                         name={displayName}
@@ -409,21 +422,6 @@ export function ClientContextPanel({
                       <div className="dossier-profile-name">{displayName}</div>
                       <div className="dossier-profile-sub">{displayRole}</div>
                     </div>
-                  </div>
-
-                  <div>
-                    <button
-                      type="button"
-                      className="ghost-btn inbox-v2-full-profile-btn"
-                      onClick={onOpenFullProfile}
-                      style={{
-                        color: "var(--accent, #1E7CF5)",
-                        padding: "0 6px",
-                        marginLeft: "-6px",
-                      }}
-                    >
-                      Полная карточка <ArrowUpRight size={13} aria-hidden="true" />
-                    </button>
                   </div>
 
                   <div className="who-is-wrap">
@@ -525,18 +523,20 @@ export function ClientContextPanel({
                     </div>
 
                     <div className="prop-row">
-                      <span className="prop-label">Бюджет $</span>
+                      <span className="prop-label">Бюджет</span>
                       <div className="prop-val">
                         <input
-                          type="number"
+                          type={amountFocused ? "number" : "text"}
                           min={0}
                           step={50}
                           aria-label="Бюджет сделки"
                           className="prop-input lead-amount-input"
                           data-side-amount={String(Number(effectiveLead.amount) || 0)}
-                          value={amountInput}
+                          value={amountFocused ? amountInput : formattedAmount}
+                          onFocus={() => setAmountFocused(true)}
                           onChange={(ev) => setAmountInput(ev.target.value)}
                           onBlur={() => {
+                            setAmountFocused(false);
                             const parsed = Math.max(0, Math.round(Number(amountInput) || 0));
                             if (parsed !== Number(effectiveLead.amount || 0)) {
                               onPatchLeadField(effectiveLead.id, { amount: parsed });
@@ -663,8 +663,12 @@ export function ClientContextPanel({
                         className="prop-val"
                         style={{ fontFamily: "var(--font-mono, monospace)", fontSize: "12px" }}
                       >
-                        {scraperOrCampaign}
+                        {scraperName}
                       </span>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Кампания</span>
+                      <span className="prop-val">{campaignName}</span>
                     </div>
                   </div>
                   {step1Hook ? <div className="hook-quote">{step1Hook}</div> : null}
@@ -680,11 +684,9 @@ export function ClientContextPanel({
                       disabled={enriching}
                       onClick={handleEnrich}
                     >
-                      <RefreshCw
-                        size={11}
-                        className={enriching ? "spin-icon" : undefined}
-                        aria-hidden="true"
-                      />
+                      {enriching ? (
+                        <RefreshCw size={11} className="spin-icon" aria-hidden="true" />
+                      ) : null}
                       {enriching ? "Обновляем..." : "Обновить данные"}
                     </button>
                   </div>
@@ -731,7 +733,7 @@ export function ClientContextPanel({
                       </span>
                     </div>
                     <div className="prop-row">
-                      <span className="prop-label">IG</span>
+                      <span className="prop-label">Instagram</span>
                       <span
                         className="prop-val"
                         style={{
@@ -1124,126 +1126,6 @@ export function ClientContextPanel({
               </div>
             ) : null}
           </div>
-        </div>
-
-        <div
-          id="side-snippets-panel"
-          className="snippets-panel"
-          aria-label="Быстрые шаблоны рядом с чатом"
-          style={{
-            borderTop: "1px solid var(--hairline)",
-            padding: "8px 14px",
-            display: "flex",
-            flexDirection: "column",
-            gap: "6px",
-            flexShrink: 0,
-          }}
-        >
-          <div className="snippets-panel-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px" }}>
-            <strong className="snippets-panel-title" style={{ fontSize: "11.5px" }}>
-              Быстрые шаблоны
-            </strong>
-            <span className="hint" style={{ fontSize: "10.5px" }}>
-              <code>{"{name}"}</code>, <code>{"{company}"}</code>
-            </span>
-          </div>
-          <div
-            id="side-snippets-list"
-            className="snippets-chips-row"
-            style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}
-          >
-            {snippets.map((s) => (
-              <div
-                key={s.id}
-                className="snippet-chip"
-                data-snippet-id={String(s.id)}
-                data-snippet-shortcut={s.shortcut}
-              >
-                <button
-                  type="button"
-                  className="snippet-chip-btn btn-subtle"
-                  data-snippet-id={String(s.id)}
-                  data-snippet-shortcut={s.shortcut}
-                  title={s.body}
-                  onClick={() => {
-                    const rendered = renderSnippetTemplate(
-                      s.body,
-                      selectedDialog,
-                      effectiveLead,
-                    );
-                    onApplySnippetText?.(rendered, s.shortcut);
-                  }}
-                  style={{ height: "22px", padding: "0 7px", fontSize: "11px" }}
-                >
-                  <code>{s.shortcut}</code> <span>{s.title}</span>
-                </button>
-              </div>
-            ))}
-          </div>
-          {onCreateSnippet ? (
-            <form
-              id="snippet-create-form"
-              className="snippet-create-form snippet-add-form"
-              aria-label="Добавить быстрый шаблон"
-              onSubmit={async (ev) => {
-                ev.preventDefault();
-                if (!scShortcut.trim() || !scTitle.trim() || !scBody.trim() || savingSnippet) return;
-                setSavingSnippet(true);
-                try {
-                  await onCreateSnippet({
-                    shortcut: scShortcut.trim(),
-                    title: scTitle.trim(),
-                    body: scBody.trim(),
-                  });
-                  setScShortcut("");
-                  setScTitle("");
-                  setScBody("");
-                } finally {
-                  setSavingSnippet(false);
-                }
-              }}
-            >
-              <input
-                id="snippet-shortcut"
-                name="shortcut"
-                type="text"
-                className="modal-input snippet-input-shortcut"
-                autoComplete="off"
-                placeholder="/demo"
-                value={scShortcut}
-                onChange={(ev) => setScShortcut(ev.target.value)}
-              />
-              <input
-                id="snippet-title"
-                name="title"
-                type="text"
-                className="modal-input snippet-input-title"
-                autoComplete="off"
-                placeholder="Название"
-                value={scTitle}
-                onChange={(ev) => setScTitle(ev.target.value)}
-              />
-              <div className="snippet-body-row">
-                <input
-                  id="snippet-body"
-                  name="body"
-                  type="text"
-                  className="modal-input snippet-input-body"
-                  autoComplete="off"
-                  placeholder="Текст шаблона..."
-                  value={scBody}
-                  onChange={(ev) => setScBody(ev.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="btn-subtle snippet-add-submit"
-                  disabled={savingSnippet}
-                >
-                  +
-                </button>
-              </div>
-            </form>
-          ) : null}
         </div>
       </section>
 

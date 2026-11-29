@@ -180,8 +180,10 @@ html[data-theme="light"] {
 }
 
 @media (min-width: 901px) {
+  #inbox-v2-host .inbox-v2-center-head,
+  #inbox-v2-host #thread-mobile-back-btn,
   #inbox-v2-host #thread-back-btn {
-    display: none;
+    display: none !important;
   }
 }
 
@@ -406,9 +408,42 @@ html[data-theme="light"] {
   padding: 12px 12px 8px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 10px;
   flex-shrink: 0;
-  border-bottom: 1px solid var(--hairline);
+}
+
+.search-mode-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.search-mode-inline-row .switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--bg-surface);
+  padding: 2px;
+  border-radius: 8px;
+}
+
+.pop-section-label {
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.account-warn-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 2px var(--bg-list);
 }
 
 .search-row {
@@ -640,7 +675,7 @@ html[data-theme="light"] {
 /* Gate T required: .dialog-row-deferred { ... content-visibility: auto } */
 #inbox-v2-host .dialog-row-deferred {
   content-visibility: auto;
-  contain-intrinsic-size: auto none auto 64px;
+  contain-intrinsic-size: 76px;
 }
 
 #inbox-v2-host #dialog-results .dialog,
@@ -656,7 +691,7 @@ html[data-theme="light"] {
   box-shadow: none;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   text-align: left;
   color: var(--text-primary);
   cursor: pointer;
@@ -689,6 +724,15 @@ html[data-theme="light"] {
   color: #E2E5EC;
   letter-spacing: -0.02em;
 }
+.avatar.avatar-lg {
+  width: 48px;
+  height: 48px;
+  font-size: 15px;
+}
+.avatar > [data-astryx-avatar] {
+  width: 100% !important;
+  height: 100% !important;
+}
 html[data-theme="light"] .avatar.is-monogram { color: #FFFFFF; }
 .avatar img {
   width: 100%;
@@ -701,6 +745,20 @@ html[data-theme="light"] .avatar.is-monogram { color: #FFFFFF; }
   width: 36px;
   height: 36px;
   font-size: 12.5px;
+}
+
+.dialog-peer-micro {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.draft-inline-tag {
+  color: var(--red);
+  font-weight: 500;
 }
 .online-dot {
   position: absolute;
@@ -826,7 +884,8 @@ html[data-theme="light"] .avatar.is-monogram { color: #FFFFFF; }
   display: flex;
   flex-direction: column;
   position: relative;
-  background: var(--bg-canvas);
+  background-color: var(--bg-canvas);
+  background-image: none !important;
   border: 0;
   border-radius: 0;
   box-shadow: none;
@@ -871,12 +930,12 @@ html[data-theme="light"] .ambient-glow {
   display: none !important;
 }
 
-/* Thread Header (2-row compact blurred glass so nothing clips at 780px / 620px) */
+/* Thread Header — ONE single 56px clean row matching v3-c1-inbox-dark.png */
 #inbox-v2-host #thread-head,
 .thread-header {
-  height: auto;
+  height: 56px;
   min-height: 56px;
-  padding: 8px 16px;
+  padding: 0 18px 0 20px;
   width: 100%;
   max-width: 100%;
   box-sizing: border-box;
@@ -888,53 +947,36 @@ html[data-theme="light"] .ambient-glow {
   border-radius: 0;
   box-shadow: none;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   flex-wrap: nowrap;
   flex-shrink: 0;
-  align-items: stretch;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   position: sticky;
   top: 0;
   z-index: 15;
 }
 
-.thread-head-top {
-  display: flex;
+.thread-hdr-dd-wrap {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-width: 0;
-  width: 100%;
 }
 
-.thread-head-utils {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-.thread-head-utils .hdr-icon-btn {
-  width: 28px;
-  height: 28px;
-}
-
-#inbox-v2-host #thread-open-tg-btn {
-  width: auto;
-  height: 28px;
-  padding: 0 8px;
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
-  text-decoration: none;
+.thread-hdr-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 196px;
+  z-index: 60;
 }
 
 .thread-peer,
 #inbox-v2-host .thread-title-group {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
@@ -993,37 +1035,27 @@ html[data-theme="light"] .ambient-glow {
 #inbox-v2-host .thread-head-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-  width: 100%;
+  flex-wrap: nowrap;
+  gap: 4px;
+  flex-shrink: 0;
+  width: auto;
 }
 
 .ghost-ctrl {
-  height: 27px;
-  padding: 0 8px;
+  height: 30px;
+  padding: 0 9px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-#inbox-v2-host #open-deal-popup-btn {
-  margin-left: auto;
-  width: auto;
-  height: 27px;
-  padding: 0 9px;
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 .ghost-ctrl:hover {
   background: var(--bg-surface);
@@ -1131,11 +1163,12 @@ html[data-theme="light"] .ambient-glow {
 
 #inbox-v2-host #inbox-account-picker-btn {
   anchor-name: --inbox-account-anchor;
+  width: 32px;
+  height: 32px;
+  padding: 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-width: 0;
-  max-width: 220px;
+  justify-content: center;
 }
 
 #inbox-v2-host .inbox-account-picker-handle {
@@ -1154,7 +1187,12 @@ html[data-theme="light"] .ambient-glow {
 }
 
 #inbox-v2-host #inbox-shortcuts-popover {
-  position-anchor: --inbox-shortcuts-anchor;
+  position: fixed;
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  margin: 0;
 }
 
 #inbox-v2-host .inbox-popover[popover] {
@@ -1416,6 +1454,42 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
 .bubble.album-bubble .msg-meta { padding-right: 8px; }
 .msg-meta-clear::after { content: ""; display: table; clear: both; }
 
+.msg-actions-inline {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  margin-right: 4px;
+}
+.msg-row:hover .msg-actions-inline {
+  display: inline-flex;
+}
+.msg-action-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.msg-action-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.14);
+}
+.msg-read-check {
+  display: inline-flex;
+  align-items: center;
+}
+.msg-edited-badge {
+  font-size: 10.5px;
+  opacity: 0.75;
+}
+
 /* Reply quote inside bubble */
 .reply-quote {
   display: flex;
@@ -1584,8 +1658,50 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
 }
 .msg-row.out .bubble .whisper-head { color: rgba(255, 255, 255, 0.82); }
 .vnote-transcript-inline .whisper-head { color: var(--accent); }
+.whisper-status-muted {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.whisper-trigger-only {
+  opacity: 0.55;
+  transition: opacity 140ms ease;
+}
+.msg-row:hover .whisper-trigger-only {
+  opacity: 1;
+}
+.whisper-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+}
+.whisper-retry-btn:hover { text-decoration: underline; }
+.vnote-inline-meta {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: baseline;
+}
+.vnote-meta-inline-only {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
 
-/* ==================== VIDEO NOTE (208px CIRCLE + SVG RING + FROSTED BADGE) ==================== */
+/* ==================== VIDEO NOTE (220px CIRCLE + SVG RING + FROSTED BADGE) ==================== */
 .vnote-wrap {
   display: flex;
   flex-direction: column;
@@ -1597,8 +1713,8 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
 .msg-row.in .vnote-wrap { align-items: flex-start; }
 
 .vnote-circle-box {
-  width: 208px;
-  height: 208px;
+  width: 220px;
+  height: 220px;
   border-radius: 50%;
   position: relative;
   cursor: pointer;
@@ -1622,8 +1738,8 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
 .vnote-ring-svg {
   position: absolute;
   inset: 0;
-  width: 208px;
-  height: 208px;
+  width: 220px;
+  height: 220px;
   transform: rotate(-90deg);
   pointer-events: none;
   z-index: 2;
@@ -1745,11 +1861,29 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
 .msg-media img {
   display: block;
   max-width: min(340px, 100%);
-  max-height: 360px;
+  max-height: 320px;
   width: auto;
   height: auto;
   object-fit: cover;
   border-radius: 12px;
+}
+
+.doc-dl-icon {
+  opacity: 0;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 6px;
+  margin-left: auto;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.doc-card:hover .doc-dl-icon {
+  opacity: 0.9;
+}
+.doc-dl-icon:hover {
+  background: rgba(255, 255, 255, 0.14);
 }
 
 #inbox-v2-host .snippet-create-form,
@@ -2139,8 +2273,8 @@ li:hover .msg-row .msg-hover-react-bar {
 
 .composer-pill {
   min-height: 46px;
-  padding: 5px 7px 5px 10px;
-  border-radius: 22px;
+  padding: 5px 8px 5px 10px;
+  border-radius: 26px;
   background: var(--bg-composer);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
@@ -2150,6 +2284,69 @@ li:hover .msg-row .msg-hover-react-bar {
   align-items: center;
   gap: 4px;
   transition: border-color 150ms ease, background 150ms ease;
+}
+
+.composer-pop-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.composer-popover-up-left {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  min-width: 248px;
+}
+
+.composer-popover-up-right {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  min-width: 300px;
+}
+
+.composer-status-toast {
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: var(--bg-popover);
+  backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  color: var(--text-primary);
+  text-align: center;
+}
+
+.macro-snippet-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.snippet-del-mini {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.snippet-del-mini:hover {
+  background: var(--red-soft);
+  color: var(--red);
+}
+.snippets-popover-list,
+.snippets-suggest {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
 }
 .composer-pill:focus-within {
   border-color: rgba(30, 124, 245, 0.55);
@@ -2230,6 +2427,10 @@ li:hover .msg-row .msg-hover-react-bar {
   justify-content: center;
   flex-shrink: 0;
   transition: background 140ms ease, transform 140ms ease;
+}
+.send-btn.is-idle,
+#inbox-v2-host #reply-submit-btn.send-btn.is-idle {
+  display: none !important;
 }
 .send-btn:hover {
   background: var(--accent-hover);
@@ -2423,6 +2624,7 @@ li:hover .msg-row .msg-hover-react-bar {
   overflow-y: auto;
 }
 
+#inbox-v2-host section.dossier-section,
 .dossier-section {
   padding: 18px;
   border-bottom: 1px solid var(--hairline);
@@ -2430,6 +2632,7 @@ li:hover .msg-row .msg-hover-react-bar {
   flex-direction: column;
   gap: 11px;
 }
+#inbox-v2-host section.dossier-section:last-child,
 .dossier-section:last-child { border-bottom: none; }
 
 .dossier-profile-head {
@@ -2537,17 +2740,40 @@ li:hover .msg-row .msg-hover-react-bar {
   outline: none;
   transition: background 130ms ease, border-color 130ms ease;
 }
+.prop-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 22px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239A9FAA' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 6px center;
+  cursor: pointer;
+}
 .prop-select:hover,
-.prop-input:hover { background: var(--bg-surface); }
+.prop-input:hover { background-color: var(--bg-surface); }
 .prop-select:focus,
 .prop-input:focus {
-  background: var(--bg-surface-hover);
+  background-color: var(--bg-surface-hover);
   border-color: var(--accent);
 }
 .prop-select option {
   background: var(--bg-modal);
   color: var(--text-primary);
 }
+.call-inline-btn {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--accent);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+.call-inline-btn:hover { text-decoration: underline; }
 
 .snooze-inline {
   display: flex;

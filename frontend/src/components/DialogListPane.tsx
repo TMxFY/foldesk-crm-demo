@@ -1,17 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Avatar } from "@astryxdesign/core/Avatar";
-import { Badge } from "@astryxdesign/core/Badge";
 import {
   Archive,
   BellOff,
   CheckCheck,
   Filter,
   Folder,
-  MessageSquarePlus,
   Pin,
   RefreshCw,
   Search,
-  SlidersHorizontal,
+  SquarePen,
+  User,
   UserPlus,
   X,
 } from "lucide-react";
@@ -228,7 +227,7 @@ export function DialogListPane({
     }
   }, [activeChips]);
 
-  // Fetch Telegram folders only when Inbox host is visible (prevents wasted boot fetch on #leads)
+  // Fetch Telegram folders only when Inbox host is visible
   useEffect(() => {
     const tgAcc =
       sessionFilter !== "all"
@@ -303,11 +302,6 @@ export function DialogListPane({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [accountPopOpen, contextMenu]);
-
-  const syncedFolders = useMemo(
-    () => folders.filter((f) => Boolean(f.sync_enabled)),
-    [folders],
-  );
 
   const visibleFilteredDialogs = useMemo(() => {
     const extDialogs = dialogs as ExtDialogItem[];
@@ -492,7 +486,7 @@ export function DialogListPane({
   };
 
   const waitingCount = Number(counts.waiting ?? 0) || 0;
-  const unreadCount = Number(counts.unread ?? 0) || 0;
+  const showSearchModeStrip = query.trim().length > 0 || searchMode === "telegram";
 
   return (
     <section
@@ -500,354 +494,13 @@ export function DialogListPane({
       className="surface-box pane-col inbox-v2-left chat-list-pane"
       aria-labelledby="s04-title"
     >
-      {/* Compact macOS Telegram top strip */}
+      <h2 id="s04-title" className="sr-only">
+        Чаты
+      </h2>
+
+      {/* Exactly 2 ultra-clean header rows matching concept-1-telegram-macos */}
       <div className="chat-list-top">
-        <div
-          className="inbox-v2-left-head"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "6px",
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flexWrap: "wrap" }}>
-            <h2
-              id="s04-title"
-              style={{
-                margin: 0,
-                fontSize: "14px",
-                fontWeight: 600,
-                letterSpacing: "-0.01em",
-                color: "var(--text-primary, #F5F6FA)",
-                cursor: "pointer",
-              }}
-            >
-              Чаты
-            </h2>
-            <span
-              id="inbox-crm-only-badge"
-              className="badge b-ok"
-              hidden={inboxMode !== "unified"}
-              title="Отображаются только чаты сделок CRM и ответившие из рассылок"
-              style={{ fontSize: "10px", padding: "2px 6px", whiteSpace: "nowrap" }}
-            >
-              Только CRM
-            </span>
-            <button
-              type="button"
-              className={`chip inbox-unread-pill${activeChips.includes("unread") ? " is-active" : ""}`}
-              data-chip="unread"
-              data-count={String(unreadCount)}
-              aria-pressed={activeChips.includes("unread") ? "true" : "false"}
-              title="Фильтр непрочитанных диалогов"
-              onClick={() => onToggleChip("unread")}
-              style={{
-                fontSize: "11px",
-                padding: "2px 7px",
-                borderRadius: "99px",
-                whiteSpace: "nowrap",
-                opacity: unreadCount > 0 || activeChips.includes("unread") ? 1 : 0.68,
-              }}
-            >
-              Непроч. (<span className="chip-count" data-chip-count="unread">{unreadCount}</span>)
-            </button>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: "3px", position: "relative", flexShrink: 0 }}>
-            <button
-              type="button"
-              id="inbox-new-chat-btn"
-              className="list-icon-btn"
-              title="Новый чат по @username или телефону"
-              aria-label="Новый чат"
-              onClick={() => {
-                setNewChatErr("");
-                setNewChatAccountId(
-                  sessionFilter !== "all"
-                    ? sessionFilter
-                    : String(connectedAccounts[0]?.id || ""),
-                );
-                setNewChatOpen(true);
-              }}
-            >
-              <MessageSquarePlus size={16} aria-hidden="true" />
-            </button>
-
-            <button
-              ref={accountBtnRef}
-              type="button"
-              id="inbox-account-filter-btn"
-              className={`list-icon-btn${sessionFilter !== "all" || selectedFolderId != null ? " filtered" : ""}`}
-              title="Аккаунты TG, режим и папки"
-              aria-label="Фильтр по TG-аккаунту и папкам"
-              aria-expanded={accountPopOpen ? "true" : "false"}
-              onClick={() => setAccountPopOpen((v) => !v)}
-            >
-              <SlidersHorizontal size={15} aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              id="tg-web-sync-btn"
-              className="list-icon-btn"
-              disabled={syncing}
-              title="Синхронизировать чаты из Telegram"
-              aria-label="Синхронизировать чаты"
-              onClick={onSyncNow}
-            >
-              <RefreshCw
-                size={15}
-                className={syncing ? "spin-icon" : undefined}
-                aria-hidden="true"
-              />
-            </button>
-
-            <button
-              type="button"
-              id="inbox-connect-account-btn"
-              className={`chip session-connect-pill${deadAccounts.length > 0 ? " is-warn" : ""}`}
-              title={
-                deadAccounts.length > 0
-                  ? "Есть отключённые аккаунты — нажмите для переподключения"
-                  : "Подключить или переподключить аккаунт"
-              }
-              onClick={() =>
-                window.__CRM_BRIDGE__?.openAccountsModal?.({
-                  openAuth: true,
-                  reauth: deadAccounts.length > 0,
-                })
-              }
-              style={{
-                height: "28px",
-                padding: "0 8px",
-                fontSize: "11px",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "4px",
-              }}
-            >
-              <UserPlus size={12} aria-hidden="true" />
-              {deadAccounts.length > 0 ? `⚠ ${deadAccounts.length}` : "+"}
-            </button>
-
-            {accountPopOpen ? (
-              <div
-                ref={accountPopRef}
-                className="floating-popover open"
-                style={{
-                  position: "absolute",
-                  top: "36px",
-                  right: 0,
-                  minWidth: "240px",
-                  zIndex: 120,
-                }}
-              >
-                <div
-                  style={{
-                    padding: "4px 10px",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                    color: "var(--text-secondary, #9A9FAA)",
-                  }}
-                >
-                  Режим списка
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px", padding: "0 6px 6px" }}>
-                  <button
-                    type="button"
-                    className={`pop-item${inboxMode === "unified" ? " is-active" : ""}`}
-                    data-inbox-mode="unified"
-                    onClick={() => {
-                      onInboxModeChange("unified");
-                      setAccountPopOpen(false);
-                    }}
-                    style={{
-                      justifyContent: "center",
-                      background: inboxMode === "unified" ? "var(--accent-soft)" : undefined,
-                      color: inboxMode === "unified" ? "var(--accent)" : undefined,
-                    }}
-                  >
-                    По лидам
-                  </button>
-                  <button
-                    type="button"
-                    className={`pop-item${inboxMode === "all" ? " is-active" : ""}`}
-                    data-inbox-mode="all"
-                    onClick={() => {
-                      onInboxModeChange("all");
-                      setAccountPopOpen(false);
-                    }}
-                    style={{
-                      justifyContent: "center",
-                      background: inboxMode === "all" ? "var(--accent-soft)" : undefined,
-                      color: inboxMode === "all" ? "var(--accent)" : undefined,
-                    }}
-                  >
-                    Все чаты
-                  </button>
-                </div>
-                <div className="pop-sep" />
-                <div
-                  style={{
-                    padding: "4px 10px",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                    color: "var(--text-secondary, #9A9FAA)",
-                  }}
-                >
-                  Аккаунты ({connectedAccounts.length})
-                </div>
-                <button
-                  type="button"
-                  className="pop-item"
-                  data-session-filter="all"
-                  onClick={() => {
-                    onSessionChange("all");
-                    setAccountPopOpen(false);
-                  }}
-                >
-                  <span>Все аккаунты</span>
-                  {sessionFilter === "all" ? (
-                    <span style={{ color: "var(--accent)" }}>✓</span>
-                  ) : null}
-                </button>
-                {connectedAccounts.map((acc) => {
-                  const key = String(acc.id);
-                  const dead = isAccountDead(acc);
-                  const label = accountDisplayHandle(acc);
-                  return (
-                    <button
-                      key={acc.id}
-                      type="button"
-                      className="pop-item"
-                      data-session-filter={key}
-                      onClick={() => {
-                        onSessionChange(key);
-                        setAccountPopOpen(false);
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                        <span
-                          className="stage-dot"
-                          style={{ background: dead ? "#FF453A" : "#30D158" }}
-                        />
-                        {hasWhatsappAccount
-                          ? `${normalizeProvider(acc.provider) === "whatsapp" ? "WA" : "TG"} · ${label}`
-                          : label}
-                      </span>
-                      {sessionFilter === key ? (
-                        <span style={{ color: "var(--accent)" }}>✓</span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-                {folders.length > 0 ? (
-                  <>
-                    <div className="pop-sep" />
-                    <div
-                      style={{
-                        padding: "4px 10px",
-                        fontSize: "11px",
-                        fontWeight: 600,
-                        color: "var(--text-secondary, #9A9FAA)",
-                      }}
-                    >
-                      Папки Telegram
-                    </div>
-                    <button
-                      type="button"
-                      className="pop-item"
-                      onClick={() => {
-                        setSelectedFolderId(null);
-                        setAccountPopOpen(false);
-                      }}
-                    >
-                      <span>Все папки</span>
-                      {selectedFolderId == null ? (
-                        <span style={{ color: "var(--accent)" }}>✓</span>
-                      ) : null}
-                    </button>
-                    {folders.map((folder) => (
-                      <button
-                        key={folder.id}
-                        type="button"
-                        className="pop-item"
-                        onClick={() => {
-                          setSelectedFolderId(folder.id);
-                          setAccountPopOpen(false);
-                        }}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                          <Folder size={13} aria-hidden="true" />
-                          {folder.title}
-                        </span>
-                        {selectedFolderId === folder.id ? (
-                          <span style={{ color: "var(--accent)" }}>✓</span>
-                        ) : null}
-                      </button>
-                    ))}
-                  </>
-                ) : null}
-                <div className="pop-sep" />
-                <button
-                  type="button"
-                  className="pop-item"
-                  onClick={() => {
-                    setShowArchived((v) => !v);
-                    setAccountPopOpen(false);
-                  }}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                    <Archive size={13} aria-hidden="true" />
-                    {showArchived ? "Скрыть архив" : "Показать архив"}
-                  </span>
-                </button>
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        {/* Session Switcher Strip */}
-        {connectedAccounts.length > 0 ? (
-          <div
-            id="inbox-session-switcher"
-            className="inbox-session-switcher"
-            role="group"
-            aria-label="Сессии Telegram и WhatsApp"
-          >
-            <button
-              type="button"
-              className={`chip inbox-session-pill${sessionFilter === "all" ? " is-active" : ""}`}
-              data-session-filter="all"
-              aria-pressed={sessionFilter === "all" ? "true" : "false"}
-              onClick={() => onSessionChange("all")}
-            >
-              Все ({connectedAccounts.length})
-            </button>
-            {connectedAccounts.map((acc) => {
-              const key = String(acc.id);
-              const isAct = sessionFilter === key;
-              const isWa = normalizeProvider(acc.provider) === "whatsapp";
-              const label = accountDisplayHandle(acc);
-              return (
-                <button
-                  key={acc.id}
-                  type="button"
-                  className={`chip inbox-session-pill${isAct ? " is-active" : ""}`}
-                  data-session-filter={key}
-                  aria-pressed={isAct ? "true" : "false"}
-                  onClick={() => onSessionChange(key)}
-                >
-                  {isWa ? `WA · ${label}` : `TG · ${label}`}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-
-        {/* Search Pill + ⌘K chip */}
+        {/* Row 1: Search pill + ✎ New Chat + 👤 Sessions/Filters popover */}
         <form
           id="search-form"
           role="search"
@@ -856,7 +509,7 @@ export function DialogListPane({
             ev.preventDefault();
             onSearchSubmit();
           }}
-          style={{ display: "flex", flexDirection: "column", gap: "6px" }}
+          style={{ display: "flex", flexDirection: "column", gap: "6px", position: "relative" }}
         >
           <div className="search-row">
             <div className="search-pill">
@@ -870,7 +523,7 @@ export function DialogListPane({
                 id="q"
                 name="q"
                 type="search"
-                placeholder="Поиск или @"
+                placeholder="Поиск или ⌘K"
                 aria-label="Поиск по чатам и контактам"
                 autoComplete="off"
                 value={query}
@@ -888,65 +541,329 @@ export function DialogListPane({
                 >
                   <X size={12} aria-hidden="true" />
                 </button>
-              ) : null}
-              <button
-                type="button"
-                id="inbox-cmd-k-chip"
-                className="kbd-chip"
-                title="Командная палитра (⌘K)"
-                onClick={() => onOpenCmdPalette?.()}
-              >
-                ⌘K
-              </button>
-              <button
-                type="submit"
-                className="kbd-chip"
-                title="Найти"
-                aria-label="Найти"
-              >
-                ↵
-              </button>
+              ) : (
+                <button
+                  type="button"
+                  id="inbox-cmd-k-chip"
+                  className="kbd-chip"
+                  title="Командная палитра (⌘K)"
+                  onClick={() => onOpenCmdPalette?.()}
+                >
+                  ⌘K
+                </button>
+              )}
             </div>
+
+            <button
+              type="button"
+              id="inbox-new-chat-btn"
+              className="list-icon-btn"
+              title="Новый чат по @username или телефону"
+              aria-label="Новый чат"
+              onClick={() => {
+                setNewChatErr("");
+                setNewChatAccountId(
+                  sessionFilter !== "all"
+                    ? sessionFilter
+                    : String(connectedAccounts[0]?.id || ""),
+                );
+                setNewChatOpen(true);
+              }}
+            >
+              <SquarePen size={15} aria-hidden="true" />
+            </button>
+
+            <button
+              ref={accountBtnRef}
+              type="button"
+              id="inbox-account-filter-btn"
+              className={`list-icon-btn${
+                sessionFilter !== "all" || selectedFolderId != null || showArchived ? " filtered" : ""
+              }`}
+              title={
+                deadAccounts.length > 0
+                  ? `Сессии и фильтры (отключено аккаунтов: ${deadAccounts.length})`
+                  : "Сессии TG, режим и папки"
+              }
+              aria-label="Сессии и фильтры"
+              aria-expanded={accountPopOpen ? "true" : "false"}
+              onClick={() => setAccountPopOpen((v) => !v)}
+              style={{ position: "relative" }}
+            >
+              <User size={15} aria-hidden="true" />
+              {deadAccounts.length > 0 ? <span className="account-warn-dot" /> : null}
+            </button>
           </div>
 
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "6px",
-            }}
-          >
-            <div className="switch" id="search-mode" role="group" aria-label="Где искать">
-              <button
-                type="button"
-                data-mode="crm"
-                className={`btn ${searchMode === "crm" ? "secondary" : "ghost"} sm`}
-                aria-pressed={searchMode === "crm" ? "true" : "false"}
-                onClick={() => onSearchModeChange("crm")}
-              >
-                В CRM
-              </button>
-              <button
-                type="button"
-                data-mode="telegram"
-                className={`btn ${searchMode === "telegram" ? "secondary" : "ghost"} sm`}
-                aria-pressed={searchMode === "telegram" ? "true" : "false"}
-                onClick={() => onSearchModeChange("telegram")}
-              >
-                В Telegram
-              </button>
+          {/* Search mode toggle ONLY while typing or in Telegram search mode */}
+          {showSearchModeStrip ? (
+            <div className="search-mode-inline-row">
+              <div className="switch" id="search-mode" role="group" aria-label="Где искать">
+                <button
+                  type="button"
+                  data-mode="crm"
+                  className={`filter-tab${searchMode === "crm" ? " active" : ""}`}
+                  aria-pressed={searchMode === "crm" ? "true" : "false"}
+                  onClick={() => onSearchModeChange("crm")}
+                >
+                  В CRM
+                </button>
+                <button
+                  type="button"
+                  data-mode="telegram"
+                  className={`filter-tab${searchMode === "telegram" ? " active" : ""}`}
+                  aria-pressed={searchMode === "telegram" ? "true" : "false"}
+                  onClick={() => onSearchModeChange("telegram")}
+                >
+                  В Telegram
+                </button>
+              </div>
+              {searchMode === "telegram" ? (
+                <button type="submit" className="kbd-chip" title="Найти в Telegram">
+                  ↵ Найти
+                </button>
+              ) : null}
             </div>
-          </div>
+          ) : null}
 
           {showChipNote ? (
-            <p id="chip-note" className="hint" style={{ margin: 0 }}>
+            <p id="chip-note" className="hint" style={{ margin: 0, fontSize: "11px" }}>
               В ответе поиска Telegram нет этого признака, поэтому список может опустеть.
             </p>
           ) : null}
+
+          {/* Sessions / Mode / Folders Popover */}
+          {accountPopOpen ? (
+            <div
+              ref={accountPopRef}
+              className="floating-popover open"
+              style={{
+                position: "absolute",
+                top: "38px",
+                right: 0,
+                minWidth: "264px",
+                zIndex: 130,
+              }}
+            >
+              <div className="pop-section-label">Сессии ({connectedAccounts.length})</div>
+              <div
+                id="inbox-session-switcher"
+                className="inbox-session-switcher"
+                role="group"
+                aria-label="Сессии Telegram и WhatsApp"
+                style={{ padding: "2px 6px 6px" }}
+              >
+                <button
+                  type="button"
+                  className={`chip inbox-session-pill${sessionFilter === "all" ? " is-active" : ""}`}
+                  data-session-filter="all"
+                  aria-pressed={sessionFilter === "all" ? "true" : "false"}
+                  onClick={() => {
+                    onSessionChange("all");
+                    setAccountPopOpen(false);
+                  }}
+                >
+                  Все ({connectedAccounts.length})
+                </button>
+                {connectedAccounts.map((acc) => {
+                  const key = String(acc.id);
+                  const isAct = sessionFilter === key;
+                  const isWa = normalizeProvider(acc.provider) === "whatsapp";
+                  const label = accountDisplayHandle(acc);
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      className={`chip inbox-session-pill${isAct ? " is-active" : ""}${
+                        isAccountDead(acc) ? " is-unhealthy" : ""
+                      }`}
+                      data-session-filter={key}
+                      aria-pressed={isAct ? "true" : "false"}
+                      onClick={() => {
+                        onSessionChange(key);
+                        setAccountPopOpen(false);
+                      }}
+                    >
+                      {isWa ? `WA · ${label}` : `TG · ${label}`}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pop-sep" />
+              <div className="pop-section-label">Режим списка</div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px", padding: "0 6px 4px" }}>
+                <button
+                  type="button"
+                  className={`pop-item${inboxMode === "unified" ? " is-active" : ""}`}
+                  data-inbox-mode="unified"
+                  onClick={() => {
+                    onInboxModeChange("unified");
+                    setAccountPopOpen(false);
+                  }}
+                  style={{
+                    justifyContent: "center",
+                    background: inboxMode === "unified" ? "var(--accent-soft)" : undefined,
+                    color: inboxMode === "unified" ? "var(--accent)" : undefined,
+                  }}
+                >
+                  По лидам
+                </button>
+                <button
+                  type="button"
+                  className={`pop-item${inboxMode === "all" ? " is-active" : ""}`}
+                  data-inbox-mode="all"
+                  onClick={() => {
+                    onInboxModeChange("all");
+                    setAccountPopOpen(false);
+                  }}
+                  style={{
+                    justifyContent: "center",
+                    background: inboxMode === "all" ? "var(--accent-soft)" : undefined,
+                    color: inboxMode === "all" ? "var(--accent)" : undefined,
+                  }}
+                >
+                  Все чаты
+                </button>
+              </div>
+
+              {!showSearchModeStrip ? (
+                <>
+                  <div className="pop-sep" />
+                  <div className="pop-section-label">Поиск</div>
+                  <div
+                    id="search-mode"
+                    role="group"
+                    aria-label="Где искать"
+                    style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px", padding: "0 6px 4px" }}
+                  >
+                    <button
+                      type="button"
+                      data-mode="crm"
+                      className="pop-item"
+                      aria-pressed="true"
+                      onClick={() => {
+                        onSearchModeChange("crm");
+                        setAccountPopOpen(false);
+                      }}
+                      style={{
+                        justifyContent: "center",
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      В CRM
+                    </button>
+                    <button
+                      type="button"
+                      data-mode="telegram"
+                      className="pop-item"
+                      aria-pressed="false"
+                      onClick={() => {
+                        onSearchModeChange("telegram");
+                        setAccountPopOpen(false);
+                        searchInputRef.current?.focus();
+                      }}
+                      style={{ justifyContent: "center" }}
+                    >
+                      В Telegram
+                    </button>
+                  </div>
+                </>
+              ) : null}
+
+              {folders.length > 0 ? (
+                <>
+                  <div className="pop-sep" />
+                  <div className="pop-section-label">Папки Telegram</div>
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setSelectedFolderId(null);
+                      setAccountPopOpen(false);
+                    }}
+                  >
+                    <span>Все папки</span>
+                    {selectedFolderId == null ? (
+                      <span style={{ color: "var(--accent)" }}>✓</span>
+                    ) : null}
+                  </button>
+                  {folders.map((folder) => (
+                    <button
+                      key={folder.id}
+                      type="button"
+                      className="pop-item"
+                      onClick={() => {
+                        setSelectedFolderId(folder.id);
+                        setAccountPopOpen(false);
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                        <Folder size={13} aria-hidden="true" />
+                        {folder.title}
+                      </span>
+                      {selectedFolderId === folder.id ? (
+                        <span style={{ color: "var(--accent)" }}>✓</span>
+                      ) : null}
+                    </button>
+                  ))}
+                </>
+              ) : null}
+
+              <div className="pop-sep" />
+              <button
+                type="button"
+                id="tg-web-sync-btn"
+                className="pop-item"
+                disabled={syncing}
+                onClick={() => {
+                  onSyncNow();
+                  setAccountPopOpen(false);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>
+                  <RefreshCw size={13} className={syncing ? "spin-icon" : undefined} aria-hidden="true" />
+                  {syncing ? "Синхронизация..." : "Синхронизировать чаты"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="pop-item"
+                onClick={() => {
+                  setShowArchived((v) => !v);
+                  setAccountPopOpen(false);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>
+                  <Archive size={13} aria-hidden="true" />
+                  {showArchived ? "Скрыть архив" : "Показать архив"}
+                </span>
+              </button>
+              <button
+                type="button"
+                id="inbox-connect-account-btn"
+                className="pop-item"
+                onClick={() => {
+                  setAccountPopOpen(false);
+                  window.__CRM_BRIDGE__?.openAccountsModal?.({
+                    openAuth: true,
+                    reauth: deadAccounts.length > 0,
+                  });
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>
+                  <UserPlus size={13} aria-hidden="true" />
+                  {deadAccounts.length > 0
+                    ? `Переподключить (${deadAccounts.length})`
+                    : "Подключить аккаунт"}
+                </span>
+              </button>
+            </div>
+          ) : null}
         </form>
 
-        {/* 4 Clean Filter Tabs */}
+        {/* Row 2: 4 clean filter pills matching v3-c1-inbox-dark.png */}
         <div className="filter-tabs-row" role="tablist" aria-label="Фильтр диалогов">
           <button
             type="button"
@@ -969,7 +886,10 @@ export function DialogListPane({
             aria-pressed={activeChips.includes("waiting") ? "true" : "false"}
             onClick={() => handleTabClick("awaiting_reply")}
           >
-            Ждут ответ (<span className="chip-count" data-chip-count="waiting">{waitingCount}</span>)
+            Ждут ответ
+            <span className="sr-only chip-count" data-chip-count="waiting">
+              {waitingCount}
+            </span>
           </button>
           <button
             type="button"
@@ -993,16 +913,9 @@ export function DialogListPane({
           </button>
         </div>
 
-        {/* Active Vlad Queue or Folder banner when applied */}
+        {/* Active Vlad Queue or Folder banner ONLY when explicitly selected */}
         {activeQueue !== "all" || selectedFolderId != null ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "6px",
-              flexWrap: "wrap",
-            }}
-          >
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
             {activeQueue !== "all" ? (
               <button
                 type="button"
@@ -1039,28 +952,6 @@ export function DialogListPane({
                 <X size={11} aria-hidden="true" />
               </button>
             ) : null}
-          </div>
-        ) : syncedFolders.length > 0 ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "4px",
-              overflowX: "auto",
-              paddingBottom: "2px",
-            }}
-          >
-            {syncedFolders.map((folder) => (
-              <button
-                key={folder.id}
-                type="button"
-                className="filter-tab"
-                onClick={() => setSelectedFolderId(folder.id)}
-                style={{ fontSize: "11px", height: "22px", padding: "0 7px" }}
-              >
-                {folder.title}
-              </button>
-            ))}
           </div>
         ) : null}
       </div>
@@ -1104,7 +995,7 @@ export function DialogListPane({
           className="dialog-list"
           hidden={effectiveViewState !== "filled"}
         >
-          {visibleFilteredDialogs.map((dialog, index) => {
+          {visibleFilteredDialogs.map((dialog) => {
             const dlgId = Number(dialog.id);
             const patch = localChatPatches[dlgId];
             const name = dialog.name || dialog.title || "Без имени";
@@ -1144,13 +1035,10 @@ export function DialogListPane({
               formatBubbleTime(dialog.last_message_at) || formatShortTime(dialog.last_message_at);
 
             return (
-              <li
-                key={dialog.id}
-                className={index >= 12 ? "dialog-row-deferred" : undefined}
-              >
+              <li key={dialog.id} className="dialog-row-deferred">
                 <button
                   type="button"
-                  className={`dialog chat-row${isSelected ? " selected" : ""}${index >= 12 ? " dialog-row-deferred" : ""}`}
+                  className={`dialog chat-row dialog-row-deferred${isSelected ? " selected" : ""}`}
                   aria-current={isSelected ? "true" : "false"}
                   aria-label={unread ? `${name}, не прочитано, ${unread}` : `${name}, ${userHandle}`}
                   onClick={() => handleRowClick(dialog)}
@@ -1174,12 +1062,8 @@ export function DialogListPane({
                   <span className="chat-row-body dialog-body-col">
                     <span className="chat-row-top dialog-name-row">
                       <span className="chat-name-wrap">
-                        {hasWhatsappAccount ? (
-                          <span
-                            className={`channel-badge ${provider === "whatsapp" ? "channel-wa" : "channel-tg"}`}
-                          >
-                            {provider === "whatsapp" ? "WA" : "TG"}
-                          </span>
+                        {hasWhatsappAccount && provider === "whatsapp" ? (
+                          <span className="channel-badge channel-wa">WA</span>
                         ) : null}
                         <span className="name chat-name">{name}</span>
                         <span
@@ -1188,20 +1072,21 @@ export function DialogListPane({
                           title={`Стадия: ${stageLabel}`}
                         />
                         {peerCount > 1 ? (
-                          <Badge variant="blue" label={`${peerCount} сессии`} />
+                          <span className="dialog-peer-micro" title={`${peerCount} сессии`}>
+                            <span className="sr-only">{`${peerCount} сессии`}</span>
+                          </span>
                         ) : null}
-                        {isDraft ? <Badge variant="warning" label="Черновик" /> : null}
                         {isPinned ? (
                           <Pin
-                            size={11}
-                            style={{ color: "var(--accent, #1E7CF5)", flexShrink: 0 }}
+                            size={10}
+                            style={{ color: "var(--text-muted)", flexShrink: 0 }}
                             aria-hidden="true"
                           />
                         ) : null}
                         {isMuted ? (
                           <BellOff
-                            size={11}
-                            style={{ color: "var(--text-muted, #6C727F)", flexShrink: 0 }}
+                            size={10}
+                            style={{ color: "var(--text-muted)", flexShrink: 0 }}
                             aria-hidden="true"
                           />
                         ) : null}
@@ -1217,7 +1102,16 @@ export function DialogListPane({
                     </span>
 
                     <span className="chat-row-bottom">
-                      <span className="preview chat-preview">{previewText}</span>
+                      <span className="preview chat-preview">
+                        {isDraft ? (
+                          <>
+                            <span className="draft-inline-tag">Черновик: </span>
+                            {previewText}
+                          </>
+                        ) : (
+                          previewText
+                        )}
+                      </span>
                       {unread > 0 ? <span className="count unread-badge">{unread}</span> : null}
                     </span>
                   </span>

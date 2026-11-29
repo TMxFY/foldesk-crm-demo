@@ -6,6 +6,7 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
+  AtSign,
   CalendarClock,
   Check,
   CheckCheck,
@@ -1393,7 +1394,6 @@ export function ThreadPane({
     VIDEO_STATUS_OPTIONS.find((v) => v.key === currentVideoKey) || VIDEO_STATUS_OPTIONS[0];
 
   const tgLinks = selectedDialog ? buildTelegramLinks(selectedDialog, selectedLead) : null;
-  const ownerQuota = ownerAcc ? accountRemainingQuota(ownerAcc) : null;
   const peerDialogAccountIds = new Set(
     (selectedDialog?.peer_dialogs || []).map((p) => Number(p.account_id)),
   );
@@ -1497,154 +1497,43 @@ export function ThreadPane({
           {selectedDialog && tgLinks ? (
             <>
               <header id="thread-head" className="thread-header thread-head">
-                <div className="thread-head-top">
-                  <div
-                    className="thread-peer thread-title-trigger"
-                    title="Открыть полный профиль клиента"
-                    onClick={onOpenFullProfile}
-                  >
-                    <PeerAvatar
-                      src={selectedDialog.avatar_url || `/api/dialogs/${selectedDialog.id}/avatar`}
-                      name={contactName}
-                      online={Boolean(extDialog?.online)}
-                    />
-                    <div className="thread-peer-meta">
-                      <h3 className="thread-title-h1 name">{contactName}</h3>
-                      <div className="thread-subtitle">
-                        {provider === "whatsapp" ? (
-                          <span className="channel-badge channel-wa">WA</span>
-                        ) : null}
-                        <span>{contactCompany || contactHandle || "Telegram"}</span>
-                        {extDialog?.online ? (
-                          <>
-                            <span>·</span>
-                            <span className="is-online">{extDialog.status_text || "в сети"}</span>
-                          </>
-                        ) : extDialog?.status_text ? (
-                          <>
-                            <span>·</span>
-                            <span>{extDialog.status_text}</span>
-                          </>
-                        ) : null}
-                        {presenceLabel ? (
-                          <>
-                            <span>·</span>
-                            <span className="presence-inline">
-                              <span className="presence-dot" />
-                              {presenceLabel}
-                            </span>
-                          </>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="thread-head-utils">
-                    {/* Open in Telegram */}
-                    <a
-                      id="thread-open-tg-btn"
-                      className="hdr-icon-btn"
-                      href={tgLinks.href}
-                      data-fallback-url={tgLinks.fallbackUrl}
-                      target="_blank"
-                      rel="noreferrer noopener"
-                      title={tgLinks.title}
-                      aria-label={tgLinks.label}
-                    >
-                      {tgLinks.label}
-                    </a>
-
-                    {/* In-thread Search */}
-                    <button
-                      type="button"
-                      id="thread-search-toggle"
-                      className={`hdr-icon-btn${threadSearchOpen ? " active" : ""}`}
-                      title="Поиск в переписке"
-                      aria-label="Поиск в переписке"
-                      onClick={() => {
-                        setThreadSearchOpen((v) => {
-                          const next = !v;
-                          if (next) {
-                            window.setTimeout(() => threadSearchInputRef.current?.focus(), 20);
-                          } else {
-                            setThreadSearchQuery("");
-                          }
-                          return next;
-                        });
-                      }}
-                    >
-                      <Search size={15} aria-hidden="true" />
-                    </button>
-
-                    {/* Mark Unread */}
-                    <button
-                      type="button"
-                      id="mark-unread"
-                      className="hdr-icon-btn"
-                      title="Пометить непрочитанным"
-                      aria-label="Пометить непрочитанным"
-                      onClick={onMarkUnread}
-                    >
-                      <MailOpen size={15} aria-hidden="true" />
-                    </button>
-
-                    {/* Archive Chat if callback/route supported */}
-                    {onChatState ? (
-                      <button
-                        type="button"
-                        className="hdr-icon-btn"
-                        title={extDialog?.archived ? "Вернуть из архива" : "В архив"}
-                        aria-label="В архив"
-                        onClick={() => onChatState(selectedDialog.id, { archived: !extDialog?.archived })}
-                      >
-                        <Archive size={15} aria-hidden="true" />
-                      </button>
-                    ) : null}
-
-                    {/* Toggle Dossier Panel */}
-                    <button
-                      type="button"
-                      id="inbox-toggle-panel-btn"
-                      className={`hdr-icon-btn${isClientPanelOpen ? " active" : ""}`}
-                      aria-pressed={isClientPanelOpen ? "true" : "false"}
-                      title="Панель Досье"
-                      aria-label="Показать или скрыть Досье"
-                      onClick={onToggleClientPanel}
-                    >
-                      <PanelRight size={15} aria-hidden="true" />
-                    </button>
-
-                    {/* Compact Shortcuts Popover (supports ? shortcut from InboxApp) */}
-                    <div className="inbox-anchor-wrap">
-                      <button
-                        type="button"
-                        id="inbox-shortcuts-btn"
-                        className="hdr-icon-btn"
-                        popoverTarget="inbox-shortcuts-popover"
-                        title="Горячие клавиши (?)"
-                        aria-label="Горячие клавиши"
-                      >
-                        <SafeKbd keys="?" />
-                      </button>
-                      <div
-                        id="inbox-shortcuts-popover"
-                        ref={shortcutsPopoverRef}
-                        popover="auto"
-                        className="inbox-popover inbox-shortcuts-popover"
-                      >
-                        <div className="inbox-popover-head">
-                          <strong>Быстрые клавиши</strong>
-                        </div>
-                        <ul className="inbox-shortcuts-list">
-                          <li><span>Следующий диалог</span><span><SafeKbd keys="j" /> / <SafeKbd keys="alt+down" /></span></li>
-                          <li><span>Предыдущий диалог</span><span><SafeKbd keys="k" /> / <SafeKbd keys="alt+up" /></span></li>
-                          <li><span>Следующий «Ждёт ответа»</span><SafeKbd keys="e" /></li>
-                          <li><span>Фокус в поиск</span><SafeKbd keys="/" /></li>
-                          <li><span>Быстрый шаблон 1–3</span><SafeKbd keys="mod+1" /></li>
-                          <li><span>Отправить / перенос</span><span><SafeKbd keys="enter" /> / <SafeKbd keys="shift+enter" /></span></li>
-                          <li><span>Отменить ответ/правку</span><SafeKbd keys="esc" /></li>
-                        </ul>
-                      </div>
+                <div
+                  className="thread-peer thread-title-trigger"
+                  title="Открыть полный профиль клиента"
+                  onClick={onOpenFullProfile}
+                >
+                  <PeerAvatar
+                    src={selectedDialog.avatar_url || `/api/dialogs/${selectedDialog.id}/avatar`}
+                    name={contactName}
+                    online={Boolean(extDialog?.online)}
+                  />
+                  <div className="thread-peer-meta">
+                    <h3 className="thread-title-h1 name">{contactName}</h3>
+                    <div className="thread-subtitle">
+                      {provider === "whatsapp" ? (
+                        <span className="channel-badge channel-wa">WA</span>
+                      ) : null}
+                      <span>{contactCompany || contactHandle || "Telegram"}</span>
+                      {extDialog?.online ? (
+                        <>
+                          <span>·</span>
+                          <span className="is-online">{extDialog.status_text || "в сети"}</span>
+                        </>
+                      ) : extDialog?.status_text ? (
+                        <>
+                          <span>·</span>
+                          <span>{extDialog.status_text}</span>
+                        </>
+                      ) : null}
+                      {presenceLabel ? (
+                        <>
+                          <span>·</span>
+                          <span className="presence-inline">
+                            <span className="presence-dot" />
+                            {presenceLabel}
+                          </span>
+                        </>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -1740,28 +1629,18 @@ export function ThreadPane({
                     ) : null}
                   </div>
 
-                  {/* Account Picker Popover (native popover="auto" + #inbox-picker-manage-accounts-btn for Gate U) */}
+                  {/* @ Account Picker & Thread Actions Popover */}
                   <div className="inbox-anchor-wrap">
                     <button
                       type="button"
                       id="inbox-account-picker-btn"
-                      className="ghost-ctrl inbox-account-picker-trigger"
+                      className="hdr-icon-btn"
                       popoverTarget="inbox-account-picker-popover"
                       disabled={switchingAccount}
-                      title={`Аккаунт отправки: ${accountDisplayHandle(ownerAcc)}`}
+                      title={`Аккаунт отправки: ${accountDisplayHandle(ownerAcc)} · Действия с чатом`}
+                      aria-label="Аккаунт отправки и действия с чатом"
                     >
-                      <span className="inbox-account-picker-handle">
-                        {accountDisplayHandle(ownerAcc)}
-                      </span>
-                      {ownerQuota ? (
-                        <span className="inbox-quota-mono">
-                          {`${ownerQuota.remaining}/${ownerQuota.limit}`}
-                        </span>
-                      ) : null}
-                      {(selectedDialog.peer_dialogs?.length || 0) > 1 ? (
-                        <Badge variant="blue" label={selectedDialog.peer_dialogs!.length} />
-                      ) : null}
-                      <ChevronDown size={11} aria-hidden="true" />
+                      <AtSign size={15} aria-hidden="true" />
                     </button>
 
                     <div
@@ -1772,7 +1651,9 @@ export function ThreadPane({
                     >
                       <div className="inbox-popover-head">
                         <strong>Аккаунт для переписки</strong>
-                        <span className="hint">Переключение сессии для этого клиента</span>
+                        <span className="hint">
+                          Сейчас: {accountDisplayHandle(ownerAcc)}
+                        </span>
                       </div>
                       <div className="inbox-account-picker-list">
                         {sortedPickerAccounts.map((acc) => {
@@ -1823,6 +1704,65 @@ export function ThreadPane({
                           );
                         })}
                       </div>
+
+                      <div className="pop-sep" />
+
+                      <a
+                        id="thread-open-tg-btn"
+                        className="pop-item"
+                        href={tgLinks.href}
+                        data-fallback-url={tgLinks.fallbackUrl}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        title={tgLinks.title}
+                        onClick={() => accountPopoverRef.current?.hidePopover?.()}
+                      >
+                        <span>{tgLinks.label}</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        id="mark-unread"
+                        className="pop-item"
+                        onClick={() => {
+                          accountPopoverRef.current?.hidePopover?.();
+                          onMarkUnread();
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                          <MailOpen size={14} aria-hidden="true" />
+                          Пометить непрочитанным
+                        </span>
+                      </button>
+
+                      {onChatState ? (
+                        <button
+                          type="button"
+                          className="pop-item"
+                          onClick={() => {
+                            accountPopoverRef.current?.hidePopover?.();
+                            onChatState(selectedDialog.id, { archived: !extDialog?.archived });
+                          }}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                            <Archive size={14} aria-hidden="true" />
+                            {extDialog?.archived ? "Вернуть из архива" : "В архив"}
+                          </span>
+                        </button>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        id="open-deal-popup-btn"
+                        className="pop-item"
+                        onClick={() => {
+                          accountPopoverRef.current?.hidePopover?.();
+                          onOpenDealPopup();
+                        }}
+                      >
+                        <span>Карточка сделки</span>
+                      </button>
+
                       <div className="inbox-popover-footer">
                         <button
                           type="button"
@@ -1839,17 +1779,61 @@ export function ThreadPane({
                     </div>
                   </div>
 
-                  {/* Open Deal Popup / Timeline Card */}
+                  {/* In-thread Search */}
                   <button
                     type="button"
-                    id="open-deal-popup-btn"
-                    className="hdr-icon-btn"
-                    title="Карточка сделки и история"
-                    aria-label="Карточка сделки и история"
-                    onClick={onOpenDealPopup}
+                    id="thread-search-toggle"
+                    className={`hdr-icon-btn${threadSearchOpen ? " active" : ""}`}
+                    title="Поиск в переписке"
+                    aria-label="Поиск в переписке"
+                    onClick={() => {
+                      setThreadSearchOpen((v) => {
+                        const next = !v;
+                        if (next) {
+                          window.setTimeout(() => threadSearchInputRef.current?.focus(), 20);
+                        } else {
+                          setThreadSearchQuery("");
+                        }
+                        return next;
+                      });
+                    }}
                   >
-                    Сделка
+                    <Search size={15} aria-hidden="true" />
                   </button>
+
+                  {/* Toggle Dossier Panel */}
+                  <button
+                    type="button"
+                    id="inbox-toggle-panel-btn"
+                    className={`hdr-icon-btn${isClientPanelOpen ? " active" : ""}`}
+                    aria-pressed={isClientPanelOpen ? "true" : "false"}
+                    title="Панель Досье"
+                    aria-label="Показать или скрыть Досье"
+                    onClick={onToggleClientPanel}
+                  >
+                    <PanelRight size={15} aria-hidden="true" />
+                  </button>
+
+                  {/* Hidden keyboard shortcuts popover (triggered via '?' shortcut) */}
+                  <div
+                    id="inbox-shortcuts-popover"
+                    ref={shortcutsPopoverRef}
+                    popover="auto"
+                    className="inbox-popover inbox-shortcuts-popover"
+                  >
+                    <div className="inbox-popover-head">
+                      <strong>Быстрые клавиши</strong>
+                    </div>
+                    <ul className="inbox-shortcuts-list">
+                      <li><span>Следующий диалог</span><span><SafeKbd keys="j" /> / <SafeKbd keys="alt+down" /></span></li>
+                      <li><span>Предыдущий диалог</span><span><SafeKbd keys="k" /> / <SafeKbd keys="alt+up" /></span></li>
+                      <li><span>Следующий «Ждёт ответа»</span><SafeKbd keys="e" /></li>
+                      <li><span>Фокус в поиск</span><SafeKbd keys="/" /></li>
+                      <li><span>Быстрый шаблон 1–3</span><SafeKbd keys="mod+1" /></li>
+                      <li><span>Отправить / перенос</span><span><SafeKbd keys="enter" /> / <SafeKbd keys="shift+enter" /></span></li>
+                      <li><span>Отменить ответ/правку</span><SafeKbd keys="esc" /></li>
+                    </ul>
+                  </div>
                 </div>
               </header>
 
@@ -1954,7 +1938,7 @@ export function ThreadPane({
                       if (pid) handleTogglePin(pid, true);
                     }}
                   >
-                    <PinOff size={13} aria-hidden="true" />
+                    <Pin size={13} aria-hidden="true" />
                   </button>
                 </div>
               ) : null}
@@ -2408,113 +2392,15 @@ export function ThreadPane({
           {/* Floating 1-Row Pill Composer */}
           <div className="composer-wrap">
             <div className="composer-inner">
-              {localToast ? (
-                <div className="composer-status-toast" role="status">
-                  {localToast}
+              {localToast || snippetStatus ? (
+                <div
+                  id={snippetStatus ? "snippet-copy-status" : undefined}
+                  className="composer-status-toast"
+                  role="status"
+                >
+                  {localToast || snippetStatus}
                 </div>
               ) : null}
-
-              {/* Quick Reply Snippets Bar + Slash Suggest */}
-              <div
-                id="reply-snippets-bar"
-                className="snippets-bar reply-snippets-bar"
-                aria-label="Быстрые шаблоны для чата"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "4px",
-                  padding: "4px 6px",
-                }}
-              >
-                <div
-                  className="snippets-bar-top"
-                  style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}
-                >
-                  <span
-                    className="snippets-bar-label"
-                    style={{ fontSize: "11px", color: "var(--text-muted, #6C727F)" }}
-                  >
-                    Шаблоны:
-                  </span>
-                  <div
-                    id="reply-snippets-list"
-                    className="snippets-chips-row"
-                    style={{ display: "flex", alignItems: "center", gap: "4px", flexWrap: "wrap" }}
-                  >
-                    {snippets.map((snippet) => (
-                      <div
-                        key={snippet.id}
-                        className="snippet-chip"
-                        data-snippet-id={String(snippet.id)}
-                        data-snippet-shortcut={snippet.shortcut}
-                        style={{ display: "inline-flex", alignItems: "center", gap: "2px" }}
-                      >
-                        <button
-                          type="button"
-                          className="snippet-chip-btn btn-subtle"
-                          data-snippet-id={String(snippet.id)}
-                          data-snippet-shortcut={snippet.shortcut}
-                          title={snippet.body}
-                          onClick={() => applySnippet(snippet)}
-                          style={{ height: "22px", padding: "0 7px", fontSize: "11px" }}
-                        >
-                          <code>{snippet.shortcut}</code> <span>{snippet.title}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="snippet-delete-btn"
-                          data-delete-snippet-id={String(snippet.id)}
-                          data-delete-snippet-shortcut={snippet.shortcut}
-                          title={`Удалить шаблон ${snippet.shortcut}`}
-                          aria-label={`Удалить шаблон ${snippet.shortcut}`}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            onDeleteSnippet(snippet.id);
-                          }}
-                          style={{
-                            border: 0,
-                            background: "transparent",
-                            color: "var(--text-muted, #6C727F)",
-                            cursor: "pointer",
-                            fontSize: "12px",
-                            lineHeight: 1,
-                            padding: "0 3px",
-                          }}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <div
-                  id="reply-snippets-suggest"
-                  className="snippets-suggest"
-                  hidden={slashMatches.length === 0}
-                  style={{ display: slashMatches.length === 0 ? "none" : "flex", gap: "4px", flexWrap: "wrap" }}
-                >
-                  {slashMatches.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className="btn-subtle snippet-suggest-btn"
-                      data-suggest-shortcut={item.shortcut}
-                      onClick={() => applySnippet(item)}
-                    >
-                      {`${item.shortcut} · ${item.title}`}
-                    </button>
-                  ))}
-                </div>
-                <p
-                  id="snippet-copy-status"
-                  className="hint snippet-copy-status"
-                  role="status"
-                  hidden={!snippetStatus}
-                  style={{ margin: 0, fontSize: "11px" }}
-                >
-                  {snippetStatus}
-                </p>
-              </div>
 
               {/* Reply / Edit Context Banner */}
               <div
@@ -2762,7 +2648,7 @@ export function ThreadPane({
                         }
                       />
 
-                      {/* Macro / Slash Snippets Popover */}
+                      {/* Macro / Slash Snippets Popover (ONLY opens on [⚡] click or typing '/') */}
                       <div className="composer-pop-anchor">
                         <button
                           ref={macroBtnRef}
@@ -2780,8 +2666,13 @@ export function ThreadPane({
                         >
                           <Zap size={17} aria-hidden="true" />
                         </button>
-                        {macroMenuOpen ? (
-                          <div className="floating-popover open composer-popover-up-right" style={{ minWidth: "300px" }}>
+                        {macroMenuOpen || (composerText.startsWith("/") && !/\s/.test(composerText)) ? (
+                          <div
+                            id="reply-snippets-bar"
+                            className="floating-popover open composer-popover-up-right reply-snippets-popover"
+                            aria-label="Быстрые шаблоны и макросы"
+                            style={{ minWidth: "308px" }}
+                          >
                             <button
                               type="button"
                               className="macro-banner-item"
@@ -2814,33 +2705,58 @@ export function ThreadPane({
                               </span>
                             </button>
                             <div className="pop-sep" />
-                            {(slashMatches.length ? slashMatches : snippets).map((sn) => (
-                              <div key={sn.id} className="macro-snippet-row">
-                                <button
-                                  type="button"
-                                  className="pop-item"
-                                  data-snippet-shortcut={sn.shortcut}
-                                  onClick={() => applySnippet(sn)}
-                                >
-                                  <span>{sn.title}</span>
-                                  <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--accent)" }}>
-                                    {sn.shortcut}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="snippet-del-mini"
-                                  title={`Удалить шаблон ${sn.shortcut}`}
-                                  aria-label={`Удалить шаблон ${sn.shortcut}`}
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    onDeleteSnippet(sn.id);
-                                  }}
-                                >
-                                  ×
-                                </button>
+                            {slashMatches.length > 0 ? (
+                              <div id="reply-snippets-suggest" className="snippets-suggest">
+                                {slashMatches.map((item) => (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    className="pop-item snippet-suggest-btn"
+                                    data-suggest-shortcut={item.shortcut}
+                                    onClick={() => applySnippet(item)}
+                                  >
+                                    <span>{item.title}</span>
+                                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--accent)" }}>
+                                      {item.shortcut}
+                                    </span>
+                                  </button>
+                                ))}
                               </div>
-                            ))}
+                            ) : (
+                              <div id="reply-snippets-list" className="snippets-popover-list">
+                                {snippets.map((sn) => (
+                                  <div key={sn.id} className="macro-snippet-row" data-snippet-id={String(sn.id)} data-snippet-shortcut={sn.shortcut}>
+                                    <button
+                                      type="button"
+                                      className="pop-item snippet-chip-btn"
+                                      data-snippet-id={String(sn.id)}
+                                      data-snippet-shortcut={sn.shortcut}
+                                      title={sn.body}
+                                      onClick={() => applySnippet(sn)}
+                                    >
+                                      <span>{sn.title}</span>
+                                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "var(--accent)" }}>
+                                        {sn.shortcut}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="snippet-del-mini snippet-delete-btn"
+                                      data-delete-snippet-id={String(sn.id)}
+                                      data-delete-snippet-shortcut={sn.shortcut}
+                                      title={`Удалить шаблон ${sn.shortcut}`}
+                                      aria-label={`Удалить шаблон ${sn.shortcut}`}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        onDeleteSnippet(sn.id);
+                                      }}
+                                    >
+                                      ×
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
                           </div>
                         ) : null}
                       </div>

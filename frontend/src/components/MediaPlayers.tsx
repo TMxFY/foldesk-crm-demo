@@ -89,10 +89,12 @@ function pauseAllOtherMedia(except: HTMLMediaElement | null): void {
 export function WhisperTranscriptBlock({
   message,
   inline = false,
+  inlineSuffix,
   onTranscribe,
 }: {
   message: ExtendedMessageItem;
   inline?: boolean;
+  inlineSuffix?: React.ReactNode;
   onTranscribe?: (msgId: number) => Promise<void> | void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -112,36 +114,49 @@ export function WhisperTranscriptBlock({
     }
   };
 
-  if (!transcript && !status && !onTranscribe) return null;
-
-  return (
-    <div className={inline ? "vnote-transcript-inline" : "whisper-box"}>
-      <span className="whisper-head">
-        {engine ? `Whisper · ${engine}` : "Whisper · auto"}
-      </span>
-      {transcript ? (
-        <span>{transcript}</span>
-      ) : status === "pending" || status === "processing" || busy ? (
-        <span className="whisper-status-muted">Расшифровываем аудио...</span>
-      ) : (
-        <span className="whisper-unavailable-row">
-          <span className="whisper-status-muted">
-            {status === "failed" ? "Ошибка расшифровки" : "Расшифровка недоступна"}
-          </span>
-          {onTranscribe && msgId > 0 ? (
-            <button
-              type="button"
-              className="whisper-retry-btn"
-              onClick={handleTrigger}
-            >
-              <Sparkles size={11} aria-hidden="true" />
-              Расшифровать
-            </button>
-          ) : null}
+  if (transcript) {
+    return (
+      <div className={inline ? "vnote-transcript-inline" : "whisper-box"}>
+        <span className="whisper-head">
+          {engine ? `Whisper · ${engine}` : "Whisper · auto"}
         </span>
-      )}
-    </div>
-  );
+        <span>{transcript}</span>
+        {inlineSuffix ? <span className="vnote-inline-meta">{inlineSuffix}</span> : null}
+      </div>
+    );
+  }
+
+  if (status === "pending" || status === "processing" || busy) {
+    return (
+      <div className={inline ? "vnote-transcript-inline" : "whisper-box"}>
+        <span className="whisper-head">Whisper · auto</span>
+        <span className="whisper-status-muted">Расшифровываем...</span>
+        {inlineSuffix ? <span className="vnote-inline-meta">{inlineSuffix}</span> : null}
+      </div>
+    );
+  }
+
+  if (onTranscribe && msgId > 0) {
+    return (
+      <div className={`${inline ? "vnote-transcript-inline" : "whisper-box"} whisper-trigger-only`}>
+        <button
+          type="button"
+          className="whisper-retry-btn"
+          onClick={handleTrigger}
+        >
+          <Sparkles size={11} aria-hidden="true" />
+          Расшифровать
+        </button>
+        {inlineSuffix ? <span className="vnote-inline-meta">{inlineSuffix}</span> : null}
+      </div>
+    );
+  }
+
+  if (inline && inlineSuffix) {
+    return <div className="vnote-meta-inline-only">{inlineSuffix}</div>;
+  }
+
+  return null;
 }
 
 export function VoiceMessagePlayer({
@@ -369,7 +384,7 @@ export function VideoNotePlayer({
   const [durationSec, setDurationSec] = useState(initialDur);
 
   const rates = [1, 1.5, 2];
-  const radius = 101;
+  const radius = 107;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - progressRatio);
 
@@ -458,10 +473,10 @@ export function VideoNotePlayer({
           <div className="vnote-empty-circle">Нет видео</div>
         )}
 
-        <svg className="vnote-ring-svg" viewBox="0 0 208 208" aria-hidden="true">
+        <svg className="vnote-ring-svg" viewBox="0 0 220 220" aria-hidden="true">
           <circle
-            cx="104"
-            cy="104"
+            cx="110"
+            cy="110"
             r={radius}
             fill="none"
             stroke="rgba(255,255,255,0.16)"
@@ -469,8 +484,8 @@ export function VideoNotePlayer({
           />
           <circle
             className="vnote-ring-progress"
-            cx="104"
-            cy="104"
+            cx="110"
+            cy="110"
             r={radius}
             fill="none"
             stroke="#1E7CF5"
@@ -512,16 +527,27 @@ export function VideoNotePlayer({
         </div>
       </div>
 
-      <WhisperTranscriptBlock message={message} inline onTranscribe={onTranscribe} />
-
-      <div className="vnote-meta-line">
-        {timeLabel ? <span className="msg-time">{timeLabel}</span> : null}
-        {isOut ? (
-          <span className={`msg-read-check${message.read_at ? " is-read" : ""}`}>
-            {message.read_at ? <CheckCheck size={12} aria-hidden="true" /> : <Check size={12} aria-hidden="true" />}
-          </span>
-        ) : null}
-      </div>
+      <WhisperTranscriptBlock
+        message={message}
+        inline
+        inlineSuffix={
+          timeLabel || isOut ? (
+            <>
+              {timeLabel ? <span>{timeLabel}</span> : null}
+              {isOut ? (
+                <span className={`msg-read-check${message.read_at ? " is-read" : ""}`}>
+                  {message.read_at ? (
+                    <CheckCheck size={12} aria-hidden="true" />
+                  ) : (
+                    <Check size={12} aria-hidden="true" />
+                  )}
+                </span>
+              ) : null}
+            </>
+          ) : undefined
+        }
+        onTranscribe={onTranscribe}
+      />
     </div>
   );
 }
