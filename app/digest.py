@@ -1727,3 +1727,211 @@ def forward_urgent_notification_to_bot(
     except Exception as exc:
         logger.warning("forward_urgent_notification_to_bot failed: %s", exc)
         return {"ok": False, "error": str(exc)}
+
+
+_SLA_INTENT_LABELS: dict[str, str] = {
+    "hot_positive": "🔥 Горячий позитивный ответ",
+    "pricing_question": "💰 Вопрос по цене",
+    "demo_request": "📅 Запрос демо / кейсов",
+}
+
+
+def send_sla_breach_alerts(
+    conn,
+    *,
+    alert_min: int = 15,
+    send_fn=None,
+    now_utc=None,
+    crm_url: str | None = None,
+    opener=None,
+) -> dict:
+    """Dispatch deduplicated TG bot SLA alerts for hot unreplied real-lead dialogs >= alert_min."""
+    from app.ai_inbox import _parse_utc_dt, ensure_ai_inbox_columns, find_hot_sla_breaches
+
+    if send_fn is None and os.getenv("DISABLE_BOT_ALERTS", "").strip() == "1":
+        return {
+            "ok": False,
+            "skipped": "disabled",
+            "sent": 0,
+            "skipped_count": 0,
+            "dispatched": [],
+            "breaches_total": 0,
+        }
+
+    now_dt = _parse_utc_dt(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    assert now_dt is not None
+    now_iso = now_dt.isoformat()
+
+    with locked_conn(conn):
+        ensure_ai_inbox_columns(conn)
+        breaches = find_hot_sla_breaches(
+            conn,
+            warn_min=int(alert_min),
+            alert_min=int(alert_min),
+            now_utc=now_dt,
+        )
+        token, chat_id = ("", "")
+        if send_fn is None:
+            token, chat_id = resolve_colleague_bot_credentials(conn)
+            if not token or not chat_id:
+                return {
+                    "ok": False,
+                    "skipped": "no_credentials",
+                    "sent": 0,
+                    "skipped_count": len(breaches),
+                    "dispatched": [],
+                    "breaches_total": len(breaches),
+                }
+
+    base_url = (crm_url or os.getenv("CRM_PUBLIC_URL") or "https://crm.softugc.com").strip().rstrip("/")
+    sent = 0
+    skipped_count = 0
+    dispatched: list[dict] = []
+
+    for breach in breaches:
+        if not breach.get("alert_due"):
+            skipped_count += 1
+            continue
+
+        did = int(breach["dialog_id"])
+        with locked_conn(conn):
+            dlg = conn.execute(
+                """
+                SELECT id, account_id, peer_id, username, title, phone, lead_id,
+                       last_from_peer, last_message_at, last_message_preview,
+                       ai_intent, sla_alerted_at,
+                       COALESCE(is_bot, 0) AS is_bot
+                FROM dialogs
+                WHERE id = ?
+                """,
+                (did,),
+            ).fetchone()
+            if dlg is None or int(dlg["last_from_peer"] or 0) != 1 or bool(dlg["is_bot"]):
+                skipped_count += 1
+                continue
+
+            # Gate C anti-echo check: latest message must be incoming ('in')
+            if _table_exists(conn, "messages"):
+                latest_msg = conn.execute(
+                    """
+                    SELECT direction FROM messages
+                    WHERE dialog_id = ?
+                    ORDER BY REPLACE(COALESCE(sent_at, ''), ' ', 'T') DESC,
+                             COALESCE(telegram_message_id, 0) DESC,
+                             id DESC
+                    LIMIT 1
+                    """,
+                    (did,),
+                ).fetchone()
+                if latest_msg is not None and str(latest_msg["direction"] or "").strip().lower() != "in":
+                    skipped_count += 1
+                    continue
+
+            # Atomic dedup watermark check
+            last_msg_at = str(dlg["last_message_at"] or "")
+            if dlg["sla_alerted_at"] and _norm_ts(str(dlg["sla_alerted_at"])) >= _norm_ts(last_msg_at):
+                skipped_count += 1
+                continue
+
+            # Gate C peer eligibility + real DB lead backing
+            inelig, _ = is_ineligible_reply_notify_peer(
+                conn,
+                peer_id=dlg["peer_id"],
+                username=dlg["username"],
+                phone=dlg["phone"],
+                account_id=dlg["account_id"],
+                is_bot=bool(dlg["is_bot"]),
+            )
+            if inelig:
+                skipped_count += 1
+                continue
+
+            backed_ok, _ = _check_lead_or_recipient_backing(
+                conn,
+                lead_id=dlg["lead_id"],
+                peer_id=dlg["peer_id"],
+                username=dlg["username"],
+                phone=dlg["phone"],
+                require_backing=True,
+            )
+            if not backed_ok:
+                skipped_count += 1
+                continue
+
+        intent_key = str(breach.get("ai_intent") or "hot_positive")
+        intent_label = _SLA_INTENT_LABELS.get(intent_key, "🔥 Горячий лид")
+        wait_mins = int(round(float(breach.get("sla_wait_minutes") or alert_min)))
+        who_parts = [p for p in (breach.get("lead_name") or breach.get("title"), breach.get("company")) if p]
+        who_label = " · ".join(who_parts) or (f"@{breach['username']}" if breach.get("username") else f"Диалог #{did}")
+        handle_suffix = f" (@{str(breach['username']).lstrip('@')})" if breach.get("username") else ""
+        preview = str(breach.get("last_message_preview") or "").strip()[:240]
+        chat_url = f"{base_url}/?dialog_id={did}#inbox"
+
+        lines = [
+            f"⏰ SLA {wait_mins} мин без ответа — SoftUGC",
+            f"{intent_label}: {who_label}{handle_suffix}",
+        ]
+        if preview:
+            lines.append(f"💬 {preview}")
+        lines.append(f"Открыть чат: {chat_url}")
+
+        buttons: list[dict] = []
+        if chat_url.startswith("https://"):
+            buttons.append({"text": "💬 Открыть чат в CRM", "url": chat_url})
+        buttons.append({"text": "✍️ Быстрый ответ", "callback_data": f"reply_dlg:{did}"})
+
+        payload: dict = {
+            "chat_id": chat_id or "sla_alert",
+            "text": "\n\n".join(lines),
+            "dialog_id": did,
+            "lead_id": breach.get("lead_id"),
+            "ai_intent": intent_key,
+            "sla_wait_minutes": breach.get("sla_wait_minutes"),
+            "reply_markup": {"inline_keyboard": [buttons]},
+        }
+
+        try:
+            if send_fn is not None:
+                res = send_fn(payload)
+                if res is False:
+                    skipped_count += 1
+                    continue
+            else:
+                tg_payload = {
+                    "chat_id": chat_id,
+                    "text": payload["text"],
+                    "reply_markup": payload["reply_markup"],
+                }
+                _post(SEND_URL.format(token=token), tg_payload, opener)
+        except Exception as exc:
+            logger.warning("send_sla_breach_alerts dispatch failed for dialog %s: %s", did, exc)
+            skipped_count += 1
+            continue
+
+        # Mark deduplication watermark >= last_message_at
+        alert_mark = now_iso if _norm_ts(now_iso) >= _norm_ts(last_msg_at) else last_msg_at
+        with locked_conn(conn):
+            conn.execute(
+                "UPDATE dialogs SET sla_alerted_at = ? WHERE id = ?",
+                (alert_mark, did),
+            )
+            conn.commit()
+
+        sent += 1
+        dispatched.append(
+            {
+                "dialog_id": did,
+                "lead_id": breach.get("lead_id"),
+                "ai_intent": intent_key,
+                "sla_wait_minutes": breach.get("sla_wait_minutes"),
+                "sla_alerted_at": alert_mark,
+            }
+        )
+
+    return {
+        "ok": True,
+        "sent": sent,
+        "skipped_count": skipped_count,
+        "dispatched": dispatched,
+        "breaches_total": len(breaches),
+    }
