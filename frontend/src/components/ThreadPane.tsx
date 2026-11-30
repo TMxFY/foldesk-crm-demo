@@ -34,6 +34,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { sendAndSnoozeMessage } from "../api";
 import type {
   AccountItem,
   DialogItem,
@@ -61,6 +62,7 @@ import {
 import { readDraft, writeDraft } from "../utils/drafts";
 import { sanitizeMessageHtml } from "../utils/markdown";
 import { EmojiPicker, TG_QUICK_REACTIONS } from "./EmojiPicker";
+import { AiCopilotBar } from "./AiCopilotBar";
 import { PhotoLightbox, type LightboxPhoto } from "./PhotoLightbox";
 import {
   DocumentAttachmentCard,
@@ -148,6 +150,7 @@ export interface ThreadPaneProps {
   onDraftSaved: () => void;
   onSendText: (text: string, opts?: { tempIdToRetry?: string }) => Promise<"sent" | "failed-bubble" | "rejected">;
   onSendScheduledText?: (text: string, scheduleDate: string) => Promise<"sent" | "failed-bubble" | "rejected">;
+  onSendAndSnooze?: (text: string, snoozeHours: number) => Promise<"sent" | "failed-bubble" | "rejected">;
   onSendMedia: (payload: {
     media_type: string;
     filename: string;
@@ -284,6 +287,55 @@ function PeerAvatar({
   );
 }
 
+function CollapsibleTranscript({
+  msgKey,
+  transcript,
+  engine,
+  isVideoNote = false,
+  collapsed,
+  onToggle,
+}: {
+  msgKey: string;
+  transcript: string;
+  engine?: string | null;
+  isVideoNote?: boolean;
+  collapsed: boolean;
+  onToggle: (key: string) => void;
+}) {
+  return (
+    <div
+      className={`whisper-box whisper-collapsible${isVideoNote ? " vnote-transcript-inline" : ""}${collapsed ? " is-collapsed" : ""}`}
+      data-transcript-collapsible="true"
+      data-collapsed={collapsed ? "true" : "false"}
+    >
+      <button
+        type="button"
+        className="whisper-collapse-btn"
+        aria-expanded={!collapsed}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          onToggle(msgKey);
+        }}
+      >
+        <span className="whisper-head">
+          {engine ? `Расшифровка · ${engine}` : "Расшифровка · Whisper"}
+        </span>
+        <span className="whisper-toggle-label">
+          <span>{collapsed ? "Показать" : "Свернуть"}</span>
+          {collapsed ? (
+            <ChevronDown size={11} aria-hidden="true" />
+          ) : (
+            <ChevronUp size={11} aria-hidden="true" />
+          )}
+        </span>
+      </button>
+      <div className={collapsed ? "whisper-transcript-preview" : "whisper-transcript-body"}>
+        {transcript}
+      </div>
+    </div>
+  );
+}
+
 export function ThreadPane({
   accounts,
   leads,
@@ -303,6 +355,7 @@ export function ThreadPane({
   onDraftSaved,
   onSendText,
   onSendScheduledText,
+  onSendAndSnooze,
   onSendMedia,
   onMarkUnread,
   onMoveStage,
@@ -336,12 +389,17 @@ export function ThreadPane({
 
   const [composerText, setComposerText] = useState<string>("");
   const [sending, setSending] = useState<boolean>(false);
+  const [sendingSnooze, setSendingSnooze] = useState<boolean>(false);
   const [snippetStatus, setSnippetStatus] = useState<string>("");
   const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState<boolean>(false);
   const [noteMode, setNoteMode] = useState<boolean>(false);
   const [showFormatBar, setShowFormatBar] = useState<boolean>(false);
   const [localToast, setLocalToast] = useState<string>("");
+  const [collapsedTranscripts, setCollapsedTranscripts] = useState<Record<string, boolean>>({});
+  const [localSnoozedSentByDialog, setLocalSnoozedSentByDialog] = useState<
+    Record<number, ExtendedMessageItem[]>
+  >({});
 
   // Thread search
   const [threadSearchOpen, setThreadSearchOpen] = useState<boolean>(false);
@@ -492,6 +550,7 @@ export function ThreadPane({
       setLocalMsgPatches({});
       setLocalPinnedMsgId(null);
       setLocalVideoStatus(null);
+      setCollapsedTranscripts({});
       return;
     }
     if (prevDialogIdRef.current !== selectedDialog.id) {
@@ -517,6 +576,7 @@ export function ThreadPane({
       setLocalMsgPatches({});
       setLocalPinnedMsgId(null);
       setLocalVideoStatus(null);
+      setCollapsedTranscripts({});
 
       // Load internal notes if parent didn't pass them
       if (internalNotes === undefined) {
@@ -591,14 +651,39 @@ export function ThreadPane({
     }
   }, [editingMessage]);
 
-  // Merge messages with local optimistic patches
+  // Merge messages with local optimistic patches & send-snooze responses
   const effectiveMessages: ExtendedMessageItem[] = useMemo(() => {
-    return (messages as ExtendedMessageItem[]).map((m) => {
+    const base = (messages as ExtendedMessageItem[]).map((m) => {
       const id = Number(m.telegram_message_id || m.id || 0);
       const patch = id ? localMsgPatches[id] : undefined;
       return patch ? { ...m, ...patch } : m;
     });
-  }, [localMsgPatches, messages]);
+    const dlgId = selectedDialog?.id;
+    const extras = dlgId ? localSnoozedSentByDialog[dlgId] || [] : [];
+    if (!extras.length) return base;
+    const merged = [...base];
+    for (const ex of extras) {
+      const exId = Number(ex.telegram_message_id || ex.id || 0);
+      const already = merged.some((m) => {
+        const mid = Number(m.telegram_message_id || m.id || 0);
+        if (exId > 0 && mid === exId) return true;
+        return (
+          m.direction === "out" &&
+          String(m.text || "").trim() === String(ex.text || "").trim() &&
+          Math.abs(
+            Date.parse(normalizeDialogStamp(m.sent_at)) -
+              Date.parse(normalizeDialogStamp(ex.sent_at)),
+          ) < 15000
+        );
+      });
+      if (!already) merged.push(ex);
+    }
+    return merged;
+  }, [localMsgPatches, localSnoozedSentByDialog, messages, selectedDialog?.id]);
+
+  const toggleTranscriptCollapse = useCallback((msgKey: string) => {
+    setCollapsedTranscripts((prev) => ({ ...prev, [msgKey]: !prev[msgKey] }));
+  }, []);
 
   // Merge internal notes chronologically with messages
   const activeNotes = useMemo(() => {
@@ -920,6 +1005,71 @@ export function ThreadPane({
       }
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleInsertCopilotDraft = (draftText: string) => {
+    setNoteMode(false);
+    handleTextChange(draftText);
+    window.requestAnimationFrame(() => {
+      const area = textareaRef.current;
+      if (area) {
+        area.focus();
+        area.style.height = "auto";
+        area.style.height = `${Math.min(112, Math.max(20, area.scrollHeight))}px`;
+        area.setSelectionRange(draftText.length, draftText.length);
+      }
+    });
+  };
+
+  const handleSendAndSnooze = async (snoozeHours = 48) => {
+    if (sending || sendingSnooze || !selectedDialog?.id) return;
+    const clean = composerText.trim();
+    if (!clean) return;
+    setSendingSnooze(true);
+    setScheduleMenuOpen(false);
+    try {
+      if (onSendAndSnooze) {
+        const outcome = await onSendAndSnooze(clean, snoozeHours);
+        if (outcome === "sent") {
+          setComposerText("");
+          if (textareaRef.current) textareaRef.current.style.height = "auto";
+          writeDraft(selectedDialog, "");
+          onDraftSaved();
+          onSetReplyTo(null);
+          flashToast(`Отправлено · Напомним через ${snoozeHours}ч`);
+        }
+        return;
+      }
+      const res = await sendAndSnoozeMessage(selectedDialog.id, clean, snoozeHours);
+      const sentMsg: ExtendedMessageItem = res?.message
+        ? { ...res.message }
+        : {
+            id: -Date.now(),
+            dialog_id: selectedDialog.id,
+            direction: "out",
+            text: clean,
+            sent_at: new Date().toISOString(),
+            is_read: false,
+            read_at: null,
+          };
+      setLocalSnoozedSentByDialog((prev) => ({
+        ...prev,
+        [selectedDialog.id]: [...(prev[selectedDialog.id] || []), sentMsg],
+      }));
+      setComposerText("");
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+      writeDraft(selectedDialog, "");
+      onDraftSaved();
+      onSetReplyTo(null);
+      flashToast(`Отправлено · Напомним через ${snoozeHours}ч (отменится при ответе)`);
+      window.__INBOX_V2_BRIDGE__?.refresh?.().catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Не удалось отправить + Snooze";
+      window.__CRM_BRIDGE__?.showToast?.(msg, "error");
+      flashToast(msg);
+    } finally {
+      setSendingSnooze(false);
     }
   };
 
@@ -2253,13 +2403,33 @@ export function ThreadPane({
                               if (numericMsgId) handleToggleReaction(numericMsgId, "❤️");
                             }}
                           >
-                            <VideoNotePlayer
-                              dialogId={selectedDialog?.id || 0}
-                              message={message}
-                              timeLabel={t}
-                              isOut={isOut}
-                              onTranscribe={handleTranscribe}
-                            />
+                            {(() => {
+                              const transcriptText = String(message.transcript_text || "").trim();
+                              const playerMsg = transcriptText
+                                ? { ...message, transcript_text: null, transcript_status: null }
+                                : message;
+                              return (
+                                <>
+                                  <VideoNotePlayer
+                                    dialogId={selectedDialog?.id || 0}
+                                    message={playerMsg}
+                                    timeLabel={t}
+                                    isOut={isOut}
+                                    onTranscribe={transcriptText ? undefined : handleTranscribe}
+                                  />
+                                  {transcriptText ? (
+                                    <CollapsibleTranscript
+                                      msgKey={key}
+                                      transcript={transcriptText}
+                                      engine={message.transcript_engine}
+                                      isVideoNote
+                                      collapsed={Boolean(collapsedTranscripts[key])}
+                                      onToggle={toggleTranscriptCollapse}
+                                    />
+                                  ) : null}
+                                </>
+                              );
+                            })()}
                           </div>
                         ) : (
                           <div
@@ -2303,11 +2473,30 @@ export function ThreadPane({
                             ) : null}
 
                             {mType === "voice" || mType === "audio" ? (
-                              <VoiceMessagePlayer
-                                dialogId={selectedDialog?.id || 0}
-                                message={message}
-                                onTranscribe={handleTranscribe}
-                              />
+                              (() => {
+                                const transcriptText = String(message.transcript_text || "").trim();
+                                const playerMsg = transcriptText
+                                  ? { ...message, transcript_text: null, transcript_status: null }
+                                  : message;
+                                return (
+                                  <>
+                                    <VoiceMessagePlayer
+                                      dialogId={selectedDialog?.id || 0}
+                                      message={playerMsg}
+                                      onTranscribe={transcriptText ? undefined : handleTranscribe}
+                                    />
+                                    {transcriptText ? (
+                                      <CollapsibleTranscript
+                                        msgKey={key}
+                                        transcript={transcriptText}
+                                        engine={message.transcript_engine}
+                                        collapsed={Boolean(collapsedTranscripts[key])}
+                                        onToggle={toggleTranscriptCollapse}
+                                      />
+                                    ) : null}
+                                  </>
+                                );
+                              })()
                             ) : mType === "photo" || mType === "album" ? (
                               <PhotoAlbumGrid
                                 dialogId={selectedDialog?.id || 0}
@@ -2573,6 +2762,19 @@ export function ThreadPane({
                     Карточка
                   </button>
                 </div>
+              ) : null}
+
+              {/* Grounded Human-in-the-Loop AI Co-Pilot Bar directly above #reply-text (never auto-sends) */}
+              {!noteMode && !editingMessage && !recording ? (
+                <AiCopilotBar
+                  dialogId={selectedDialog?.id ?? null}
+                  disabled={sending || sendingSnooze}
+                  onInsertDraft={handleInsertCopilotDraft}
+                  onToast={(msg, kind) => {
+                    window.__CRM_BRIDGE__?.showToast?.(msg, kind);
+                    flashToast(msg);
+                  }}
+                />
               ) : null}
 
               <form id="reply-form" className="reply-form" onSubmit={(ev) => handleSubmit(ev)}>
@@ -2983,6 +3185,25 @@ export function ThreadPane({
                                 <span>Завтра в 10:00</span>
                               </button>
                               <div className="pop-sep" />
+                              <div className="schedule-pop-head">
+                                <Clock size={12} aria-hidden="true" />
+                                <span>Отправить и напомнить (Send &amp; Snooze)</span>
+                              </div>
+                              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px", padding: "2px 6px 4px" }}>
+                                {[24, 48, 72].map((hrs) => (
+                                  <button
+                                    key={hrs}
+                                    type="button"
+                                    className="pop-item"
+                                    style={{ justifyContent: "center", fontSize: "11.5px" }}
+                                    disabled={sending || sendingSnooze}
+                                    onClick={() => void handleSendAndSnooze(hrs)}
+                                  >
+                                    +{hrs}ч
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="pop-sep" />
                               <div className="schedule-custom-row">
                                 <input
                                   type="datetime-local"
@@ -3012,12 +3233,33 @@ export function ThreadPane({
                         </div>
                       ) : null}
 
+                      {/* Compact 1-click Send & Snooze (+48h) option next to Send button */}
+                      {hasText && !editingMessage && !noteMode ? (
+                        <button
+                          type="button"
+                          id="reply-send-snooze-btn"
+                          className="send-snooze-btn"
+                          data-send-snooze="48"
+                          disabled={sending || sendingSnooze}
+                          title="Отправить сейчас и напомнить через 48ч (авто-отмена при ответе клиента)"
+                          aria-label="Отправить и напомнить через 48 часов"
+                          onClick={() => void handleSendAndSnooze(48)}
+                        >
+                          {sendingSnooze ? (
+                            <Loader2 size={12} className="v7-spin" aria-hidden="true" />
+                          ) : (
+                            <Clock size={12} aria-hidden="true" />
+                          )}
+                          <span>Отправить + 48ч</span>
+                        </button>
+                      ) : null}
+
                       {/* Primary Send / Save Button (always mounted with #reply-submit-btn; long-press opens schedule) */}
                       <button
                         type="submit"
                         id="reply-submit-btn"
                         className={`send-btn${hasText || editingMessage ? " is-ready" : " is-idle"}`}
-                        disabled={sending}
+                        disabled={sending || sendingSnooze}
                         title={
                           editingMessage
                             ? "Сохранить изменения"
