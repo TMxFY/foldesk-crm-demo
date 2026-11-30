@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CalendarClock, Pencil, Search, UserPlus } from "lucide-react";
+import { CalendarClock, Check, CheckCheck, Pencil, Search, UserPlus } from "lucide-react";
 import { apiFetch, fetchAccountsApi } from "../api";
 import type { AccountItem } from "../types";
 import { accountDisplayHandle, isAccountDead } from "../utils/format";
@@ -12,6 +12,11 @@ import {
   type CampaignRaw,
   type CampaignRecipientRaw,
 } from "./OutreachModalsV7";
+
+type CampaignRecipient = CampaignRecipientRaw & {
+  is_read?: boolean;
+  read_at?: string | null;
+};
 
 type CampaignStatusFilter = "all" | "running" | "paused" | "draft" | "completed";
 type InspectorTab = "chain" | "recipients" | "settings";
@@ -470,8 +475,8 @@ export function OutreachV7() {
     selected && detailCampaign && Number(detailCampaign.id) === Number(selected.id),
   );
 
-  const recipients = useMemo(
-    () => (Array.isArray(activeDetail?.recipients) ? activeDetail.recipients : []),
+  const recipients = useMemo<CampaignRecipient[]>(
+    () => (Array.isArray(activeDetail?.recipients) ? (activeDetail.recipients as CampaignRecipient[]) : []),
     [activeDetail],
   );
 
@@ -968,16 +973,22 @@ export function OutreachV7() {
                           : rec.phone || (rec.telegram_user_id ? `ID ${rec.telegram_user_id}` : "—");
                         const title = rec.name || cleanHandle;
                         const errMsg = rec.error || rec.error_text;
+                        const recStatus = String(rec.status || "").toLowerCase();
+                        const isSentRecipient =
+                          Number(rec.current_step || 0) >= 1 ||
+                          Boolean(rec.last_sent_at) ||
+                          recStatus === "in_progress" ||
+                          recStatus === "completed" ||
+                          recStatus === "replied";
+                        const isReadRecipient = Boolean(rec.is_read || rec.read_at || recStatus === "replied");
                         return (
                           <div
                             key={String(rec.id ?? `${activeDetail.id}-rec-${idx}`)}
+                            className="v7-recipient-row"
                             style={{
-                              padding: "9px 11px",
-                              borderRadius: 10,
-                              background: "var(--bg-surface)",
-                              border: "1px solid var(--hairline)",
-                              display: "flex",
                               flexDirection: "column",
+                              alignItems: "stretch",
+                              justifyContent: "flex-start",
                               gap: 4,
                             }}
                           >
@@ -996,7 +1007,7 @@ export function OutreachV7() {
                                 ) : null}
                               </div>
 
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
                                 <span
                                   className="status-chip-sm"
                                   style={{ fontFamily: "var(--font-mono)" }}
@@ -1004,6 +1015,23 @@ export function OutreachV7() {
                                   step == {Number(rec.current_step ?? 0)}
                                 </span>
                                 {recipientStatusPill(rec.status)}
+                                {isSentRecipient ? (
+                                  isReadRecipient ? (
+                                    <span
+                                      className="read-pill-sm is-read"
+                                      title={rec.read_at ? `Прочитал: ${rec.read_at}` : "Лид прочитал"}
+                                    >
+                                      <CheckCheck size={11} strokeWidth={2.3} aria-hidden="true" /> Прочитал
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="read-pill-sm is-unread"
+                                      title="Отправлено, лид ещё не прочитал"
+                                    >
+                                      <Check size={11} strokeWidth={2.2} aria-hidden="true" /> Не прочитал
+                                    </span>
+                                  )
+                                ) : null}
                               </div>
                             </div>
 

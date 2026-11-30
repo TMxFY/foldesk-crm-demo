@@ -9,7 +9,7 @@ import re
 import secrets
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.parse
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from app.db import as_dict, locked_conn, utc_now
 from app.runtime_config import is_ephemeral_runtime
+from app.static_assets import compute_static_asset_version
 from app.security import (
     MAX_TRACKED_IPS,
     _PUBLIC_EXACT_PATHS,
@@ -709,18 +710,29 @@ class AuthRegisterIn(BaseModel):
     role: str = "operator"
 
 
-def register_auth_routes(app: FastAPI, templates: Any) -> None:
+def register_auth_routes(
+    app: FastAPI,
+    templates: Any,
+    asset_version_fn: Callable[[], str] | None = None,
+) -> None:
+    resolve_asset_v = asset_version_fn or compute_static_asset_version
+
     @app.get("/login", response_class=HTMLResponse)
     def login_page(request: Request):
         login_tpl = templates.env.loader.searchpath[0] if templates.env.loader else ""
         from pathlib import Path
 
+        asset_v = resolve_asset_v()
         if login_tpl and (Path(login_tpl) / "login.html").exists():
-            return templates.TemplateResponse(request, "login.html", {"request": request})
+            return templates.TemplateResponse(
+                request,
+                "login.html",
+                {"request": request, "asset_v": asset_v},
+            )
         return templates.TemplateResponse(
             request,
             "index.html",
-            {"request": request, "default_view_mode": "sheet"},
+            {"request": request, "default_view_mode": "sheet", "asset_v": asset_v},
         )
 
     @app.get("/api/auth/me")

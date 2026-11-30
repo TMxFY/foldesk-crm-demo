@@ -46,6 +46,17 @@ def _add_hours_iso(iso_str: str | None, hours: int | None) -> str | None:
     return target.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _dialogs_has_read_outbox_col(conn) -> bool:
+    try:
+        cols = {
+            str(r["name"] if hasattr(r, "keys") else r[1])
+            for r in conn.execute("PRAGMA table_info(dialogs)").fetchall()
+        }
+        return "read_outbox_max_id" in cols
+    except Exception:
+        return False
+
+
 def _build_enrich_cache(conn) -> dict:
     rec_by_lid: dict[int, dict] = {}
     rec_by_tg: dict[int, dict] = {}
@@ -85,10 +96,16 @@ def _build_enrich_cache(conn) -> dict:
     dlg_by_uname: dict[str, dict] = {}
     dlg_by_phone: dict[str, dict] = {}
 
+    read_outbox_sql = (
+        "COALESCE(d.read_outbox_max_id, 0) AS read_outbox_max_id"
+        if _dialogs_has_read_outbox_col(conn)
+        else "0 AS read_outbox_max_id"
+    )
     dlg_rows = conn.execute(
-        """
+        f"""
         SELECT d.id, d.account_id, d.lead_id, d.peer_id, d.username, d.phone,
-               d.last_message_at, d.last_message_preview, d.last_from_peer
+               d.last_message_at, d.last_message_preview, d.last_from_peer,
+               {read_outbox_sql}
         FROM dialogs d
         WHERE d.peer_type = 'user'
         ORDER BY d.last_message_at DESC, d.id DESC
@@ -108,6 +125,26 @@ def _build_enrich_cache(conn) -> dict:
         if ph:
             dlg_by_phone.setdefault(ph, dd)
 
+    msg_stats_by_dlg: dict[int, tuple[int, int, int]] = {}
+    for mr in conn.execute(
+        """
+        SELECT dialog_id,
+               MAX(CASE WHEN direction = 'out' THEN COALESCE(telegram_message_id, 0) ELSE 0 END) AS max_out_tg_id,
+               SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS out_count,
+               SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS in_count
+        FROM messages
+        GROUP BY dialog_id
+        """
+    ).fetchall():
+        did = mr["dialog_id"]
+        if did is None:
+            continue
+        msg_stats_by_dlg[int(did)] = (
+            int(mr["max_out_tg_id"] or 0),
+            int(mr["out_count"] or 0),
+            int(mr["in_count"] or 0),
+        )
+
     acc_by_id: dict[int, dict] = {}
     for r in conn.execute("SELECT id, phone, telegram_name, telegram_username FROM accounts").fetchall():
         ad = as_dict(r)
@@ -123,6 +160,7 @@ def _build_enrich_cache(conn) -> dict:
         "dlg_by_tg": dlg_by_tg,
         "dlg_by_uname": dlg_by_uname,
         "dlg_by_phone": dlg_by_phone,
+        "msg_stats_by_dlg": msg_stats_by_dlg,
         "acc_by_id": acc_by_id,
     }
 
@@ -246,9 +284,15 @@ def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | N
 
         dlg_row = None
         if dlg_clauses:
+            read_outbox_sql = (
+                "COALESCE(d.read_outbox_max_id, 0) AS read_outbox_max_id"
+                if _dialogs_has_read_outbox_col(conn)
+                else "0 AS read_outbox_max_id"
+            )
             dlg_row = conn.execute(
                 f"""
-                SELECT d.id, d.account_id, d.last_message_at, d.last_message_preview, d.last_from_peer
+                SELECT d.id, d.account_id, d.last_message_at, d.last_message_preview, d.last_from_peer,
+                       {read_outbox_sql}
                 FROM dialogs d
                 WHERE d.peer_type = 'user' AND ({' OR '.join(dlg_clauses)})
                 ORDER BY (d.id = ?) DESC, (d.lead_id = ?) DESC, d.last_message_at DESC, d.id DESC
@@ -274,6 +318,72 @@ def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | N
         data["last_message_at"] = None
         data["last_message_preview"] = None
         data["last_from_peer"] = None
+
+    max_out_tg_id = 0
+    out_count = 0
+    in_count = 0
+    matched_dlg_id = (
+        int(dlg["id"]) if (dlg is not None and dlg.get("id") is not None) else None
+    )
+    if matched_dlg_id is not None:
+        if cache is not None:
+            max_out_tg_id, out_count, in_count = cache.get("msg_stats_by_dlg", {}).get(
+                matched_dlg_id, (0, 0, 0)
+            )
+        else:
+            mstat_row = conn.execute(
+                """
+                SELECT
+                    MAX(CASE WHEN direction = 'out' THEN COALESCE(telegram_message_id, 0) ELSE 0 END) AS max_out_tg_id,
+                    SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS out_count,
+                    SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS in_count
+                FROM messages
+                WHERE dialog_id = ?
+                """,
+                (matched_dlg_id,),
+            ).fetchone()
+            if mstat_row is not None:
+                max_out_tg_id = int(mstat_row["max_out_tg_id"] or 0)
+                out_count = int(mstat_row["out_count"] or 0)
+                in_count = int(mstat_row["in_count"] or 0)
+
+    read_outbox_max_id = int((dlg or {}).get("read_outbox_max_id") or 0)
+    rec_read_at = (
+        (str(rec.get("read_at")).strip() or None)
+        if (rec and rec.get("read_at"))
+        else None
+    )
+    has_replied = bool(
+        (dlg and int(dlg.get("last_from_peer") or 0) == 1)
+        or (rec and str(rec.get("status") or "").strip().lower() == "replied")
+    )
+    has_outgoing = bool(
+        (out_count > 0)
+        or (
+            dlg
+            and int(dlg.get("last_from_peer") or 0) == 0
+            and (dlg.get("last_message_preview") or dlg.get("last_message_at"))
+        )
+        or (rec and int(rec.get("current_step") or 0) >= 1)
+    )
+    if has_replied:
+        read_status = "replied"
+        last_message_is_read = True
+    elif has_outgoing:
+        if max_out_tg_id > 0 and read_outbox_max_id > 0:
+            is_read = bool(max_out_tg_id <= read_outbox_max_id)
+        else:
+            is_read = bool(rec_read_at)
+        read_status = "read" if is_read else "unread"
+        last_message_is_read = is_read
+    else:
+        read_status = "not_sent"
+        last_message_is_read = None
+
+    data["read_status"] = read_status
+    data["last_message_is_read"] = last_message_is_read
+    data["read_at"] = rec_read_at
+    data["read_outbox_max_id"] = read_outbox_max_id
 
     eff_dialog_id = data.get("dialog_id")
     if eff_dialog_id is not None and not data.get("avatar_url"):
@@ -2205,7 +2315,14 @@ def get_client_full_profile(
             outreach_rows.append(rd)
 
     recent_messages: list[dict] = []
-    latest_msg_by_dlg: dict[int, tuple[str, str]] = {}
+    latest_msg_by_dlg: dict[int, tuple[str, str, str]] = {}
+    latest_in_key_by_dlg: dict[int, tuple[str, int]] = {}
+    has_read_outbox = _dialogs_has_read_outbox_col(conn)
+    outbox_max_by_dlg: dict[int, int] = {
+        int(d["id"]): (int(d.get("read_outbox_max_id") or 0) if has_read_outbox else 0)
+        for d in client_dialogs
+        if d.get("id") is not None
+    }
     dlg_ids = [int(d["id"]) for d in client_dialogs]
     if dlg_ids:
         ph_ids = ",".join("?" for _ in dlg_ids)
@@ -2224,7 +2341,7 @@ def get_client_full_profile(
             recent_messages.append(as_dict(mr))
         for lr in conn.execute(
             f"""
-            SELECT dialog_id, direction, sent_at, text
+            SELECT id, dialog_id, direction, sent_at, text
             FROM messages
             WHERE dialog_id IN ({ph_ids})
             ORDER BY REPLACE(COALESCE(sent_at, ''), ' ', 'T') DESC, id DESC
@@ -2238,6 +2355,11 @@ def get_client_full_profile(
             prev_pair = latest_msg_by_dlg.get(did_val)
             if prev_pair is None or ts_val > prev_pair[0]:
                 latest_msg_by_dlg[did_val] = (ts_val, txt_val, dir_val)
+            if dir_val == "in":
+                in_key = (ts_val, int(lr["id"] or 0))
+                prev_in_key = latest_in_key_by_dlg.get(did_val)
+                if prev_in_key is None or in_key > prev_in_key:
+                    latest_in_key_by_dlg[did_val] = in_key
 
     extra_in = 0
     extra_out = 0
@@ -2272,6 +2394,10 @@ def get_client_full_profile(
             )
             if snap_dir == "in":
                 extra_in += 1
+                snap_in_key = (_norm_ts(snap_at), 10**18)
+                prev_in_key = latest_in_key_by_dlg.get(did_val)
+                if prev_in_key is None or snap_in_key > prev_in_key:
+                    latest_in_key_by_dlg[did_val] = snap_in_key
             else:
                 extra_out += 1
     if recent_messages:
@@ -2280,6 +2406,27 @@ def get_client_full_profile(
             reverse=True,
         )
         recent_messages = recent_messages[:15]
+        for m in recent_messages:
+            if str(m.get("direction") or "") == "out":
+                did_val = int(m.get("dialog_id") or 0)
+                outbox_max = outbox_max_by_dlg.get(did_val, 0)
+                tg_id_val = int(m.get("telegram_message_id") or 0)
+                read_by_outbox = bool(
+                    outbox_max > 0 and tg_id_val > 0 and tg_id_val <= outbox_max
+                )
+                msg_key = (
+                    _norm_ts(m.get("sent_at")),
+                    10**18 if m.get("is_snapshot_preview") else int(m.get("id") or 0),
+                )
+                latest_in_key = latest_in_key_by_dlg.get(did_val)
+                read_by_later_reply = bool(
+                    latest_in_key is not None and latest_in_key > msg_key
+                )
+                m["is_read"] = bool(
+                    m.get("read_at") or read_by_outbox or read_by_later_reply
+                )
+            else:
+                m["is_read"] = False
 
     reminders: list[dict] = []
     if eff_lid is not None:

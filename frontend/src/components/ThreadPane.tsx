@@ -1426,6 +1426,60 @@ export function ThreadPane({
     ? `${otherPresence[0].user_name} в чате`
     : "";
 
+  const threadReadState = useMemo(() => {
+    const nonDeleted = effectiveMessages.filter((m) => !m.deleted_at && m.direction !== "note");
+    const lastMsg = nonDeleted.length ? nonDeleted[nonDeleted.length - 1] : null;
+    let lastOutMsg: ExtendedMessageItem | null = null;
+    for (let i = nonDeleted.length - 1; i >= 0; i -= 1) {
+      if (nonDeleted[i].direction === "out") {
+        lastOutMsg = nonDeleted[i];
+        break;
+      }
+    }
+    const isLastOut =
+      lastMsg?.direction === "out" ||
+      (!lastMsg &&
+        Boolean(selectedDialog) &&
+        (selectedDialog?.last_message_direction === "out" ||
+          (Number(selectedDialog?.last_from_peer || 0) === 0 &&
+            Boolean(selectedDialog?.last_message_preview))));
+    const readOutboxMaxId = Math.max(
+      Number(selectedDialog?.read_outbox_max_id || 0),
+      Number(selectedLead?.read_outbox_max_id || 0),
+    );
+    const lastOutTgId = Number(lastOutMsg?.telegram_message_id || 0);
+    const lastOutReadByOutbox =
+      readOutboxMaxId > 0 && lastOutTgId > 0 && lastOutTgId <= readOutboxMaxId;
+    let latestOutRead = false;
+    if (lastOutMsg) {
+      if (lastOutMsg.localStatus === "sending" || lastOutMsg.localStatus === "failed") {
+        latestOutRead = false;
+      } else {
+        latestOutRead = Boolean(
+          lastOutMsg.is_read === true || lastOutMsg.read_at || lastOutReadByOutbox,
+        );
+      }
+    } else if (selectedDialog?.last_message_is_read === false) {
+      latestOutRead = false;
+    } else {
+      latestOutRead = Boolean(
+        selectedDialog?.last_message_is_read || selectedLead?.read_status === "read",
+      );
+    }
+    const latestUnrepliedOutKey =
+      lastMsg?.direction === "out" && lastOutMsg ? messageIdentityKey(lastOutMsg) : null;
+    return {
+      showHeaderPill: isLastOut,
+      latestOutRead,
+      latestUnrepliedOutKey,
+    };
+  }, [
+    effectiveMessages,
+    selectedDialog,
+    selectedLead?.read_outbox_max_id,
+    selectedLead?.read_status,
+  ]);
+
   const closeAllOverlays = () => {
     setContextMenu((cur) => (cur.open ? { ...cur, open: false } : cur));
     setMacroMenuOpen(false);
@@ -1513,7 +1567,7 @@ export function ThreadPane({
                       {provider === "whatsapp" ? (
                         <span className="channel-badge channel-wa">WA</span>
                       ) : null}
-                      <span>{contactCompany || contactHandle || "Telegram"}</span>
+                      <span className="thread-subtitle-text">{contactCompany || contactHandle || "Telegram"}</span>
                       {extDialog?.online ? (
                         <>
                           <span>·</span>
@@ -1533,6 +1587,23 @@ export function ThreadPane({
                             {presenceLabel}
                           </span>
                         </>
+                      ) : null}
+                      {threadReadState.showHeaderPill ? (
+                        threadReadState.latestOutRead ? (
+                          <span
+                            className="thread-read-pill is-read"
+                            title="Лид прочитал последнее сообщение"
+                          >
+                            <CheckCheck size={12} strokeWidth={2.4} aria-hidden="true" /> Прочитал
+                          </span>
+                        ) : (
+                          <span
+                            className="thread-read-pill is-unread"
+                            title="Лид ещё не прочитал последнее сообщение"
+                          >
+                            <Check size={12} strokeWidth={2.2} aria-hidden="true" /> Не прочитал
+                          </span>
+                        )
                       ) : null}
                     </div>
                   </div>
@@ -2351,7 +2422,24 @@ export function ThreadPane({
                                 </button>
                               ) : isOut ? (
                                 (() => {
-                                  const isRead = Boolean(message.is_read || message.read_at);
+                                  const readOutboxMaxId = Math.max(
+                                    Number(selectedDialog?.read_outbox_max_id || 0),
+                                    Number(selectedLead?.read_outbox_max_id || 0),
+                                  );
+                                  const tgMsgId = Number(message.telegram_message_id || 0);
+                                  const isReadByOutbox =
+                                    readOutboxMaxId > 0 && tgMsgId > 0 && tgMsgId <= readOutboxMaxId;
+                                  const isLatestUnrepliedOut =
+                                    Boolean(threadReadState.latestUnrepliedOutKey) &&
+                                    key === threadReadState.latestUnrepliedOutKey;
+                                  const isRead =
+                                    !message.localStatus &&
+                                    Boolean(
+                                      message.is_read === true ||
+                                        message.read_at ||
+                                        isReadByOutbox ||
+                                        (isLatestUnrepliedOut && threadReadState.latestOutRead),
+                                    );
                                   return (
                                     <span
                                       className={`msg-read-check${isRead ? " is-read" : ""}`}
@@ -2368,6 +2456,11 @@ export function ThreadPane({
                                       ) : (
                                         <Check size={13} strokeWidth={2} aria-hidden="true" />
                                       )}
+                                      {isLatestUnrepliedOut ? (
+                                        <span className="msg-read-label">
+                                          {isRead ? "Прочитано" : "Не прочитано"}
+                                        </span>
+                                      ) : null}
                                     </span>
                                   );
                                 })()

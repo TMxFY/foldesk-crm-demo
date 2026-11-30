@@ -1166,14 +1166,14 @@ export function DialogListPane({
                               className={`chat-read-check${dialog.last_message_is_read ? " is-read" : ""}`}
                               title={
                                 dialog.last_message_is_read
-                                  ? "Прочитано собеседником"
-                                  : "Отправлено (не прочитано)"
+                                  ? "Лид прочитал"
+                                  : "Лид ещё не прочитал"
                               }
                             >
                               {dialog.last_message_is_read ? (
-                                <CheckCheck size={13} strokeWidth={2.2} aria-hidden="true" />
+                                <CheckCheck size={14} strokeWidth={2.4} aria-hidden="true" />
                               ) : (
-                                <Check size={12} strokeWidth={2} aria-hidden="true" />
+                                <Check size={13} strokeWidth={2} aria-hidden="true" />
                               )}
                             </span>
                           ) : null}

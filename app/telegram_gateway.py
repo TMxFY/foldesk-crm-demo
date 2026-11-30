@@ -605,6 +605,12 @@ class TelegramGateway(ABC):
         """Last personal-dialog messages, oldest first. Not groups or channels."""
         raise GatewayError("История не подключена")
 
+    async def fetch_peer_read_outbox_max_id(
+        self, session_path: str, peer_id
+    ) -> int | None:
+        """Best-effort live fetch of Telegram dialog read_outbox_max_id for a peer."""
+        return None
+
     async def watch_private(
         self, session_path: str, on_message, on_read=None, on_outgoing=None
     ) -> None:
@@ -3875,6 +3881,80 @@ class TelethonGateway(TelegramGateway):
                     if owned:
                         await self._close(session_path)
             raise GatewayError("Не удалось прочитать историю")
+
+    async def fetch_peer_read_outbox_max_id(
+        self, session_path: str, peer_id
+    ) -> int | None:
+        from telethon.tl.functions.messages import GetPeerDialogsRequest
+        from telethon.tl.types import InputDialogPeer
+
+        if peer_id is None or isinstance(peer_id, bool):
+            return None
+        if isinstance(peer_id, int):
+            target: int | str = peer_id
+        else:
+            raw_peer = str(peer_id).strip()
+            if not raw_peer:
+                return None
+            if raw_peer.lstrip("-").isdigit():
+                try:
+                    target = int(raw_peer)
+                except (TypeError, ValueError):
+                    return None
+            else:
+                target = raw_peer
+        if not target:
+            return None
+
+        timeout_s = min(6.0, float(getattr(self, "_rpc_timeout", 6.0) or 6.0))
+        should_close = False
+        try:
+            async with asyncio.timeout(timeout_s):
+                async with self._session_lock(session_path):
+                    client = None
+                    owned = False
+                    try:
+                        client, owned = await self._open(session_path)
+                        should_close = bool(owned)
+                        input_peer = await client.get_input_entity(target)
+                        res = await client(
+                            GetPeerDialogsRequest(
+                                peers=[InputDialogPeer(peer=input_peer)]
+                            )
+                        )
+                        dialogs = getattr(res, "dialogs", None) or []
+                        if not dialogs:
+                            return None
+                        dlg = dialogs[0]
+                        return int(getattr(dlg, "read_outbox_max_id", 0) or 0)
+                    except asyncio.CancelledError:
+                        raise
+                    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                        is_conn_err = isinstance(exc, ConnectionError) or (
+                            isinstance(exc, OSError) and not isinstance(exc, TimeoutError)
+                        )
+                        if client is not None and (is_conn_err or not client.is_connected()):
+                            await self._drop_zombie_client_unlocked(session_path)
+                        return None
+                    except Exception as exc:
+                        if _classify_session_error(exc).get("health") in (
+                            "unauthorized",
+                            "banned",
+                        ):
+                            await self._evict_client_unlocked(session_path)
+                        return None
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.TimeoutError, TimeoutError):
+            return None
+        except Exception:
+            return None
+        finally:
+            if should_close:
+                try:
+                    await self._close(session_path)
+                except Exception:
+                    pass
 
     async def _history(self, client, peer_id, limit: int, session_path: str | None = None) -> list:
         # get_messages is newest-first. A channel or chat id is not a personal dialog.
