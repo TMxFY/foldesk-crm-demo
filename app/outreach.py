@@ -43,6 +43,11 @@ from app.db import (
 logger = logging.getLogger(__name__)
 PREWARM_STORIES_TIMEOUT_SEC: float = 8.0
 MAX_TG_PHONE_DIRECT_PER_ACCOUNT_DAY: int = 5
+MAX_TG_SEND_TIMEOUT_RETRIES: int = 3
+TG_PAID_STARS_REROUTED_ERROR = "tg_paid_stars_rerouted"
+TG_NON_PRIVATE_BLOCKED_ERROR = "blocked_non_private_chat"
+TG_PHONE_DIRECT_BLOCKED_ERROR = "tg_phone_direct_blocked_non_disposable"
+TG_PREMIUM_REQUIRED_ERROR = "tg_premium_required_no_premium_account"
 ICP_GUARD_ERROR = "Остановлено ICP-фильтром: нерелевантный профиль или пустой продукт"
 QUARANTINED_SOURCE_ERROR = "Источник поставлен на авто-карантин из-за жалоб/низкого качества"
 from app.inbox import (
@@ -52,6 +57,764 @@ from app.inbox import (
     stop_outreach_on_reply,
 )
 from app.telegram_gateway import _normalize_phone_e164, parse_spambot_details
+
+
+def _import_tg_outreach_guards():
+    try:
+        from app import tg_outreach_guards as mod
+
+        return mod
+    except ImportError:
+        return None
+
+
+def _is_tg_send_timeout_error(exc: BaseException | None) -> bool:
+    if exc is None:
+        return False
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    blob = (
+        f"{exc.__class__.__name__} "
+        f"{cause.__class__.__name__ if cause is not None else ''} "
+        f"{cause or ''} {exc}"
+    ).casefold()
+    return any(
+        marker in blob
+        for marker in (
+            "таймаут отправки в telegram",
+            "таймаут отправки по телефону",
+            "таймаут отправки медиа",
+            "таймаут",
+            "timed out",
+            "timedout",
+            "timeout",
+        )
+    )
+
+
+async def _tg_send_with_timeout_retry(
+    send_coro_factory,
+    *,
+    max_retries: int = MAX_TG_SEND_TIMEOUT_RETRIES,
+    base_delay_sec: float = 0.5,
+    max_delay_sec: float = 4.0,
+) -> dict:
+    """Retry transient Telegram send timeouts with short jittered exponential backoff."""
+    retries_allowed = max(0, int(max_retries))
+    attempt = 0
+    while True:
+        try:
+            return await send_coro_factory()
+        except Exception as exc:
+            if attempt >= retries_allowed or not _is_tg_send_timeout_error(exc):
+                raise
+            attempt += 1
+            logger.warning(
+                "Transient TG send timeout (retry %d/%d): %s",
+                attempt,
+                retries_allowed,
+                exc,
+            )
+            if os.environ.get("CRMTG_FORCE_NO_JITTER") != "1":
+                delay = min(float(max_delay_sec), float(base_delay_sec) * (2 ** (attempt - 1)))
+                delay *= random.uniform(0.75, 1.25)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+
+def _guard_classify_account_sim_geo(phone: str | None) -> str:
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "classify_account_sim_geo", None) if mod is not None else None
+    if callable(fn):
+        return str(fn(phone) or "OTHER")
+    raw = re.sub(r"[^\d+]", "", str(phone or "").strip())
+    if raw and not raw.startswith("+"):
+        raw = "+" + raw
+    if not raw:
+        return "OTHER"
+    if raw.startswith("+888"):
+        return "FRAGMENT"
+    if raw.startswith("+998"):
+        return "UZ"
+    if raw.startswith("+90"):
+        return "TR"
+    if raw.startswith(("+971", "+966", "+974", "+965", "+973", "+968")):
+        return "MENA"
+    if raw.startswith(("+7", "+375")):
+        return "CIS"
+    if raw.startswith("+1"):
+        return "US"
+    if raw.startswith(
+        (
+            "+44",
+            "+49",
+            "+33",
+            "+34",
+            "+31",
+            "+48",
+            "+381",
+            "+39",
+            "+351",
+            "+46",
+            "+45",
+            "+43",
+            "+41",
+            "+32",
+            "+353",
+            "+420",
+        )
+    ):
+        return "EU"
+    return "OTHER"
+
+
+def _campaign_allows_cis_sim_override(conn, camp: Mapping[str, Any]) -> bool:
+    if camp.get("allow_cis_sim_for_en"):
+        return True
+    raw_custom = camp.get("custom_step_templates_json")
+    if raw_custom:
+        try:
+            parsed = json.loads(raw_custom) if isinstance(raw_custom, str) else raw_custom
+            if isinstance(parsed, Mapping) and parsed.get("allow_cis_sim_for_en"):
+                return True
+        except (TypeError, ValueError):
+            logger.debug("Invalid custom_step_templates_json while checking allow_cis_sim_for_en")
+    cid = safe_int(camp.get("id"))
+    if cid is not None and conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT value FROM kv_settings WHERE key = ?",
+                (f"campaign_allow_cis_sim:{cid}",),
+            ).fetchone()
+            if row is not None and str(row["value"] or "").strip().lower() in ("1", "true", "yes"):
+                return True
+        except sqlite3.Error as exc:
+            logger.debug("Failed reading campaign_allow_cis_sim kv for %s: %s", cid, exc)
+    return False
+
+
+def _is_cis_geo_restricted_campaign(conn, camp: Mapping[str, Any]) -> bool:
+    """Return True for Whales EN / GCC / MENA / AR campaigns where +7 CIS SIMs are excluded unless opted in."""
+    if _campaign_allows_cis_sim_override(conn, camp):
+        return False
+    seg = str(camp.get("segment") or "").strip().lower()
+    lang = str(camp.get("language") or "").strip().lower()
+    prof = str(camp.get("copy_profile") or "").strip().lower()
+    name = str(camp.get("name") or "").strip().lower()
+    if seg in ("whale", "gcc_mena"):
+        return True
+    if lang == "ar":
+        return True
+    if prof in ("whale_mass", "whale_egobreak", "whale_ab", "gcc_mena_ar", "gcc_mena_en"):
+        return True
+    if re.search(r"\bwhales?\b|\bgcc\b|\bmena\b", name):
+        return True
+    return False
+
+
+def _guard_is_account_geo_allowed_for_campaign(
+    account: Mapping[str, Any], campaign: Mapping[str, Any]
+) -> tuple[bool, str]:
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "is_account_geo_allowed_for_campaign", None) if mod is not None else None
+    if callable(fn):
+        ok, reason = fn(dict(account), dict(campaign))
+        return bool(ok), str(reason or "")
+    sim_geo = _guard_classify_account_sim_geo(account.get("phone"))
+    if sim_geo != "CIS":
+        return True, "ok"
+    if campaign.get("allow_cis_sim_for_en"):
+        return True, "cis_override"
+    seg = str(campaign.get("segment") or "").strip().lower()
+    lang = str(campaign.get("language") or "").strip().lower()
+    name = str(campaign.get("name") or "").strip().lower()
+    if (
+        seg in ("whale", "gcc_mena")
+        or lang in ("en", "ar")
+        or bool(re.search(r"\bwhales?\b|\bgcc\b|\bmena\b", name))
+    ):
+        return False, "cis_sim_blocked_for_en_gcc"
+    return True, "ok"
+
+
+def _guard_is_private_human_tg_target(entity_or_meta: Mapping[str, Any]) -> tuple[bool, str]:
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "is_private_human_tg_target", None) if mod is not None else None
+    if callable(fn):
+        ok, reason = fn(dict(entity_or_meta))
+        return bool(ok), str(reason or "")
+    peer_type = str(
+        entity_or_meta.get("peer_type") or entity_or_meta.get("tg_entity_type") or ""
+    ).strip().lower()
+    if peer_type and peer_type not in ("user", "private"):
+        return False, f"non_private_peer_type:{peer_type}"
+    for flag in (
+        "is_channel",
+        "is_broadcast",
+        "broadcast",
+        "is_megagroup",
+        "megagroup",
+        "is_group",
+        "is_bot",
+        "bot",
+        "deleted",
+        "is_deleted",
+        "unverified_guess",
+        "is_guessed",
+        "guessed",
+        "heuristic_guess",
+        "handle_guessed",
+    ):
+        if entity_or_meta.get(flag):
+            return False, f"blocked_flag:{flag}"
+    for ver_flag in ("username_verified", "handle_verified"):
+        if entity_or_meta.get(ver_flag) is False:
+            return False, "blocked_unverified_guess"
+    raw_uname = str(entity_or_meta.get("username") or "").strip()
+    clean_u = raw_uname.lstrip("@").strip().lower()
+    if clean_u:
+        if clean_u.endswith("bot"):
+            return False, "bot_username"
+        if clean_u.startswith("+") or "joinchat" in clean_u or "/s/" in raw_uname.lower():
+            return False, "channel_or_invite_link"
+        if re.search(
+            r"(?:official(?:community|channel|group|chat|news|announcements)?|"
+            r"_(?:channel|community|group|chat|news|broadcast|announcements|megagroup|supergroup|updates))$",
+            clean_u,
+            re.IGNORECASE,
+        ):
+            return False, "blocked_non_private_chat"
+    raw_tid = entity_or_meta.get("telegram_user_id")
+    if raw_tid is not None and not isinstance(raw_tid, bool):
+        try:
+            if int(raw_tid) < 0:
+                return False, "negative_group_or_channel_peer_id"
+        except (TypeError, ValueError):
+            logger.debug("Non-int telegram_user_id in private check: %r", raw_tid)
+    return True, "ok"
+
+
+def _guard_evaluate_contact_requirement(req_info: Mapping[str, Any] | None) -> dict[str, Any]:
+    info = dict(req_info or {})
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "evaluate_contact_requirement", None) if mod is not None else None
+    if callable(fn):
+        res = fn(info)
+        if isinstance(res, Mapping):
+            return dict(res)
+    kind = str(info.get("kind") or "unknown").strip().lower()
+    try:
+        stars_amount = max(0, int(info.get("stars_amount") or 0))
+    except (TypeError, ValueError):
+        stars_amount = 0
+    if kind == "paid_stars" or stars_amount > 0:
+        return {
+            "action": "reroute_multichannel",
+            "reason": TG_PAID_STARS_REROUTED_ERROR,
+            "stars_amount": stars_amount,
+        }
+    if kind == "premium_only":
+        return {
+            "action": "require_premium",
+            "reason": "tg_premium_only",
+            "stars_amount": 0,
+        }
+    return {
+        "action": "send",
+        "reason": "free_or_unknown",
+        "stars_amount": 0,
+    }
+
+
+def _guard_is_phone_direct_allowed_on_account(account: Mapping[str, Any]) -> tuple[bool, str]:
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "is_phone_direct_allowed_on_account", None) if mod is not None else None
+    if callable(fn):
+        ok, reason = fn(dict(account))
+        return bool(ok), str(reason or "")
+    scope = str(account.get("access_scope") or "").strip().lower()
+    if scope == "phone_disposable":
+        return True, "phone_disposable"
+    return False, TG_PHONE_DIRECT_BLOCKED_ERROR
+
+
+def _guard_failover_dead_account_pending(
+    conn, dead_account_id: int, *, now_iso: str | None = None
+) -> dict[str, Any]:
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "failover_dead_account_pending", None) if mod is not None else None
+    if callable(fn):
+        return dict(fn(conn, int(dead_account_id), now_iso=now_iso))
+    now_ts = now_iso or utc_now()
+    dead_id = int(dead_account_id)
+    pending_rows = conn.execute(
+        """
+        SELECT id, campaign_id
+        FROM campaign_recipients
+        WHERE assigned_account_id = ?
+          AND COALESCE(current_step, 0) = 0
+          AND status IN ('pending', 'queued')
+        ORDER BY id ASC
+        """,
+        (dead_id,),
+    ).fetchall()
+    if not pending_rows:
+        return {
+            "dead_account_id": dead_id,
+            "reassigned": 0,
+            "unassigned": 0,
+            "by_target_account": {},
+        }
+    reassigned = 0
+    unassigned = 0
+    by_target: dict[str, int] = {}
+    camp_cache: dict[int, dict[str, Any]] = {}
+    pool_cache: dict[int, list[dict[str, Any]]] = {}
+    rr_idx: dict[int, int] = {}
+    for prow in pending_rows:
+        rid = int(prow["id"])
+        cid = int(prow["campaign_id"])
+        if cid not in camp_cache:
+            crow = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone()
+            camp_obj = as_dict(crow) if crow is not None else {}
+            camp_cache[cid] = camp_obj
+            raw_ids = _parse_account_ids(
+                camp_obj.get("account_id"), camp_obj.get("account_ids_json")
+            )
+            geo_restricted = _is_cis_geo_restricted_campaign(conn, camp_obj) if camp_obj else False
+            healthy_pool: list[dict[str, Any]] = []
+            for aid in raw_ids:
+                if int(aid) == dead_id:
+                    continue
+                try:
+                    acc_row = load_account(conn, int(aid))
+                except LookupError:
+                    continue
+                ok_el, _ = is_account_eligible_for_outreach(acc_row, allow_spambot_warm=False)
+                if not ok_el:
+                    continue
+                if geo_restricted and str(acc_row.get("provider") or "telegram").lower() == "telegram":
+                    geo_ok, _ = _guard_is_account_geo_allowed_for_campaign(acc_row, camp_obj)
+                    if not geo_ok:
+                        continue
+                lim = _coerce_outreach_daily_limit(acc_row.get("daily_limit"), 20)
+                sent_t = get_account_global_sent_today(conn, int(aid), acc_raw=acc_row)
+                if sent_t < lim:
+                    healthy_pool.append(
+                        {"id": int(aid), "remaining": lim - sent_t, "assigned": 0}
+                    )
+            pool_cache[cid] = healthy_pool
+            rr_idx[cid] = 0
+        pool = [p for p in pool_cache[cid] if p["remaining"] > p["assigned"]]
+        if not pool:
+            conn.execute(
+                "UPDATE campaign_recipients SET assigned_account_id = NULL, updated_at = ? WHERE id = ?",
+                (now_ts, rid),
+            )
+            unassigned += 1
+            continue
+        idx = rr_idx[cid] % len(pool)
+        target = pool[idx]
+        rr_idx[cid] += 1
+        target["assigned"] += 1
+        target_id = int(target["id"])
+        conn.execute(
+            "UPDATE campaign_recipients SET assigned_account_id = ?, updated_at = ? WHERE id = ?",
+            (target_id, now_ts, rid),
+        )
+        reassigned += 1
+        by_target[str(target_id)] = by_target.get(str(target_id), 0) + 1
+    conn.commit()
+    return {
+        "dead_account_id": dead_id,
+        "reassigned": reassigned,
+        "unassigned": unassigned,
+        "by_target_account": by_target,
+    }
+
+
+def _guard_detect_and_cooldown_unread_drop(
+    conn,
+    *,
+    min_sends: int = 15,
+    drop_ratio: float = 0.50,
+    cooldown_hours: int = 72,
+) -> list[int]:
+    mod = _import_tg_outreach_guards()
+    fn = getattr(mod, "detect_and_cooldown_unread_drop", None) if mod is not None else None
+    if callable(fn):
+        res = fn(
+            conn,
+            min_sends=min_sends,
+            drop_ratio=drop_ratio,
+            cooldown_hours=cooldown_hours,
+        )
+        return [int(x) for x in (res or ())]
+    return []
+
+
+def _is_account_tg_premium(conn, account_raw: Mapping[str, Any]) -> bool:
+    if not isinstance(account_raw, Mapping):
+        return False
+    raw_prem = account_raw.get("is_premium")
+    if isinstance(raw_prem, bool) and raw_prem:
+        return True
+    if raw_prem is not None and str(raw_prem).strip().lower() in ("1", "true", "yes"):
+        return True
+    if "premium" in str(account_raw.get("access_scope") or "").strip().lower():
+        return True
+    aid = safe_int(account_raw.get("id"))
+    if aid is not None and conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT value FROM kv_settings WHERE key = ?",
+                (f"account_is_premium:{aid}",),
+            ).fetchone()
+            if row is not None and str(row["value"] or "").strip().lower() in ("1", "true", "yes"):
+                return True
+        except sqlite3.Error as exc:
+            logger.debug("Failed checking account_is_premium kv for %s: %s", aid, exc)
+    return False
+
+
+def _extract_recipient_tg_target_meta(rec: Mapping[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "username": rec.get("username"),
+        "telegram_user_id": rec.get("telegram_user_id"),
+        "phone": rec.get("phone"),
+    }
+    raw_extra = rec.get("extra_json")
+    if raw_extra:
+        meta["extra_json"] = raw_extra
+        try:
+            extra = json.loads(raw_extra) if isinstance(raw_extra, str) else raw_extra
+            if isinstance(extra, Mapping):
+                for key in (
+                    "peer_type",
+                    "entity_type",
+                    "chat_type",
+                    "tg_entity_type",
+                    "is_channel",
+                    "is_group",
+                    "is_broadcast",
+                    "broadcast",
+                    "is_megagroup",
+                    "megagroup",
+                    "is_bot",
+                    "bot",
+                    "deleted",
+                    "is_deleted",
+                    "unverified_guess",
+                    "is_guessed",
+                    "guessed",
+                    "heuristic_guess",
+                    "handle_guessed",
+                    "username_verified",
+                    "handle_verified",
+                    "username_source",
+                    "handle_source",
+                    "verification_status",
+                ):
+                    if key in extra:
+                        meta[key] = extra[key]
+        except (TypeError, ValueError):
+            logger.debug("Malformed extra_json on recipient %r", rec.get("id"))
+    for key in (
+        "peer_type",
+        "entity_type",
+        "chat_type",
+        "tg_entity_type",
+        "is_channel",
+        "is_group",
+        "is_broadcast",
+        "is_megagroup",
+        "is_bot",
+        "deleted",
+        "unverified_guess",
+        "is_guessed",
+        "username_verified",
+        "handle_verified",
+        "username_source",
+        "handle_source",
+        "verification_status",
+    ):
+        if key in rec and rec.get(key) is not None:
+            meta[key] = rec.get(key)
+    return meta
+
+
+def _enqueue_paid_stars_multichannel_fallback(
+    conn,
+    rec: Mapping[str, Any],
+    *,
+    stars_amount: int = 0,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Enqueue a TG Paid-Stars-blocked lead into Warmbly / WhatsApp / X fallback ($0 Stars spend)."""
+    ts = now_iso or utc_now()
+    lead_id = safe_int(rec.get("lead_id"))
+    email = ""
+    phone = str(rec.get("phone") or "").strip()
+    x_handle = ""
+    extra: dict[str, Any] = {}
+    raw_extra = rec.get("extra_json")
+    if raw_extra:
+        try:
+            parsed = json.loads(raw_extra) if isinstance(raw_extra, str) else raw_extra
+            if isinstance(parsed, Mapping):
+                extra = dict(parsed)
+        except (TypeError, ValueError):
+            extra = {}
+    email = str(extra.get("email") or rec.get("email") or "").strip()
+    x_handle = str(
+        extra.get("x_handle") or extra.get("twitter_handle") or extra.get("twitter_url") or ""
+    ).strip()
+
+    if lead_id is not None:
+        try:
+            lcols = _table_columns_set(conn, "leads")
+            sel_cols = ["id", "name", "company", "phone", "note", "url"]
+            for opt_col in ("email", "twitter_url", "x_handle"):
+                if opt_col in lcols:
+                    sel_cols.append(opt_col)
+            lrow = conn.execute(
+                f"SELECT {', '.join(sel_cols)} FROM leads WHERE id = ?",
+                (lead_id,),
+            ).fetchone()
+            if lrow is not None:
+                ld = as_dict(lrow)
+                if not email and ld.get("email"):
+                    email = str(ld["email"]).strip()
+                if not phone and ld.get("phone"):
+                    phone = str(ld["phone"]).strip()
+                if not x_handle and (ld.get("x_handle") or ld.get("twitter_url")):
+                    x_handle = str(ld.get("x_handle") or ld.get("twitter_url") or "").strip()
+        except sqlite3.Error as exc:
+            logger.debug("Fallback lead lookup failed for lead_id=%s: %s", lead_id, exc)
+
+    fallback_channels: list[str] = []
+    warmbly_result: dict[str, Any] | None = None
+    if email:
+        fallback_channels.append("warmbly_email")
+        try:
+            from app.warmbly_bridge import enqueue_leads_to_warmbly
+
+            warmbly_result = enqueue_leads_to_warmbly(
+                conn,
+                [
+                    {
+                        "lead_id": lead_id,
+                        "name": rec.get("name"),
+                        "company": rec.get("company"),
+                        "email": email,
+                        "website": rec.get("website"),
+                        "reason": TG_PAID_STARS_REROUTED_ERROR,
+                    }
+                ],
+                campaign_id="tg_paid_stars_fallback",
+                dry_run=True,
+            )
+        except ImportError:
+            warmbly_result = {"queued": True, "dry_run": True, "deferred": True}
+        except Exception as exc:
+            logger.warning("Warmbly fallback enqueue failed for lead_id=%s: %s", lead_id, exc)
+    if phone:
+        fallback_channels.append("whatsapp")
+    if x_handle:
+        fallback_channels.append("x_dm")
+    if not fallback_channels:
+        fallback_channels.append("multichannel_research")
+
+    queue_entry = {
+        "recipient_id": safe_int(rec.get("id")),
+        "lead_id": lead_id,
+        "username": rec.get("username"),
+        "company": rec.get("company"),
+        "email": email or None,
+        "phone": phone or None,
+        "x_handle": x_handle or None,
+        "stars_amount": int(stars_amount or 0),
+        "fallback_channels": fallback_channels,
+        "rerouted_at": ts,
+    }
+    try:
+        existing_raw = _get_kv(conn, "wave_c_paid_stars_reroute_queue", "[]")
+        try:
+            existing_q = json.loads(existing_raw or "[]")
+            if not isinstance(existing_q, list):
+                existing_q = []
+        except (TypeError, ValueError):
+            existing_q = []
+        existing_q.append(queue_entry)
+        _set_kv(
+            conn,
+            "wave_c_paid_stars_reroute_queue",
+            json.dumps(existing_q[-500:], ensure_ascii=False),
+        )
+    except sqlite3.Error as exc:
+        logger.debug("Could not persist paid-stars reroute queue entry: %s", exc)
+
+    if lead_id is not None:
+        _record_lead_event_safe(
+            conn,
+            lead_id=lead_id,
+            event_type=TG_PAID_STARS_REROUTED_ERROR,
+            title="TG Paid Stars ($0 policy) — лид перенаправлен в мультиканал",
+            meta={
+                "stars_amount": int(stars_amount or 0),
+                "fallback_channels": fallback_channels,
+                "username": rec.get("username"),
+            },
+            now=ts,
+        )
+    return {
+        "rerouted": True,
+        "fallback_channels": fallback_channels,
+        "warmbly": warmbly_result,
+    }
+
+
+def _ensure_variant_key_column(conn) -> bool:
+    try:
+        cols = _table_columns_set(conn, "campaign_recipients")
+        if "variant_key" in cols:
+            return True
+        conn.execute("ALTER TABLE campaign_recipients ADD COLUMN variant_key TEXT")
+        conn.commit()
+        return True
+    except sqlite3.Error as exc:
+        logger.debug("Unable to ensure variant_key column: %s", exc)
+        return False
+
+
+def assign_stratified_variant(
+    conn,
+    campaign_id: int,
+    account_id: int,
+    variants: tuple[str, ...] = ("A", "B"),
+) -> str:
+    """Evenly assign A/B variant_key via stratified round-robin within each (campaign_id, account_id)."""
+    clean_variants = tuple(
+        str(v).strip() for v in (variants or ("A", "B")) if str(v or "").strip()
+    )
+    if not clean_variants:
+        clean_variants = ("A", "B")
+
+    cid = int(campaign_id)
+    aid = int(account_id)
+    has_vcol = _ensure_variant_key_column(conn)
+
+    counts: dict[str, int] = {v: 0 for v in clean_variants}
+    if has_vcol:
+        placeholders = ",".join("?" for _ in clean_variants)
+        rows = conn.execute(
+            f"""
+            SELECT variant_key, COUNT(*) AS cnt
+            FROM campaign_recipients
+            WHERE campaign_id = ?
+              AND COALESCE(sent_account_id, assigned_account_id) = ?
+              AND status != 'failed'
+              AND variant_key IN ({placeholders})
+            GROUP BY variant_key
+            """,
+            (cid, aid, *clean_variants),
+        ).fetchall()
+        for r in rows:
+            vk = str(r["variant_key"] or "").strip()
+            if vk in counts:
+                counts[vk] = int(r["cnt"] or 0)
+
+    cursor_key = f"ab_rr_cursor:{cid}:{aid}"
+    raw_cursor = _get_kv(conn, cursor_key, "0")
+    try:
+        cursor = max(0, int(str(raw_cursor or "0").strip()))
+    except (TypeError, ValueError):
+        cursor = 0
+
+    min_cnt = min(counts.values())
+    n_var = len(clean_variants)
+    chosen = clean_variants[cursor % n_var]
+    for offset in range(n_var):
+        cand = clean_variants[(cursor + offset) % n_var]
+        if counts[cand] == min_cnt:
+            chosen = cand
+            break
+
+    _set_kv(conn, cursor_key, str(cursor + 1))
+    return chosen
+
+
+def _is_ab_stratified_campaign(camp: Mapping[str, Any]) -> bool:
+    seg = str(camp.get("segment") or "").strip().lower()
+    prof = str(camp.get("copy_profile") or "").strip().lower()
+    name = str(camp.get("name") or "").strip().lower()
+    if seg == "whale" or prof in ("whale_mass", "whale_egobreak", "whale_ab"):
+        return True
+    if "whales" in name:
+        return True
+    raw_custom = camp.get("custom_step_templates_json")
+    if raw_custom:
+        try:
+            parsed = json.loads(raw_custom) if isinstance(raw_custom, str) else raw_custom
+            if isinstance(parsed, Mapping) and parsed.get("ab_test"):
+                return True
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _should_render_egobreak_variant_b(
+    camp: Mapping[str, Any], step: Mapping[str, Any], rec: Mapping[str, Any]
+) -> bool:
+    if (rec.get("step1_text") or "").strip():
+        return False
+    prof = str(camp.get("copy_profile") or "").strip().lower()
+    ab_explicit = prof == "whale_ab"
+    if not ab_explicit and camp.get("custom_step_templates_json"):
+        try:
+            parsed = (
+                json.loads(camp["custom_step_templates_json"])
+                if isinstance(camp["custom_step_templates_json"], str)
+                else camp["custom_step_templates_json"]
+            )
+            if isinstance(parsed, Mapping) and (
+                parsed.get("ab_test") or parsed.get("variant_b_enabled")
+            ):
+                ab_explicit = True
+        except (TypeError, ValueError):
+            ab_explicit = False
+    if not ab_explicit:
+        return False
+    tmpl_low = str(step.get("template_text") or "").strip().lower()
+    return (not tmpl_low) or ("{step1_text}" in tmpl_low) or (tmpl_low in _DEFAULT_BOILERPLATE_TEMPLATES)
+
+
+def _maybe_run_unread_drop_cooldown(
+    conn,
+    *,
+    now_dt: datetime | None = None,
+    interval_minutes: int = 30,
+) -> list[int]:
+    eff_now = now_dt if isinstance(now_dt, datetime) else datetime.now(timezone.utc)
+    if eff_now.tzinfo is None:
+        eff_now = eff_now.replace(tzinfo=timezone.utc)
+    else:
+        eff_now = eff_now.astimezone(timezone.utc)
+    last_raw = _get_kv(conn, "wave_c_unread_drop_last_check", "")
+    if last_raw:
+        last_dt = _parse_iso_dt(last_raw)
+        if last_dt is not None:
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if (eff_now - last_dt).total_seconds() < max(1, int(interval_minutes)) * 60:
+                return []
+    cooled = _guard_detect_and_cooldown_unread_drop(conn)
+    _set_kv(conn, "wave_c_unread_drop_last_check", eff_now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    conn.commit()
+    return cooled
 
 
 def _tg_phone_direct_kv_key(account_id: int, today_iso: str) -> str:
@@ -2336,6 +3099,8 @@ def heal_transient_failed_recipients(conn, campaign_id: int | None = None) -> in
               OR error_text LIKE '%Сессия %'
               OR error_text LIKE '%Нет связи%'
               OR error_text LIKE '%TimedOut%'
+              OR error_text LIKE '%Timeout%'
+              OR error_text LIKE '%Таймаут%'
               OR error_text LIKE '%A wait of %'
               OR error_text LIKE '%SpamBot%'
               OR error_text LIKE '%cannot message non-contacts%'
@@ -5880,7 +6645,13 @@ async def run_campaign_batch(
             )
             wa_last_cold_dt = None
             wa_cold_blocked = False
-            if str(acc_pub.get("provider") or "telegram").strip().lower() == "whatsapp":
+            cis_geo_blocked = False
+            acc_prov_init = str(acc_pub.get("provider") or "telegram").strip().lower()
+            if acc_prov_init == "telegram" and _is_cis_geo_restricted_campaign(conn, camp):
+                geo_ok_init, _geo_reason_init = _guard_is_account_geo_allowed_for_campaign(acc_raw, camp)
+                if not geo_ok_init:
+                    cis_geo_blocked = True
+            if acc_prov_init == "whatsapp":
                 from app.whatsapp_gateway import WA_MIN_COLD_INTERVAL_SECONDS
 
                 last_row = conn.execute(
@@ -5922,6 +6693,7 @@ async def run_campaign_batch(
                     "disabled": acc_cd_until is not None and not is_spambot_warm_only,
                     "cooldown_until": acc_cd_until,
                     "spambot_warm_only": is_spambot_warm_only,
+                    "cis_geo_blocked": cis_geo_blocked,
                     "wa_cold_blocked": wa_cold_blocked,
                     "wa_last_cold_dt": wa_last_cold_dt,
                 }
@@ -5953,7 +6725,9 @@ async def run_campaign_batch(
         cold_account_remaining = sum(
             max(0, st["daily_limit"] - st["sent_today"])
             for st in connected_states
-            if not st.get("disabled") and not st.get("spambot_warm_only")
+            if not st.get("disabled")
+            and not st.get("spambot_warm_only")
+            and not st.get("cis_geo_blocked")
         )
         warm_account_remaining = sum(
             max(0, st["daily_limit"] - st["sent_today"])
@@ -5985,7 +6759,11 @@ async def run_campaign_batch(
             paced_account_remaining = sum(
                 max(0, min(st["daily_limit"], st["paced_limit"]) - st["sent_today"])
                 for st in connected_states
-                if not st.get("disabled") and (has_in_progress_warm or not st.get("spambot_warm_only"))
+                if not st.get("disabled")
+                and (
+                    has_in_progress_warm
+                    or (not st.get("spambot_warm_only") and not st.get("cis_geo_blocked"))
+                )
             )
             effective_quota = min(paced_account_remaining, paced_campaign_remaining, cap)
         else:
@@ -6843,6 +7621,29 @@ async def run_campaign_batch(
                 _release_followup_reservation(int(rec["id"]))
                 continue
 
+            if camp_provider_hint == "telegram":
+                priv_ok, priv_reason = _guard_is_private_human_tg_target(
+                    _extract_recipient_tg_target_meta(rec)
+                )
+                if not priv_ok:
+                    conn.execute(
+                        """
+                        UPDATE campaign_recipients
+                        SET status = 'completed',
+                            error_text = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            f"{TG_NON_PRIVATE_BLOCKED_ERROR}: {priv_reason}"[:300],
+                            now,
+                            rec["id"],
+                        ),
+                    )
+                    conn.commit()
+                    _release_followup_reservation(int(rec["id"]))
+                    continue
+
             sent_this_recipient = False
             no_accounts_left = False
             no_new_lead_quota_left = False
@@ -6851,7 +7652,11 @@ async def run_campaign_batch(
             rotated_after_failure = False
             recipient_excluded_accounts: set[int] = set()
             phone_direct_capped_accounts: set[int] = set()
+            phone_direct_disallowed_accounts: set[int] = set()
             spambot_retried_accounts: set[int] = set()
+            premium_required_for_rec = False
+            contact_req_cache: dict[str, dict[str, Any]] = {}
+            assigned_variant_key: str | None = str(rec.get("variant_key") or "").strip() or None
             rec_e164 = _normalize_phone_e164(clean_rec_phone)
             effective_rendered_text = rendered_text
             effective_step_image_url = step_image_url
@@ -6880,28 +7685,80 @@ async def run_campaign_batch(
                         >= (new_lead_slots_today if step_idx == 0 else 1)
                     )
                     and (step_idx >= 1 or not st.get("spambot_warm_only"))
+                    and (step_idx >= 1 or not st.get("cis_geo_blocked"))
                     and (step_idx >= 1 or not st.get("wa_cold_blocked"))
                 ]
                 if not globally_available:
                     if step_idx == 0:
                         no_new_lead_quota_left = True
                     break
-                excluded_for_rec = recipient_excluded_accounts | phone_direct_capped_accounts
+                excluded_for_rec = (
+                    recipient_excluded_accounts
+                    | phone_direct_capped_accounts
+                    | phone_direct_disallowed_accounts
+                )
                 available = [
                     st
                     for st in globally_available
                     if st["id"] not in excluded_for_rec
                     and not _is_same_tg_identity(st["raw"], clean_rec_uname, real_rec_peer_id)
                 ]
+                if premium_required_for_rec and available:
+                    prem_candidates = [
+                        st for st in available if _is_account_tg_premium(conn, st["raw"])
+                    ]
+                    if prem_candidates:
+                        available = prem_candidates
+                    else:
+                        available = []
                 if not available:
                     capped_only_candidates = [
                         st
                         for st in globally_available
                         if st["id"] in phone_direct_capped_accounts
                         and st["id"] not in recipient_excluded_accounts
+                        and st["id"] not in phone_direct_disallowed_accounts
                         and not _is_same_tg_identity(st["raw"], clean_rec_uname, real_rec_peer_id)
                     ]
-                    if step_idx == 0 and recipient_excluded_accounts and not capped_only_candidates:
+                    if step_idx == 0 and premium_required_for_rec:
+                        conn.execute(
+                            """
+                            UPDATE campaign_recipients
+                            SET status = 'failed',
+                                error_text = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (TG_PREMIUM_REQUIRED_ERROR, now, rec["id"]),
+                        )
+                        _enqueue_paid_stars_multichannel_fallback(
+                            conn, rec, stars_amount=0, now_iso=now
+                        )
+                        conn.commit()
+                        _release_followup_reservation(int(rec["id"]))
+                        failed_in_batch += 1
+                    elif (
+                        step_idx == 0
+                        and phone_direct_disallowed_accounts
+                        and not capped_only_candidates
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE campaign_recipients
+                            SET status = 'failed',
+                                error_text = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                f"Заблокировано: {TG_PHONE_DIRECT_BLOCKED_ERROR}",
+                                now,
+                                rec["id"],
+                            ),
+                        )
+                        conn.commit()
+                        _release_followup_reservation(int(rec["id"]))
+                    elif step_idx == 0 and recipient_excluded_accounts and not capped_only_candidates:
                         conn.execute(
                             """
                             UPDATE campaign_recipients
@@ -6942,7 +7799,12 @@ async def run_campaign_batch(
                     if (
                         not pinned_state.get("disabled")
                         and not pinned_state.get("spambot_warm_only")
+                        and not pinned_state.get("cis_geo_blocked")
                         and not pinned_state.get("wa_cold_blocked")
+                        and (
+                            not premium_required_for_rec
+                            or _is_account_tg_premium(conn, pinned_state["raw"])
+                        )
                         and pinned_state["id"] not in excluded_for_rec
                         and pinned_state["sent_today"] < pinned_state["paced_limit"]
                         and (
@@ -6992,6 +7854,14 @@ async def run_campaign_batch(
                         chosen_state["spambot_warm_only"] = True
                     else:
                         chosen_state["disabled"] = True
+                    continue
+                if (
+                    step_idx == 0
+                    and str(live_acc.get("provider") or "telegram").strip().lower() == "telegram"
+                    and _is_cis_geo_restricted_campaign(conn, camp)
+                    and not _guard_is_account_geo_allowed_for_campaign(live_acc, camp)[0]
+                ):
+                    chosen_state["cis_geo_blocked"] = True
                     continue
                 live_daily_lim = _coerce_outreach_daily_limit(
                     live_acc.get("daily_limit"),
@@ -7064,6 +7934,14 @@ async def run_campaign_batch(
                     and use_gateway
                     and hasattr(active_gw, "send_message_by_phone")
                 )
+                if use_phone_direct_primary:
+                    pd_allowed, _pd_reason = _guard_is_phone_direct_allowed_on_account(account_raw)
+                    if not pd_allowed:
+                        phone_direct_disallowed_accounts.add(chosen_account_id)
+                        if step_idx >= 1:
+                            _release_followup_reservation(int(rec["id"]))
+                            break
+                        continue
                 if use_phone_direct_primary and step_idx == 0:
                     pd_sent_today = get_tg_phone_direct_sent_today(
                         conn, chosen_account_id, today=today_loop_iso
@@ -7109,6 +7987,28 @@ async def run_campaign_batch(
                             and hasattr(active_gw, "search_dialogs")
                         ):
                             found = await active_gw.search_dialogs(session_path, f"@{rec['username']}", limit=1)
+                            if found and isinstance(found[0], Mapping):
+                                found_priv_ok, found_priv_reason = _guard_is_private_human_tg_target(
+                                    found[0]
+                                )
+                                if not found_priv_ok:
+                                    conn.execute(
+                                        """
+                                        UPDATE campaign_recipients
+                                        SET status = 'completed',
+                                            error_text = ?,
+                                            updated_at = ?
+                                        WHERE id = ?
+                                        """,
+                                        (
+                                            f"{TG_NON_PRIVATE_BLOCKED_ERROR}: {found_priv_reason}"[:300],
+                                            now,
+                                            rec["id"],
+                                        ),
+                                    )
+                                    conn.commit()
+                                    replied_skipped = True
+                                    break
                             if found and found[0].get("telegram_user_id"):
                                 real_tg_id = int(found[0]["telegram_user_id"])
                                 rec["telegram_user_id"] = real_tg_id
@@ -7123,11 +8023,105 @@ async def run_campaign_batch(
                                             (real_tg_id, now, rec["lead_id"]),
                                         )
                                     except sqlite3.IntegrityError:
-                                        pass
+                                        logger.debug("Duplicate telegram_user_id=%s on lead_id=%s", real_tg_id, rec["lead_id"])
 
                         dialog = _ensure_recipient_dialog(
                             conn, chosen_account_id, rec, now, provider="telegram"
                         )
+                        if isinstance(dialog, Mapping) and str(dialog.get("peer_type") or "user").strip().lower() != "user":
+                            _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                            conn.execute(
+                                """
+                                UPDATE campaign_recipients
+                                SET status = 'completed',
+                                    error_text = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    f"{TG_NON_PRIVATE_BLOCKED_ERROR}: dialog_peer_type:{dialog.get('peer_type')}"[:300],
+                                    now,
+                                    rec["id"],
+                                ),
+                            )
+                            conn.commit()
+                            replied_skipped = True
+                            break
+
+                    # Pre-flight Telegram contact requirements check ($0 Paid Stars policy + Premium routing)
+                    if (
+                        acc_provider == "telegram"
+                        and step_idx == 0
+                        and use_gateway
+                        and hasattr(active_gw, "get_requirements_to_contact")
+                    ):
+                        req_target = (
+                            f"@{clean_rec_uname}"
+                            if clean_rec_uname
+                            else str(real_rec_peer_id or dialog["peer_id"])
+                        )
+                        req_info = contact_req_cache.get(req_target)
+                        if req_info is None:
+                            try:
+                                req_map = await active_gw.get_requirements_to_contact(
+                                    session_path, [req_target]
+                                )
+                            except Exception as req_exc:
+                                logger.debug(
+                                    "get_requirements_to_contact skipped for %s: %s",
+                                    req_target,
+                                    req_exc,
+                                )
+                                req_map = {}
+                            if isinstance(req_map, Mapping):
+                                req_info = (
+                                    req_map.get(req_target)
+                                    or req_map.get(req_target.lstrip("@"))
+                                    or (req_map.get(clean_rec_uname) if clean_rec_uname else None)
+                                    or (req_map.get(f"@{clean_rec_uname}") if clean_rec_uname else None)
+                                )
+                                if req_info is None:
+                                    tgt_low = req_target.lstrip("@").lower()
+                                    for rk, rv in req_map.items():
+                                        if str(rk).lstrip("@").lower() == tgt_low and isinstance(rv, Mapping):
+                                            req_info = rv
+                                            break
+                                if req_info is None and len(req_map) == 1:
+                                    sole_val = next(iter(req_map.values()))
+                                    if isinstance(sole_val, Mapping):
+                                        req_info = sole_val
+                            req_info = dict(req_info) if isinstance(req_info, Mapping) else {"kind": "unknown", "stars_amount": 0}
+                            contact_req_cache[req_target] = req_info
+
+                        req_decision = _guard_evaluate_contact_requirement(req_info)
+                        req_action = str(req_decision.get("action") or "send").strip().lower()
+                        if req_action == "reroute_multichannel":
+                            _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                            conn.execute(
+                                """
+                                UPDATE campaign_recipients
+                                SET status = 'failed',
+                                    error_text = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (TG_PAID_STARS_REROUTED_ERROR, now, rec["id"]),
+                            )
+                            _enqueue_paid_stars_multichannel_fallback(
+                                conn,
+                                rec,
+                                stars_amount=int(req_decision.get("stars_amount") or 0),
+                                now_iso=now,
+                            )
+                            conn.commit()
+                            replied_skipped = True
+                            break
+                        if req_action == "require_premium" and not _is_account_tg_premium(conn, account_raw):
+                            _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                            recipient_excluded_accounts.add(chosen_account_id)
+                            premium_required_for_rec = True
+                            rotated_after_failure = True
+                            continue
 
                     # Before sending follow-up (step_idx >= 1), check live and cached messages for reply
                     if step_idx >= 1 and isinstance(dialog, dict) and safe_int(dialog.get("id")) is not None:
@@ -7266,6 +8260,26 @@ async def run_campaign_batch(
                         continue
                     slot_reserved = True
 
+                    if step_idx == 0 and not assigned_variant_key and _is_ab_stratified_campaign(camp):
+                        assigned_variant_key = assign_stratified_variant(
+                            conn, int(campaign_id), chosen_account_id
+                        )
+                        rec["variant_key"] = assigned_variant_key
+                        if assigned_variant_key == "B" and _should_render_egobreak_variant_b(
+                            camp, step, rec
+                        ):
+                            try:
+                                from leadgen.outreach_copy import build_egobreak_whale_sequence
+
+                                seq_b = build_egobreak_whale_sequence(rec)
+                                b_text = _sanitize_legacy_brand(str(getattr(seq_b, "step1_text", "") or "").strip())
+                                if b_text and not _has_legacy_creatoros_brand(b_text):
+                                    effective_rendered_text = b_text
+                            except ImportError:
+                                logger.debug("build_egobreak_whale_sequence unavailable; keeping default copy")
+                            except Exception as ab_exc:
+                                logger.debug("Variant B render skipped: %s", ab_exc)
+
                     if acc_provider == "whatsapp":
                         phone_digits = re.sub(
                             r"\D", "", str(rec.get("phone") or dialog.get("phone") or "")
@@ -7293,12 +8307,14 @@ async def run_campaign_batch(
                             raw_contact_name = str(rec.get("first_name") or rec.get("name") or "").strip()
                             contact_first_name = raw_contact_name.split()[0] if raw_contact_name else ""
                             if use_phone_direct_primary:
-                                sent = await active_gw.send_message_by_phone(
-                                    session_path,
-                                    rec_e164,
-                                    effective_rendered_text,
-                                    first_name=contact_first_name,
-                                    image_path=effective_step_image_url,
+                                sent = await _tg_send_with_timeout_retry(
+                                    lambda: active_gw.send_message_by_phone(
+                                        session_path,
+                                        rec_e164,
+                                        effective_rendered_text,
+                                        first_name=contact_first_name,
+                                        image_path=effective_step_image_url,
+                                    )
                                 )
                                 used_phone_direct = True
                             else:
@@ -7344,19 +8360,22 @@ async def run_campaign_batch(
                                             pre_exc,
                                         )
                                 try:
-                                    sent = await _tg_send_with_username_fallback(
-                                        active_gw,
-                                        session_path,
-                                        peer_target,
-                                        effective_rendered_text,
-                                        effective_step_image_url,
-                                        rec.get("username"),
+                                    sent = await _tg_send_with_timeout_retry(
+                                        lambda: _tg_send_with_username_fallback(
+                                            active_gw,
+                                            session_path,
+                                            peer_target,
+                                            effective_rendered_text,
+                                            effective_step_image_url,
+                                            rec.get("username"),
+                                        )
                                     )
                                 except Exception as send_exc:
                                     if (
                                         rec_e164
                                         and hasattr(active_gw, "send_message_by_phone")
                                         and _is_tg_entity_resolution_error(send_exc)
+                                        and _guard_is_phone_direct_allowed_on_account(account_raw)[0]
                                     ):
                                         pd_sent_today = get_tg_phone_direct_sent_today(
                                             conn, chosen_account_id, today=today_loop_iso
@@ -7375,12 +8394,14 @@ async def run_campaign_batch(
                                                 _release_followup_reservation(int(rec["id"]))
                                                 break
                                             continue
-                                        sent = await active_gw.send_message_by_phone(
-                                            session_path,
-                                            rec_e164,
-                                            effective_rendered_text,
-                                            first_name=contact_first_name,
-                                            image_path=effective_step_image_url,
+                                        sent = await _tg_send_with_timeout_retry(
+                                            lambda: active_gw.send_message_by_phone(
+                                                session_path,
+                                                rec_e164,
+                                                effective_rendered_text,
+                                                first_name=contact_first_name,
+                                                image_path=effective_step_image_url,
+                                            )
                                         )
                                         used_phone_direct = True
                                     else:
@@ -7413,6 +8434,42 @@ async def run_campaign_batch(
                     if slot_reserved:
                         _release_account_send_slot(conn, chosen_account_id, today_iso=today_loop_iso)
                         slot_reserved = False
+                    exc_blob_low = f"{exc.__class__.__name__} {exc}".casefold()
+                    if acc_provider == "telegram" and (
+                        "allow_payment_required" in exc_blob_low
+                        or "paid_stars" in exc_blob_low
+                        or "tg_paid_stars" in exc_blob_low
+                    ):
+                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                        m_stars = re.search(r"allow_payment_required_(\d+)", exc_blob_low)
+                        stars_amt = int(m_stars.group(1)) if m_stars else 0
+                        conn.execute(
+                            """
+                            UPDATE campaign_recipients
+                            SET status = 'failed',
+                                error_text = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (TG_PAID_STARS_REROUTED_ERROR, now, rec["id"]),
+                        )
+                        _enqueue_paid_stars_multichannel_fallback(
+                            conn, rec, stars_amount=stars_amt, now_iso=now
+                        )
+                        conn.commit()
+                        _release_followup_reservation(int(rec["id"]))
+                        replied_skipped = True
+                        break
+                    if (
+                        acc_provider == "telegram"
+                        and step_idx == 0
+                        and "privacy_premium_required" in exc_blob_low
+                    ):
+                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                        recipient_excluded_accounts.add(chosen_account_id)
+                        premium_required_for_rec = True
+                        rotated_after_failure = True
+                        continue
                     if (
                         acc_provider == "telegram"
                         and use_gateway
@@ -7479,10 +8536,38 @@ async def run_campaign_batch(
                             reply_snip = str(sb_probe.get("reply_text") or "").strip()
                             err_str = f"@SpamBot: {reply_snip or str(exc)}"[:300]
                             record_account_health_transition(conn, chosen_account_id, "frozen", err_str)
+                            _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
                             record_source_send_outcome(conn, rec, outcome="spambot_hit")
                             if step_idx >= 1:
                                 break
                             continue
+
+                    if acc_provider == "telegram" and _is_tg_send_timeout_error(exc):
+                        other_healthy_avail = [
+                            st for st in available if st["id"] != chosen_account_id
+                        ]
+                        if step_idx == 0 and other_healthy_avail:
+                            chosen_state["disabled"] = True
+                            rotated_after_failure = True
+                            _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                            cd_until = set_account_cooldown(
+                                conn, chosen_account_id, 120, now_iso=now, now_dt=now_dt
+                            )
+                            chosen_state["cooldown_until"] = cd_until
+                            continue
+                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                        conn.execute(
+                            """
+                            UPDATE campaign_recipients
+                            SET status = 'failed', error_text = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (str(exc)[:300] or "Таймаут отправки в Telegram", now, rec["id"]),
+                        )
+                        conn.commit()
+                        _release_followup_reservation(int(rec["id"]))
+                        failed_in_batch += 1
+                        break
 
                     err_kind, err_health = _classify_outreach_send_error(exc)
                     if err_kind in ("account_dead", "account_transient"):
@@ -7505,6 +8590,7 @@ async def run_campaign_batch(
                             chosen_state["dead"] = True
                             err_str = str(exc)[:300]
                             record_account_health_transition(conn, chosen_account_id, err_health, err_str)
+                            _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
                             if err_health in ("unauthorized", "banned"):
                                 for rid_k, (r_aid, _) in list(reserved_rec_to_acc.items()):
                                     if r_aid == chosen_account_id:
@@ -7613,28 +8699,54 @@ async def run_campaign_batch(
                 if step_idx == 0
                 else int(rec.get("sent_account_id") or chosen_account_id)
             )
-            conn.execute(
-                """
-                UPDATE campaign_recipients
-                SET current_step = ?,
-                    status = ?,
-                    assigned_account_id = ?,
-                    sent_account_id = ?,
-                    last_sent_at = ?,
-                    error_text = NULL,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    next_step,
-                    next_status,
-                    chosen_account_id,
-                    pinned_sent_acc,
-                    sent_at,
-                    now,
-                    rec["id"],
-                ),
-            )
+            if assigned_variant_key and _ensure_variant_key_column(conn):
+                conn.execute(
+                    """
+                    UPDATE campaign_recipients
+                    SET current_step = ?,
+                        status = ?,
+                        assigned_account_id = ?,
+                        sent_account_id = ?,
+                        variant_key = COALESCE(NULLIF(trim(COALESCE(variant_key, '')), ''), ?),
+                        last_sent_at = ?,
+                        error_text = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_step,
+                        next_status,
+                        chosen_account_id,
+                        pinned_sent_acc,
+                        assigned_variant_key,
+                        sent_at,
+                        now,
+                        rec["id"],
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE campaign_recipients
+                    SET current_step = ?,
+                        status = ?,
+                        assigned_account_id = ?,
+                        sent_account_id = ?,
+                        last_sent_at = ?,
+                        error_text = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_step,
+                        next_status,
+                        chosen_account_id,
+                        pinned_sent_acc,
+                        sent_at,
+                        now,
+                        rec["id"],
+                    ),
+                )
             # Immediate commit & cloud persistence dirty marker right after Step 0 (and every step) before any next-tick/jitter sleep
             _mark_cloud_persistence_dirty(conn, now)
             if rec.get("lead_id"):
@@ -7797,6 +8909,19 @@ async def run_autopilot_tick(
         heal_crm_hygiene(conn)
         heal_transient_failed_recipients(conn)
         heal_orphaned_followups_from_dead_accounts(conn)
+        dead_acc_rows = conn.execute(
+            """
+            SELECT DISTINCT a.id
+            FROM accounts a
+            JOIN campaign_recipients cr ON cr.assigned_account_id = a.id
+            WHERE (a.status != 'connected' OR COALESCE(a.health, 'active') IN ('unauthorized', 'banned', 'frozen'))
+              AND COALESCE(cr.current_step, 0) = 0
+              AND cr.status IN ('pending', 'queued')
+            """
+        ).fetchall()
+        for drow in dead_acc_rows:
+            _guard_failover_dead_account_pending(conn, int(drow["id"]), now_iso=tick_iso)
+        unread_drop_cooled_ids = _maybe_run_unread_drop_cooldown(conn, now_dt=effective_now)
         promote_due_secondary_contacts(conn, now=tick_iso)
         running_rows = conn.execute(
             "SELECT id, name FROM campaigns WHERE status = 'running' ORDER BY id"
@@ -7874,6 +8999,7 @@ async def run_autopilot_tick(
         "sent": total_sent,
         "results": results,
         "campaigns": results,
+        "unread_drop_cooled_ids": unread_drop_cooled_ids,
         "slo_watchdog": slo_watchdog,
         "status": get_autopilot_status(conn, now_dt=effective_now),
     }
