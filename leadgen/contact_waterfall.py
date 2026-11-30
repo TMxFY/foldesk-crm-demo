@@ -58,6 +58,7 @@ try:
     from leadgen.treg_enrich import domain_of, find_company_decision_maker, root_company_domain
     from leadgen.tg_identity_bridge import bridge_lead_to_telegram
     from leadgen.tg_to_gsheet import linkedin_in_url, whatsapp_url, x_profile_url
+    from leadgen.waha_client import check_whatsapp_exists, is_us_phone
 except ImportError:
     import treg_enrich as _treg_enrich_mod
     from monid_client import check_monid_ready, run_monid
@@ -65,6 +66,7 @@ except ImportError:
     from treg_enrich import domain_of, find_company_decision_maker, root_company_domain
     from tg_identity_bridge import bridge_lead_to_telegram
     from tg_to_gsheet import linkedin_in_url, whatsapp_url, x_profile_url
+    from waha_client import check_whatsapp_exists, is_us_phone
 
 
 _ORIG_RUN_MONID = run_monid
@@ -81,6 +83,7 @@ PER_LEAD_CAP_USD = 0.05
 SUPER_WHALE_CAP_USD = 0.15
 CONTACTOUT_VERIFIED_PHONE_CAP_USD = 0.25
 CONTACTOUT_VERIFIED_MIN_ICP = 80
+MOBILE_ENRICH_MIN_ICP = 85
 SUPER_WHALE_ICP_MIN = 92
 SUPER_WHALE_POOL_MIN_USD = 10000
 SECONDARY_DM_FALLBACK_DAYS = 6
@@ -159,6 +162,10 @@ COST_CRAWL4AI_EMAIL_USD = 0.00095
 COST_CRAWL4AI_PHONE_USD = 0.00095
 COST_CRAWL4AI_SEARCH_USD = 0.00015
 COST_BLITZAPI_EMAIL_USD = 0.001
+COST_TREG_EMAIL_FIND_USD = 0.00095
+COST_TREG_EMAIL_VERIFY_USD = 0.00075
+COST_FINDYMAIL_EMAIL_USD = 0.0198
+COST_APOLLO_BULK_ENRICH_USD = 0.026
 COST_LIMADATA_EMP_USD = 0.002
 COST_LEADMAGIC_EMP_USD = 0.00375
 COST_TREG_PHONE_MIN_USD = 0.001
@@ -354,18 +361,75 @@ _NON_PERSONAL_TG_SUFFIXES = (
     "official",
     "_channel",
     "channel",
+    "_broadcast",
+    "broadcast",
     "_news",
+    "news",
     "_announcements",
+    "announcements",
     "_announcement",
+    "announcement",
     "_community",
+    "community",
     "_group",
+    "group",
     "_chat",
+    "chat",
     "_support",
+    "support",
     "_helpdesk",
+    "helpdesk",
     "_updates",
+    "updates",
     "_alerts",
+    "alerts",
     "bot",
     "_bot",
+)
+_EXPLICIT_TG_MATCH_KINDS = frozenset(
+    {
+        "links_explicit",
+        "x_bio_explicit",
+        "website_direct",
+        "domain_search_explicit",
+        "group_admin_verified",
+        "phone_import_verified",
+        "mtproto_verified",
+    }
+)
+_GUESSED_TG_MATCH_KINDS = frozenset(
+    {
+        "founder_handle_confirmed",
+        "linkedin_handle_confirmed",
+        "x_founder_handle",
+        "email_handle_confirmed",
+        "instagram_handle_confirmed",
+        "guessed",
+        "heuristic",
+        "stage3b",
+        "stage4",
+    }
+)
+_REJECTED_TG_ENTITY_TYPES = frozenset(
+    {
+        "channel",
+        "broadcast",
+        "megagroup",
+        "supergroup",
+        "group",
+        "chat",
+        "bot",
+        "missing",
+        "not_found",
+        "unknown",
+        "deleted",
+        "scam",
+        "fake",
+    }
+)
+_VALID_TG_ENTITY_TYPES = frozenset({"user", "private", "private_user", "personal", "human"})
+_SOFT_TG_REJECTION_REASONS = frozenset(
+    {"missing_verification_meta", "unverified_handle", "unverified_guessed_handle"}
 )
 
 _X_RESERVED = frozenset(
@@ -785,6 +849,122 @@ def _is_valid_tg_handle(handle: str) -> bool:
     if low in _TG_RESERVED or any(low.endswith(sfx) for sfx in _NON_PERSONAL_TG_SUFFIXES):
         return False
     return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", u))
+
+
+def _is_hard_tg_rejection_reason(reason: str) -> bool:
+    clean = str(reason or "").strip()
+    return bool(clean and clean != "ok" and clean not in _SOFT_TG_REJECTION_REASONS)
+
+
+def is_strict_verified_personal_tg(
+    handle: str,
+    verify_meta: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Strict Private-DM-Only TG guard.
+
+    Rejects public channels, broadcast groups, *bot accounts, deleted/scam/fake
+    entities, missing handles (e.g. @ze_wang), and unverified guessed handles
+    (e.g. @Nate_Herk) unless backed by verified personal-user metadata.
+    """
+    raw = str(handle or "").strip()
+    if not raw:
+        return False, "empty_handle"
+
+    raw_low = raw.lower()
+    if any(host in raw_low for host in ("t.me/", "telegram.me/", "telegram.dog/")):
+        if any(seg in raw_low for seg in ("/s/", "/+", "/joinchat/", "/c/", "/addlist/")):
+            return False, "non_private_invite_or_channel_url"
+        cleaned_url = raw.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        raw = cleaned_url.rsplit("/", 1)[-1]
+
+    u = raw.strip().lstrip("@")
+    if not u:
+        return False, "empty_handle"
+    low = u.lower()
+    if low in _TG_RESERVED:
+        return False, "reserved_tg_handle"
+    if low.endswith("bot") or low.endswith("_bot"):
+        return False, "bot_handle"
+    if any(low.endswith(sfx) for sfx in _NON_PERSONAL_TG_SUFFIXES):
+        return False, "non_personal_handle"
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", u):
+        return False, "invalid_handle_format"
+
+    if not isinstance(verify_meta, Mapping) or not verify_meta:
+        return False, "missing_verification_meta"
+
+    entity_kind = ""
+    for k in ("entity_type", "peer_type", "kind", "type"):
+        val = str(verify_meta.get(k) or "").strip().lower()
+        if val:
+            if val in _REJECTED_TG_ENTITY_TYPES:
+                return False, f"rejected_entity_type:{val}"
+            if not entity_kind:
+                entity_kind = val
+
+    if verify_meta.get("is_channel") is True or verify_meta.get("broadcast") is True:
+        return False, "public_channel"
+    if (
+        verify_meta.get("is_group") is True
+        or verify_meta.get("megagroup") is True
+        or verify_meta.get("is_chat") is True
+    ):
+        return False, "broadcast_or_group"
+    if verify_meta.get("is_bot") is True or verify_meta.get("bot") is True:
+        return False, "bot_account"
+    if verify_meta.get("deleted") is True or verify_meta.get("is_deleted") is True:
+        return False, "deleted_account"
+    if verify_meta.get("scam") is True or verify_meta.get("fake") is True:
+        return False, "scam_or_fake_account"
+    if verify_meta.get("exists") is False or verify_meta.get("verified") is False:
+        return False, "unverified_or_missing_handle"
+
+    for cnt_key in ("subscribers", "members", "participants_count"):
+        raw_cnt = verify_meta.get(cnt_key)
+        if raw_cnt is not None and not isinstance(raw_cnt, bool):
+            try:
+                if int(raw_cnt) > 0:
+                    return False, "public_channel_or_group"
+            except (TypeError, ValueError):
+                pass
+    tme_extra = str(verify_meta.get("tme_extra") or verify_meta.get("extra_text") or "").lower()
+    if "subscriber" in tme_extra or "member" in tme_extra:
+        return False, "public_channel_or_group"
+
+    strict_mtproto = bool(
+        verify_meta.get("mtproto_verified")
+        or verify_meta.get("telethon_verified")
+        or verify_meta.get("verified_private_user")
+    )
+    is_guessed = bool(
+        verify_meta.get("tg_handle_is_guessed")
+        or verify_meta.get("is_guessed")
+        or verify_meta.get("guessed")
+    )
+    match_kind = str(
+        verify_meta.get("tg_bridge_match")
+        or verify_meta.get("match_kind")
+        or verify_meta.get("source")
+        or ""
+    ).strip().lower()
+    if (
+        is_guessed
+        or match_kind in _GUESSED_TG_MATCH_KINDS
+        or match_kind.startswith(("guessed", "heuristic", "stage3b", "stage4"))
+    ) and not strict_mtproto:
+        return False, "unverified_guessed_handle"
+
+    has_positive_proof = bool(
+        strict_mtproto
+        or verify_meta.get("verified") is True
+        or verify_meta.get("tme_personal_verified") is True
+        or entity_kind in _VALID_TG_ENTITY_TYPES
+        or match_kind in _EXPLICIT_TG_MATCH_KINDS
+    )
+    if not has_positive_proof:
+        return False, "unverified_handle"
+
+    return True, "ok"
 
 
 def _extract_emails_from_text(text: str) -> list[str]:
@@ -1265,6 +1445,45 @@ def resolve_per_lead_cap_usd(
     return default_cap
 
 
+def _extract_cfg_mobile_min_icp(cfg: Mapping[str, Any] | None) -> int | None:
+    if not isinstance(cfg, Mapping):
+        return None
+    for section_key in ("whales", "enrichment"):
+        sec = cfg.get(section_key)
+        if isinstance(sec, Mapping) and sec.get("mobile_enrich_min_icp") is not None:
+            try:
+                return int(float(sec["mobile_enrich_min_icp"]))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def resolve_mobile_enrich_min_icp(
+    cfg: Mapping[str, Any] | None = None,
+    *,
+    min_icp: int | None = None,
+) -> int:
+    """Return the minimum ICP score required for expensive Tier-1 mobile lookups (default 85)."""
+    if min_icp is not None:
+        return int(min_icp)
+    cfg_val = _extract_cfg_mobile_min_icp(cfg)
+    if cfg_val is not None:
+        return cfg_val
+    return MOBILE_ENRICH_MIN_ICP
+
+
+def is_mobile_enrich_allowed(
+    icp_score: int,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    is_super_whale: bool = False,
+    min_icp: int | None = None,
+) -> bool:
+    """Enforce Tier-1 Mobile Gate (MOBILE_ENRICH_MIN_ICP = 85)."""
+    threshold = resolve_mobile_enrich_min_icp(cfg=cfg, min_icp=min_icp)
+    return bool(int(icp_score) >= threshold or is_super_whale)
+
+
 def _extract_payload_cost(payload: Any, default_cost: float) -> float:
     if isinstance(payload, dict):
         candidates: list[Any] = []
@@ -1452,6 +1671,13 @@ def _merge_bridge_result(out: dict[str, Any], bridged: Any) -> None:
     if not isinstance(bridged, dict):
         return
     tg = _has_personal_tg(bridged)
+    if tg:
+        _tg_ok, _tg_reason = is_strict_verified_personal_tg(tg, bridged)
+        if _is_hard_tg_rejection_reason(_tg_reason):
+            out["tg_private_dm_verified"] = False
+            out["tg_private_dm_reason"] = _tg_reason
+            out["tg_rejected_candidate"] = tg
+            tg = ""
     if tg and not _has_personal_tg(out):
         out["username"] = tg
         out["telegram_username"] = tg
@@ -1461,6 +1687,18 @@ def _merge_bridge_result(out: dict[str, Any], bridged: Any) -> None:
             out["tg_handle_is_guessed"] = bool(bridged["tg_handle_is_guessed"])
         if bridged.get("provider"):
             out["provider"] = bridged["provider"]
+        for meta_k in (
+            "entity_type",
+            "peer_type",
+            "kind",
+            "mtproto_verified",
+            "telethon_verified",
+            "verified_private_user",
+            "tme_personal_verified",
+            "verified",
+        ):
+            if meta_k in bridged and meta_k not in out:
+                out[meta_k] = bridged[meta_k]
     if bridged.get("founder_name") and not str(out.get("founder_name") or "").strip():
         out["founder_name"] = str(bridged["founder_name"]).strip()
     for key in ("tg_bridge_match", "contact_channels"):
@@ -2144,6 +2382,395 @@ def _add_dm_candidate(dm_candidates: list[dict[str, str]], cand: Mapping[str, An
     dm_candidates.append(entry)
 
 
+_EMAIL_VERIFY_VALID_STATUSES = frozenset({"valid", "deliverable", "ok", "safe", "verified"})
+_EMAIL_VERIFY_INVALID_STATUSES = frozenset(
+    {
+        "invalid",
+        "undeliverable",
+        "bounce",
+        "bounced",
+        "hard_bounce",
+        "disposable",
+        "bad",
+        "dead",
+        "mailbox_not_found",
+        "rejected",
+    }
+)
+_EMAIL_VERIFY_CATCHALL_STATUSES = frozenset(
+    {"catch_all", "catch-all", "catchall", "accept_all", "accept-all", "risky", "role"}
+)
+
+
+def _parse_email_verify_status(payload: Any) -> str:
+    """Normalize `treg.people.email.verify` payload into valid|catch_all|invalid|unknown."""
+    if not isinstance(payload, Mapping):
+        return "unknown"
+    containers: list[Mapping[str, Any]] = []
+    for sub_k in ("output", "data", "result"):
+        sub = payload.get(sub_k)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+    containers.append(payload)
+
+    for box in containers:
+        for key in ("status", "result", "verdict", "deliverability", "state", "email_status"):
+            val = box.get(key)
+            if isinstance(val, str) and val.strip():
+                low = val.strip().lower()
+                if low in _EMAIL_VERIFY_VALID_STATUSES:
+                    return "valid"
+                if low in _EMAIL_VERIFY_INVALID_STATUSES:
+                    return "invalid"
+                if low in _EMAIL_VERIFY_CATCHALL_STATUSES:
+                    return "catch_all"
+        for bkey in ("valid", "verified", "is_valid", "deliverable"):
+            bval = box.get(bkey)
+            if isinstance(bval, bool):
+                return "valid" if bval else "invalid"
+    return "unknown"
+
+
+def verify_email_treg(
+    email: str,
+    *,
+    lead_key: str,
+    active_treg: Callable[..., Any],
+    remaining_fn: Callable[[], float],
+    budget_guard_fn: Callable[..., Any] | None = None,
+    cost_record_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Verify an email address via pay-per-call `treg.people.email.verify`."""
+    clean = _clean_email_candidate(email)
+    if not clean or active_treg is None:
+        return {"email": clean, "status": "unknown", "verified": False, "reject": False, "cost": 0.0}
+    rem = max(0.0, float(remaining_fn()))
+    if rem + 1e-9 < COST_TREG_EMAIL_VERIFY_USD or not _check_budget_guard(
+        budget_guard_fn, "treg", COST_TREG_EMAIL_VERIFY_USD, endpoint="treg.people.email.verify"
+    ):
+        return {"email": clean, "status": "unknown", "verified": False, "reject": False, "cost": 0.0}
+
+    try:
+        resp = _call_treg_with_cap(
+            active_treg,
+            "treg.people.email.verify",
+            max_cost=rem,
+            method="POST",
+            data={"email": clean},
+        )
+    except Exception:
+        resp = None
+
+    status = _parse_email_verify_status(resp)
+    explicit_cost = _extract_payload_cost(resp, 0.0)
+    cost = _extract_payload_cost(resp, COST_TREG_EMAIL_VERIFY_USD) if (status != "unknown" or explicit_cost > 0) else 0.0
+    if cost > 0:
+        _record_cost_event(
+            cost_record_fn,
+            provider="treg",
+            endpoint="treg.people.email.verify",
+            lead_key=lead_key,
+            cost_usd=cost,
+            hit=(status != "unknown"),
+        )
+    return {
+        "email": clean,
+        "status": status,
+        "verified": status == "valid",
+        "reject": status == "invalid",
+        "cost": round(cost, 6),
+    }
+
+
+def _split_first_last_name(full_name: str) -> tuple[str, str]:
+    parts = [p for p in str(full_name or "").strip().split() if p]
+    if not parts:
+        return "", ""
+    if len(parts) == 1:
+        return parts[0], ""
+    return parts[0], " ".join(parts[1:])
+
+
+def run_treg_email_cascade(
+    dm_candidates: list[dict[str, str]],
+    *,
+    dom: str,
+    lead_key: str,
+    active_treg: Callable[..., Any],
+    remaining_fn: Callable[[], float],
+    budget_guard_fn: Callable[..., Any] | None = None,
+    cost_record_fn: Callable[..., Any] | None = None,
+    fallback_name: str = "",
+    fallback_linkedin: str = "",
+) -> dict[str, Any]:
+    """Run 100% pay-per-call treg email cascade ahead of expensive mobile lookups.
+
+    Order:
+      1) `apollo.people.bulk_enrich` (email-only batch of up to 3 DMs, never requests phones)
+      2) `findymail.search.name` / `findymail.search.business-profile`
+      3) `treg.people.email.find` (routed waterfall capped by X-Treg-Route-Max-Cost)
+      + `treg.people.email.verify` on every discovered candidate (rejecting invalid/bounces).
+    """
+    if active_treg is None:
+        return {
+            "email": "",
+            "emails": [],
+            "email_source": "",
+            "email_verified": False,
+            "email_verify_status": "",
+            "rejected_invalid_emails": [],
+            "cost": 0.0,
+        }
+
+    targets: list[dict[str, str]] = [dict(d) for d in (dm_candidates or [])[:MAX_DM_CANDIDATES]]
+    if not targets:
+        fb_li = linkedin_in_url(fallback_linkedin or "")
+        fb_nm = str(fallback_name or "").strip()
+        if fb_li or (fb_nm and dom):
+            targets.append({"founder_linkedin": fb_li, "founder_name": fb_nm})
+    if not targets:
+        return {
+            "email": "",
+            "emails": [],
+            "email_source": "",
+            "email_verified": False,
+            "email_verify_status": "",
+            "rejected_invalid_emails": [],
+            "cost": 0.0,
+        }
+
+    spent = 0.0
+    found_emails: list[str] = []
+    rejected_invalid: set[str] = set()
+    accepted_email = ""
+    email_source = ""
+    email_verified = False
+    email_verify_status = ""
+
+    def _rem() -> float:
+        return max(0.0, float(remaining_fn()) - spent)
+
+    def _accept_or_verify(cands: list[str], source_ep: str, *, pre_verified: bool = False) -> bool:
+        nonlocal spent, accepted_email, email_source, email_verified, email_verify_status
+        filtered = [e for e in cands if e and e not in rejected_invalid]
+        picked = rank_and_pick_best_email(filtered, domain=dom)
+        if not picked:
+            return False
+        if pre_verified:
+            accepted_email = picked
+            email_source = source_ep
+            email_verified = True
+            email_verify_status = "valid"
+            found_emails.extend(filtered)
+            return True
+        v_res = verify_email_treg(
+            picked,
+            lead_key=lead_key,
+            active_treg=active_treg,
+            remaining_fn=_rem,
+            budget_guard_fn=budget_guard_fn,
+            cost_record_fn=cost_record_fn,
+        )
+        spent += float(v_res.get("cost") or 0.0)
+        if v_res.get("reject"):
+            rejected_invalid.add(picked)
+            return False
+        accepted_email = picked
+        email_source = source_ep
+        email_verified = bool(v_res.get("verified"))
+        email_verify_status = str(v_res.get("status") or "unknown")
+        found_emails.extend(filtered)
+        return True
+
+    # E1: apollo.people.bulk_enrich (email-only; never requests phone reveals)
+    apollo_details: list[dict[str, str]] = []
+    for dm_item in targets:
+        dm_li = linkedin_in_url(dm_item.get("founder_linkedin") or "")
+        dm_nm = str(dm_item.get("founder_name") or "").strip()
+        first_nm, last_nm = _split_first_last_name(dm_nm)
+        detail: dict[str, str] = {}
+        if dm_li:
+            detail["linkedin_url"] = dm_li
+        if first_nm:
+            detail["first_name"] = first_nm
+        if last_nm:
+            detail["last_name"] = last_nm
+        if dom:
+            detail["domain"] = dom
+        if detail.get("linkedin_url") or (detail.get("first_name") and detail.get("domain")):
+            apollo_details.append(detail)
+
+    if (
+        apollo_details
+        and _rem() + 1e-9 >= COST_APOLLO_BULK_ENRICH_USD
+        and _check_budget_guard(
+            budget_guard_fn, "treg", COST_APOLLO_BULK_ENRICH_USD, endpoint="apollo.people.bulk_enrich"
+        )
+    ):
+        try:
+            ap_resp = _call_treg_with_cap(
+                active_treg,
+                "apollo.people.bulk_enrich",
+                max_cost=_rem(),
+                method="POST",
+                data={"details": apollo_details},
+            )
+        except Exception:
+            ap_resp = None
+        ap_emails = _extract_emails_from_treg_payload(ap_resp)
+        ap_explicit_cost = _extract_payload_cost(ap_resp, 0.0)
+        ap_cost = (
+            _extract_payload_cost(ap_resp, COST_APOLLO_BULK_ENRICH_USD)
+            if (ap_emails or ap_explicit_cost > 0)
+            else 0.0
+        )
+        if ap_cost > 0:
+            spent += ap_cost
+            _record_cost_event(
+                cost_record_fn,
+                provider="treg",
+                endpoint="apollo.people.bulk_enrich",
+                lead_key=lead_key,
+                cost_usd=ap_cost,
+                hit=bool(ap_emails),
+            )
+        if ap_emails and _accept_or_verify(ap_emails, "apollo.people.bulk_enrich"):
+            return {
+                "email": accepted_email,
+                "emails": found_emails,
+                "email_source": email_source,
+                "email_verified": email_verified,
+                "email_verify_status": email_verify_status,
+                "rejected_invalid_emails": sorted(rejected_invalid),
+                "cost": round(spent, 6),
+            }
+
+    primary = targets[0]
+    p_li = linkedin_in_url(primary.get("founder_linkedin") or "")
+    p_name = str(primary.get("founder_name") or "").strip()
+
+    # E2: findymail.search.name (or findymail.search.business-profile when only LinkedIn exists)
+    fm_ep = ""
+    fm_body: dict[str, Any] = {}
+    if p_name and dom:
+        fm_ep = "findymail.search.name"
+        fm_body = {"name": p_name, "domain": dom}
+    elif p_li:
+        fm_ep = "findymail.search.business-profile"
+        fm_body = {"linkedin_url": p_li}
+
+    if (
+        fm_ep
+        and _rem() + 1e-9 >= COST_FINDYMAIL_EMAIL_USD
+        and _check_budget_guard(budget_guard_fn, "treg", COST_FINDYMAIL_EMAIL_USD, endpoint=fm_ep)
+    ):
+        try:
+            fm_resp = _call_treg_with_cap(
+                active_treg,
+                fm_ep,
+                max_cost=_rem(),
+                method="POST",
+                data=fm_body,
+            )
+        except Exception:
+            fm_resp = None
+        fm_emails = _extract_emails_from_treg_payload(fm_resp)
+        fm_explicit_cost = _extract_payload_cost(fm_resp, 0.0)
+        fm_cost = (
+            _extract_payload_cost(fm_resp, COST_FINDYMAIL_EMAIL_USD)
+            if (fm_emails or fm_explicit_cost > 0)
+            else 0.0
+        )
+        if fm_cost > 0:
+            spent += fm_cost
+            _record_cost_event(
+                cost_record_fn,
+                provider="treg",
+                endpoint=fm_ep,
+                lead_key=lead_key,
+                cost_usd=fm_cost,
+                hit=bool(fm_emails),
+            )
+        fm_pre_verified = bool(
+            isinstance(fm_resp, Mapping)
+            and (
+                fm_resp.get("verified") is True
+                or (isinstance(fm_resp.get("contact"), Mapping) and fm_resp["contact"].get("verified") is True)
+            )
+        )
+        if fm_emails and _accept_or_verify(fm_emails, fm_ep, pre_verified=fm_pre_verified):
+            return {
+                "email": accepted_email,
+                "emails": found_emails,
+                "email_source": email_source,
+                "email_verified": email_verified,
+                "email_verify_status": email_verify_status,
+                "rejected_invalid_emails": sorted(rejected_invalid),
+                "cost": round(spent, 6),
+            }
+
+    # E3: treg.people.email.find (routed pay-per-call waterfall across 33 providers)
+    tr_body: dict[str, str] = {}
+    if p_li:
+        tr_body["linkedin_url"] = p_li
+    if p_name:
+        tr_body["full_name"] = p_name
+    if dom:
+        tr_body["domain"] = dom
+
+    if (
+        (tr_body.get("linkedin_url") or (tr_body.get("full_name") and tr_body.get("domain")))
+        and _rem() + 1e-9 >= COST_TREG_EMAIL_FIND_USD
+        and _check_budget_guard(
+            budget_guard_fn, "treg", COST_TREG_EMAIL_FIND_USD, endpoint="treg.people.email.find"
+        )
+    ):
+        try:
+            tr_resp = _call_treg_with_cap(
+                active_treg,
+                "treg.people.email.find",
+                max_cost=_rem(),
+                method="POST",
+                data=tr_body,
+            )
+        except Exception:
+            tr_resp = None
+        tr_emails = _extract_emails_from_treg_payload(tr_resp)
+        tr_explicit_cost = _extract_payload_cost(tr_resp, 0.0)
+        tr_cost = (
+            _extract_payload_cost(tr_resp, COST_TREG_EMAIL_FIND_USD)
+            if (tr_emails or tr_explicit_cost > 0)
+            else 0.0
+        )
+        if tr_cost > 0:
+            spent += tr_cost
+            _record_cost_event(
+                cost_record_fn,
+                provider="treg",
+                endpoint="treg.people.email.find",
+                lead_key=lead_key,
+                cost_usd=tr_cost,
+                hit=bool(tr_emails),
+            )
+        tr_pre_verified = bool(
+            isinstance(tr_resp, Mapping)
+            and isinstance(tr_resp.get("output"), Mapping)
+            and tr_resp["output"].get("verified") is True
+        )
+        if tr_emails:
+            _accept_or_verify(tr_emails, "treg.people.email.find", pre_verified=tr_pre_verified)
+
+    return {
+        "email": accepted_email,
+        "emails": found_emails,
+        "email_source": email_source,
+        "email_verified": email_verified,
+        "email_verify_status": email_verify_status,
+        "rejected_invalid_emails": sorted(rejected_invalid),
+        "cost": round(spent, 6),
+    }
+
+
 def _run_phone_waterfall_for_dm(
     dm: dict[str, str],
     *,
@@ -2161,23 +2788,33 @@ def _run_phone_waterfall_for_dm(
     co_budget_remaining: list[float] | None = None,
     default_country: str = "",
     jev_fit: float = 0.0,
+    mobile_enrich_min_icp: int | None = None,
 ) -> dict[str, Any]:
     """Run Layer 1 phone waterfall + free HLR mobile filter for one DM.
 
-    Logic for ContactOut pre-check (`contactout.people.phone.available`, $0):
-    - Only runs when `founder_linkedin` is present.
-    - If `available=False`: still tries `crawl4ai` ($0.00095) and caps `treg.people.phone.find`
-      at <= $0.01 unless super-whale.
-    - If cheap Tier 2 misses AND `available=True` AND `(icp >= 85 or is_super_whale)`:
-      triggers `contactout.people.contact.phone` ($0.25/success) within budget guard.
+    Tier-1 Mobile Gate (`MOBILE_ENRICH_MIN_ICP = 85`):
+    - Expensive multi-credit mobile lookups (`treg.people.phone.find`, and
+      `contactout.people.contact.phone` under Wave C config) require Tier-1 ICP >= 85
+      (or super-whale).
+    - Free ContactOut pre-check (`contactout.people.phone.available`, $0) only runs
+      when `founder_linkedin` is present.
+    - If `available=False`: still tries `crawl4ai` ($0.00095) and caps
+      `treg.people.phone.find` at <= $0.01 unless super-whale.
     """
     dm_li = linkedin_in_url(dm.get("founder_linkedin") or "")
     dm_name = str(dm.get("founder_name") or "").strip()
     dm_email = str(dm.get("work_email") or "").strip()
     if not (dm_li or (dm_name and dom) or dm_email):
-        return {"phone": "", "line_type": "", "cost": 0.0}
+        return {"phone": "", "line_type": "", "cost": 0.0, "mobile_gate_blocked": False}
 
     spent = 0.0
+    mobile_gate_blocked = False
+    mobile_allowed = is_mobile_enrich_allowed(
+        icp_score,
+        cfg=cfg,
+        is_super_whale=is_super_whale,
+        min_icp=mobile_enrich_min_icp,
+    )
 
     def _pick_first_mobile(candidates: list[tuple[str, str]]) -> tuple[str, str]:
         for cand_phone, line_hint in candidates:
@@ -2246,14 +2883,21 @@ def _run_phone_waterfall_for_dm(
         if c4_cands:
             mob_phone, mob_type = _pick_first_mobile(c4_cands)
             if mob_phone:
-                return {"phone": mob_phone, "line_type": mob_type, "cost": round(spent, 6)}
+                return {
+                    "phone": mob_phone,
+                    "line_type": mob_type,
+                    "cost": round(spent, 6),
+                    "mobile_gate_blocked": False,
+                }
 
-    # c) treg.people.phone.find (POST, routed waterfall capped by X-Treg-Route-Max-Cost)
+    # c) treg.people.phone.find (POST, routed multi-credit mobile waterfall — Tier-1 ICP >= 85 gate)
     rem_for_treg = max(0.0, remaining_fn() - spent)
     if co_explicit_false and not is_super_whale:
         rem_for_treg = min(rem_for_treg, CONTACTOUT_NEG_TREG_CAP_USD)
 
-    if rem_for_treg + 1e-9 >= COST_TREG_PHONE_MIN_USD and _check_budget_guard(
+    if not mobile_allowed:
+        mobile_gate_blocked = True
+    elif rem_for_treg + 1e-9 >= COST_TREG_PHONE_MIN_USD and _check_budget_guard(
         budget_guard_fn, "treg", min(rem_for_treg, COST_TREG_PHONE_MIN_USD), endpoint="treg.people.phone.find"
     ):
         if dm_li:
@@ -2290,7 +2934,12 @@ def _run_phone_waterfall_for_dm(
         if tr_cands:
             mob_phone, mob_type = _pick_first_mobile(tr_cands)
             if mob_phone:
-                return {"phone": mob_phone, "line_type": mob_type, "cost": round(spent, 6)}
+                return {
+                    "phone": mob_phone,
+                    "line_type": mob_type,
+                    "cost": round(spent, 6),
+                    "mobile_gate_blocked": False,
+                }
 
     # d) ContactOut verified fallback ($0.25/hit): ONLY when ContactOut pre-check confirmed phone exists
     enr_cfg = cfg.get("enrichment") if isinstance(cfg, Mapping) and isinstance(cfg.get("enrichment"), Mapping) else {}
@@ -2300,12 +2949,21 @@ def _run_phone_waterfall_for_dm(
     co_lead_rem_ok = co_budget_remaining is None or (len(co_budget_remaining) > 0 and co_budget_remaining[0] + 1e-9 >= co_cap)
     batch_rem_ok = batch_budget_remaining_fn is None or (max(0.0, batch_budget_remaining_fn() - spent) + 1e-9 >= co_cap)
     allow_all_fit = bool(enr_cfg.get("contactout_for_all_fit_leads", fg_cfg.get("contactout_for_all_fit_leads", False))) and float(jev_fit or 0.0) >= 1.5
+    cfg_mobile_min = _extract_cfg_mobile_min_icp(cfg)
+    explicit_mobile_min = mobile_enrich_min_icp if mobile_enrich_min_icp is not None else cfg_mobile_min
+    co_min_icp = (
+        max(CONTACTOUT_VERIFIED_MIN_ICP, int(explicit_mobile_min))
+        if explicit_mobile_min is not None
+        else CONTACTOUT_VERIFIED_MIN_ICP
+    )
+    if co_avail is True and icp_score < co_min_icp and not allow_all_fit:
+        mobile_gate_blocked = True
     if (
         co_avail is True
         and dm_li
         and co_cap > 0.0
         and co_lead_rem_ok
-        and (icp_score >= CONTACTOUT_VERIFIED_MIN_ICP or allow_all_fit)
+        and (icp_score >= co_min_icp or allow_all_fit)
         and batch_rem_ok
         and _check_budget_guard(budget_guard_fn, "treg", co_cap, endpoint="contactout.people.contact.phone")
     ):
@@ -2336,9 +2994,19 @@ def _run_phone_waterfall_for_dm(
         if co_cands:
             mob_phone, mob_type = _pick_first_mobile(co_cands)
             if mob_phone:
-                return {"phone": mob_phone, "line_type": mob_type, "cost": round(spent, 6)}
+                return {
+                    "phone": mob_phone,
+                    "line_type": mob_type,
+                    "cost": round(spent, 6),
+                    "mobile_gate_blocked": False,
+                }
 
-    return {"phone": "", "line_type": "", "cost": round(spent, 6)}
+    return {
+        "phone": "",
+        "line_type": "",
+        "cost": round(spent, 6),
+        "mobile_gate_blocked": mobile_gate_blocked,
+    }
 
 
 def _make_bridge_budget_guard(
@@ -2371,9 +3039,37 @@ def enrich_lead_contacts(
     budget_guard_fn: Callable[..., Any] | None = None,
     cost_record_fn: Callable[..., Any] | None = None,
     cfg: Mapping[str, Any] | None = None,
+    waha_check_fn: Callable[..., dict[str, Any]] | None = None,
+    strict_private_tg: bool = False,
+    mobile_enrich_min_icp: int | None = None,
 ) -> dict[str, Any]:
     """Run multi-layer contact waterfall on a single lead row without mutating input."""
     out = dict(row)
+    cfg_strict_tg = False
+    if isinstance(cfg, Mapping):
+        for _sec_k in ("whales", "enrichment"):
+            _sec = cfg.get(_sec_k)
+            if isinstance(_sec, Mapping) and _sec.get("strict_private_tg") is True:
+                cfg_strict_tg = True
+                break
+    eff_strict_private_tg = bool(strict_private_tg or cfg_strict_tg)
+
+    for _pre_tg_k in ("username", "telegram_username", "tg_username"):
+        _pre_raw = str(out.get(_pre_tg_k) or "").strip()
+        if not _pre_raw:
+            continue
+        _pre_ok, _pre_reason = is_strict_verified_personal_tg(_pre_raw, out)
+        if _is_hard_tg_rejection_reason(_pre_reason) or (eff_strict_private_tg and not _pre_ok):
+            out["tg_rejected_candidate"] = _pre_raw.lstrip("@")
+            out["tg_private_dm_verified"] = False
+            out["tg_private_dm_reason"] = _pre_reason
+            out["username"] = ""
+            out["telegram_username"] = ""
+            out["tg_username"] = ""
+            if str(out.get("telegram_url") or "").strip():
+                out["telegram_url"] = ""
+            break
+
     custom_mode = any(
         fn is not None
         for fn in (monid_fn, treg_fn, http_get_fn, dm_finder_fn, dm_multi_finder_fn, tg_bridge_fn)
@@ -2464,6 +3160,8 @@ def enrich_lead_contacts(
         tg_handle = crawled["telegram_username"]
         out["username"] = tg_handle
         out["telegram_username"] = tg_handle
+        out.setdefault("tg_bridge_match", "website_direct")
+        out.setdefault("tg_handle_is_guessed", False)
     elif existing_tg:
         if not str(out.get("username") or "").strip():
             out["username"] = existing_tg
@@ -2943,71 +3641,7 @@ def enrich_lead_contacts(
             li_url = linkedin_in_url(out.get("founder_linkedin") or "")
             existing_dm_count = len(dm_candidates)
 
-            # Step 2A: Email & missing DM discovery
-            if li_url and not has_personal_email:
-                if _remaining() + 1e-9 >= COST_CRAWL4AI_EMAIL_USD and _check_budget_guard(
-                    budget_guard_fn, "treg", COST_CRAWL4AI_EMAIL_USD, endpoint="crawl4ai.people.email.find"
-                ):
-                    try:
-                        p1 = _call_treg_with_cap(
-                            active_treg,
-                            "crawl4ai.people.email.find",
-                            max_cost=_remaining(),
-                            query={"linkedin": li_url},
-                        )
-                    except Exception:
-                        p1 = None
-                    c1_emails = _extract_emails_from_treg_payload(p1)
-                    c1_cost = _extract_payload_cost(p1, COST_CRAWL4AI_EMAIL_USD) if (c1_emails or _extract_payload_cost(p1, 0.0) > 0) else 0.0
-                    if c1_cost > 0:
-                        lead_cost += c1_cost
-                        _record_cost_event(
-                            cost_record_fn,
-                            provider="treg",
-                            endpoint="crawl4ai.people.email.find",
-                            lead_key=lead_key,
-                            cost_usd=c1_cost,
-                            hit=bool(c1_emails),
-                        )
-                    email_pool.extend(c1_emails)
-                    picked1 = rank_and_pick_best_email(c1_emails, domain=dom)
-                    new_or_personal_1 = bool(picked1) and (
-                        picked1 != best_tier1_email or is_personal_or_exec_email(picked1, dom)
-                    )
-                    if new_or_personal_1:
-                        unlocked_identity = True
-                        tier2_unlocked_contact = True
-                    elif _remaining() + 1e-9 >= COST_BLITZAPI_EMAIL_USD and _check_budget_guard(
-                        budget_guard_fn, "treg", COST_BLITZAPI_EMAIL_USD, endpoint="blitzapi.people.email.find"
-                    ):
-                        try:
-                            p2 = _call_treg_with_cap(
-                                active_treg,
-                                "blitzapi.people.email.find",
-                                max_cost=_remaining(),
-                                method="POST",
-                                data={"person_linkedin_url": li_url},
-                            )
-                        except Exception:
-                            p2 = None
-                        c2_emails = _extract_emails_from_treg_payload(p2)
-                        c2_cost = _extract_payload_cost(p2, COST_BLITZAPI_EMAIL_USD) if (c2_emails or _extract_payload_cost(p2, 0.0) > 0) else 0.0
-                        if c2_cost > 0:
-                            lead_cost += c2_cost
-                            _record_cost_event(
-                                cost_record_fn,
-                                provider="treg",
-                                endpoint="blitzapi.people.email.find",
-                                lead_key=lead_key,
-                                cost_usd=c2_cost,
-                                hit=bool(c2_emails),
-                            )
-                        email_pool.extend(c2_emails)
-                        if rank_and_pick_best_email(c2_emails, domain=dom):
-                            unlocked_identity = True
-                            tier2_unlocked_contact = True
-
-            # Multi-DM employee lookup (up to 3 roles: Founder/CEO, CMO/Growth, Paid Social/Performance)
+            # Step 2A-1: Multi-DM employee lookup (up to 3 roles: Founder/CEO, CMO/Growth, Paid Social/Performance)
             # Runs whenever TG & WA are still missing and < 3 DMs found, EVEN if primary li_url is populated!
             if (
                 not (_has_personal_tg(out) or _extract_whatsapp_url(out.get("whatsapp") or ""))
@@ -3100,44 +3734,40 @@ def enrich_lead_contacts(
                     unlocked_identity = True
                     tier2_unlocked_contact = True
 
-                person_nm = str(dm_info.get("founder_name") or out.get("founder_name") or "").strip()
-                best_so_far = rank_and_pick_best_email(email_pool, domain=dom)
-                has_good_dm_email = bool(dm_info.get("work_email")) or is_personal_or_exec_email(best_so_far, dom)
-                if (
-                    not li_url
-                    and not has_good_dm_email
-                    and person_nm
-                    and dom
-                    and _remaining() + 1e-9 >= COST_CRAWL4AI_EMAIL_USD
-                    and _check_budget_guard(
-                        budget_guard_fn, "treg", COST_CRAWL4AI_EMAIL_USD, endpoint="crawl4ai.people.email.find"
-                    )
-                ):
-                    try:
-                        p_name = _call_treg_with_cap(
-                            active_treg,
-                            "crawl4ai.people.email.find",
-                            max_cost=_remaining(),
-                            query={"name": person_nm, "domain": dom},
-                        )
-                    except Exception:
-                        p_name = None
-                    c_name_emails = _extract_emails_from_treg_payload(p_name)
-                    c_name_cost = _extract_payload_cost(p_name, COST_CRAWL4AI_EMAIL_USD) if (c_name_emails or _extract_payload_cost(p_name, 0.0) > 0) else 0.0
-                    if c_name_cost > 0:
-                        lead_cost += c_name_cost
-                        _record_cost_event(
-                            cost_record_fn,
-                            provider="treg",
-                            endpoint="crawl4ai.people.email.find",
-                            lead_key=lead_key,
-                            cost_usd=c_name_cost,
-                            hit=bool(c_name_emails),
-                        )
-                    email_pool.extend(c_name_emails)
-                    if rank_and_pick_best_email(c_name_emails, domain=dom):
+            # Step 2A-2: 100% pay-per-call treg email cascade ahead of expensive mobile lookups:
+            # apollo.people.bulk_enrich -> findymail -> treg.people.email.find + treg.people.email.verify
+            best_email_so_far = rank_and_pick_best_email(email_pool, domain=dom)
+            has_good_email_now = is_personal_or_exec_email(best_email_so_far, dom)
+            if not has_good_email_now:
+                cascade_res = run_treg_email_cascade(
+                    dm_candidates,
+                    dom=dom,
+                    lead_key=lead_key,
+                    active_treg=active_treg,
+                    remaining_fn=_remaining,
+                    budget_guard_fn=budget_guard_fn,
+                    cost_record_fn=cost_record_fn,
+                    fallback_name=str(out.get("founder_name") or "").strip(),
+                    fallback_linkedin=linkedin_in_url(out.get("founder_linkedin") or "") or li_url,
+                )
+                lead_cost += float(cascade_res.get("cost") or 0.0)
+                if cascade_res.get("emails"):
+                    email_pool.extend(cascade_res["emails"])
+                if cascade_res.get("email"):
+                    picked_cascade = str(cascade_res["email"])
+                    if dm_candidates and not dm_candidates[0].get("work_email"):
+                        dm_candidates[0]["work_email"] = picked_cascade
+                    if cascade_res.get("email_source"):
+                        out["email_source"] = cascade_res["email_source"]
+                    out["email_verified"] = bool(cascade_res.get("email_verified"))
+                    if cascade_res.get("email_verify_status"):
+                        out["email_verify_status"] = str(cascade_res["email_verify_status"])
+                    if picked_cascade != best_tier1_email or is_personal_or_exec_email(picked_cascade, dom):
                         unlocked_identity = True
                         tier2_unlocked_contact = True
+                elif cascade_res.get("rejected_invalid_emails"):
+                    out["email_verify_status"] = "invalid"
+                    out["email_verified"] = False
 
             if unlocked_identity and not _has_personal_tg(out):
                 try:
@@ -3170,6 +3800,9 @@ def enrich_lead_contacts(
                 if isinstance(bridged_dm, dict):
                     dm_tg = _has_personal_tg(bridged_dm)
                     if dm_tg:
+                        _dm_tg_ok, _dm_tg_reason = is_strict_verified_personal_tg(dm_tg, bridged_dm)
+                        if _is_hard_tg_rejection_reason(_dm_tg_reason):
+                            continue
                         dm_item["telegram_username"] = dm_tg
                         if bridged_dm.get("tg_bridge_match"):
                             dm_item["tg_bridge_match"] = str(bridged_dm["tg_bridge_match"])
@@ -3205,6 +3838,7 @@ def enrich_lead_contacts(
                 raw_co_cap = enr_cfg.get("contactout_verified_cap_usd", CONTACTOUT_VERIFIED_PHONE_CAP_USD)
                 base_co_cap = CONTACTOUT_VERIFIED_PHONE_CAP_USD if raw_co_cap is None else max(0.0, float(raw_co_cap))
                 co_lead_budget = [base_co_cap]
+                any_mobile_gate_blocked = False
                 for dm_item in dm_candidates[:MAX_DM_CANDIDATES]:
                     if dm_item.get("phone"):
                         continue
@@ -3229,14 +3863,22 @@ def enrich_lead_contacts(
                         co_budget_remaining=[0.0] if company_has_phone else co_lead_budget,
                         default_country=row_cc,
                         jev_fit=float(out.get("jev_fit") or 0.0),
+                        mobile_enrich_min_icp=mobile_enrich_min_icp,
                     )
                     lead_cost += float(wf_res.get("cost") or 0.0)
+                    if wf_res.get("mobile_gate_blocked"):
+                        any_mobile_gate_blocked = True
                     if wf_res.get("phone"):
                         dm_item["phone"] = str(wf_res["phone"])
                         dm_item["phone_line_type"] = str(wf_res.get("line_type") or "UNKNOWN")
                         tier2_unlocked_contact = True
 
                 _rebalance_dm_candidates()
+                if any_mobile_gate_blocked and not str(out.get("phone") or "").strip():
+                    out["mobile_gate_blocked"] = True
+                    out["mobile_gate_min_icp"] = resolve_mobile_enrich_min_icp(
+                        cfg=cfg, min_icp=mobile_enrich_min_icp
+                    )
 
     # Persist 2nd DM into secondary_contact_json (+ 3rd+ DM alternates when present)
     if len(dm_candidates) >= 2:
@@ -3246,16 +3888,64 @@ def enrich_lead_contacts(
             extra_candidates=dm_candidates[2:MAX_DM_CANDIDATES],
         )
 
+    # --- Layer 2 ($0 WAHA Core): verify WhatsApp existence for resolved non-US phones ---
+    resolved_phone = _normalize_phone_e164(out.get("phone") or "", default_country=row_cc)
+    if resolved_phone:
+        if is_us_phone(resolved_phone):
+            # Strict US (+1) cold WhatsApp block — never verify/send cold WA to +1 numbers
+            out["wa_skipped_us"] = True
+            out["wa_verified"] = False
+        else:
+            checker = check_whatsapp_exists if waha_check_fn is None else waha_check_fn
+            try:
+                waha_res = checker(resolved_phone)
+            except Exception as exc:
+                logger.debug("WAHA check failed for %s: %s", resolved_phone, exc)
+                waha_res = {
+                    "phone": resolved_phone,
+                    "exists": None,
+                    "jid": "",
+                    "checked": False,
+                    "error": f"request_error:{type(exc).__name__}",
+                }
+            if isinstance(waha_res, Mapping) and waha_res.get("checked") is True:
+                if waha_res.get("exists") is True:
+                    out["wa_verified"] = True
+                    out["wa_jid"] = str(waha_res.get("jid") or f"{resolved_phone.lstrip('+')}@c.us")
+                    if not _extract_whatsapp_url(out.get("whatsapp") or ""):
+                        out["whatsapp"] = f"https://wa.me/{resolved_phone.lstrip('+')}"
+                else:
+                    out["wa_verified"] = False
+                    out["wa_exists"] = False
+            elif waha_check_fn is not None or str(os.getenv("WAHA_BASE_URL") or "").strip():
+                out["wa_verified"] = False
+                if isinstance(waha_res, Mapping) and waha_res.get("error"):
+                    out["wa_check_error"] = str(waha_res["error"])
+
     actual_spent = round(lead_cost, 6)
     if budget_usd is not None and len(budget_usd) > 0 and actual_spent > 0:
         budget_usd[0] = max(0.0, round(budget_usd[0] - actual_spent, 6))
     lead_cost = actual_spent
 
-    # --- Final canonicalization ---
+    # --- Final canonicalization + Strict Private-DM-Only TG Guard ---
     final_email = rank_and_pick_best_email(email_pool, domain=dom)
     out["work_email"] = final_email
     out["email"] = final_email
     out["lead_cost"] = round(lead_cost, 6)
+
+    final_tg = _has_personal_tg(out)
+    if final_tg:
+        _final_tg_ok, _final_tg_reason = is_strict_verified_personal_tg(final_tg, out)
+        out["tg_private_dm_verified"] = bool(_final_tg_ok)
+        out["tg_private_dm_reason"] = _final_tg_reason
+        if _is_hard_tg_rejection_reason(_final_tg_reason) or (eff_strict_private_tg and not _final_tg_ok):
+            out["tg_rejected_candidate"] = final_tg
+            out["username"] = ""
+            out["telegram_username"] = ""
+            out["tg_username"] = ""
+            if str(out.get("telegram_url") or "").strip():
+                out["telegram_url"] = ""
+            final_tg = ""
 
     seen_links: set[str] = set()
     merged_links: list[str] = []
@@ -3274,7 +3964,6 @@ def enrich_lead_contacts(
     _add_link(project_url)
     for disc_u in crawled.get("discovered_links") or []:
         _add_link(disc_u)
-    final_tg = _has_personal_tg(out)
     if final_tg:
         _add_link(f"https://t.me/{final_tg}")
     for key in ("whatsapp", "founder_x", "founder_linkedin", "instagram_url", "telegram_url", "contact_form_url"):
