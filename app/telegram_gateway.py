@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import html
 import inspect
@@ -937,7 +938,7 @@ def extract_string_session_from_sqlite(path: Path) -> str | None:
         p = Path(path)
         if not p.exists() or not p.is_file():
             return None
-        with sqlite3.connect(p) as sconn:
+        with contextlib.closing(sqlite3.connect(p)) as sconn:
             cols = {str(r[1]) for r in sconn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "dc_id" not in cols or "auth_key" not in cols:
                 return None
@@ -1001,7 +1002,7 @@ def extract_auth_key_sha256_from_sqlite(path: Path) -> str | None:
         p = Path(path)
         if not p.exists() or not p.is_file():
             return None
-        with sqlite3.connect(p) as sconn:
+        with contextlib.closing(sqlite3.connect(p)) as sconn:
             row = sconn.execute(
                 "SELECT auth_key FROM sessions WHERE auth_key IS NOT NULL AND length(auth_key) = 256 LIMIT 1"
             ).fetchone()
@@ -1518,7 +1519,7 @@ def resolve_nodemaven_config(conn=None) -> dict | None:
         _read_kv(conn)
     elif (not user or not password) and _should_use_global_db_fallback():
         try:
-            with sqlite3.connect(DEFAULT_DB, timeout=15.0) as c:
+            with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as c:
                 _read_kv(c)
         except Exception:
             pass
@@ -1911,7 +1912,7 @@ class TelethonGateway(TelegramGateway):
             return cached
         if _should_use_global_db_fallback(session_path):
             try:
-                with sqlite3.connect(DEFAULT_DB, timeout=15.0) as conn:
+                with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as conn:
                     row = conn.execute(
                         "SELECT session_string FROM accounts WHERE session_path = ? ORDER BY id DESC LIMIT 1",
                         (session_path,),
@@ -1940,12 +1941,12 @@ class TelethonGateway(TelegramGateway):
             self._session_strings[session_path] = extracted
             if _should_use_global_db_fallback(session_path):
                 try:
-                    with sqlite3.connect(DEFAULT_DB, timeout=15.0) as conn:
-                        conn.execute(
-                            "UPDATE accounts SET session_string = ? WHERE session_path = ? AND (session_string IS NULL OR session_string = '')",
-                            (extracted, session_path),
-                        )
-                        conn.commit()
+                    with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as conn:
+                        with conn:
+                            conn.execute(
+                                "UPDATE accounts SET session_string = ? WHERE session_path = ? AND (session_string IS NULL OR session_string = '')",
+                                (extracted, session_path),
+                            )
                 except Exception:
                     pass
             return extracted
@@ -2041,7 +2042,7 @@ class TelethonGateway(TelegramGateway):
             return {**defaults, **cached}
         if _should_use_global_db_fallback(session_path):
             try:
-                with sqlite3.connect(DEFAULT_DB, timeout=15.0) as c:
+                with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as c:
                     row = c.execute(
                         """
                         SELECT id, device_model, system_version, app_version, lang_code, system_lang_code
@@ -2095,7 +2096,7 @@ class TelethonGateway(TelegramGateway):
                 ) from exc
         elif _should_use_global_db_fallback(session_path):
             try:
-                with sqlite3.connect(DEFAULT_DB, timeout=15.0) as c:
+                with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as c:
                     row = c.execute(
                         "SELECT id, phone, proxy_url FROM accounts WHERE session_path = ? ORDER BY id DESC LIMIT 1",
                         (session_path,),
@@ -2157,7 +2158,7 @@ class TelethonGateway(TelegramGateway):
             return self._app_credentials[session_path]
         if session_path and _should_use_global_db_fallback(session_path):
             try:
-                with sqlite3.connect(DEFAULT_DB, timeout=15.0) as conn:
+                with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as conn:
                     acc_row = conn.execute(
                         "SELECT api_id, api_hash FROM accounts WHERE session_path = ? ORDER BY id DESC LIMIT 1",
                         (session_path,),
@@ -2173,7 +2174,7 @@ class TelethonGateway(TelegramGateway):
         if not api_id or not api_hash:
             if _should_use_global_db_fallback(session_path):
                 try:
-                    with sqlite3.connect(DEFAULT_DB, timeout=15.0) as conn:
+                    with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as conn:
                         rows = dict(
                             conn.execute(
                                 "SELECT key, value FROM kv_settings WHERE key IN ('tg_api_id', 'tg_api_hash')"

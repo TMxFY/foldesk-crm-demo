@@ -7686,8 +7686,17 @@ async def run_autopilot_tick(
             else utc_now()
         )
     )
-    _set_kv(conn, "outreach_autopilot_last_tick", tick_iso)
-    conn.commit()
+    with locked_conn(conn):
+        try:
+            _set_kv(conn, "outreach_autopilot_last_tick", tick_iso)
+            conn.commit()
+        except Exception:
+            if getattr(conn, "in_transaction", False):
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            raise
 
     sched = get_outreach_schedule(conn, now_dt=effective_now)
     enabled = bool(sched["autopilot_enabled"])
@@ -7723,13 +7732,14 @@ async def run_autopilot_tick(
 
     from app.hygiene import heal_crm_hygiene
 
-    heal_crm_hygiene(conn)
-    heal_transient_failed_recipients(conn)
-    heal_orphaned_followups_from_dead_accounts(conn)
-    promote_due_secondary_contacts(conn, now=tick_iso)
-    running_rows = conn.execute(
-        "SELECT id, name FROM campaigns WHERE status = 'running' ORDER BY id"
-    ).fetchall()
+    with locked_conn(conn):
+        heal_crm_hygiene(conn)
+        heal_transient_failed_recipients(conn)
+        heal_orphaned_followups_from_dead_accounts(conn)
+        promote_due_secondary_contacts(conn, now=tick_iso)
+        running_rows = conn.execute(
+            "SELECT id, name FROM campaigns WHERE status = 'running' ORDER BY id"
+        ).fetchall()
 
     total_sent = 0
     results = []
@@ -7761,6 +7771,12 @@ async def run_autopilot_tick(
                 }
             )
         except ValueError as exc:
+            with locked_conn(conn):
+                if getattr(conn, "in_transaction", False):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
             results.append(
                 {
                     "campaign_id": cid,
@@ -7771,6 +7787,12 @@ async def run_autopilot_tick(
                 }
             )
         except Exception as exc:
+            with locked_conn(conn):
+                if getattr(conn, "in_transaction", False):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
             results.append(
                 {
                     "campaign_id": cid,

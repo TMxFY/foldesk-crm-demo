@@ -2498,6 +2498,10 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
                 for v2_key in (
                     "segment",
                     "language",
+                    "language_hint",
+                    "country_code",
+                    "bio",
+                    "location",
                     "exclude_from_airtable",
                     "company_domain",
                     "pool_usd",
@@ -2567,7 +2571,10 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
             wm_dirty = True
 
         if leads and b2b_limit > 0:
+            from leadgen.outreach_copy import check_copy_language
+
             batch = leads[:b2b_limit]
+            camp_lang_cache: dict[str, str] = {}
             routed_buckets: dict[tuple[str, bool, str, str], list[dict[str, Any]]] = {}
             for item in batch:
                 route = route_lead(item, cfg=cfg)
@@ -2576,6 +2583,36 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
                 target_camp = route.target_campaign
                 if is_legacy_baza_vse2_name(target_camp):
                     target_camp = CAMPAIGN_WHALES_EN_TG
+                if target_camp and target_camp not in camp_lang_cache:
+                    c_row = conn.execute(
+                        "SELECT language FROM campaigns WHERE lower(name) = lower(?) ORDER BY id DESC LIMIT 1",
+                        (target_camp,),
+                    ).fetchone()
+                    camp_lang_cache[target_camp] = str(
+                        (c_row["language"] if c_row and c_row["language"] else "")
+                    ).strip().lower()
+                eff_lang = camp_lang_cache.get(target_camp) or route.language
+                if eff_lang in ("ru", "en", "ar"):
+                    if route.segment == "gcc_mena" and eff_lang == "ar":
+                        item["segment"] = "gcc_mena"
+                        item["language"] = "ar"
+                    s1_preview = str(item.get("step1_text") or item.get("first_touch") or "").strip()
+                    s2_preview = str(item.get("step2_text") or item.get("followup_1") or "").strip()
+                    s3_preview = str(item.get("step3_text") or item.get("followup_2") or "").strip()
+                    s1_bad = bool(s1_preview) and not check_copy_language(s1_preview, eff_lang)[0]
+                    s2_bad = bool(s2_preview) and not check_copy_language(s2_preview, eff_lang)[0]
+                    s3_bad = bool(s3_preview) and not check_copy_language(s3_preview, eff_lang)[0]
+                    if s1_bad or s2_bad or s3_bad:
+                        for _k in (
+                            "first_touch",
+                            "step1_text",
+                            "hook",
+                            "followup_1",
+                            "step2_text",
+                            "followup_2",
+                            "step3_text",
+                        ):
+                            item.pop(_k, None)
                 is_manual_q = route.segment in ("social_manual", "vacancy_assisted") or target_camp in (
                     QUEUE_MANUAL_SOCIAL,
                     QUEUE_ASSISTED_JOB,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -374,7 +375,7 @@ def _resolve_credentials(
             not is_ephemeral_runtime()
             and (ROOT / "data" / "crm.db").exists()
         ):
-            with sqlite3.connect(ROOT / "data" / "crm.db") as c:
+            with contextlib.closing(sqlite3.connect(ROOT / "data" / "crm.db", timeout=15.0)) as c:
                 rows = c.execute(
                     "SELECT key, value FROM kv_settings WHERE key IN ('airtable_api_key', 'airtable_base_id', 'airtable_table_name')"
                 ).fetchall()

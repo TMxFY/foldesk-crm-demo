@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections.abc import Mapping
 import concurrent.futures
+import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -50,9 +51,11 @@ from app.leadgen_settings import (
 from app.leads import create_lead as crm_create_lead
 from app.outreach import create_campaign, preview_outreach_batch
 from leadgen.budget_guard import (
+    DEFAULT_LOW_BALANCE_STOP_USD,
     EnrichmentBudgetState,
     check_balances_and_alert,
     check_and_reserve_budget,
+    is_provider_paid_allowed,
     record_enrichment_spend,
 )
 from leadgen.contact_waterfall import enrich_lead_contacts
@@ -74,7 +77,12 @@ from leadgen.language_router import (
     route_lead,
 )
 from leadgen.linkedin_jobs import collect as collect_linkedin_jobs
-from leadgen.outreach_copy import build_outreach_sequence, build_reverse_bridge_draft, resolve_copy_profile
+from leadgen.outreach_copy import (
+    build_outreach_sequence,
+    build_reverse_bridge_draft,
+    check_copy_language,
+    resolve_copy_profile,
+)
 from leadgen.phone_messenger_resolver import (
     ResolvedMessenger,
     _build_bridge_dm,
@@ -704,7 +712,7 @@ def _extract_sqlite_auth_key_sha256(path: Path | None) -> str | None:
         if not magic.startswith(b"SQLite format 3\x00"):
             return None
         uri = f"file:{urllib.parse.quote(str(path.resolve()))}?mode=ro"
-        with sqlite3.connect(uri, uri=True) as sconn:
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as sconn:
             row = sconn.execute(
                 "SELECT auth_key FROM sessions WHERE auth_key IS NOT NULL LIMIT 1"
             ).fetchone()
@@ -2947,7 +2955,7 @@ def run_wave2_vacancies_pipeline(
         )
         stats["tg_jobs_ran"] = True
         is_real_sub = (runner is None or runner is subprocess.run) if is_real_subprocess is None else bool(is_real_subprocess)
-        sub_env["BUDGET_PAID_ALLOWED"] = "1" if budget_state.paid_allowed else "0"
+        sub_env["BUDGET_PAID_ALLOWED"] = "1" if is_provider_paid_allowed(budget_state, "treg") else "0"
         if has_llm_key and (
             (mon_out.is_file() and mon_out.stat().st_size > 0)
             or not is_real_sub
@@ -3281,13 +3289,18 @@ def _ensure_v2_campaign(
     copy_prof = _copy_profile_for_segment_and_lang(segment, language)
     eff_excl = 1 if (exclude_from_airtable or segment == "ru_expert") else 0
     if existing is not None:
+        existing_lang = str(existing.get("language") or "").strip().lower()
+        existing_prof = str(existing.get("copy_profile") or "").strip()
+        # Never downgrade an existing Arabic/Russian campaign back to English when a mixed-language lead routes in.
+        eff_lang = existing_lang if existing_lang in ("ar", "ru") and language == "en" else language
+        eff_prof = existing_prof if (eff_lang == existing_lang and existing_prof and existing_prof != "default") else _copy_profile_for_segment_and_lang(segment, eff_lang)
         conn.execute(
             """
             UPDATE campaigns
             SET segment = ?, language = ?, copy_profile = ?, exclude_from_airtable = ?, updated_at = ?
             WHERE id = ?
             """,
-            (segment, language, copy_prof, eff_excl, utc_now(), int(existing["id"])),
+            (segment, eff_lang, eff_prof, eff_excl, utc_now(), int(existing["id"])),
         )
         conn.commit()
         refreshed = _find_campaign_by_name(conn, campaign_name)
@@ -3556,17 +3569,31 @@ def _insert_direct_segment_lead(
             (cid, lid, username, username, phone or "", phone or ""),
         ).fetchone()
         if dup_rec is None:
-            copy_prof = _copy_profile_for_segment_and_lang(segment, language)
+            eff_camp_lang = str(campaign.get("language") or language or "en").strip().lower()
+            eff_copy_prof = (
+                str(campaign.get("copy_profile") or "").strip()
+                or _copy_profile_for_segment_and_lang(segment, eff_camp_lang)
+            )
+            if eff_copy_prof == "default":
+                eff_copy_prof = _copy_profile_for_segment_and_lang(segment, eff_camp_lang)
             seq = build_outreach_sequence(
                 dict(row),
-                copy_profile=copy_prof,
+                copy_profile=eff_copy_prof,
                 segment=segment,
-                language=language,
+                language=eff_camp_lang,
                 provider=str(row.get("provider") or "telegram"),
             )
-            step1 = str(row.get("step1_text") or row.get("first_touch") or seq.step1_text).strip()
-            step2 = str(row.get("step2_text") or row.get("followup_1") or seq.step2_text).strip()
-            step3 = str(row.get("step3_text") or row.get("followup_2") or seq.step3_text).strip()
+            raw_s1 = str(row.get("step1_text") or row.get("first_touch") or "").strip()
+            raw_s2 = str(row.get("step2_text") or row.get("followup_1") or "").strip()
+            raw_s3 = str(row.get("step3_text") or row.get("followup_2") or "").strip()
+            if eff_camp_lang in ("ru", "en", "ar"):
+                step1 = raw_s1 if (raw_s1 and check_copy_language(raw_s1, eff_camp_lang)[0]) else seq.step1_text
+                step2 = raw_s2 if (raw_s2 and check_copy_language(raw_s2, eff_camp_lang)[0]) else seq.step2_text
+                step3 = raw_s3 if (raw_s3 and check_copy_language(raw_s3, eff_camp_lang)[0]) else seq.step3_text
+            else:
+                step1 = raw_s1 or seq.step1_text
+                step2 = raw_s2 or seq.step2_text
+                step3 = raw_s3 or seq.step3_text
             now_s = utc_now()
             conn.execute(
                 """
@@ -3717,22 +3744,42 @@ def ingest_v2_routed_leads(
         stats["campaigns"][camp_name] = camp_obj
 
         enriched_batch: list[dict[str, Any]] = []
+        eff_lang = str(camp_obj.get("language") or lang or "en").strip().lower()
+        raw_camp_prof = str(camp_obj.get("copy_profile") or "").strip()
+        eff_copy_prof = (
+            raw_camp_prof
+            if raw_camp_prof and raw_camp_prof != "default"
+            else _copy_profile_for_segment_and_lang(seg, eff_lang)
+        )
         for item in batch:
-            copy_prof = _copy_profile_for_segment_and_lang(seg, lang)
             seq = build_outreach_sequence(
                 item,
-                copy_profile=copy_prof,
+                copy_profile=eff_copy_prof,
                 segment=seg,
-                language=lang,
+                language=eff_lang,
                 provider=str(item.get("provider") or "telegram"),
             )
             prepared = dict(item)
-            prepared.setdefault("step1_text", seq.step1_text)
-            prepared.setdefault("first_touch", seq.step1_text)
-            prepared.setdefault("step2_text", seq.step2_text)
-            prepared.setdefault("followup_1", seq.step2_text)
-            prepared.setdefault("step3_text", seq.step3_text)
-            prepared.setdefault("followup_2", seq.step3_text)
+            s1_existing = str(prepared.get("step1_text") or prepared.get("first_touch") or "").strip()
+            s2_existing = str(prepared.get("step2_text") or prepared.get("followup_1") or "").strip()
+            s3_existing = str(prepared.get("step3_text") or prepared.get("followup_2") or "").strip()
+            if eff_lang in ("ru", "en", "ar"):
+                if not s1_existing or not check_copy_language(s1_existing, eff_lang)[0]:
+                    prepared["step1_text"] = seq.step1_text
+                    prepared["first_touch"] = seq.step1_text
+                if not s2_existing or not check_copy_language(s2_existing, eff_lang)[0]:
+                    prepared["step2_text"] = seq.step2_text
+                    prepared["followup_1"] = seq.step2_text
+                if not s3_existing or (seq.step3_text and not check_copy_language(s3_existing, eff_lang)[0]):
+                    prepared["step3_text"] = seq.step3_text
+                    prepared["followup_2"] = seq.step3_text
+            else:
+                prepared.setdefault("step1_text", seq.step1_text)
+                prepared.setdefault("first_touch", seq.step1_text)
+                prepared.setdefault("step2_text", seq.step2_text)
+                prepared.setdefault("followup_1", seq.step2_text)
+                prepared.setdefault("step3_text", seq.step3_text)
+                prepared.setdefault("followup_2", seq.step3_text)
             enriched_batch.append(prepared)
 
         if seg == "vacancy":
@@ -4542,10 +4589,19 @@ def _run_autonomous_replenish_locked(
                 json.dumps(eff_cfg, ensure_ascii=False, indent=2), encoding="utf-8"
             )
 
+            enrich_cfg = eff_cfg.get("enrichment") if isinstance(eff_cfg.get("enrichment"), Mapping) else {}
+            raw_low_bal = enrich_cfg.get("low_balance_stop_usd")
+            low_bal_stop = DEFAULT_LOW_BALANCE_STOP_USD if raw_low_bal is None else float(raw_low_bal)
+            treg_paid_allowed = is_provider_paid_allowed(
+                budget_state, "treg", low_balance_stop_usd=low_bal_stop
+            )
+            monid_paid_allowed = is_provider_paid_allowed(
+                budget_state, "monid", low_balance_stop_usd=low_bal_stop
+            )
             sub_env = dict(os.environ)
             sub_env["LEADGEN_STATE_DIR"] = str(state_dir)
             sub_env["LEADGEN_CONFIG_PATH"] = str(eff_cfg_path)
-            sub_env["BUDGET_PAID_ALLOWED"] = "1" if budget_state.paid_allowed else "0"
+            sub_env["BUDGET_PAID_ALLOWED"] = "1" if treg_paid_allowed else "0"
             if primary_ro_session is not None:
                 sub_env["TG_SESSION"] = str(primary_ro_session)
                 sub_env["TG_JOBS_SESSION"] = str(primary_ro_session)
@@ -4689,7 +4745,7 @@ def _run_autonomous_replenish_locked(
                     and "tg_catalog_discovery" not in quarantined
                     and _is_catalog_refresh_due(state_dir, max_age_hours=24.0)
                 ):
-                    cat_paid_allowed = budget_state is None or bool(budget_state.paid_allowed)
+                    cat_paid_allowed = budget_state is None or is_provider_paid_allowed(budget_state, "treg")
                     if catalog_discovery_fn is not None:
                         with stage_lock:
                             stages_run.append("tg_catalog_discovery")
@@ -4754,7 +4810,7 @@ def _run_autonomous_replenish_locked(
                     paid_cli_discovery_allowed = (
                         (not is_real_subprocess_runner)
                         or budget_state is None
-                        or budget_state.paid_allowed
+                        or treg_paid_allowed
                     )
                     enabled_veins: list[str] = []
                     if (
@@ -4949,12 +5005,22 @@ def _run_autonomous_replenish_locked(
                         elif is_real_subprocess_runner:
                             _add_reason("missing_treg_cli")
 
-                    if sources_cfg.get("follower_graph", False) and "follower_graph" not in quarantined:
+                    if (
+                        sources_cfg.get("follower_graph", False)
+                        and "follower_graph" not in quarantined
+                        and wave_idx == 1
+                    ):
                         if not paid_cli_discovery_allowed:
                             _add_reason("budget_guard_skipped:follower_graph")
                         elif treg_ready or not is_real_subprocess_runner:
                             fg_cfg = eff_cfg.get("follower_graph") if isinstance(eff_cfg.get("follower_graph"), Mapping) else {}
-                            fg_budget = float(fg_cfg.get("daily_budget_usd") or 4.0)
+                            raw_fg_budget = fg_cfg.get("daily_budget_usd")
+                            fg_budget = 4.0 if raw_fg_budget is None else float(raw_fg_budget)
+                            raw_ofm_pct = fg_cfg.get("ofm_share_pct")
+                            fg_ofm_pct = 20 if raw_ofm_pct is None else int(raw_ofm_pct)
+                            raw_cpl = fg_cfg.get("cpl_stop_usd")
+                            fg_cpl = 0.50 if raw_cpl is None else float(raw_cpl)
+                            fg_runtime_sec = max(60, min(210, int(stage_timeout) - 60))
                             fg_cmd = [
                                 py_bin,
                                 str(ROOT / "leadgen" / "follower_graph_leads.py"),
@@ -4973,7 +5039,7 @@ def _run_autonomous_replenish_locked(
                                 "--budget-usd",
                                 str(fg_budget),
                                 "--ofm-share-pct",
-                                str(int(fg_cfg.get("ofm_share_pct") or 20)),
+                                str(fg_ofm_pct),
                                 "--max-followers-per-seed",
                                 str(int(fg_cfg.get("followers_per_seed_cycle") or 400)),
                                 "--max-followers-per-seed-total",
@@ -4983,7 +5049,9 @@ def _run_autonomous_replenish_locked(
                                 "--fit-threshold",
                                 str(float(fg_cfg.get("fit_threshold") or 1.5)),
                                 "--cpl-stop-usd",
-                                str(float(fg_cfg.get("cpl_stop_usd") or 0.50)),
+                                str(fg_cpl),
+                                "--max-runtime-sec",
+                                str(fg_runtime_sec),
                             ]
                             wave_ran_sources.add("follower_graph")
                             web_tasks.append((
@@ -5473,10 +5541,10 @@ def _run_autonomous_replenish_locked(
                                             if curated_jsonl.is_file() and curated_jsonl.stat().st_size > 0
                                             else 0
                                         )
-                                        # Paid Tier 1.5 treg_enrich (only when Budget Guard allows paid calls)
+                                        # Paid Tier 1.5 treg_enrich (only when Budget Guard allows paid treg calls)
                                         if (
                                             treg_ready
-                                            and (budget_state is None or budget_state.paid_allowed)
+                                            and (budget_state is None or treg_paid_allowed)
                                             and curated_jsonl.is_file()
                                             and curated_jsonl.stat().st_size > 0
                                         ):
@@ -5545,10 +5613,10 @@ def _run_autonomous_replenish_locked(
                                                     str(wf_tmp_jsonl),
                                                     "--max-budget-usd",
                                                     "0"
-                                                    if (budget_state is not None and not budget_state.paid_allowed)
+                                                    if not treg_paid_allowed
                                                     else "0.08",
                                                 ]
-                                                if budget_state is not None and not budget_state.paid_allowed:
+                                                if not treg_paid_allowed:
                                                     wf_cmd.append("--no-paid-tier2")
                                                 wf_ok = _exec_stage("contact_waterfall", wf_cmd)
                                                 if (
@@ -5561,7 +5629,7 @@ def _run_autonomous_replenish_locked(
                                                     wf_tmp_jsonl.unlink(missing_ok=True)
                                         if (
                                             (treg_ready or monid_ready or not is_real_subprocess_runner)
-                                            and (budget_state is None or budget_state.paid_allowed or not is_real_subprocess_runner)
+                                            and (treg_paid_allowed or monid_paid_allowed or not is_real_subprocess_runner)
                                             and sources_cfg.get("tg_identity_bridge", True)
                                             and "tg_identity_bridge" not in quarantined
                                             and curated_jsonl.is_file()

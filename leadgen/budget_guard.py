@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -220,18 +221,62 @@ def _run_balance_cli(
     timeout: int,
     runner: Callable[..., Any],
 ) -> float | None:
-    try:
-        proc = runner(
-            [binary, "balance"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-    if getattr(proc, "returncode", 1) != 0:
-        return None
-    return parser(getattr(proc, "stdout", "") or "")
+    attempts = 2 if runner is subprocess.run else 1
+    for attempt in range(attempts):
+        try:
+            proc = runner(
+                [binary, "balance"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            if attempt + 1 < attempts:
+                time.sleep(0.5)
+                continue
+            return None
+        if getattr(proc, "returncode", 1) != 0:
+            if attempt + 1 < attempts:
+                time.sleep(0.5)
+                continue
+            return None
+        parsed = parser(getattr(proc, "stdout", "") or "")
+        if parsed is not None or attempt + 1 >= attempts:
+            return parsed
+        time.sleep(0.5)
+    return None
+
+
+def is_provider_paid_allowed(
+    state: EnrichmentBudgetState | None,
+    provider: str,
+    *,
+    low_balance_stop_usd: float = DEFAULT_LOW_BALANCE_STOP_USD,
+) -> bool:
+    """Return True when a specific paid provider ('treg' or 'monid') has healthy balance under daily cap.
+
+    Preserves global fail-closed semantics on daily-cap breach or ANY measured low balance
+    (`bal < low_balance_stop_usd`), while preventing a transient single-provider CLI outage
+    (e.g. `monid_balance_unavailable`) from stalling healthy `treg`-only stages.
+    """
+    if state is None:
+        return True
+    if state.paid_allowed:
+        return True
+    if state.daily_cap_usd <= 0.0 or state.spent_usd >= state.daily_cap_usd - _EPS:
+        return False
+    # Any measured balance strictly below the low-balance stop threshold triggers a global stop.
+    if (
+        (state.treg_balance_usd is not None and state.treg_balance_usd < low_balance_stop_usd)
+        or (state.monid_balance_usd is not None and state.monid_balance_usd < low_balance_stop_usd)
+    ):
+        return False
+    prov = str(provider or "").strip().lower()
+    if prov == "treg":
+        return state.treg_balance_usd is not None and state.treg_balance_usd >= low_balance_stop_usd
+    if prov == "monid":
+        return state.monid_balance_usd is not None and state.monid_balance_usd >= low_balance_stop_usd
+    return bool(state.paid_allowed)
 
 
 def fetch_live_balances(
@@ -348,6 +393,10 @@ def _balance_stop_kv_key(day: str) -> str:
     return f"budget_guard_low_balance_stop:{day}"
 
 
+def _provider_balance_stop_kv_key(provider: str, day: str) -> str:
+    return f"budget_guard_low_balance_stop:{str(provider or '').strip().lower()}:{day}"
+
+
 def _alert_kv_key(tier: str, day: str) -> str:
     return f"budget_guard_alert_{tier}:{day}"
 
@@ -373,9 +422,25 @@ def check_and_reserve_budget(
     thresholds = _resolve_thresholds(cfg)
     ensure_enrichment_ledger_table(conn)
 
-    stop_reason = _kv_get(conn, _balance_stop_kv_key(eff_day))
-    if stop_reason:
-        return False, stop_reason
+    clean_prov = str(provider or "").strip().lower()
+    if clean_prov in ("treg", "monid"):
+        prov_stop = _kv_get(conn, _provider_balance_stop_kv_key(clean_prov, eff_day))
+        if prov_stop:
+            return False, prov_stop
+        global_stop = _kv_get(conn, _balance_stop_kv_key(eff_day))
+        if global_stop:
+            other_prov = "monid" if clean_prov == "treg" else "treg"
+            body = global_stop.split(":", 1)[1] if ":" in global_stop else global_stop
+            parts = [p.strip().lower() for p in body.split(";") if p.strip()]
+            # Bypass global stop ONLY when every recorded stop reason is the other provider's transient CLI outage.
+            # Any measured low balance (`provider=$X < $Y`) keeps the global stop enforced for all providers.
+            only_other_unavailable = bool(parts) and all(p == f"{other_prov}_balance_unavailable" for p in parts)
+            if not only_other_unavailable:
+                return False, global_stop
+    else:
+        stop_reason = _kv_get(conn, _balance_stop_kv_key(eff_day))
+        if stop_reason:
+            return False, stop_reason
 
     spent_today = get_daily_enrichment_spend(conn, day=eff_day)
     cap = thresholds.daily_cap_usd
@@ -574,16 +639,21 @@ def check_balances_and_alert(
             )
 
     balance_stop_reasons: list[str] = []
+    provider_stop_reasons: dict[str, str] = {}
     warn_reasons: list[str] = []
     has_measured_stop_balance = False
     for name, bal in (("treg", treg_bal), ("monid", monid_bal)):
         if bal is None:
             if not allow_unavailable:
-                balance_stop_reasons.append(f"{name}_balance_unavailable")
+                reason_str = f"{name}_balance_unavailable"
+                balance_stop_reasons.append(reason_str)
+                provider_stop_reasons[name] = reason_str
             continue
         if bal < thresholds.low_balance_stop_usd:
             has_measured_stop_balance = True
-            balance_stop_reasons.append(f"{name}=${bal:.2f} < ${thresholds.low_balance_stop_usd:.2f}")
+            reason_str = f"{name}=${bal:.2f} < ${thresholds.low_balance_stop_usd:.2f}"
+            balance_stop_reasons.append(reason_str)
+            provider_stop_reasons[name] = reason_str
         elif bal < thresholds.low_balance_warn_usd:
             warn_reasons.append(f"{name}=${bal:.2f} < ${thresholds.low_balance_warn_usd:.2f}")
 
@@ -597,6 +667,12 @@ def check_balances_and_alert(
     alert_sent = False
     if conn is not None:
         ensure_enrichment_ledger_table(conn)
+        for name in ("treg", "monid"):
+            p_reason = provider_stop_reasons.get(name)
+            if p_reason:
+                _kv_set(conn, _provider_balance_stop_kv_key(name, eff_day), f"low_balance_stop: {p_reason}")
+            else:
+                _kv_delete(conn, _provider_balance_stop_kv_key(name, eff_day))
         if balance_stop_reasons:
             _kv_set(conn, _balance_stop_kv_key(eff_day), f"low_balance_stop: {'; '.join(balance_stop_reasons)}")
         else:

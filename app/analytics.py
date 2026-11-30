@@ -1128,9 +1128,6 @@ def _compute_outreach_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
                 {
                     "id": aid,
                     "handle": am["handle"],
-                    "telegram_username": am.get("telegram_username"),
-                    "name": am.get("telegram_name") or am.get("phone") or am["handle"],
-                    "provider": am.get("provider") or "telegram",
                     "status": am["status"],
                     "health": am["health"],
                     "is_dropped": am["is_dropped"],
@@ -1404,6 +1401,12 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
         total_dialogs += dialogs_count
         total_replies += replies_count
 
+        raw_last_err = row.get("last_error")
+        compact_last_err = (
+            (str(raw_last_err)[:177] + "...")
+            if raw_last_err and len(str(raw_last_err)) > 180
+            else raw_last_err
+        )
         item_obj = {
             "id": aid,
             "phone": row.get("phone"),
@@ -1416,7 +1419,7 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
             "health": eff_health,
             "raw_health": health,
             "is_dropped": is_dropped,
-            "last_error": row.get("last_error"),
+            "last_error": compact_last_err,
             "updated_at": row.get("updated_at"),
             "dropped_at": row.get("updated_at") if is_dropped else None,
             "sent_today": sent_today,
@@ -1895,15 +1898,34 @@ def _compute_charts_analytics(
         by_source.append(b)
     by_source.sort(key=lambda x: (x["amount"], x["count"], x["won_count"]), reverse=True)
 
-    accounts_ranking = sorted(
-        list(accounts_analytics.get("items", [])),
-        key=lambda a: (
-            float(a.get("reply_rate_pct") or 0.0),
-            int(a.get("sent_today") or 0),
-            int(a.get("replies_count") or 0),
-        ),
-        reverse=True,
-    )
+    accounts_ranking = [
+        {
+            "id": a.get("id"),
+            "name": a.get("name"),
+            "handle": a.get("handle"),
+            "telegram_username": a.get("telegram_username"),
+            "provider": a.get("provider"),
+            "status": a.get("status"),
+            "health": a.get("health"),
+            "is_dropped": a.get("is_dropped"),
+            "sent_today": a.get("sent_today"),
+            "daily_limit": a.get("daily_limit"),
+            "remaining_today": a.get("remaining_today"),
+            "utilization_pct": a.get("utilization_pct"),
+            "dialogs_count": a.get("dialogs_count"),
+            "replies_count": a.get("replies_count"),
+            "reply_rate_pct": a.get("reply_rate_pct"),
+        }
+        for a in sorted(
+            list(accounts_analytics.get("items", [])),
+            key=lambda a: (
+                float(a.get("reply_rate_pct") or 0.0),
+                int(a.get("sent_today") or 0),
+                int(a.get("replies_count") or 0),
+            ),
+            reverse=True,
+        )
+    ]
 
     channels_and_sources = {
         "by_channel": by_channel,
@@ -2587,12 +2609,40 @@ def _enforce_summary_payload_budget(
     if len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")) <= max_bytes:
         return payload
 
-    # Second-stage trim preserving summary KPIs while shedding heavy redundant sub-arrays
+    # Second-stage lossless trim: shed heavy redundant metadata BEFORE slicing chart timelines
     charts = payload.get("charts")
     if isinstance(charts, dict):
         hm = charts.get("reply_heatmap")
         if isinstance(hm, dict):
             hm.pop("hourly_matrix", None)
+    outreach_obj = payload.get("outreach")
+    if isinstance(outreach_obj, dict) and isinstance(outreach_obj.get("campaigns"), list):
+        for camp_item in outreach_obj["campaigns"]:
+            if isinstance(camp_item, dict) and camp_item.get("status") != "running":
+                camp_item["assigned_accounts"] = []
+                camp_item["steps_breakdown"] = []
+    acc_obj = payload.get("accounts")
+    if isinstance(acc_obj, dict) and isinstance(acc_obj.get("accounts"), list):
+        acc_obj["accounts"] = [
+            {
+                "id": a.get("id"),
+                "handle": a.get("handle"),
+                "telegram_username": a.get("telegram_username"),
+                "provider": a.get("provider"),
+                "status": a.get("status"),
+                "health": a.get("health"),
+                "is_dropped": a.get("is_dropped"),
+                "sent_today": a.get("sent_today"),
+                "daily_limit": a.get("daily_limit"),
+            }
+            for a in acc_obj["accounts"]
+            if isinstance(a, dict)
+        ]
+    if len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")) <= max_bytes:
+        return payload
+
+    # Third-stage last-resort timeline trim if workspace payload is still over budget
+    if isinstance(charts, dict):
         if isinstance(charts.get("daily_flow"), list) and len(charts["daily_flow"]) > 30:
             charts["daily_flow"] = charts["daily_flow"][-30:]
         if isinstance(charts.get("revenue_timeline"), list) and len(charts["revenue_timeline"]) > 30:

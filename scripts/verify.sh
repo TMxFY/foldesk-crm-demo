@@ -1690,6 +1690,46 @@ if repl_file_y.is_file() and tma_file_z.is_file() and cat_file_z.is_file():
             if req_wire_z not in repl_src_z:
                 errors.append(f"Gate Z violation in leadgen/vps_autonomous_replenish.py: missing Wave B wiring for {req_wire_z}")
 
+# Gate AA: Production Hardening Ratchet (SQLite WAL lock recovery & closing, follower_graph wall-clock/checkpoints, AR copy guard, LLM deadline)
+for _scan_dir_aa in ("app", "leadgen"):
+    _dir_aa = root / _scan_dir_aa
+    if not _dir_aa.is_dir():
+        continue
+    for _py_aa in sorted(_dir_aa.rglob("*.py")):
+        _src_aa = _py_aa.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"^\s*with\s+sqlite3\.connect\(", _src_aa, flags=re.MULTILINE):
+            errors.append(
+                f"Gate AA violation in {_py_aa.relative_to(root)}: bare 'with sqlite3.connect(...)' leaks FDs; wrap in contextlib.closing(...)"
+            )
+
+db_file_aa = root / "app" / "db.py"
+if db_file_aa.is_file():
+    db_src_aa = db_file_aa.read_text(encoding="utf-8")
+    if "class ThreadSafeCursor" in db_src_aa and (
+        "_explicit_tx_depth" not in db_src_aa or "_is_sqlite_locked_error" not in db_src_aa
+    ):
+        errors.append("Gate AA violation in app/db.py: missing WAL SQLITE_BUSY_SNAPSHOT recovery guard in ThreadSafeCursor")
+
+fg_file_aa = root / "leadgen" / "follower_graph_leads.py"
+if fg_file_aa.is_file():
+    fg_src_aa = fg_file_aa.read_text(encoding="utf-8")
+    if "def collect_follower_leads(" in fg_src_aa:
+        for req_fg in ("--max-runtime-sec", "seed_rr_offsets", "checkpoint_fn", "busy_timeout"):
+            if req_fg not in fg_src_aa:
+                errors.append(f"Gate AA violation in leadgen/follower_graph_leads.py: missing {req_fg}")
+
+if repl_file_y.is_file():
+    repl_src_aa = repl_file_y.read_text(encoding="utf-8")
+    if "def _run_autonomous_replenish_locked(" in repl_src_aa:
+        for req_repl_aa in ("--max-runtime-sec", "is_provider_paid_allowed", "check_copy_language"):
+            if req_repl_aa not in repl_src_aa:
+                errors.append(f"Gate AA violation in leadgen/vps_autonomous_replenish.py: missing {req_repl_aa}")
+
+if qual_file_z.is_file():
+    qual_src_aa = qual_file_z.read_text(encoding="utf-8")
+    if "def call_llm_retry(" in qual_src_aa and "deadline_mono" not in qual_src_aa:
+        errors.append("Gate AA violation in leadgen/tg_llm_qualify.py: call_llm_retry must enforce deadline_mono")
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)
