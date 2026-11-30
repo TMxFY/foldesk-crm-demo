@@ -1,0 +1,76 @@
+name: softugc-warmbly
+
+# Self-Hosted Cold Email stack via Warmbly (MIT OSS, $0/mo software).
+# Strictly isolated from crmtg core SQLite storage:
+#   - Warmbly Web/API binds localhost-only on 127.0.0.1:3090
+#   - Postgres & Redis run strictly inside warmbly_internal bridge network (no host ports)
+#   - Webhooks push to crmtg on host.docker.internal:18084/api/webhooks/warmbly
+
+services:
+  warmbly-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${WARMBLY_POSTGRES_DB:-warmbly}
+      POSTGRES_USER: ${WARMBLY_POSTGRES_USER:-warmbly}
+      POSTGRES_PASSWORD: ${WARMBLY_POSTGRES_PASSWORD:-change_me_warmbly_pg}
+    volumes:
+      - warmbly_pgdata:/var/lib/postgresql/data
+    networks:
+      - warmbly_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WARMBLY_POSTGRES_USER:-warmbly} -d ${WARMBLY_POSTGRES_DB:-warmbly}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  warmbly-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - warmbly_redisdata:/data
+    networks:
+      - warmbly_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  warmbly:
+    image: ${WARMBLY_IMAGE:-ghcr.io/warmbly/warmbly:latest}
+    restart: unless-stopped
+    depends_on:
+      warmbly-postgres:
+        condition: service_healthy
+      warmbly-redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3090:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_URL: postgresql://${WARMBLY_POSTGRES_USER:-warmbly}:${WARMBLY_POSTGRES_PASSWORD:-change_me_warmbly_pg}@warmbly-postgres:5432/${WARMBLY_POSTGRES_DB:-warmbly}
+      REDIS_URL: redis://warmbly-redis:6379/0
+      WARMBLY_API_KEY: ${WARMBLY_API_KEY:-}
+      WARMBLY_WEBHOOK_URL: ${WARMBLY_WEBHOOK_URL:-http://host.docker.internal:18084/api/webhooks/warmbly}
+      WARMBLY_WEBHOOK_SECRET: ${WARMBLY_WEBHOOK_SECRET:-}
+      WARMBLY_DAILY_LIMIT_PER_MAILBOX: ${WARMBLY_DAILY_LIMIT_PER_MAILBOX:-20}
+    networks:
+      - warmbly_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+networks:
+  warmbly_internal:
+    driver: bridge
+
+volumes:
+  warmbly_pgdata:
+  warmbly_redisdata:
