@@ -876,7 +876,7 @@ def test_evaluate_private_dm_candidate_allows_bridge_verified_handles_rejects_un
         {
             "username": "nate_herk",
             "tg_handle_is_guessed": True,
-            "tg_bridge_match": "founder_handle_confirmed",
+            "tg_bridge_match": "x_founder_handle",
         }
     )[0] is False
     assert evaluate_private_dm_candidate(
@@ -916,6 +916,96 @@ def test_evaluate_private_dm_candidate_allows_bridge_verified_handles_rejects_un
             "tg_handle_is_guessed": True,
             "tg_handle_verified": True,
             "tg_entity_kind": "channel",
+        }
+    )[0] is False
+
+
+def test_evaluate_private_dm_candidate_accepts_confirmed_and_verified_bridge_tags() -> None:
+    for confirmed_or_verified_tag in (
+        "linkedin_handle_confirmed",
+        "founder_handle_confirmed",
+        "email_handle_confirmed",
+        "instagram_handle_confirmed",
+        "x_handle_verified",
+        "founder_search_verified",
+    ):
+        ok, reason = evaluate_private_dm_candidate(
+            {
+                "username": "nina_growth_tg",
+                "tg_handle_is_guessed": True,
+                "tg_bridge_match": confirmed_or_verified_tag,
+            }
+        )
+        assert ok is True, f"expected True for {confirmed_or_verified_tag}, got {(ok, reason)}"
+
+    for unverified_or_raw_tag in (
+        "",
+        "unverified",
+        "not_verified",
+        "unconfirmed",
+        "not_confirmed",
+        "candidate",
+        "heuristic",
+        "heuristic_confirmed",
+        "guessed_confirmed",
+        "x_founder_handle",
+        "raw",
+        "_confirmed",
+        "_verified",
+    ):
+        ok, reason = evaluate_private_dm_candidate(
+            {
+                "username": "nate_herk",
+                "tg_handle_is_guessed": True,
+                "tg_bridge_match": unverified_or_raw_tag,
+            }
+        )
+        assert ok is False, f"expected False for {unverified_or_raw_tag!r}, got {(ok, reason)}"
+
+    # Confirmed bridge tag must still reject bots and channels
+    assert evaluate_private_dm_candidate(
+        {
+            "username": "nina_helper_bot",
+            "tg_handle_is_guessed": True,
+            "tg_bridge_match": "linkedin_handle_confirmed",
+        }
+    )[0] is False
+    assert evaluate_private_dm_candidate(
+        {
+            "username": "nina_growth_tg",
+            "tg_handle_is_guessed": True,
+            "tg_bridge_match": "founder_handle_confirmed",
+            "tg_entity_kind": "channel",
+        }
+    )[0] is False
+
+    # Stale pre-MTProto soft tg_private_dm_verified=False is superseded once live MTProto verifies the user,
+    # while unverified or hard-rejected tg_private_dm_verified=False stays strictly blocked.
+    assert evaluate_private_dm_candidate(
+        {
+            "username": "nina_growth_tg",
+            "tg_bridge_match": "linkedin_handle_confirmed",
+            "tg_private_dm_verified": False,
+            "tg_private_dm_reason": "unverified_guessed_handle",
+            "tg_handle_verified": True,
+            "tg_entity_kind": "user",
+            "tg_handle_is_guessed": False,
+        }
+    )[0] is True
+    assert evaluate_private_dm_candidate(
+        {
+            "username": "nina_growth_tg",
+            "tg_private_dm_verified": False,
+            "tg_private_dm_reason": "unverified_guessed_handle",
+            "tg_handle_is_guessed": True,
+        }
+    )[0] is False
+    assert evaluate_private_dm_candidate(
+        {
+            "username": "nina_growth_tg",
+            "tg_private_dm_verified": False,
+            "tg_private_dm_reason": "public_channel",
+            "tg_handle_verified": True,
         }
     )[0] is False
 

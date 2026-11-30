@@ -1992,6 +1992,19 @@ _TG_HANDLE_HARD_FALSE_FLAGS: tuple[str, ...] = (
     "is_verified_target",
     "verified_human",
 )
+_TG_LIVE_VERIFIED_FLAGS: tuple[str, ...] = (
+    "tg_handle_verified",
+    "mtproto_verified",
+    "telethon_verified",
+    "verified_private_user",
+)
+_SOFT_PRE_VERIFY_DM_REASONS: frozenset[str] = frozenset(
+    {
+        "missing_verification_meta",
+        "unverified_handle",
+        "unverified_guessed_handle",
+    }
+)
 _NON_TG_VERIFIED_KEYS: frozenset[str] = frozenset(
     {
         "email_verified",
@@ -2082,8 +2095,17 @@ def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
     ):
         return False, "blocked_non_private_flag"
 
-    if any(row.get(vf) is False for vf in _TG_HANDLE_HARD_FALSE_FLAGS):
-        return False, "blocked_unverified_tg_handle"
+    has_live_verified_flag = any(row.get(vf) is True for vf in _TG_LIVE_VERIFIED_FLAGS)
+    private_dm_reason = str(row.get("tg_private_dm_reason") or "").strip().lower()
+    for vf in _TG_HANDLE_HARD_FALSE_FLAGS:
+        if row.get(vf) is False:
+            if (
+                vf == "tg_private_dm_verified"
+                and has_live_verified_flag
+                and private_dm_reason in _SOFT_PRE_VERIFY_DM_REASONS
+            ):
+                continue
+            return False, "blocked_unverified_tg_handle"
     if bool(row.get("tg_verify_deferred")):
         return False, "blocked_deferred_unverified_tg_handle"
 
@@ -2097,8 +2119,18 @@ def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
         or src_tag in _GUESSED_SRC_MARKERS
     )
     is_bridge_verified = (
-        match_tag.endswith("_verified")
-        and not match_tag.startswith(("unverified", "not_verified", "guessed", "heuristic"))
+        match_tag.endswith(("_verified", "_confirmed"))
+        and match_tag not in ("_verified", "_confirmed")
+        and not match_tag.startswith(
+            (
+                "unverified",
+                "not_verified",
+                "unconfirmed",
+                "not_confirmed",
+                "guessed",
+                "heuristic",
+            )
+        )
     )
     has_verified_flag = any(row.get(vk) is True for vk in _TG_HANDLE_VERIFIED_FLAGS)
     if not has_verified_flag:
