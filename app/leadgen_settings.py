@@ -1972,12 +1972,61 @@ _PRIVATE_DM_NON_USER_KINDS: frozenset[str] = frozenset(
 )
 
 
+_TG_HANDLE_VERIFIED_FLAGS: tuple[str, ...] = (
+    "tg_handle_verified",
+    "username_verified",
+    "handle_verified",
+    "mtproto_verified",
+    "telethon_verified",
+    "verified_private_user",
+    "tme_personal_verified",
+    "tg_private_dm_verified",
+    "is_verified_target",
+    "verified_human",
+)
+_TG_HANDLE_HARD_FALSE_FLAGS: tuple[str, ...] = (
+    "tg_handle_verified",
+    "username_verified",
+    "handle_verified",
+    "tg_private_dm_verified",
+    "is_verified_target",
+    "verified_human",
+)
+_NON_TG_VERIFIED_KEYS: frozenset[str] = frozenset(
+    {
+        "email_verified",
+        "phone_verified",
+        "wa_verified",
+        "whatsapp_verified",
+        "social_verified",
+        "blue_verified",
+        "is_verified",
+    }
+)
+_GUESSED_SRC_MARKERS: frozenset[str] = frozenset(
+    {
+        "guess",
+        "guessed",
+        "heuristic",
+        "heuristic_guess",
+        "inferred",
+        "unverified",
+        "unverified_guess",
+        "synthetic",
+        "domain_guess",
+        "pattern_guess",
+    }
+)
+
+
 def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
     """Strict Wave C Private-DM-Only Pre-Ingestion Gate.
 
     Rejects any candidate whose Telegram username is a public channel, broadcast group,
     megagroup, bot, deleted peer, invite URL, or unverified heuristic guess.
-    Non-Telegram candidates without a Telegram username pass cleanly.
+    Explicitly live-verified personal human handles (including bridge-discovered handles
+    confirmed via t.me/MTProto) pass; non-Telegram candidates without a Telegram username
+    pass cleanly.
     """
     if not isinstance(row, Mapping):
         return False, "blocked_invalid_row"
@@ -2018,11 +2067,22 @@ def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
         return False, f"blocked_non_private_entity:{kind}"
     if any(
         bool(row.get(flag))
-        for flag in ("is_channel", "broadcast", "megagroup", "is_group", "is_bot", "deleted")
+        for flag in (
+            "is_channel",
+            "broadcast",
+            "megagroup",
+            "is_group",
+            "is_bot",
+            "bot",
+            "deleted",
+            "is_deleted",
+            "scam",
+            "fake",
+        )
     ):
         return False, "blocked_non_private_flag"
 
-    if row.get("tg_handle_verified") is False:
+    if any(row.get(vf) is False for vf in _TG_HANDLE_HARD_FALSE_FLAGS):
         return False, "blocked_unverified_tg_handle"
     if bool(row.get("tg_verify_deferred")):
         return False, "blocked_deferred_unverified_tg_handle"
@@ -2031,10 +2091,24 @@ def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
     src_tag = str(row.get("tg_handle_source") or "").strip().lower()
     is_guessed = (
         bool(row.get("tg_handle_is_guessed"))
+        or bool(row.get("is_guessed"))
+        or bool(row.get("guessed"))
         or match_tag.startswith(("guessed", "heuristic", "stage3b", "stage4"))
-        or src_tag in {"guess", "guessed", "heuristic", "inferred", "unverified_guess"}
+        or src_tag in _GUESSED_SRC_MARKERS
     )
-    is_verified = row.get("tg_handle_verified") is True or kind == "user"
+    is_bridge_verified = (
+        match_tag.endswith("_verified")
+        and not match_tag.startswith(("unverified", "not_verified", "guessed", "heuristic"))
+    )
+    has_verified_flag = any(row.get(vk) is True for vk in _TG_HANDLE_VERIFIED_FLAGS)
+    if not has_verified_flag:
+        for k, v in row.items():
+            if v is True and isinstance(k, str):
+                kl = k.lower()
+                if kl.endswith("_verified") and kl not in _NON_TG_VERIFIED_KEYS:
+                    has_verified_flag = True
+                    break
+    is_verified = has_verified_flag or kind == "user" or is_bridge_verified
     if is_guessed and not is_verified:
         return False, "blocked_unverified_heuristic_guess"
 
@@ -2045,6 +2119,12 @@ def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
     if is_private_human_tg_target is not None:
         probe = dict(row)
         probe["username"] = handle
+        if is_verified:
+            for gflag in ("is_guessed", "guessed", "unverified_guess", "heuristic_guess"):
+                probe.pop(gflag, None)
+            for skey in ("username_source", "handle_source", "verification_status", "handle_confidence"):
+                if str(probe.get(skey) or "").strip().lower() in _GUESSED_SRC_MARKERS:
+                    probe.pop(skey, None)
         try:
             guard_res = is_private_human_tg_target(probe)
             if isinstance(guard_res, tuple) and len(guard_res) >= 1 and not bool(guard_res[0]):
