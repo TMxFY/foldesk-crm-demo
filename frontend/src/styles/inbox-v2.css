@@ -4232,6 +4232,12 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
   flex-wrap: wrap;
 }
 
+.v7-wavec-subcard-legend {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
 .v7-wavec-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4304,6 +4310,7 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .sim-geo-badge.geo-cis {
@@ -4311,7 +4318,8 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
   color: var(--amber-muted);
 }
 
-.sim-geo-badge.geo-global {
+.sim-geo-badge.geo-global,
+.sim-geo-badge[data-sim-geo="GE"] {
   background: var(--accent-soft);
   color: var(--accent);
 }
