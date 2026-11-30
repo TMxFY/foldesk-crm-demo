@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import json
@@ -1443,6 +1444,374 @@ def _audit_enrichment_ledger_bounds(
     }
 
 
+_WAVE_C_NON_PRIVATE_SUFFIXES: tuple[str, ...] = (
+    "_official",
+    "official",
+    "_channel",
+    "channel",
+    "_news",
+    "_announcements",
+    "_announcement",
+    "_community",
+    "community",
+    "officialcommunity",
+    "_group",
+    "_chat",
+    "_support",
+    "_helpdesk",
+    "_updates",
+    "_alerts",
+    "_broadcast",
+    "broadcast",
+    "bot",
+    "_bot",
+)
+_WAVE_C_NON_PRIVATE_PEER_TYPES: frozenset[str] = frozenset(
+    {"channel", "broadcast", "megagroup", "supergroup", "group", "chat", "bot"}
+)
+_WAVE_C_HOT_INTENTS: frozenset[str] = frozenset(
+    {"hot_positive", "pricing_question", "demo_request"}
+)
+_WAVE_C_CLOSED_LEAD_STATUSES: frozenset[str] = frozenset(
+    {"won", "lost", "dnc", "archived", "not_interested", "call_booked"}
+)
+
+
+def _is_cis_sim_phone(phone: str | None) -> bool:
+    raw = str(phone or "").strip()
+    if not raw:
+        return False
+    try:
+        from app.tg_outreach_guards import classify_account_sim_geo
+
+        geo = str(classify_account_sim_geo(raw) or "").strip().upper()
+        if geo:
+            return geo == "CIS"
+    except ImportError:
+        geo = ""
+    cleaned = re.sub(r"[\s\-()]+", "", raw)
+    if cleaned.startswith("+7") or cleaned.startswith("+375") or cleaned.startswith("007"):
+        return True
+    digits = re.sub(r"\D", "", cleaned)
+    if len(digits) == 11 and digits.startswith("7"):
+        return True
+    if len(digits) == 12 and digits.startswith("375"):
+        return True
+    return False
+
+
+def _is_wave_c_en_or_gcc_campaign(camp_row: dict) -> bool:
+    lang = str(camp_row.get("language") or "").strip().lower()
+    seg = str(camp_row.get("segment") or "").strip().lower()
+    cname_low = str(camp_row.get("name") or "").strip().lower()
+    if lang == "ru" or seg in ("ru_expert", "vacancy", "client_reels"):
+        return False
+    if any(tok in cname_low for tok in ("рф", "ваканс", "vacanc", "ru_expert")):
+        return False
+    if camp_row.get("allow_cis_sim_for_en"):
+        return False
+    if seg in ("whale", "gcc_mena") or lang == "ar":
+        return True
+    if any(
+        tok in cname_low
+        for tok in ("whales en", "whale en", "gcc", "mena", "— en", "(en)", " en ", "english")
+    ) or cname_low.endswith(" en"):
+        return True
+    return False
+
+
+def _parse_iso_dt_utc(raw: str | None) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def audit_wave_c_hygiene(
+    conn: sqlite3.Connection,
+    *,
+    sla_alert_minutes: int = 15,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Wave C Hygiene Audit (read-only safe):
+    (a) Public channels / broadcast groups / bots in active campaign_recipients (current_step=0).
+    (b) +7 CIS Telegram accounts assigned to EN / GCC campaigns.
+    (c) Hot unreplied SLA breaches (>15 min) on dialogs with hot AI intent.
+    """
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    rec_cols = _table_columns(conn, "campaign_recipients")
+    camp_cols = _table_columns(conn, "campaigns")
+    acc_cols = _table_columns(conn, "accounts")
+    dlg_cols = _table_columns(conn, "dialogs")
+    lead_cols = _table_columns(conn, "leads")
+
+    channel_or_bot_recipients: list[dict] = []
+    cis_accounts_on_en_gcc: list[dict] = []
+    hot_sla_breaches: list[dict] = []
+
+    # (a) Public channels / broadcast groups / bots in active campaign_recipients (current_step=0)
+    if {"campaign_id", "username", "status", "current_step"}.issubset(rec_cols) and "name" in camp_cols:
+        non_private_dlg_by_lead: dict[int, str] = {}
+        non_private_dlg_by_uname: dict[str, str] = {}
+        if dlg_cols:
+            dlg_sel_cols = [c for c in ("lead_id", "username", "peer_type", "is_group", "is_bot") if c in dlg_cols]
+            if dlg_sel_cols:
+                for dr in conn.execute(f"SELECT {', '.join(dlg_sel_cols)} FROM dialogs").fetchall():
+                    d = dict(dr)
+                    pt = str(d.get("peer_type") or "").strip().lower()
+                    tag = ""
+                    if bool(d.get("is_bot")) or pt == "bot":
+                        tag = "dialog_is_bot"
+                    elif bool(d.get("is_group")) or pt in _WAVE_C_NON_PRIVATE_PEER_TYPES:
+                        tag = f"dialog_non_private:{pt or 'group'}"
+                    if not tag:
+                        continue
+                    if d.get("lead_id") is not None:
+                        non_private_dlg_by_lead[int(d["lead_id"])] = tag
+                    du = str(d.get("username") or "").strip().lstrip("@").lower()
+                    if du:
+                        non_private_dlg_by_uname[du] = tag
+
+        extra_sel = "cr.extra_json" if "extra_json" in rec_cols else "'' AS extra_json"
+        lead_sel = "cr.lead_id" if "lead_id" in rec_cols else "NULL AS lead_id"
+        rows_rec = conn.execute(
+            f"""
+            SELECT cr.id, cr.campaign_id, {lead_sel}, cr.username, cr.status,
+                   COALESCE(cr.current_step, 0) AS current_step, {extra_sel},
+                   c.name AS campaign_name, COALESCE(c.status, 'draft') AS campaign_status
+            FROM campaign_recipients cr
+            JOIN campaigns c ON c.id = cr.campaign_id
+            WHERE COALESCE(cr.current_step, 0) = 0
+              AND lower(COALESCE(cr.status, 'pending')) IN ('pending', 'queued')
+              AND lower(COALESCE(c.status, 'draft')) NOT IN ('completed', 'archived', 'deleted')
+            """
+        ).fetchall()
+        for r in rows_rec:
+            raw_u = str(r["username"] or "").strip()
+            handle = raw_u.lstrip("@").strip()
+            low = handle.lower()
+            reason = ""
+            if raw_u:
+                raw_low = raw_u.lower()
+                if (
+                    "t.me/+" in raw_low
+                    or "telegram.me/+" in raw_low
+                    or "joinchat" in raw_low
+                    or "/c/" in raw_low
+                    or "/s/" in raw_low
+                ):
+                    reason = "channel_or_invite_url"
+                elif low.endswith(("bot", "_bot")):
+                    reason = "bot_username"
+                elif any(low.endswith(sfx) for sfx in _WAVE_C_NON_PRIVATE_SUFFIXES):
+                    reason = "public_channel_or_group_username"
+            if not reason and r["extra_json"]:
+                try:
+                    ex = json.loads(str(r["extra_json"]))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    ex = None
+                if isinstance(ex, dict):
+                    kind = str(
+                        ex.get("tg_entity_kind") or ex.get("peer_type") or ex.get("entity_type") or ""
+                    ).strip().lower()
+                    if kind in _WAVE_C_NON_PRIVATE_PEER_TYPES:
+                        reason = f"extra_non_private:{kind}"
+                    elif any(bool(ex.get(f)) for f in ("is_channel", "broadcast", "megagroup", "is_group", "is_bot")):
+                        reason = "extra_non_private_flag"
+            if not reason:
+                lid = r["lead_id"]
+                if lid is not None and int(lid) in non_private_dlg_by_lead:
+                    reason = non_private_dlg_by_lead[int(lid)]
+                elif low and low in non_private_dlg_by_uname:
+                    reason = non_private_dlg_by_uname[low]
+            if reason:
+                channel_or_bot_recipients.append(
+                    {
+                        "recipient_id": int(r["id"]),
+                        "campaign_id": int(r["campaign_id"]),
+                        "campaign_name": str(r["campaign_name"] or ""),
+                        "username": raw_u,
+                        "reason": reason,
+                    }
+                )
+
+    # (b) +7 CIS Telegram accounts assigned to EN / GCC campaigns
+    if {"id", "name"}.issubset(camp_cols) and {"id", "phone"}.issubset(acc_cols):
+        acc_prov_sel = "COALESCE(provider, 'telegram') AS provider" if "provider" in acc_cols else "'telegram' AS provider"
+        acc_u_sel = "telegram_username" if "telegram_username" in acc_cols else "'' AS telegram_username"
+        accounts_by_id: dict[int, dict] = {
+            int(a["id"]): dict(a)
+            for a in conn.execute(
+                f"SELECT id, phone, {acc_prov_sel}, {acc_u_sel} FROM accounts"
+            ).fetchall()
+        }
+        c_sel_parts = [
+            "id",
+            "name",
+            "account_id" if "account_id" in camp_cols else "NULL AS account_id",
+            "account_ids_json" if "account_ids_json" in camp_cols else "NULL AS account_ids_json",
+            "COALESCE(status, 'draft') AS status" if "status" in camp_cols else "'draft' AS status",
+            "COALESCE(segment, '') AS segment" if "segment" in camp_cols else "'' AS segment",
+            "COALESCE(language, '') AS language" if "language" in camp_cols else "'' AS language",
+        ]
+        if "allow_cis_sim_for_en" in camp_cols:
+            c_sel_parts.append("allow_cis_sim_for_en")
+
+        rec_assigned_by_camp: dict[int, set[int]] = {}
+        if {"campaign_id", "assigned_account_id", "current_step", "status"}.issubset(rec_cols):
+            for ra in conn.execute(
+                """
+                SELECT DISTINCT campaign_id, assigned_account_id
+                FROM campaign_recipients
+                WHERE assigned_account_id IS NOT NULL
+                  AND COALESCE(current_step, 0) = 0
+                  AND lower(COALESCE(status, 'pending')) IN ('pending', 'queued')
+                """
+            ).fetchall():
+                rec_assigned_by_camp.setdefault(int(ra["campaign_id"]), set()).add(int(ra["assigned_account_id"]))
+
+        for crw in conn.execute(f"SELECT {', '.join(c_sel_parts)} FROM campaigns").fetchall():
+            camp_d = dict(crw)
+            if str(camp_d.get("status") or "").strip().lower() in ("completed", "archived", "deleted"):
+                continue
+            if not _is_wave_c_en_or_gcc_campaign(camp_d):
+                continue
+            cid = int(camp_d["id"])
+            acc_ids: set[int] = set(rec_assigned_by_camp.get(cid, ()))
+            if camp_d.get("account_id") is not None:
+                try:
+                    acc_ids.add(int(camp_d["account_id"]))
+                except (TypeError, ValueError):
+                    acc_ids.discard(-1)
+            raw_json_ids = camp_d.get("account_ids_json")
+            if raw_json_ids:
+                try:
+                    parsed_ids = json.loads(str(raw_json_ids))
+                    if isinstance(parsed_ids, list):
+                        for aid in parsed_ids:
+                            try:
+                                acc_ids.add(int(aid))
+                            except (TypeError, ValueError):
+                                continue
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    parsed_ids = None
+            for aid in sorted(acc_ids):
+                acc = accounts_by_id.get(aid)
+                if not acc:
+                    continue
+                if str(acc.get("provider") or "telegram").strip().lower() != "telegram":
+                    continue
+                if _is_cis_sim_phone(acc.get("phone")):
+                    cis_accounts_on_en_gcc.append(
+                        {
+                            "campaign_id": cid,
+                            "campaign_name": str(camp_d.get("name") or ""),
+                            "account_id": aid,
+                            "phone": str(acc.get("phone") or ""),
+                            "username": str(acc.get("telegram_username") or ""),
+                        }
+                    )
+
+    # (c) Hot unreplied SLA breaches (>15 min)
+    seen_breach_dialog_ids: set[int] = set()
+    if "ai_intent" in dlg_cols and {"id", "last_from_peer", "last_message_at"}.issubset(dlg_cols):
+        lead_join = (
+            "LEFT JOIN leads l ON l.id = d.lead_id"
+            if ("lead_id" in dlg_cols and "status" in lead_cols)
+            else ""
+        )
+        lead_st_sel = "COALESCE(l.status, '') AS lead_status" if lead_join else "'' AS lead_status"
+        arch_cond = "AND COALESCE(d.archived, 0) = 0" if "archived" in dlg_cols else ""
+        muted_cond = "AND COALESCE(d.muted, 0) = 0" if "muted" in dlg_cols else ""
+        bot_cond = "AND COALESCE(d.is_bot, 0) = 0" if "is_bot" in dlg_cols else ""
+        grp_cond = "AND COALESCE(d.is_group, 0) = 0" if "is_group" in dlg_cols else ""
+        dlg_rows = conn.execute(
+            f"""
+            SELECT d.id, d.account_id, d.username, d.title, d.ai_intent, d.last_message_at, {lead_st_sel}
+            FROM dialogs d
+            {lead_join}
+            WHERE COALESCE(d.last_from_peer, 0) = 1
+              AND lower(COALESCE(d.ai_intent, '')) IN ('hot_positive', 'pricing_question', 'demo_request')
+              {arch_cond} {muted_cond} {bot_cond} {grp_cond}
+            """
+        ).fetchall()
+        for dr in dlg_rows:
+            if str(dr["lead_status"] or "").strip().lower() in _WAVE_C_CLOSED_LEAD_STATUSES:
+                continue
+            msg_dt = _parse_iso_dt_utc(dr["last_message_at"])
+            if msg_dt is None:
+                continue
+            wait_min = (now - msg_dt).total_seconds() / 60.0
+            if wait_min > float(sla_alert_minutes):
+                did = int(dr["id"])
+                seen_breach_dialog_ids.add(did)
+                hot_sla_breaches.append(
+                    {
+                        "dialog_id": did,
+                        "account_id": dr["account_id"],
+                        "username": str(dr["username"] or ""),
+                        "ai_intent": str(dr["ai_intent"] or ""),
+                        "wait_minutes": round(wait_min, 1),
+                    }
+                )
+
+    try:
+        from app.ai_inbox import find_hot_sla_breaches as _ai_find_hot_sla_breaches
+    except ImportError:
+        _ai_find_hot_sla_breaches = None
+    if _ai_find_hot_sla_breaches is not None and "ai_intent" in dlg_cols:
+        try:
+            ai_breaches = _ai_find_hot_sla_breaches(
+                conn, warn_min=5, alert_min=sla_alert_minutes, now_utc=now
+            )
+            for item in ai_breaches or ():
+                if not isinstance(item, dict):
+                    continue
+                did = int(item.get("dialog_id") or item.get("id") or 0)
+                wait_m = float(item.get("wait_minutes") or item.get("sla_wait_minutes") or 0.0)
+                if did and did not in seen_breach_dialog_ids and (
+                    bool(item.get("alert_due")) or wait_m > float(sla_alert_minutes)
+                ):
+                    seen_breach_dialog_ids.add(did)
+                    hot_sla_breaches.append(
+                        {
+                            "dialog_id": did,
+                            "account_id": item.get("account_id"),
+                            "username": str(item.get("username") or ""),
+                            "ai_intent": str(item.get("ai_intent") or ""),
+                            "wait_minutes": round(wait_m, 1),
+                        }
+                    )
+        except Exception as exc:
+            print(f"proactive_audit warning: ai_inbox.find_hot_sla_breaches skipped: {exc}", file=sys.stderr)
+
+    ok = (
+        len(channel_or_bot_recipients) == 0
+        and len(cis_accounts_on_en_gcc) == 0
+        and len(hot_sla_breaches) == 0
+    )
+    return {
+        "ok": ok,
+        "channel_or_bot_recipient_count": len(channel_or_bot_recipients),
+        "channel_or_bot_recipients": channel_or_bot_recipients[:50],
+        "cis_account_on_en_gcc_count": len(cis_accounts_on_en_gcc),
+        "cis_accounts_on_en_gcc": cis_accounts_on_en_gcc[:50],
+        "hot_sla_breach_count": len(hot_sla_breaches),
+        "hot_sla_breaches": hot_sla_breaches[:50],
+    }
+
+
 def _collect_v2_audit_reports(conn: sqlite3.Connection) -> tuple[dict, dict, dict]:
     return (
         _audit_ru_expert_airtable_isolation(conn),
@@ -1509,6 +1878,7 @@ def _audit_local_db(
             )
             proxy_report = _audit_proxy_modes(conn, strict_static_proxy=strict_static_proxy)
             ru_iso_report, ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
+            wave_c_report = audit_wave_c_hygiene(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
                     conn, enforce_vps_checks=True
@@ -1534,6 +1904,7 @@ def _audit_local_db(
             )
             proxy_report = _audit_proxy_modes(conn, strict_static_proxy=strict_static_proxy)
             ru_iso_report, ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
+            wave_c_report = audit_wave_c_hygiene(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
                     conn, enforce_vps_checks=True
@@ -1557,6 +1928,7 @@ def _audit_local_db(
             and bool(ru_iso_report.get("ok"))
             and bool(ru_lang_report.get("ok"))
             and bool(ledger_report.get("ok"))
+            and bool(wave_c_report.get("ok"))
         )
         if readiness_report is not None and not bool(readiness_report.get("ok")):
             overall_ok = False
@@ -1585,6 +1957,8 @@ def _audit_local_db(
     combined["ru_language_campaigns"] = ru_lang_report
     combined["enrichment_ledger_bounds_ok"] = bool(ledger_report.get("ok"))
     combined["enrichment_ledger_bounds"] = ledger_report
+    combined["wave_c_hygiene_ok"] = bool(wave_c_report.get("ok"))
+    combined["wave_c_hygiene"] = wave_c_report
     if readiness_report is not None:
         combined["leadgen_ready"] = bool(readiness_report.get("ok"))
         combined["leadgen_readiness"] = readiness_report
@@ -1653,6 +2027,13 @@ def _audit_local_db(
             reasons.append(
                 f"enrichment_ledger_bounds(violations={ledger_report.get('violation_count', 0)}, "
                 f"cap={ledger_report.get('daily_cap_usd')})"
+            )
+        if not wave_c_report.get("ok"):
+            reasons.append(
+                "wave_c_hygiene("
+                f"channel_or_bot_recipients={wave_c_report.get('channel_or_bot_recipient_count', 0)}, "
+                f"cis_accounts_on_en_gcc={wave_c_report.get('cis_account_on_en_gcc_count', 0)}, "
+                f"hot_sla_breaches={wave_c_report.get('hot_sla_breach_count', 0)})"
             )
         if readiness_report is not None and not readiness_report.get("ok"):
             missing = readiness_report.get("missing_components") or []
@@ -2455,6 +2836,104 @@ def _run_self_test() -> int:
                 rc_v2_clean, err_v2_clean = _run_v2_db_audit()
                 if rc_v2_clean != 0:
                     print(f"SELFTEST FAILED: clean v2 DB failed audit: rc={rc_v2_clean} err={err_v2_clean!r}", file=sys.stderr)
+                    return 1
+
+                # (m) Wave C hygiene negative cases:
+                #     (m1) public channel/bot recipient in active campaign_recipients (current_step=0) -> exit 1
+                v2_conn.execute(
+                    "INSERT INTO campaign_recipients (campaign_id, telegram_user_id, username, name, step1_text, current_step, status, created_at, updated_at) "
+                    "VALUES (?, 9301, 'PivexFundedOfficialCommunity', 'Pivex', 'Hey, saw your prop firm. Want 3 demo reels?', 0, 'pending', ?, ?)",
+                    (en_camp_id, now, now),
+                )
+                v2_conn.commit()
+                wc_chan = audit_wave_c_hygiene(v2_conn)
+                if wc_chan.get("ok") is not False or wc_chan.get("channel_or_bot_recipient_count", 0) < 1:
+                    print(f"SELFTEST FAILED: audit_wave_c_hygiene missed public channel recipient: {wc_chan}", file=sys.stderr)
+                    return 1
+                rc_wc_chan, err_wc_chan = _run_v2_db_audit()
+                if rc_wc_chan != 1 or "wave_c_hygiene" not in err_wc_chan:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed Wave C channel recipient: rc={rc_wc_chan} err={err_wc_chan!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                v2_conn.execute(
+                    "UPDATE campaign_recipients SET username = 'pivex_founder' WHERE campaign_id = ? AND username = 'PivexFundedOfficialCommunity'",
+                    (en_camp_id,),
+                )
+                v2_conn.commit()
+
+                #     (m2) +7 CIS account assigned to EN/GCC campaign -> exit 1
+                cis_acc_id = int(
+                    v2_conn.execute(
+                        "INSERT INTO accounts (phone, session_path, status, health, telegram_user_id, telegram_username, created_at, updated_at) "
+                        "VALUES ('+79991112233', 'cis_selftest.session', 'connected', 'active', 9310, 'cis_sender', ?, ?)",
+                        (now, now),
+                    ).lastrowid
+                )
+                tr_acc_id = int(
+                    v2_conn.execute(
+                        "INSERT INTO accounts (phone, session_path, status, health, telegram_user_id, telegram_username, created_at, updated_at) "
+                        "VALUES ('+905301112233', 'tr_selftest.session', 'connected', 'active', 9311, 'tr_sender', ?, ?)",
+                        (now, now),
+                    ).lastrowid
+                )
+                v2_conn.execute(
+                    "UPDATE campaigns SET account_id = ?, account_ids_json = ? WHERE id = ?",
+                    (cis_acc_id, json.dumps([cis_acc_id]), en_camp_id),
+                )
+                v2_conn.commit()
+                wc_cis = audit_wave_c_hygiene(v2_conn)
+                if wc_cis.get("ok") is not False or wc_cis.get("cis_account_on_en_gcc_count", 0) < 1:
+                    print(f"SELFTEST FAILED: audit_wave_c_hygiene missed +7 CIS account on EN campaign: {wc_cis}", file=sys.stderr)
+                    return 1
+                rc_wc_cis, err_wc_cis = _run_v2_db_audit()
+                if rc_wc_cis != 1 or "wave_c_hygiene" not in err_wc_cis:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed Wave C CIS account on EN campaign: rc={rc_wc_cis} err={err_wc_cis!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                v2_conn.execute(
+                    "UPDATE campaigns SET account_id = ?, account_ids_json = ? WHERE id = ?",
+                    (tr_acc_id, json.dumps([tr_acc_id]), en_camp_id),
+                )
+                v2_conn.commit()
+
+                #     (m3) hot unreplied SLA breach (>15 min) -> exit 1
+                if "ai_intent" not in _table_columns(v2_conn, "dialogs"):
+                    v2_conn.execute("ALTER TABLE dialogs ADD COLUMN ai_intent TEXT")
+                stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%S")
+                v2_conn.execute(
+                    """
+                    INSERT INTO dialogs (
+                        account_id, peer_type, peer_id, username, title, is_group,
+                        unread_count, last_message_at, last_message_preview, last_from_peer,
+                        ai_intent, created_at, updated_at
+                    ) VALUES (?, 'user', 9320, 'hot_whale_lead', 'Hot Whale', 0, 1, ?, 'Yes send me pricing and demo', 1, 'hot_positive', ?, ?)
+                    """,
+                    (tr_acc_id, stale_ts, now, now),
+                )
+                v2_conn.commit()
+                wc_sla = audit_wave_c_hygiene(v2_conn)
+                if wc_sla.get("ok") is not False or wc_sla.get("hot_sla_breach_count", 0) < 1:
+                    print(f"SELFTEST FAILED: audit_wave_c_hygiene missed >15m hot SLA breach: {wc_sla}", file=sys.stderr)
+                    return 1
+                rc_wc_sla, err_wc_sla = _run_v2_db_audit()
+                if rc_wc_sla != 1 or "wave_c_hygiene" not in err_wc_sla:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed Wave C >15m hot SLA breach: rc={rc_wc_sla} err={err_wc_sla!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                v2_conn.execute("UPDATE dialogs SET last_from_peer = 0 WHERE peer_id = 9320")
+                v2_conn.commit()
+                rc_wc_clean, err_wc_clean = _run_v2_db_audit()
+                if rc_wc_clean != 0:
+                    print(
+                        f"SELFTEST FAILED: Wave C clean v2 DB failed audit: rc={rc_wc_clean} err={err_wc_clean!r}",
+                        file=sys.stderr,
+                    )
                     return 1
             finally:
                 v2_conn.close()
