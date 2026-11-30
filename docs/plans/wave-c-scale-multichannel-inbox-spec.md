@@ -97,20 +97,50 @@
 
 ---
 
-## 5. Анти-цели и запреты
-- **НЕ** покупать платные подписки Store Leads / BuiltWith / Foreplay / Prospeo / Smartlead / Mentions.so.
-- **НЕ** тратить деньги на Telegram Paid Stars (`$0`).
-- **НЕ** добавлять публичные каналы/группы или неверифицированные угаданные хендлы в рассылки.
-- **НЕ** ломать текущий процесс сеттера по демо-рилсам (`r2_q1`) и не тратить время Волны C1 на коллизии SSE (один сеттер в инбоксе).
-- **НЕ** слать холодный WhatsApp на номера США (`+1`).
-- **НЕ** трогать `DialogListPane.tsx` без регрессионных Playwright-тестов; не добавлять Redis/Celery в ядро `crmtg` (Warmbly изолирован в своём Docker-стеке).
+## Interfaces
+- `leadgen/dexscreener_leads.py`: `collect_dexscreener_leads(output_path, seen_path, *, limit=40, min_liquidity_usd=25000.0, min_volume_24h_usd=15000.0, http_get_fn=None) -> dict`
+- `leadgen/rootdata_leads.py`: `collect_rootdata_leads(output_path, seen_path, *, limit=40, max_age_days=30, min_raise_usd=500000.0, http_get_fn=None, http_post_fn=None) -> dict`
+- `leadgen/treg_apollo_vein.py`: `collect_treg_apollo_leads(output_path, seen_path, *, limit=40, verticals=None, allow_paid=True, treg_fn=None, budget_guard_fn=None, cost_record_fn=None) -> dict`
+- `leadgen/meta_ad_leads.py`: `compute_creative_fatigue_days(start_date_raw, *, now_utc=None) -> int | None`
+- `leadgen/follower_graph_leads.py`: `score_operator_follower_pain(profile, recent_posts=None, *, now_utc=None) -> dict` + standalone CLI + `deploy/systemd/crmtg-follower-graph.{service,timer}`
+- `leadgen/waha_client.py`: `check_whatsapp_exists(phone, *, base_url=None, api_key=None, session="default", http_get_fn=None, timeout=5.0) -> dict`, `batch_check_whatsapp_exists(phones, ...) -> dict`
+- `app/tg_outreach_guards.py`: `classify_account_sim_geo`, `is_account_geo_allowed_for_campaign`, `is_private_human_tg_target`, `evaluate_contact_requirement` (`$0` Paid Stars), `is_phone_direct_allowed_on_account`, `failover_dead_account_pending`, `build_account_pool_health_matrix`, `detect_and_cooldown_unread_drop`, `plan_a2a_warmup_pairs`
+- `leadgen/outreach_copy.py`: `ANTI_NEEDY_BANNED_PATTERNS`, `has_needy_language`, `build_egobreak_whale_sequence` (`Variant B` `@Dre_Ghost_`)
+- `app/funnel_analytics.py`: `compute_stratified_ab_report`, `record_calcom_booking`, `compute_rp100_and_source_weights`
+- `app/ai_inbox.py`: `ensure_ai_inbox_columns`, `classify_incoming_intent`, `apply_intent_side_effects`, `maybe_auto_transcribe_message`, `generate_grounded_reply_draft`, `find_hot_sla_breaches`
+- `app/warmbly_bridge.py`: `enqueue_leads_to_warmbly`, `handle_warmbly_webhook`, `global_stop_all_channels_for_lead`
+- `app/x_dm_worker.py`: `load_x_dm_candidates`, `build_x_dm_preview`, `run_x_dm_wave`
+- `leadgen/trojan_demo_queue.py`: `enqueue_trojan_candidate`, `list_trojan_preview_queue`, `decide_trojan_item`
+- API routes (`app/main.py`): `GET /api/accounts/health-matrix`, `POST /api/accounts/{id}/failover`, `POST /api/dialogs/{id}/ai-draft`, `POST /api/dialogs/{id}/send-snooze`, `GET /api/analytics/ab-rp100`, `POST /api/webhooks/calcom`, `POST /api/webhooks/warmbly`, `GET /api/x-dm/queue`, `POST /api/x-dm/preview`, `GET /api/trojan/preview-queue`, `POST /api/trojan/{id}/decision`.
 
----
+## Deletions
+- **Удалить / заблокировать** вызов `ImportContactsRequest` (`send_message_by_phone`) с боевых outreach-аккаунтов (`#35` заморозился именно из-за него; разрешено только при `access_scope == "phone_disposable"`).
+- **Удалить / запретить** назначение российских `+7` SIM на `Whales EN` / `GCC` кампании без явного override (`5.5%` vs `22.7%` у `+90`).
+- **Удалить** голый `TelegramClient(...)` без отпечатков устройства в `app/main.py:1295`.
+- **Деприоритизировать** (авто-скип на 14д) старые жилы с `0` лидов и `0` ответов, а также исключить `follower_graph` из синхронного 3ч таймера (вынос в `crmtg-follower-graph.timer`).
+- **Анти-цели (не добавлять):** платные SaaS-подписки Store Leads/BuiltWith/Foreplay/Prospeo/Smartlead/Mentions.so, автооплата Telegram Paid Stars (`$0`), каналы/группы в таргете, ломка процесса сеттера по кастомным демо (`r2_q1`), коллизии SSE в Волне C1, холодный WhatsApp на `+1` США.
 
-## 6. План воркеров `/swarm` для Волны C1 (Zero File Overlap)
-Ветка: `feat/wave-c1-inhouse-scale-inbox` (в отдельном `git worktree`, пишущие воркеры `workspace="share"`, независимый `@verifier` `workspace="inherit"`):
-1. `w1-tg-hygiene`: `app/telegram_gateway.py`, `app/accounts.py`, `app/outreach.py` (private-only gate, `getRequirementsToContact` $0 Stars reroute, timeout retry, CIS `+7` EN geo-guard, ban `ImportContactsRequest`, A2A warmup + unread-drop, atomic pending failover, `app/main.py:1295` fingerprint fix) + тесты.
-2. `w2-inhouse-veins`: `leadgen/dexscreener_leads.py`, `leadgen/rootdata_leads.py`, `leadgen/treg_apollo_vein.py`, `leadgen/meta_ad_leads.py` (creative fatigue `>21d`), `leadgen/contact_waterfall.py` (`treg` cascade + WAHA hook), `deploy/systemd/crmtg-follower-graph.{service,timer}` + тесты.
-3. `w3-copy-ab-rp100`: `leadgen/outreach_copy.py` (`@Dre_Ghost_` Ego Break Variant B + Anti-Needy Guardrail + Story/Voice cadence), `app/funnel_analytics.py` (stratified A/B stats + Cal.com webhook + `RP100` source weights) + тесты.
-4. `w4-ai-inbox-p0`: `app/inbox.py` (AI intent triage + Groq Whisper async STT worker on `transcript_text` + Ghosting Rescue query + snooze + `/api/dialogs/{id}/ai-draft`), `app/digest.py` (15m SLA TG push), `frontend/src/components/{DialogListPane,ThreadPane,InboxApp}.tsx` + тесты + Playwright скриншоты.
-5. **Stage 2 (Coordinator):** оркестрация в `leadgen/vps_autonomous_replenish.py`, `app/leadgen_settings.py` (`$25/day` cap), новый статический гейт в `scripts/verify.sh` + `scripts/proactive_audit.py` + прогон `@verifier` и `adversarial-skeptic` → парковка в PR + Proof Pack (и Canary=5 Rule 5 превью перед деплоем).
+## Worker Ownership
+12 параллельных пишущих воркеров (`workspace="share"`, строго нулевое пересечение файлов) + `verifier` и `monitor` (`workspace="inherit"`, read-only):
+1. `dexscreener-vein`: `leadgen/dexscreener_leads.py`, `tests/test_wave_c_dexscreener.py`
+2. `rootdata-vein`: `leadgen/rootdata_leads.py`, `tests/test_wave_c_rootdata.py`
+3. `treg-apollo-vein`: `leadgen/treg_apollo_vein.py`, `tests/test_wave_c_treg_apollo.py`
+4. `meta-fatigue-follower`: `leadgen/meta_ad_leads.py`, `leadgen/follower_graph_leads.py`, `deploy/systemd/crmtg-follower-graph.{service,timer}`, `tests/test_wave_c_meta_fatigue_follower.py`
+5. `waterfall-waha`: `leadgen/waha_client.py`, `leadgen/contact_waterfall.py`, `deploy/waha/docker-compose.yml`, `tests/test_wave_c_waterfall_waha.py`
+6. `tg-hygiene-failover`: `app/tg_outreach_guards.py`, `app/telegram_gateway.py`, `app/accounts.py`, `tests/test_wave_c_tg_hygiene_failover.py`
+7. `outreach-wiring`: `app/outreach.py`, `app/main.py`, `tests/test_wave_c_outreach_wiring.py`
+8. `copy-ab-rp100`: `leadgen/outreach_copy.py`, `app/funnel_analytics.py`, `tests/test_wave_c_copy_ab_rp100.py`
+9. `ai-inbox-backend`: `app/ai_inbox.py`, `app/inbox.py`, `app/digest.py`, `tests/test_wave_c_ai_inbox.py`
+10. `ai-inbox-frontend`: `frontend/src/components/{AiCopilotBar,ThreadPane,DialogListPane,OutreachV7}.tsx`, `frontend/src/{api,types}.ts`, `frontend/src/hooks/useInboxStore.ts`, `frontend/src/styles/inbox-v2.css`, `app/static/inbox-v2/`
+11. `multichannel-c2-engines`: `deploy/warmbly/docker-compose.yml`, `app/warmbly_bridge.py`, `app/whatsapp_gateway.py`, `app/x_dm_worker.py`, `leadgen/trojan_demo_queue.py`, `tests/test_wave_c2_multichannel.py`
+12. `replenish-gates`: `app/leadgen_settings.py`, `leadgen/vps_autonomous_replenish.py`, `scripts/verify.sh` (Gate AA), `scripts/proactive_audit.py`, `tests/test_wave_c_orchestrator_and_gates.py`
+13. `verifier` (read-only `inherit`): холодная проверка `bash scripts/verify.sh`, `proactive_audit.py --self-test`, Playwright UI, adversarial skeptic audit на пустые трубы.
+14. `monitor` (read-only `inherit`): `swarm_monitor` watchdog.
+
+## Verification
+- Каждый пишущий воркер гоняет целевые `pytest` (или `npm run typecheck && npm run build`) на своей `share`-ветке и коммитит.
+- После последовательного слияния всех 12 веток в `feat/wave-c-inhouse-scale-inbox` запускается холодный `@verifier`:
+  - Полный `bash scripts/verify.sh` (Gates A–AA, `proactive_audit.py --self-test`, frontend typecheck/build, полный `pytest`) → `exit 0`.
+  - Playwright проверка новых UI-компонентов + визуальная инспекция скриншота.
+  - Cross-Family diff-ревью (`mozg-ask` / холодный ревьюер) + закрытие всех `P0/P1`.
+  - Парковка в PR + Proof Pack (`git diff origin/main --stat`, Canary=5 Rule 5 превью, zero push to `main` без прямого приказа).
