@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import zipfile
 
 from app.db import DEFAULT_DB, ROOT, as_dict, resolve_session, utc_now, utc_today
+from app.tg_outreach_guards import classify_account_sim_geo
 
 logger = logging.getLogger(__name__)
 ORPHAN_DEAD_ACCOUNT_ERROR = "Цепочка остановлена: исходный аккаунт деавторизован (unauthorized)"
@@ -187,6 +188,7 @@ def _public(row: dict, *, nodemaven_configured: bool | None = None) -> dict:
     out["sent_date"] = row.get("sent_date") or today
     out["proxy_url"] = row.get("proxy_url")
     out["proxy_mode"] = proxy_mode
+    out["sim_geo"] = classify_account_sim_geo(row.get("phone"))
     out["access_scope"] = row.get("access_scope") or "workspace"
     out["health_status"] = health
     out["is_demo"] = is_demo
@@ -2355,3 +2357,175 @@ def _apply_result(conn, account_id: int, result: dict) -> None:
             (status, sess_str, account_id),
         )
         conn.commit()
+
+
+_ACCOUNT_SESSION_LEASE_PREFIX = "account_session_lease:"
+DEFAULT_SINGLE_SESSION_LEASE_TTL_SECONDS = 120.0
+
+
+def _proxy_endpoint_fingerprint(proxy_url: str | None) -> str:
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return "direct"
+    try:
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port or ""
+        scheme = (parsed.scheme or "").strip().lower()
+        # Include masked username (which carries sticky session id for residential proxies) without exposing secret password.
+        user = (parsed.username or "").strip()
+        canonical = f"{scheme}://{user}@{host}:{port}"
+    except Exception:
+        canonical = mask_proxy_url(raw) or raw
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _read_single_session_lease(conn, account_id: int) -> dict | None:
+    key = f"{_ACCOUNT_SESSION_LEASE_PREFIX}{int(account_id)}"
+    try:
+        row = conn.execute(
+            "SELECT value FROM kv_settings WHERE key = ?",
+            (key,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None or not row[0]:
+        return None
+    try:
+        parsed = json.loads(str(row[0]))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def check_single_session_lease(
+    conn,
+    account_id: int,
+    *,
+    owner_id: str | None = None,
+    proxy_url: str | None = None,
+    now_epoch: float | None = None,
+) -> tuple[bool, str]:
+    """Prevent concurrent dual-IP/dual-host Telegram MTProto usage of the same account session."""
+    now_ts = float(now_epoch) if now_epoch is not None else time.time()
+    lease = _read_single_session_lease(conn, int(account_id))
+    if not lease or bool(lease.get("released")):
+        return True, "lease_available"
+    try:
+        expires_epoch = float(lease.get("expires_epoch") or 0.0)
+    except (TypeError, ValueError):
+        expires_epoch = 0.0
+    if expires_epoch <= now_ts:
+        return True, "lease_expired"
+
+    holder_owner = str(lease.get("owner_id") or "").strip()
+    caller_owner = str(owner_id or "").strip()
+    if holder_owner and caller_owner and holder_owner != caller_owner:
+        return False, f"session_lease_conflict:owner={holder_owner}"
+    if holder_owner and not caller_owner:
+        return False, f"session_lease_conflict:owner={holder_owner}"
+
+    holder_fp = str(lease.get("proxy_fingerprint") or "").strip()
+    if proxy_url is not None and holder_fp:
+        caller_fp = _proxy_endpoint_fingerprint(proxy_url)
+        if caller_fp != holder_fp:
+            return False, "session_lease_dual_ip_conflict"
+
+    return True, "lease_owned_by_caller"
+
+
+def acquire_single_session_lease(
+    conn,
+    account_id: int,
+    *,
+    owner_id: str,
+    proxy_url: str | None = None,
+    ttl_seconds: float = DEFAULT_SINGLE_SESSION_LEASE_TTL_SECONDS,
+    now_epoch: float | None = None,
+) -> tuple[bool, str]:
+    """Atomically acquire or renew a single-session lease for an account in kv_settings."""
+    clean_owner = str(owner_id or "").strip()
+    if not clean_owner:
+        raise ValueError("owner_id is required to acquire single-session lease")
+    now_ts = float(now_epoch) if now_epoch is not None else time.time()
+    ttl = max(5.0, float(ttl_seconds or DEFAULT_SINGLE_SESSION_LEASE_TTL_SECONDS))
+    aid = int(account_id)
+    key = f"{_ACCOUNT_SESSION_LEASE_PREFIX}{aid}"
+    now_iso = utc_now()
+
+    was_in_tx = bool(conn.in_transaction)
+    sp_name = "wave_c_session_lease_sp"
+    conn.execute(f"SAVEPOINT {sp_name}")
+    try:
+        ok, reason = check_single_session_lease(
+            conn,
+            aid,
+            owner_id=clean_owner,
+            proxy_url=proxy_url,
+            now_epoch=now_ts,
+        )
+        if not ok:
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            return False, reason
+
+        payload = {
+            "account_id": aid,
+            "owner_id": clean_owner,
+            "proxy_fingerprint": _proxy_endpoint_fingerprint(proxy_url),
+            "acquired_at": now_iso,
+            "heartbeat_epoch": now_ts,
+            "expires_epoch": now_ts + ttl,
+            "released": False,
+        }
+        conn.execute(
+            """
+            INSERT INTO kv_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(payload, ensure_ascii=False), now_iso),
+        )
+        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        if not was_in_tx:
+            conn.commit()
+    except Exception:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        raise
+
+    return True, "lease_acquired"
+
+
+def release_single_session_lease(
+    conn,
+    account_id: int,
+    *,
+    owner_id: str | None = None,
+    now_epoch: float | None = None,
+) -> bool:
+    """Release an account's single-session lease (restricted to owner_id when provided)."""
+    aid = int(account_id)
+    key = f"{_ACCOUNT_SESSION_LEASE_PREFIX}{aid}"
+    lease = _read_single_session_lease(conn, aid)
+    if not lease:
+        return False
+    holder_owner = str(lease.get("owner_id") or "").strip()
+    caller_owner = str(owner_id or "").strip()
+    if caller_owner and holder_owner and holder_owner != caller_owner:
+        return False
+    now_ts = float(now_epoch) if now_epoch is not None else time.time()
+    lease["released"] = True
+    lease["released_epoch"] = now_ts
+    lease["expires_epoch"] = min(float(lease.get("expires_epoch") or now_ts), now_ts)
+    now_iso = utc_now()
+    conn.execute(
+        """
+        INSERT INTO kv_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (key, json.dumps(lease, ensure_ascii=False), now_iso),
+    )
+    conn.commit()
+    return True
+

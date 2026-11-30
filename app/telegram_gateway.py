@@ -493,8 +493,73 @@ def _extract_message_media(msg) -> dict:
     }
 
 
+_ALLOW_PAYMENT_REQUIRED_RE = re.compile(r"ALLOW_PAYMENT_REQUIRED_(\d+)", re.IGNORECASE)
+_PRIVACY_PREMIUM_REQUIRED_RE = re.compile(
+    r"PRIVACY_PREMIUM_REQUIRED|PrivacyPremiumRequired", re.IGNORECASE
+)
+
+
+def parse_contact_requirement_error(exc_or_text: BaseException | str | None) -> dict | None:
+    """Detect Telegram paid-Stars (ALLOW_PAYMENT_REQUIRED_<N>) or Premium-only errors with structured tags."""
+    if exc_or_text is None:
+        return None
+    parts = [str(exc_or_text)]
+    if isinstance(exc_or_text, BaseException):
+        parts.append(exc_or_text.__class__.__name__)
+        cause = getattr(exc_or_text, "__cause__", None)
+        if cause is not None:
+            parts.append(cause.__class__.__name__)
+            parts.append(str(cause))
+    blob = " ".join(p for p in parts if p)
+    m_pay = _ALLOW_PAYMENT_REQUIRED_RE.search(blob)
+    if m_pay:
+        stars_amt = max(0, int(m_pay.group(1)))
+        return {
+            "kind": "paid_stars",
+            "stars_amount": stars_amt,
+            "error_tag": f"ALLOW_PAYMENT_REQUIRED_{stars_amt}",
+        }
+    if _PRIVACY_PREMIUM_REQUIRED_RE.search(blob):
+        return {
+            "kind": "premium_only",
+            "stars_amount": 0,
+            "error_tag": "PRIVACY_PREMIUM_REQUIRED",
+        }
+    return None
+
+
+def _classify_tl_contact_requirement(req_obj) -> dict:
+    if req_obj is None:
+        return {"kind": "free", "stars_amount": 0}
+    cls_name = type(req_obj).__name__
+    raw_stars = getattr(req_obj, "stars_amount", None)
+    if raw_stars is not None:
+        try:
+            stars_val = max(0, int(raw_stars))
+        except (TypeError, ValueError):
+            stars_val = 0
+        if stars_val > 0 or "PaidMessages" in cls_name:
+            return {"kind": "paid_stars", "stars_amount": stars_val}
+    if "Premium" in cls_name:
+        return {"kind": "premium_only", "stars_amount": 0}
+    if "Empty" in cls_name:
+        return {"kind": "free", "stars_amount": 0}
+    return {"kind": "unknown", "stars_amount": 0}
+
+
 class GatewayError(Exception):
-    pass
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        error: str | None = None,
+        error_tag: str | None = None,
+        contact_requirement: dict | None = None,
+    ):
+        super().__init__(message)
+        self.error = error or error_tag
+        self.error_tag = error_tag or error
+        self.contact_requirement = contact_requirement
 
 
 class TelegramGateway(ABC):
@@ -516,6 +581,15 @@ class TelegramGateway(ABC):
     async def search_dialogs(self, session_path: str, query: str, limit: int = 30) -> list:
         """User dialogs only. A query starting with @ resolves that username."""
 
+    async def get_requirements_to_contact(
+        self, session_path: str, usernames_or_peers: list[str]
+    ) -> dict[str, dict]:
+        """Pre-flight check whether peers require Telegram Premium or Paid Stars ($0 policy)."""
+        return {
+            str(p): {"kind": "unknown", "stars_amount": 0}
+            for p in (usernames_or_peers or [])
+        }
+
     async def send_message(
         self,
         session_path: str,
@@ -535,6 +609,7 @@ class TelegramGateway(ABC):
         *,
         first_name: str = "",
         image_path: str | None = None,
+        allow_import_contacts: bool = True,
     ) -> dict:
         raise GatewayError("Отправка по телефону не подключена")
 
@@ -2976,6 +3051,165 @@ class TelethonGateway(TelegramGateway):
                 if owned:
                     await self._close(session_path)
 
+    async def get_requirements_to_contact(
+        self,
+        session_path: str,
+        usernames_or_peers: list[str],
+    ) -> dict[str, dict]:
+        """Batch pre-flight check via Telethon users.getRequirementsToContact ($0 Stars policy)."""
+        items = list(usernames_or_peers or [])
+        if not items:
+            return {}
+        results: dict[str, dict] = {
+            str(p): {"kind": "unknown", "stars_amount": 0} for p in items
+        }
+
+        try:
+            from telethon.tl.functions import users as tl_users
+
+            req_cls = getattr(tl_users, "GetRequirementsToContactRequest", None)
+        except Exception:
+            req_cls = None
+        if req_cls is None:
+            return results
+
+        from telethon import utils as tl_utils
+        from app.tg_outreach_guards import is_private_human_tg_target
+
+        async with self._session_lock(session_path):
+            client, owned = await self._open(session_path)
+            try:
+                resolved_pairs: list[tuple[str, object]] = []
+                for raw_peer in items:
+                    key = str(raw_peer)
+                    target = self._normalize_peer_target(raw_peer)
+                    static_meta = (
+                        {"peer_id": target}
+                        if isinstance(target, int)
+                        else {"username": target}
+                    )
+                    ok_static, static_reason = is_private_human_tg_target(static_meta)
+                    if not ok_static:
+                        results[key] = {
+                            "kind": "unknown",
+                            "stars_amount": 0,
+                            "error_tag": static_reason,
+                        }
+                        continue
+                    try:
+                        get_inp_fn = getattr(client, "get_input_entity", None)
+                        get_ent_fn = getattr(client, "get_entity", None)
+                        if callable(get_inp_fn):
+                            ent = await asyncio.wait_for(
+                                get_inp_fn(target), timeout=self._rpc_timeout
+                            )
+                        elif callable(get_ent_fn):
+                            ent = await asyncio.wait_for(
+                                get_ent_fn(target), timeout=self._rpc_timeout
+                            )
+                        else:
+                            continue
+                    except Exception as exc:
+                        parsed_err = parse_contact_requirement_error(exc)
+                        if parsed_err is not None:
+                            results[key] = dict(parsed_err)
+                            continue
+                        if _classify_session_error(exc).get("health") in (
+                            "unauthorized",
+                            "banned",
+                            "frozen",
+                        ):
+                            await self._evict_client_unlocked(session_path)
+                            raise GatewayError(str(exc) or "Сессия Telegram недоступна") from exc
+                        if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
+                            await self._drop_zombie_client_unlocked(session_path)
+                            results[key] = {
+                                "kind": "unknown",
+                                "stars_amount": 0,
+                                "error_tag": "rpc_timeout",
+                            }
+                            break
+                        results[key] = {
+                            "kind": "unknown",
+                            "stars_amount": 0,
+                            "error_tag": exc.__class__.__name__,
+                        }
+                        continue
+
+                    ok_ent, ent_reason = is_private_human_tg_target(ent)
+                    if not ok_ent:
+                        results[key] = {
+                            "kind": "unknown",
+                            "stars_amount": 0,
+                            "error_tag": ent_reason,
+                        }
+                        continue
+                    try:
+                        inp_user = tl_utils.get_input_user(ent)
+                    except TypeError:
+                        # Non-user input peer (channel/chat) or test SimpleNamespace mock.
+                        if type(ent).__name__ in (
+                            "InputPeerChannel",
+                            "InputPeerChat",
+                            "Channel",
+                            "Chat",
+                        ):
+                            results[key] = {
+                                "kind": "unknown",
+                                "stars_amount": 0,
+                                "error_tag": "blocked_non_private_chat",
+                            }
+                            continue
+                        inp_user = ent
+                    resolved_pairs.append((key, inp_user))
+
+                batch_size = 50
+                for start in range(0, len(resolved_pairs), batch_size):
+                    chunk = resolved_pairs[start : start + batch_size]
+                    chunk_keys = [k for k, _ in chunk]
+                    chunk_inputs = [u for _, u in chunk]
+                    try:
+                        resp = await asyncio.wait_for(
+                            client(req_cls(id=chunk_inputs)),
+                            timeout=self._rpc_timeout,
+                        )
+                        resp_items = list(resp or ())
+                        for idx, k in enumerate(chunk_keys):
+                            if idx < len(resp_items):
+                                results[k] = _classify_tl_contact_requirement(resp_items[idx])
+                    except Exception as exc:
+                        parsed_err = parse_contact_requirement_error(exc)
+                        if parsed_err is not None:
+                            for k in chunk_keys:
+                                results[k] = dict(parsed_err)
+                            continue
+                        if _classify_session_error(exc).get("health") in (
+                            "unauthorized",
+                            "banned",
+                            "frozen",
+                        ):
+                            await self._evict_client_unlocked(session_path)
+                            raise GatewayError(str(exc) or "Сессия Telegram недоступна") from exc
+                        if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError)):
+                            await self._drop_zombie_client_unlocked(session_path)
+                            for k in chunk_keys:
+                                results[k] = {
+                                    "kind": "unknown",
+                                    "stars_amount": 0,
+                                    "error_tag": "rpc_timeout",
+                                }
+                            break
+                        for k in chunk_keys:
+                            results[k] = {
+                                "kind": "unknown",
+                                "stars_amount": 0,
+                                "error_tag": exc.__class__.__name__,
+                            }
+            finally:
+                if owned:
+                    await self._close(session_path)
+        return results
+
     async def send_message(
         self,
         session_path: str,
@@ -2985,19 +3219,66 @@ class TelethonGateway(TelegramGateway):
         image_path: str | None = None,
         schedule_date=None,
     ) -> dict:
+        from app.tg_outreach_guards import is_private_human_tg_target
+
         body = (text or "").strip()
         clean_img = (image_path or "").strip() or None
         if not body and not clean_img:
             raise GatewayError("Напишите сообщение")
         parsed_schedule = _parse_schedule_date(schedule_date)
         schedule_label = _format_schedule_date_label(parsed_schedule)
+        target = self._normalize_peer_target(peer_id)
+        static_meta = (
+            {"peer_id": target}
+            if isinstance(target, int)
+            else {"username": target}
+        )
+        ok_static, _static_reason = is_private_human_tg_target(static_meta)
+        if not ok_static:
+            raise GatewayError(
+                "blocked_non_private_chat",
+                error="blocked_non_private_chat",
+                error_tag="blocked_non_private_chat",
+            )
         async with self._session_lock(session_path):
             client, owned = await self._open(session_path)
             try:
                 kwargs: dict = {"reply_to": int(reply_to)} if reply_to else {}
                 if parsed_schedule is not None:
                     kwargs["schedule"] = parsed_schedule
-                target = self._normalize_peer_target(peer_id)
+
+                get_entity_fn = getattr(client, "get_entity", None)
+                if callable(get_entity_fn):
+                    try:
+                        resolved_entity = await asyncio.wait_for(
+                            get_entity_fn(target), timeout=self._rpc_timeout
+                        )
+                    except Exception as ent_exc:
+                        if (
+                            isinstance(target, int)
+                            and "could not find the input entity" in str(ent_exc).casefold()
+                            and session_path not in self._warmed_dialogs
+                        ):
+                            try:
+                                await asyncio.wait_for(
+                                    client.get_dialogs(limit=150), timeout=self._rpc_timeout
+                                )
+                                self._warmed_dialogs.add(session_path)
+                            except Exception as warm_exc:
+                                logger.debug("Dialog warmup before get_entity failed: %s", warm_exc)
+                            resolved_entity = await asyncio.wait_for(
+                                get_entity_fn(target), timeout=self._rpc_timeout
+                            )
+                        else:
+                            raise
+                    ok_ent, _ent_reason = is_private_human_tg_target(resolved_entity)
+                    if not ok_ent:
+                        raise GatewayError(
+                            "blocked_non_private_chat",
+                            error="blocked_non_private_chat",
+                            error_tag="blocked_non_private_chat",
+                        )
+
                 async def _do_send():
                     if clean_img:
                         from app.db import resolve_outreach_media
@@ -3035,6 +3316,14 @@ class TelethonGateway(TelegramGateway):
                 await self._drop_zombie_client_unlocked(session_path)
                 raise GatewayError(str(exc) or "Таймаут отправки в Telegram") from exc
             except Exception as exc:
+                parsed_req_err = parse_contact_requirement_error(exc)
+                if parsed_req_err is not None:
+                    raise GatewayError(
+                        f"{parsed_req_err['error_tag']}: {exc}",
+                        error=parsed_req_err["error_tag"],
+                        error_tag=parsed_req_err["error_tag"],
+                        contact_requirement=parsed_req_err,
+                    ) from exc
                 if _classify_session_error(exc).get("health") in ("unauthorized", "banned", "frozen"):
                     await self._evict_client_unlocked(session_path)
                 raise GatewayError(str(exc) or "Не удалось отправить") from exc
@@ -3058,7 +3347,14 @@ class TelethonGateway(TelegramGateway):
         *,
         first_name: str = "",
         image_path: str | None = None,
+        allow_import_contacts: bool = True,
     ) -> dict:
+        if not allow_import_contacts:
+            raise GatewayError(
+                "import_contacts_blocked_non_disposable",
+                error="import_contacts_blocked_non_disposable",
+                error_tag="import_contacts_blocked_non_disposable",
+            )
         body, e164, clean_img, contact_first = _validate_phone_send_inputs(
             phone, text, first_name=first_name, image_path=image_path
         )
@@ -4566,6 +4862,7 @@ class FakeGateway(TelegramGateway):
         folders=None,
         profiles=None,
         phone_contacts=None,
+        contact_requirements=None,
     ):
         self.code = code
         self.password = password
@@ -4581,6 +4878,12 @@ class FakeGateway(TelegramGateway):
             norm_pk = _normalize_phone_e164(pk) or str(pk).strip()
             if norm_pk:
                 self.phone_contacts[norm_pk] = None if pv is None else dict(pv)
+        self.contact_requirements = {}
+        for rk, rv in (contact_requirements or {}).items():
+            raw_rk = str(rk).strip()
+            norm_rk = raw_rk.lstrip("@").lower() if not raw_rk.lstrip("-").isdigit() else raw_rk
+            if norm_rk:
+                self.contact_requirements[norm_rk] = dict(rv) if isinstance(rv, dict) else {"kind": "unknown", "stars_amount": 0}
         self.dialogs = [dict(item) for item in (dialogs or [])]
         self.folders = []
         for item in folders or []:
@@ -4938,6 +5241,31 @@ class FakeGateway(TelegramGateway):
             return int(peer_id)
         return str(peer_id).strip()
 
+    async def get_requirements_to_contact(
+        self, session_path: str, usernames_or_peers: list[str]
+    ) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        for raw_peer in (usernames_or_peers or []):
+            key = str(raw_peer)
+            raw_s = key.strip()
+            norm = raw_s.lstrip("@").lower() if not raw_s.lstrip("-").isdigit() else raw_s
+            if norm in self.contact_requirements:
+                cfg = dict(self.contact_requirements[norm])
+                out[key] = {
+                    "kind": str(cfg.get("kind") or "unknown"),
+                    "stars_amount": max(0, int(cfg.get("stars_amount") or 0)),
+                    **({"error_tag": cfg["error_tag"]} if cfg.get("error_tag") else {}),
+                }
+            elif norm in self.profiles or any(
+                (str(d.get("username") or "").strip().lstrip("@").lower() == norm)
+                or (d.get("telegram_user_id") is not None and str(d.get("telegram_user_id")) == norm)
+                for d in self.dialogs
+            ):
+                out[key] = {"kind": "free", "stars_amount": 0}
+            else:
+                out[key] = {"kind": "unknown", "stars_amount": 0}
+        return out
+
     async def send_message(
         self,
         session_path: str,
@@ -4947,6 +5275,8 @@ class FakeGateway(TelegramGateway):
         image_path: str | None = None,
         schedule_date=None,
     ) -> dict:
+        from app.tg_outreach_guards import is_private_human_tg_target
+
         body = (text or "").strip()
         clean_img = (image_path or "").strip() or None
         if not body and not clean_img:
@@ -4954,6 +5284,40 @@ class FakeGateway(TelegramGateway):
         parsed_schedule = _parse_schedule_date(schedule_date)
         schedule_label = _format_schedule_date_label(parsed_schedule)
         peer_key = self._peer_key(peer_id)
+        static_meta = (
+            {"peer_id": peer_key}
+            if isinstance(peer_key, int)
+            else {"username": str(peer_key)}
+        )
+        ok_static, _ = is_private_human_tg_target(static_meta)
+        if not ok_static:
+            raise GatewayError(
+                "blocked_non_private_chat",
+                error="blocked_non_private_chat",
+                error_tag="blocked_non_private_chat",
+            )
+        norm_lookup = (
+            str(peer_key)
+            if isinstance(peer_key, int)
+            else str(peer_key).strip().lstrip("@").lower()
+        )
+        matched_meta = self.profiles.get(norm_lookup)
+        if matched_meta is None:
+            for dlg in self.dialogs:
+                if (isinstance(peer_key, int) and dlg.get("telegram_user_id") == peer_key) or (
+                    not isinstance(peer_key, int)
+                    and str(dlg.get("username") or "").strip().lstrip("@").lower() == norm_lookup
+                ):
+                    matched_meta = dlg
+                    break
+        if matched_meta is not None:
+            ok_meta, _ = is_private_human_tg_target(matched_meta)
+            if not ok_meta:
+                raise GatewayError(
+                    "blocked_non_private_chat",
+                    error="blocked_non_private_chat",
+                    error_tag="blocked_non_private_chat",
+                )
         self._message_seq += 1
         used = {
             int(row.get("telegram_message_id") or 0)
@@ -4992,7 +5356,14 @@ class FakeGateway(TelegramGateway):
         *,
         first_name: str = "",
         image_path: str | None = None,
+        allow_import_contacts: bool = True,
     ) -> dict:
+        if not allow_import_contacts:
+            raise GatewayError(
+                "import_contacts_blocked_non_disposable",
+                error="import_contacts_blocked_non_disposable",
+                error_tag="import_contacts_blocked_non_disposable",
+            )
         body, e164, clean_img, contact_first = _validate_phone_send_inputs(
             phone, text, first_name=first_name, image_path=image_path
         )
