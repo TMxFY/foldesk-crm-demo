@@ -1,0 +1,10 @@
+[Unit]
+Description=Run SoftUGC Follower Graph Discovery every 6 hours (isolated from 3h replenish loop)
+
+[Timer]
+OnCalendar=*-*-* 01,07,13,19:30:00 UTC
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

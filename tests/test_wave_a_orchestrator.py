@@ -1061,9 +1061,9 @@ def test_tg_phone_direct_ignores_leftover_whatsapp_and_followup_skips_5day_cap(
     conn.execute(
         """
         INSERT INTO accounts (
-            id, phone, session_path, status, health, provider,
+            id, phone, session_path, status, health, provider, access_scope,
             telegram_user_id, telegram_username, daily_limit, sent_today, created_at, updated_at
-        ) VALUES (1, '+15550009999', ?, 'connected', 'active', 'telegram', 990011, 'sender_acc1', 20, 0, ?, ?)
+        ) VALUES (1, '+15550009999', ?, 'connected', 'active', 'telegram', 'phone_disposable', 990011, 'sender_acc1', 20, 0, ?, ?)
         """,
         (str(tmp_path / "acc1.session"), now, now),
     )
@@ -1168,9 +1168,9 @@ def test_phone_direct_mixed_decline_and_cap_keeps_recipient_pending_not_failed(
         conn.execute(
             """
             INSERT INTO accounts (
-                id, phone, session_path, status, health, provider,
+                id, phone, session_path, status, health, provider, access_scope,
                 telegram_user_id, telegram_username, daily_limit, sent_today, created_at, updated_at
-            ) VALUES (?, ?, ?, 'connected', 'active', 'telegram', ?, ?, 20, 0, ?, ?)
+            ) VALUES (?, ?, ?, 'connected', 'active', 'telegram', 'phone_disposable', ?, ?, 20, 0, ?, ?)
             """,
             (acc_id, f"+1555000880{acc_id}", str(tmp_path / f"acc{acc_id}.session"), 990020 + acc_id, f"acc_{acc_id}", now, now),
         )

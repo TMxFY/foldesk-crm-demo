@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import hmac
 import importlib
 import inspect
 import json
@@ -13,8 +14,9 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from email.policy import default as _email_default_policy
 from pathlib import Path
@@ -23,7 +25,7 @@ from typing import Any
 _runtime_logger = logging.getLogger("crmtg.runtime")
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict
@@ -154,6 +156,7 @@ from app.digest import (
     forward_urgent_notification_to_bot,
     is_ineligible_reply_notify_peer,
     send_morning_digest,
+    send_sla_breach_alerts,
 )
 from app.media_pipeline import build_range_response
 from app.reminders import complete_reminder, create_reminder, list_reminders, postpone_reminder
@@ -289,6 +292,199 @@ class SwitchAccountIn(BaseModel):
     peer_id: int | None = None
     username: str | None = None
     target_account_id: int
+
+
+class AiDraftIn(BaseModel):
+    mode: str = "draft"
+
+
+class SendSnoozeIn(BaseModel):
+    text: str
+    snooze_hours: int | None = None
+    snoozeHours: int | None = None
+    snooze_cancel_on_reply: bool = True
+    reply_to: int | None = None
+    reply_to_msg_id: int | None = None
+
+
+class XDmPreviewIn(BaseModel):
+    limit: int = 5
+    candidates: list[dict[str, Any]] | None = None
+
+
+class TrojanDecisionIn(BaseModel):
+    decision: str
+    note: str = ""
+
+
+_VALID_AI_DRAFT_MODES = frozenset({"draft", "the_go", "price_deflect", "calm_bump"})
+
+
+def _wave_c_module_unavailable(module_name: str, feature: str) -> JSONResponse:
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": "module_unavailable",
+            "module": module_name,
+            "detail": f"Optional Wave C module '{module_name}' ({feature}) is not installed",
+        },
+        status_code=501,
+    )
+
+
+def _verify_webhook_hmac_or_raise(
+    request: Request,
+    raw_body: bytes,
+    *,
+    env_var: str,
+    signature_headers: tuple[str, ...],
+) -> None:
+    """Authenticate external webhooks strictly via HMAC-SHA256 (never raw secret fallback)."""
+    from app.security import has_valid_mcp_api_key, is_auth_enforced
+
+    expected = os.getenv(env_var, "").strip()
+    if expected:
+        if has_valid_mcp_api_key(request):
+            return
+        candidates = [
+            val
+            for val in (
+                str(request.headers.get(h) or "").strip() for h in signature_headers
+            )
+            if val
+        ]
+        if not candidates:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Отсутствует HMAC-подпись webhook ({env_var})",
+            )
+        expected_hmac = hmac.new(
+            expected.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+        for prov in candidates:
+            sig_clean = prov.strip()
+            if sig_clean.lower().startswith("sha256="):
+                sig_clean = sig_clean[7:].strip()
+            if (
+                len(sig_clean) == 64
+                and all(ch in "0123456789abcdefABCDEF" for ch in sig_clean)
+                and hmac.compare_digest(
+                    sig_clean.lower().encode("utf-8"),
+                    expected_hmac.encode("utf-8"),
+                )
+            ):
+                return
+        raise HTTPException(
+            status_code=401,
+            detail=f"Неверная HMAC-подпись webhook ({env_var})",
+        )
+
+    allow_unconfigured = os.getenv(
+        "CRMTG_ALLOW_UNCONFIGURED_WEBHOOKS", ""
+    ).strip().lower() in ("1", "true", "yes")
+    if is_auth_enforced() and not allow_unconfigured:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Webhook секрет {env_var} не настроен на сервере",
+        )
+    client_host = (request.client.host or "").strip() if request.client else ""
+    if not allow_unconfigured and client_host not in ("127.0.0.1", "::1", "testclient"):
+        raise HTTPException(
+            status_code=503,
+            detail=f"Webhook секрет {env_var} не настроен на сервере",
+        )
+
+
+def _apply_dialog_lead_snooze(
+    conn: sqlite3.Connection,
+    dialog_id: int,
+    snooze_hours: int = 48,
+) -> dict[str, Any]:
+    """Set leads.snooze_until + snooze_cancel_on_reply=1 for the lead linked to dialog_id."""
+    did = int(dialog_id)
+    dlg_row = conn.execute("SELECT * FROM dialogs WHERE id = ?", (did,)).fetchone()
+    if dlg_row is None:
+        raise LookupError("dialog")
+    dlg = as_dict(dlg_row)
+
+    lead_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    if "snooze_until" not in lead_cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN snooze_until TEXT")
+    if "snooze_cancel_on_reply" not in lead_cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN snooze_cancel_on_reply INTEGER DEFAULT 1")
+
+    lead_id = dlg.get("lead_id")
+    if lead_id is None:
+        lrow = conn.execute(
+            "SELECT id FROM leads WHERE dialog_id = ? ORDER BY id LIMIT 1",
+            (did,),
+        ).fetchone()
+        if lrow is not None:
+            lead_id = int(lrow["id"])
+    if lead_id is None and dlg.get("username"):
+        clean_u = clean_tg_username_lookup(dlg.get("username"))
+        if clean_u:
+            lrow = conn.execute(
+                f"SELECT id FROM leads WHERE {sql_norm_tg_username_expr('username')} = ? ORDER BY id LIMIT 1",
+                (clean_u,),
+            ).fetchone()
+            if lrow is not None:
+                lead_id = int(lrow["id"])
+    if lead_id is None and dlg.get("peer_id") is not None:
+        lrow = conn.execute(
+            "SELECT id FROM leads WHERE telegram_user_id = ? ORDER BY id LIMIT 1",
+            (int(dlg["peer_id"]),),
+        ).fetchone()
+        if lrow is not None:
+            lead_id = int(lrow["id"])
+
+    hours = max(0, int(snooze_hours))
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    snooze_until = (
+        (now_dt + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
+        if hours > 0
+        else None
+    )
+
+    if lead_id is not None:
+        conn.execute(
+            """
+            UPDATE leads
+            SET snooze_until = ?,
+                snooze_cancel_on_reply = 1,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (snooze_until, now_iso, int(lead_id)),
+        )
+        try:
+            from app.inbox import _record_lead_event_safe
+
+            _record_lead_event_safe(
+                conn,
+                lead_id=int(lead_id),
+                event_type="send_and_snooze",
+                title=f"Отправлено с напоминанием через {hours}ч",
+                meta={
+                    "dialog_id": did,
+                    "snooze_hours": hours,
+                    "snooze_until": snooze_until,
+                    "snooze_cancel_on_reply": 1,
+                },
+                now=now_iso,
+            )
+        except sqlite3.Error as ev_exc:
+            _runtime_logger.debug("send_and_snooze event skipped for lead %s: %s", lead_id, ev_exc)
+        conn.commit()
+
+    return {
+        "dialog_id": did,
+        "lead_id": int(lead_id) if lead_id is not None else None,
+        "snooze_hours": hours,
+        "snooze_until": snooze_until,
+        "snooze_cancel_on_reply": 1,
+    }
 
 
 class InboxSyncIn(BaseModel):
@@ -1488,7 +1684,20 @@ async def _collect_hybrid_batch_leads(
         profile_cache_path = str(runtime_state_dir / "profile_cache.json")
         cursor_path = str(runtime_state_dir / "group_cursors.json")
 
-        client = TelegramClient(str(ro_sess), int(api_id_raw), api_hash)
+        from app.telegram_gateway import deterministic_device_profile
+
+        ro_profile_seed = (zlib.crc32(str(ro_sess.name).encode("utf-8")) & 0xFFFFFFFF) or 1
+        ro_device_profile = deterministic_device_profile(ro_profile_seed)
+        client = TelegramClient(
+            str(ro_sess),
+            int(api_id_raw),
+            api_hash,
+            device_model=ro_device_profile["device_model"],
+            system_version=ro_device_profile["system_version"],
+            app_version=ro_device_profile["app_version"],
+            lang_code=ro_device_profile["lang_code"],
+            system_lang_code=ro_device_profile["system_lang_code"],
+        )
         entity_cache = load_json_state(entity_cache_path)
         profile_cache = load_json_state(profile_cache_path)
         cursors = load_json_state(cursor_path)
@@ -2425,6 +2634,12 @@ async def start_account_watch(app, account_id: int) -> None:
                             "unauthorized",
                             str(exc),
                         )
+                        await _run_db_sync(
+                            app.state.conn,
+                            _outreach_mod._guard_failover_dead_account_pending,
+                            app.state.conn,
+                            account_id,
+                        )
                     except Exception:
                         _runtime_logger.exception(
                             "Failed to persist unauthorized health for account_id=%s",
@@ -2739,6 +2954,26 @@ async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
             dirty = healed_dirty or (
                 isinstance(tick_res, dict) and int(tick_res.get("sent") or 0) > 0
             )
+            if tick_counter % 2 == 1:
+                try:
+                    sla_opener = getattr(app.state, "digest_opener", None) or getattr(
+                        app.state, "bot_opener", None
+                    )
+                    if isinstance(app.state.conn, ThreadSafeConnection):
+                        sla_res = await asyncio.to_thread(
+                            send_sla_breach_alerts,
+                            app.state.conn,
+                            opener=sla_opener,
+                        )
+                    else:
+                        sla_res = send_sla_breach_alerts(
+                            app.state.conn,
+                            opener=sla_opener,
+                        )
+                    if isinstance(sla_res, dict) and int(sla_res.get("sent") or 0) > 0:
+                        dirty = True
+                except Exception:
+                    _runtime_logger.exception("send_sla_breach_alerts failed")
             if tick_counter % 10 == 0:
                 slo_watchdog_fn = getattr(_outreach_mod, "check_outreach_slo_watchdog", None)
                 if callable(slo_watchdog_fn):
@@ -3240,6 +3475,9 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     )
 
     _PUBLIC_EXACT_PATHS.add("/sw-inbox.js")
+    _PUBLIC_EXACT_PATHS.add("/api/webhooks/calcom")
+    _PUBLIC_EXACT_PATHS.add("/api/webhooks/warmbly")
+    _PUBLIC_EXACT_PATHS.add("/api/x-dm/report")
     register_security_middleware(app)
 
     def _resolve_db_file_path(conn_obj) -> str | None:
@@ -3596,6 +3834,63 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         with locked_conn(request.app.state.conn):
             items = list_accounts(request.app.state.conn)
         return _mask_account_payload_for_caller(request, items)
+
+    @app.get("/api/accounts/health-matrix")
+    def accounts_health_matrix(request: Request, days: int = 7):
+        try:
+            tg_guards_mod = importlib.import_module("app.tg_outreach_guards")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.tg_outreach_guards", "account pool health matrix"
+            )
+        matrix_fn = getattr(tg_guards_mod, "build_account_pool_health_matrix", None)
+        if not callable(matrix_fn):
+            return _wave_c_module_unavailable(
+                "app.tg_outreach_guards", "build_account_pool_health_matrix"
+            )
+        eff_days = max(1, min(90, int(days)))
+        return _call(matrix_fn, request.app.state.conn, days=eff_days)
+
+    def _require_admin_write_rbac(request: Request) -> None:
+        from app.crm_auth import resolve_request_crm_user
+
+        if has_valid_mcp_api_key(request):
+            return
+        with locked_conn(request.app.state.conn):
+            user = resolve_request_crm_user(request.app.state.conn, request)
+        if user is not None:
+            if user.get("role") != "admin":
+                raise HTTPException(
+                    status_code=403, detail="Доступ только для администратора"
+                )
+            return
+        if is_auth_enforced():
+            raise HTTPException(
+                status_code=401, detail="Требуется авторизация CRM или MCP_API_KEY"
+            )
+
+    @app.post("/api/accounts/{account_id}/failover")
+    def accounts_failover(account_id: int, request: Request):
+        _require_admin_write_rbac(request)
+        with locked_conn(request.app.state.conn):
+            acc_row = request.app.state.conn.execute(
+                "SELECT id FROM accounts WHERE id = ?",
+                (int(account_id),),
+            ).fetchone()
+        if acc_row is None:
+            raise HTTPException(status_code=404, detail="Аккаунт не найден")
+        try:
+            tg_guards_mod = importlib.import_module("app.tg_outreach_guards")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.tg_outreach_guards", "failover_dead_account_pending"
+            )
+        failover_fn = getattr(tg_guards_mod, "failover_dead_account_pending", None)
+        if not callable(failover_fn):
+            return _wave_c_module_unavailable(
+                "app.tg_outreach_guards", "failover_dead_account_pending"
+            )
+        return _call(failover_fn, request.app.state.conn, int(account_id))
 
     async def _cleanup_deleted_account_runtime(app, account_id: int, session_path: str | None) -> None:
         task = app.state.inbox_tasks.pop(account_id, None)
@@ -5533,6 +5828,73 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             schedule_date=body.schedule_date,
         )
 
+    @app.post("/api/dialogs/{dialog_id}/ai-draft")
+    async def dialog_ai_draft(dialog_id: int, request: Request):
+        raw_body = await request.body()
+        mode = "draft"
+        if raw_body.strip():
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+            parsed_in = AiDraftIn(**payload)
+            mode = str(parsed_in.mode or "draft").strip().lower() or "draft"
+        if mode not in _VALID_AI_DRAFT_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Неподдерживаемый mode '{mode}'. Ожидается: {', '.join(sorted(_VALID_AI_DRAFT_MODES))}",
+            )
+        conn = request.app.state.conn
+        with locked_conn(conn):
+            dlg_exists = conn.execute(
+                "SELECT id FROM dialogs WHERE id = ?", (int(dialog_id),)
+            ).fetchone()
+        if dlg_exists is None:
+            raise HTTPException(status_code=404, detail="Диалог не найден")
+        try:
+            ai_inbox_mod = importlib.import_module("app.ai_inbox")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.ai_inbox", "generate_grounded_reply_draft"
+            )
+        draft_fn = getattr(ai_inbox_mod, "generate_grounded_reply_draft", None)
+        if not callable(draft_fn):
+            return _wave_c_module_unavailable(
+                "app.ai_inbox", "generate_grounded_reply_draft"
+            )
+        return _call(draft_fn, conn, int(dialog_id), mode=mode)
+
+    @app.post("/api/dialogs/{dialog_id}/send-snooze")
+    async def dialog_send_snooze(dialog_id: int, body: SendSnoozeIn, request: Request):
+        conn = request.app.state.conn
+        gateway = _resolve_dialog_gateway(dialog_id, request)
+        reply_target = body.reply_to if body.reply_to is not None else body.reply_to_msg_id
+        raw_hours = body.snooze_hours if body.snooze_hours is not None else body.snoozeHours
+        snooze_hours = 48 if raw_hours is None else int(raw_hours)
+        if snooze_hours < 0 or snooze_hours > 24 * 90:
+            raise HTTPException(
+                status_code=400, detail="snooze_hours должен быть от 0 до 2160"
+            )
+        sent_res = await _call_async(
+            send_reply,
+            conn,
+            dialog_id,
+            body.text,
+            gateway,
+            reply_target,
+        )
+        snooze_meta = _call(_apply_dialog_lead_snooze, conn, int(dialog_id), snooze_hours)
+        if isinstance(sent_res, dict):
+            return {
+                **sent_res,
+                "ok": True,
+                "message": sent_res,
+                **snooze_meta,
+            }
+        return {"ok": True, "message": sent_res, **snooze_meta}
+
     @app.patch("/api/dialogs/{dialog_id}/messages/{telegram_message_id}")
     async def dialog_edit_message(
         dialog_id: int,
@@ -6487,6 +6849,294 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             variant=variant,
             q=q,
             limit=limit,
+        )
+
+    @app.get("/api/analytics/ab-rp100")
+    def analytics_ab_rp100(
+        request: Request,
+        campaign_id: int | None = None,
+        days: int = 30,
+    ):
+        try:
+            funnel_mod = importlib.import_module("app.funnel_analytics")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.funnel_analytics",
+                "compute_stratified_ab_report / compute_rp100_and_source_weights",
+            )
+
+        ab_fn = getattr(funnel_mod, "compute_stratified_ab_report", None)
+        rp100_fn = getattr(funnel_mod, "compute_rp100_and_source_weights", None)
+        if not callable(ab_fn) and not callable(rp100_fn):
+            return _wave_c_module_unavailable(
+                "app.funnel_analytics",
+                "compute_stratified_ab_report / compute_rp100_and_source_weights",
+            )
+        eff_days = max(1, min(365, int(days)))
+        ab_report = (
+            _call(ab_fn, request.app.state.conn, campaign_id=campaign_id)
+            if callable(ab_fn)
+            else None
+        )
+        rp100_report = (
+            _call(rp100_fn, request.app.state.conn, days=eff_days)
+            if callable(rp100_fn)
+            else None
+        )
+        sources = (
+            (rp100_report.get("sources") or rp100_report.get("rows") or [])
+            if isinstance(rp100_report, dict)
+            else []
+        )
+        weights_dict = (
+            rp100_report.get("weights")
+            if isinstance(rp100_report, dict) and isinstance(rp100_report.get("weights"), dict)
+            else (
+                rp100_report.get("source_weights")
+                if isinstance(rp100_report, dict) and isinstance(rp100_report.get("source_weights"), dict)
+                else {}
+            )
+        )
+        return {
+            "ok": True,
+            "campaign_id": campaign_id,
+            "days": eff_days,
+            "ab_report": ab_report,
+            "rp100": rp100_report,
+            "sources": sources,
+            "weights": weights_dict,
+            "source_weights": weights_dict,
+        }
+
+    @app.post("/api/webhooks/calcom")
+    async def webhook_calcom(request: Request):
+        raw_body = await request.body()
+        _verify_webhook_hmac_or_raise(
+            request,
+            raw_body,
+            env_var="CALCOM_WEBHOOK_SECRET",
+            signature_headers=(
+                "x-cal-signature-256",
+                "x-webhook-signature",
+            ),
+        )
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        try:
+            funnel_mod = importlib.import_module("app.funnel_analytics")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.funnel_analytics", "record_calcom_booking"
+            )
+
+        record_fn = getattr(funnel_mod, "record_calcom_booking", None)
+        if not callable(record_fn):
+            return _wave_c_module_unavailable(
+                "app.funnel_analytics", "record_calcom_booking"
+            )
+        return _call(record_fn, request.app.state.conn, payload)
+
+    @app.post("/api/webhooks/warmbly")
+    async def webhook_warmbly(request: Request):
+        raw_body = await request.body()
+        _verify_webhook_hmac_or_raise(
+            request,
+            raw_body,
+            env_var="WARMBLY_WEBHOOK_SECRET",
+            signature_headers=(
+                "x-warmbly-signature",
+                "x-warmbly-signature-256",
+                "x-webhook-signature",
+            ),
+        )
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        try:
+            warmbly_mod = importlib.import_module("app.warmbly_bridge")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.warmbly_bridge", "handle_warmbly_webhook"
+            )
+        handle_fn = getattr(warmbly_mod, "handle_warmbly_webhook", None)
+        if not callable(handle_fn):
+            return _wave_c_module_unavailable(
+                "app.warmbly_bridge", "handle_warmbly_webhook"
+            )
+        return _call(handle_fn, request.app.state.conn, payload)
+
+    @app.get("/api/x-dm/queue")
+    def x_dm_queue_get(request: Request, limit: int = 50):
+        try:
+            x_dm_mod = importlib.import_module("app.x_dm_worker")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "load_x_dm_candidates"
+            )
+        load_fn = getattr(x_dm_mod, "load_x_dm_candidates", None)
+        if not callable(load_fn):
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "load_x_dm_candidates"
+            )
+        state_dir = Path(
+            os.environ.get("LEADGEN_STATE_DIR") or (ROOT / "data" / "leadgen_state")
+        )
+        eff_limit = max(1, min(500, int(limit)))
+        items = _call(load_fn, request.app.state.conn, state_dir, limit=eff_limit)
+        return {"ok": True, "count": len(items or []), "items": items or []}
+
+    @app.post("/api/x-dm/preview")
+    async def x_dm_preview_post(request: Request):
+        raw_body = await request.body()
+        body_in = XDmPreviewIn()
+        if raw_body.strip():
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+            body_in = XDmPreviewIn(**payload)
+        try:
+            x_dm_mod = importlib.import_module("app.x_dm_worker")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "build_x_dm_preview"
+            )
+        preview_fn = getattr(x_dm_mod, "build_x_dm_preview", None)
+        load_fn = getattr(x_dm_mod, "load_x_dm_candidates", None)
+        if not callable(preview_fn):
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "build_x_dm_preview"
+            )
+        eff_limit = max(1, min(50, int(body_in.limit)))
+        candidates = body_in.candidates
+        if candidates is None:
+            if not callable(load_fn):
+                candidates = []
+            else:
+                state_dir = Path(
+                    os.environ.get("LEADGEN_STATE_DIR")
+                    or (ROOT / "data" / "leadgen_state")
+                )
+                candidates = _call(
+                    load_fn,
+                    request.app.state.conn,
+                    state_dir,
+                    limit=max(eff_limit, 20),
+                )
+        previews = preview_fn(list(candidates or []), limit=eff_limit)
+        return {
+            "ok": True,
+            "dry_run": True,
+            "count": len(previews or []),
+            "previews": previews or [],
+        }
+
+    @app.post("/api/x-dm/report")
+    async def x_dm_sidecar_report_post(request: Request):
+        raw_body = await request.body()
+        try:
+            x_dm_mod = importlib.import_module("app.x_dm_worker")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "record_x_dm_sidecar_report"
+            )
+        verify_fn = getattr(x_dm_mod, "verify_x_sidecar_report_auth", None)
+        record_fn = getattr(x_dm_mod, "record_x_dm_sidecar_report", None)
+        if not callable(verify_fn) or not callable(record_fn):
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "record_x_dm_sidecar_report"
+            )
+        authed, auth_code, auth_detail = verify_fn(
+            raw_body,
+            authorization=request.headers.get("authorization"),
+            signature=(
+                request.headers.get("x-sidecar-signature")
+                or request.headers.get("x-sidecar-signature-256")
+            ),
+        )
+        if not authed:
+            raise HTTPException(status_code=auth_code, detail=auth_detail)
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        try:
+            return _call(record_fn, request.app.state.conn, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/trojan/preview-queue")
+    def trojan_preview_queue_get(
+        request: Request,
+        status: str = "pending",
+        limit: int = 50,
+    ):
+        try:
+            trojan_mod = importlib.import_module("leadgen.trojan_demo_queue")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "leadgen.trojan_demo_queue", "list_trojan_preview_queue"
+            )
+        list_fn = getattr(trojan_mod, "list_trojan_preview_queue", None)
+        if not callable(list_fn):
+            return _wave_c_module_unavailable(
+                "leadgen.trojan_demo_queue", "list_trojan_preview_queue"
+            )
+        eff_limit = max(1, min(200, int(limit)))
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(list_fn)
+            if "status" in sig.parameters:
+                kwargs["status"] = status
+            if "limit" in sig.parameters:
+                kwargs["limit"] = eff_limit
+        except (TypeError, ValueError):
+            kwargs = {}
+        res = _call(list_fn, request.app.state.conn, **kwargs)
+        if isinstance(res, dict):
+            return {"ok": True, **res}
+        return {"ok": True, "count": len(res or []), "items": res or []}
+
+    @app.post("/api/trojan/{item_id}/decision")
+    def trojan_item_decision_post(
+        item_id: int,
+        body: TrojanDecisionIn,
+        request: Request,
+    ):
+        _require_admin_write_rbac(request)
+        clean_dec = str(body.decision or "").strip().lower()
+        if clean_dec not in ("approved", "rejected"):
+            raise HTTPException(
+                status_code=400, detail="decision должен быть 'approved' или 'rejected'"
+            )
+        try:
+            trojan_mod = importlib.import_module("leadgen.trojan_demo_queue")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "leadgen.trojan_demo_queue", "decide_trojan_item"
+            )
+        decide_fn = getattr(trojan_mod, "decide_trojan_item", None)
+        if not callable(decide_fn):
+            return _wave_c_module_unavailable(
+                "leadgen.trojan_demo_queue", "decide_trojan_item"
+            )
+        return _call(
+            decide_fn,
+            request.app.state.conn,
+            int(item_id),
+            clean_dec,
+            note=str(body.note or ""),
         )
 
     def _require_admin_or_mcp_auth(request: Request) -> None:

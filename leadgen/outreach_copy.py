@@ -42,11 +42,60 @@ VLAD_STEP2_TEMPLATE = (
 VLAD_STEP3_TEXT = "You’re doing me dirty mate... :((("
 VLAD_STEP3_IMAGE_URL = "/media/outreach/4fa85f083f9e2911.jpg"
 DEFAULT_VACANCY_SHOWCASE_URL = "https://tmxfy.github.io/"
+EGOBREAK_STEP3_TEXT = "If scaling short-form isn't a focus right now I'll leave it."
+
+ANTI_NEEDY_BANNED_PATTERNS: tuple[str, ...] = (
+    "just checking in",
+    "would love to hop on",
+    "would love to",
+    "no worries if not",
+    "is there any chance",
+    "doing me dirty",
+    "sorry to bother",
+    "hate to bother",
+    "circling back",
+    "touching base",
+    "if you have a quick moment",
+    "pick your brain",
+)
+
+_ANTI_NEEDY_COMPILED: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        phrase,
+        re.compile(r"\b" + r"\s+".join(re.escape(tok) for tok in phrase.split()) + r"\b", re.I),
+    )
+    for phrase in sorted(ANTI_NEEDY_BANNED_PATTERNS, key=len, reverse=True)
+)
+
+
+def has_needy_language(text: str) -> list[str]:
+    """Detect banned needy/low-status outreach phrases for Tier-1 Whale Variant B & Co-Pilot."""
+    raw = str(text or "")
+    if not raw.strip():
+        return []
+    normalized = raw.replace("\u2019", "'").replace("\u2018", "'")
+    accepted_spans: list[tuple[int, int, str]] = []
+    for phrase, pat in _ANTI_NEEDY_COMPILED:
+        for m in pat.finditer(normalized):
+            start, end = m.span()
+            if any(a_start <= start and end <= a_end for a_start, a_end, _ in accepted_spans):
+                continue
+            accepted_spans.append((start, end, phrase))
+    accepted_spans.sort(key=lambda item: item[0])
+    seen: set[str] = set()
+    hits: list[str] = []
+    for _, _, phrase in accepted_spans:
+        if phrase not in seen:
+            seen.add(phrase)
+            hits.append(phrase)
+    return hits
+
 
 VALID_AUDIENCES = frozenset({"buyers", "students", "users", "players", "listeners"})
 SUPPORTED_COPY_PROFILES = frozenset(
     {
         "whale_mass",
+        "whale_egobreak",
         "vacancy_ru",
         "vacancy_en",
         "ru_expert",
@@ -58,7 +107,22 @@ SUPPORTED_COPY_PROFILES = frozenset(
     }
 )
 PROFILE_METADATA: dict[str, dict[str, Any]] = {
-    "whale_mass": {"language": "en", "delays": (0, 48, 96), "allows_step3_image": True},
+    "whale_mass": {
+        "language": "en",
+        "delays": (0, 48, 96),
+        "allows_step3_image": True,
+        "variant_key": "A",
+        "prewarm_story": True,
+        "voice_followup": True,
+    },
+    "whale_egobreak": {
+        "language": "en",
+        "delays": (0, 48, 72),
+        "allows_step3_image": False,
+        "variant_key": "B",
+        "prewarm_story": True,
+        "voice_followup": True,
+    },
     "vacancy_ru": {"language": "ru", "delays": (0, 24, 72), "allows_step3_image": False},
     "vacancy_en": {"language": "en", "delays": (0, 24, 72), "allows_step3_image": False},
     "ru_expert": {"language": "ru", "delays": (0, 48), "allows_step3_image": False},
@@ -87,6 +151,9 @@ class OutreachStepSpec:
     delay_hours: int
     template_text: str
     image_url: str | None = None
+    send_as_voice: bool = False
+    send_as_video_note: bool = False
+    voice_script_hint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +161,9 @@ class OutreachStepSpec:
             "delay_hours": self.delay_hours,
             "template_text": self.template_text,
             "image_url": self.image_url,
+            "send_as_voice": self.send_as_voice,
+            "send_as_video_note": self.send_as_video_note,
+            "voice_script_hint": self.voice_script_hint,
         }
 
 
@@ -111,6 +181,9 @@ class OutreachSequence:
     audience: str
     steps: tuple[OutreachStepSpec, ...]
     used_llm: bool = False
+    variant_key: str = ""
+    prewarm_story: bool = False
+    voice_followup: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +200,10 @@ class OutreachSequence:
             "step3_image_url": self.step3_image_url,
             "audience": self.audience,
             "used_llm": self.used_llm,
+            "variant_key": self.variant_key,
+            "prewarm_story": self.prewarm_story,
+            "voice_followup": self.voice_followup,
+            "send_as_video_note": False,
             "steps": [s.to_dict() for s in self.steps],
         }
 
@@ -779,6 +856,11 @@ def resolve_copy_profile(
         "whale": "whale_mass",
         "whales": "whale_mass",
         "whale_mass": "whale_mass",
+        "whale_egobreak": "whale_egobreak",
+        "egobreak": "whale_egobreak",
+        "dre_ghost": "whale_egobreak",
+        "whale_b": "whale_egobreak",
+        "variant_b": "whale_egobreak",
         "vacancy_ru": "vacancy_ru",
         "client_reels_ru": "vacancy_ru",
         "vacancy_en": "vacancy_en",
@@ -1067,6 +1149,208 @@ def _build_whale_mass_steps(
     step2 = VLAD_STEP2_TEMPLATE.format(audience=audience)
     step3 = render_whale_whatsapp_step3(brand) if provider == "whatsapp" else VLAD_STEP3_TEXT
     return step1, step2, step3
+
+
+def _extract_lead_extra(lead: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not lead:
+        return {}
+    extra = lead.get("extra")
+    if isinstance(extra, Mapping):
+        return dict(extra)
+    raw_json = lead.get("extra_json")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return {}
+    return {}
+
+
+def _extract_creative_fatigue_days(
+    lead: Mapping[str, Any] | None,
+    extra: Mapping[str, Any] | None = None,
+) -> int | None:
+    for container in (lead or {}, extra or {}):
+        raw = container.get("creative_fatigue_days")
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = int(float(raw))
+            if val >= 0:
+                return val
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _extract_pain_signal_snippet(
+    lead: Mapping[str, Any] | None,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    for container in (lead or {}, extra or {}):
+        raw = str(container.get("pain_signal_snippet") or "").strip()
+        if not raw:
+            continue
+        cleaned = _LEGACY_BRAND_RE.sub("short-form AI", raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip().strip('"\'“”‘’')
+        if not cleaned or _CYRILLIC_RE.search(cleaned) or has_needy_language(cleaned):
+            continue
+        if len(cleaned) > 120:
+            cleaned = cleaned[:117].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+        return cleaned.rstrip(".!?")
+    return ""
+
+
+def _infer_egobreak_gap_and_bottleneck(
+    *,
+    brand: str,
+    category: str = "",
+    their_angle: str = "",
+    source: str = "",
+) -> tuple[str, str]:
+    """Return (observable_gap_sentence, peer_bottleneck_phrase) for Variant B Step 1 without pitching."""
+    src = (source or "").strip().lower()
+    blob = f"{(category or '').strip().lower()} {(their_angle or '').lower()}"
+    target = brand.strip().rstrip(".!?") if brand else "your brand"
+
+    if (
+        src in ("app_stores", "app_store", "mobile_ua", "ios_app", "android_app", "play_store")
+        or src.startswith(("app_store", "mobile_ua"))
+        or re.search(r"\b(?:mobile\s+ua|mobile\s+app|ios|android|app\s+store|subscription\s+app|revenuecat|applovin)\b", blob)
+    ):
+        return (
+            f"Looked at {target}'s organic short-form output alongside how fast mobile UA creatives burn out.",
+            "shipping enough fresh hooks weekly to outpace creative fatigue is the real bottleneck",
+        )
+    if (
+        src in ("d2c", "tiktok_shop", "d2c_whatsapp", "ecom", "e-com", "shopify")
+        or src.startswith(("d2c", "tiktok_shop"))
+        or re.search(r"\b(?:d2c|dtc|e-?com(?:merce)?|shopify|tiktok\s*shop|skincare|beauty|supplement|physical\s+product)\b", blob)
+    ):
+        return (
+            f"Looked at {target}'s Reels and TikTok cadence — daily volume looks light compared to what consumer brands need to compound right now.",
+            "waiting weeks on product seeding and creator shoots bottlenecks daily short-form volume",
+        )
+    if (
+        src in ("dexscreener_boosts", "rootdata_funded", "tma_apps", "tg_catalog_discovery", "tg_ad_spy")
+        or src.startswith(("tma_", "dexscreener", "rootdata"))
+        or re.search(r"\b(?:crypto|web3|defi|dex|token|wallet|protocol|ton|tma|mini\s*app|on-?chain)\b", blob)
+    ):
+        return (
+            f"Looked at {target}'s footprint outside X and Telegram — short-form video discovery looks pretty light right now.",
+            "breaking out of the same crypto-native crowd without leaning on one-day KOL spikes is the hard part",
+        )
+    if re.search(r"\b(?:prop\s*trad|prop\s*firm|funded\s+trader|fintech|igaming|broker|trading|payment|neobank)\b", blob):
+        return (
+            f"Looked at {target}'s organic short-form channels — output looks thin relative to how tight paid acquisition has gotten in the category.",
+            "keeping consistent organic acquisition flowing without relying on fragile ad accounts is where growth stalls",
+        )
+    if re.search(r"\b(?:gcc|mena|dubai|uae|riyadh|ksa|saudi|qatar|kuwait)\b", blob):
+        return (
+            f"Looked at {target}'s short-form video presence across TikTok and Snapchat — cadence looks lighter than the brand's actual footprint.",
+            "maintaining daily short-form output without slow studio production is the main drag",
+        )
+    return (
+        f"Looked at {target}'s organic short-form presence — output looks pretty thin compared to the product itself.",
+        "producing enough daily short-form volume to actually compound organic acquisition is where teams stall",
+    )
+
+
+def _build_voice_script_hint(
+    *,
+    brand: str,
+    first_name: str,
+    audience: str,
+) -> str:
+    """Build operator voice-note script cue referencing SoftUGC competitor-scale proof."""
+    target = brand.strip().rstrip(".!?") if brand else "your brand"
+    greeting = f"Hey {first_name}," if first_name else "Hey,"
+    return sanitize_copy_text(
+        f'20-sec voice note: "{greeting} quick context on my last note for {target}. '
+        "We run SoftUGC, an owned AI short-form account network built for competitor-scale reach "
+        "(183.5M views in 90 days and 1,500+ reels/mo with zero shoots) to pull qualified "
+        f"{audience} organically at a fraction of clipper CPM. "
+        f'Happy to share 3 custom demo reels for {target} if you want to see how the mechanism works."'
+    )
+
+
+def _build_whale_egobreak_steps(
+    lead: Mapping[str, Any],
+    *,
+    brand: str,
+    first_name: str,
+    niche: str,
+    category: str,
+    source: str,
+    audience: str,
+    provider: Literal["telegram", "whatsapp"],
+) -> tuple[str, str, str, str]:
+    """Build @Dre_Ghost_ Variant B (Zero-Pitch Ego Break + Voice Note follow-up + Anti-Needy Takeaway)."""
+    extra = _extract_lead_extra(lead)
+    fatigue_days = _extract_creative_fatigue_days(lead, extra)
+    pain_snippet = _extract_pain_signal_snippet(lead, extra)
+    target = brand.strip().rstrip(".!?") if brand else "your brand"
+    greeting = f"Hey {first_name}," if first_name else "Hey,"
+
+    gap_sentence, vertical_bottleneck = _infer_egobreak_gap_and_bottleneck(
+        brand=brand,
+        category=category,
+        their_angle=niche,
+        source=source,
+    )
+
+    if fatigue_days is not None and fatigue_days >= 21:
+        observation = f"Noticed {target} has been running the same video ad creative for {fatigue_days} days."
+        bottleneck = "creative refresh speed caps paid social before budget does"
+    elif pain_snippet:
+        observation = f'Saw your recent post mentioning "{pain_snippet}".'
+        bottleneck = vertical_bottleneck
+    else:
+        observation = gap_sentence
+        bottleneck = vertical_bottleneck
+
+    step1 = (
+        f"{greeting}\n\n"
+        f"{observation} Most founders at your scale tell me {bottleneck} "
+        "— is that where you're hitting it, or something else?"
+    )
+
+    voice_script_hint = _build_voice_script_hint(
+        brand=brand,
+        first_name=first_name,
+        audience=audience,
+    )
+    if provider == "whatsapp":
+        step2 = (
+            f"Quick context on {target}: SoftUGC runs an owned AI short-form network at competitor scale "
+            "with zero shoots — happy to send 3 demo reels if relevant."
+        )
+    else:
+        step2 = (
+            f"Dropped a 20-sec voice note above on how SoftUGC bridges that short-form gap "
+            f"at competitor scale for brands like {target}."
+        )
+    step3 = EGOBREAK_STEP3_TEXT
+    return step1, step2, step3, voice_script_hint
+
+
+def build_egobreak_whale_sequence(
+    lead: Mapping[str, Any],
+    *,
+    provider: str | None = None,
+    custom_step_templates: dict[str, Any] | str | None = None,
+) -> OutreachSequence:
+    """Build @Dre_Ghost_ Variant B Tier-1 Whale sequence (Zero-Pitch Ego Break, Voice Note FUP, Anti-Needy Takeaway)."""
+    return build_outreach_sequence(
+        lead,
+        copy_profile="whale_egobreak",
+        language="en",
+        provider=provider,
+        custom_step_templates=custom_step_templates,
+        use_llm=False,
+    )
 
 
 def _build_vacancy_ru_steps(
@@ -2053,6 +2337,18 @@ def _default_steps_for_profile(
             audience=audience,
             provider=prov,
         )
+    if profile == "whale_egobreak":
+        s1, s2, s3, _hint = _build_whale_egobreak_steps(
+            lead,
+            brand=brand,
+            first_name=first_name,
+            niche=niche,
+            category=category,
+            source=source,
+            audience=audience,
+            provider=prov,
+        )
+        return s1, s2, s3
     if profile == "vacancy_ru":
         return _build_vacancy_ru_steps(brand=brand, role=role, showcase_url=showcase)
     if profile == "vacancy_en":
@@ -2106,6 +2402,7 @@ def build_outreach_sequence(
     showcase_url: str = "",
     use_llm: bool = False,
     llm_result: Mapping[str, Any] | None = None,
+    variant_key: str | None = None,
 ) -> OutreachSequence:
     """Build complete validated Step 1..N sequence for any SoftUGC copy profile and provider."""
     prov = normalize_provider(provider or str(lead.get("provider") or "telegram"))
@@ -2119,6 +2416,9 @@ def build_outreach_sequence(
         source=str(lead.get("source") or lead.get("lead_source") or ""),
         default_profile="b2b_legacy",
     )
+    req_variant = (variant_key or "").strip().upper()
+    if profile == "whale_mass" and req_variant in ("B", "VARIANT_B", "WHALE_EGOBREAK"):
+        profile = "whale_egobreak"
     lang = resolve_profile_language(
         profile,
         req_lang_raw or lead_lang_raw,
@@ -2177,6 +2477,14 @@ def build_outreach_sequence(
             and not _PLACEHOLDER_RE.search(cand_s1)
             and not _GENERIC_OR_BAD_DRAFT_RE.search(cand_s1)
             and (profile != "whale_mass" or not _REVSHARE_CPA_RE.search(cand_s1))
+            and (
+                profile != "whale_egobreak"
+                or (
+                    not _REVSHARE_CPA_RE.search(cand_s1)
+                    and not has_needy_language(cand_s1)
+                    and "softugc" not in cand_s1.lower()
+                )
+            )
         ):
             s1 = cand_s1
             used_llm = True
@@ -2190,7 +2498,8 @@ def build_outreach_sequence(
         showcase_url=showcase,
         pool_usd=pool_usd,
     )
-    default_delays = list(PROFILE_METADATA[profile]["delays"])
+    prof_meta = PROFILE_METADATA[profile]
+    default_delays = list(prof_meta["delays"])
     step_texts = [s1, s2, s3]
 
     ov1, d1, _ = _extract_step_override(custom, 1)
@@ -2234,20 +2543,42 @@ def build_outreach_sequence(
             ok_lang, reason = check_copy_language(cleaned_step, lang)
             if not ok_lang:
                 raise ValueError(f"Language mismatch in step {idx + 1} for profile {profile!r}: {reason}")
+            if profile == "whale_egobreak":
+                needy_hits = has_needy_language(cleaned_step)
+                if needy_hits:
+                    raise ValueError(
+                        f"Anti-needy guardrail blocked step {idx + 1} for profile {profile!r}: {', '.join(needy_hits)}"
+                    )
         final_texts.append(cleaned_step)
 
     step3_img = step3_image_for_profile(profile, provider=prov, custom_step_templates=custom)
+
+    resolved_variant = (
+        str(prof_meta.get("variant_key") or "")
+        or str(variant_key or "").strip()
+    )
+    prewarm_story = bool(prof_meta.get("prewarm_story", False)) and prov == "telegram"
+    voice_followup = bool(prof_meta.get("voice_followup", False)) and prov == "telegram"
+    step2_voice_hint = (
+        _build_voice_script_hint(brand=brand, first_name=first_name, audience=aud)
+        if voice_followup
+        else ""
+    )
 
     step_specs: list[OutreachStepSpec] = []
     for idx in range(max_steps):
         if not final_texts[idx] and idx > 0:
             continue
+        is_voice_step = idx == 1 and voice_followup
         step_specs.append(
             OutreachStepSpec(
                 step_order=len(step_specs) + 1,
                 delay_hours=delays[idx],
                 template_text=final_texts[idx],
                 image_url=step3_img if idx == 2 else None,
+                send_as_voice=is_voice_step,
+                send_as_video_note=False,
+                voice_script_hint=step2_voice_hint if is_voice_step else "",
             )
         )
 
@@ -2262,6 +2593,9 @@ def build_outreach_sequence(
         audience=aud,
         steps=tuple(step_specs),
         used_llm=used_llm,
+        variant_key=resolved_variant,
+        prewarm_story=prewarm_story,
+        voice_followup=voice_followup,
     )
 
 
@@ -2318,6 +2652,15 @@ def _post_chat_completions(
     return [obj for obj in parsed if isinstance(obj, dict)]
 
 
+WHALE_EGOBREAK_SYSTEM_PROMPT = (
+    "Write a concise English peer-to-peer Step 1 opener (Variant B, Zero-Pitch Ego Break) for a Tier-1 founder/CMO. "
+    "Cite one concrete observable gap (ad creative fatigue days, recent post pain, or short-form volume gap) and ask a calm question "
+    "WITHOUT pitching SoftUGC, dumping view/reel numbers, or using needy language "
+    "(never 'just checking in', 'would love to', 'no worries if not', 'is there any chance', 'doing me dirty'). "
+    "Return JSON array: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"users\"}]."
+)
+
+
 def _system_prompt_for_profile(
     profile: str,
     *,
@@ -2325,6 +2668,7 @@ def _system_prompt_for_profile(
 ) -> str:
     prompt_map = {
         "whale_mass": WHALE_SONNET_SYSTEM_PROMPT,
+        "whale_egobreak": WHALE_EGOBREAK_SYSTEM_PROMPT,
         "vacancy_ru": VACANCY_RU_SYSTEM_PROMPT,
         "vacancy_en": VACANCY_EN_SYSTEM_PROMPT,
         "ru_expert": RU_EXPERT_SYSTEM_PROMPT,
@@ -2444,6 +2788,15 @@ def _validate_and_assemble_llm_step1(
                     else ("demo" in raw_s1.lower())
                 )
                 if offer_ok and demo_ok and "183.5" in raw_s1 and "softugc" in raw_s1.lower():
+                    return raw_s1, aud, True
+            elif profile == "whale_egobreak":
+                if (
+                    "softugc" not in raw_s1.lower()
+                    and "183.5" not in raw_s1
+                    and not _REVSHARE_CPA_RE.search(raw_s1)
+                    and not has_needy_language(raw_s1)
+                    and "?" in raw_s1
+                ):
                     return raw_s1, aud, True
 
     seq = build_outreach_sequence(

@@ -1,7 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CalendarClock, Check, CheckCheck, Pencil, Search, UserPlus } from "lucide-react";
-import { apiFetch, fetchAccountsApi } from "../api";
-import type { AccountItem } from "../types";
+import {
+  Activity,
+  ArrowRightLeft,
+  BarChart3,
+  CalendarClock,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  Search,
+  UserPlus,
+} from "lucide-react";
+import {
+  apiFetch,
+  fetchAbRp100Analytics,
+  fetchAccountHealthMatrix,
+  fetchAccountsApi,
+  triggerAccountFailover,
+} from "../api";
+import type {
+  AbRp100AnalyticsResponse,
+  AccountHealthMatrixResponse,
+  AccountHealthRow,
+  AccountItem,
+  Rp100SourceRow,
+  StratifiedAbReport,
+  StratifiedAbVariantStats,
+} from "../types";
 import { accountDisplayHandle, isAccountDead } from "../utils/format";
 import {
   CampaignStudioModal,
@@ -130,6 +158,208 @@ function matchesRecipientFilter(rec: CampaignRecipientRaw, filter: RecipientFilt
   return true;
 }
 
+function fmtPct(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  return `${Math.round(Number(val) * 10) / 10}%`;
+}
+
+function fmtUsd(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(Number(val))) return "$0";
+  const num = Number(val);
+  return num >= 100 ? `$${Math.round(num).toLocaleString("en-US")}` : `$${num.toFixed(2)}`;
+}
+
+function resolveSimGeo(geoRaw: string | null | undefined, phoneRaw?: string | null): string {
+  const geo = String(geoRaw || "").trim().toUpperCase();
+  if (geo === "GEORGIA") return "GE";
+  if (geo && geo !== "OTHER") return geo;
+  const digits = String(phoneRaw || "").trim().replace(/^00/, "").replace(/\D/g, "");
+  if (digits.length >= 4 && digits.startsWith("995")) return "GE";
+  return geo || "OTHER";
+}
+
+function simGeoToneClass(geoRaw: string | null | undefined): string {
+  const geo = String(geoRaw || "OTHER").trim().toUpperCase();
+  if (geo === "CIS") return "geo-cis";
+  if (
+    geo === "GE" ||
+    geo === "GEORGIA" ||
+    geo === "TR" ||
+    geo === "EU" ||
+    geo === "US" ||
+    geo === "MENA" ||
+    geo === "UK"
+  ) {
+    return "geo-global";
+  }
+  return "geo-other";
+}
+
+function simGeoTitle(geoRaw: string | null | undefined): string {
+  const geo = String(geoRaw || "OTHER").trim().toUpperCase();
+  if (geo === "GE" || geo === "GEORGIA") return "Georgia (+995) — non-CIS, разрешён для EN/GCC";
+  if (geo === "CIS") return "CIS (+7/+375) — исключён из EN/GCC";
+  if (geo === "TR" || geo === "EU" || geo === "US" || geo === "MENA" || geo === "UK") {
+    return `${geo} — non-CIS, разрешён для EN/GCC`;
+  }
+  return `SIM geo: ${geo}`;
+}
+
+function normalizeHealthRows(data: AccountHealthMatrixResponse | null): AccountHealthRow[] {
+  if (!data) return [];
+  if (Array.isArray(data.accounts)) return data.accounts;
+  if (Array.isArray(data.rows)) return data.rows;
+  if (Array.isArray(data.items)) return data.items;
+  return [];
+}
+
+function normalizeAbReport(data: AbRp100AnalyticsResponse | null): {
+  variants: Array<StratifiedAbVariantStats & { key: string }>;
+  winnerStatus: string;
+  pValue: number | null;
+  zScore: number | null;
+} {
+  if (!data) {
+    return { variants: [], winnerStatus: "", pValue: null, zScore: null };
+  }
+  const src: StratifiedAbReport = (data.ab || data.stratified_ab || data.ab_report || data) as StratifiedAbReport;
+  const rawVariants = src?.variants ?? data.variants;
+  const variants: Array<StratifiedAbVariantStats & { key: string }> = [];
+  if (Array.isArray(rawVariants)) {
+    for (const v of rawVariants) {
+      const k = String(v.variant_key || v.variant || "").trim() || "A";
+      variants.push({ ...v, key: k });
+    }
+  } else if (rawVariants && typeof rawVariants === "object") {
+    for (const [k, v] of Object.entries(rawVariants)) {
+      if (v && typeof v === "object") {
+        variants.push({ ...v, key: String(v.variant_key || v.variant || k) });
+      }
+    }
+  }
+  variants.sort((a, b) => a.key.localeCompare(b.key));
+  const winnerStatus = String(src?.winner_status ?? data.winner_status ?? "").trim();
+  const pValRaw = src?.p_value ?? data.p_value;
+  const zValRaw = src?.z_score ?? data.z_score;
+  return {
+    variants,
+    winnerStatus,
+    pValue: typeof pValRaw === "number" && Number.isFinite(pValRaw) ? pValRaw : null,
+    zScore: typeof zValRaw === "number" && Number.isFinite(zValRaw) ? zValRaw : null,
+  };
+}
+
+type AbRp100AnalyticsCompat = AbRp100AnalyticsResponse & {
+  weights?: Record<string, number>;
+  rp100?: (NonNullable<AbRp100AnalyticsResponse["rp100"]> & {
+    weights?: Record<string, number>;
+    source_weights?: Record<string, number>;
+  }) | null;
+  source_weights?: Record<string, number> | Rp100SourceRow[];
+};
+
+function extractRp100WeightMap(data: AbRp100AnalyticsCompat): Record<string, number> {
+  const out: Record<string, number> = {};
+  const candidates: unknown[] = [
+    data.source_weights,
+    data.rp100?.source_weights,
+    data.rp100?.weights,
+    data.weights,
+  ];
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== "object") continue;
+    if (Array.isArray(cand)) {
+      for (const item of cand) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Rp100SourceRow;
+        const key = String(row.lead_source || row.source || "").trim();
+        if (key && row.recommended_quota_weight != null && Number.isFinite(Number(row.recommended_quota_weight))) {
+          out[key] = Number(row.recommended_quota_weight);
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(cand as Record<string, unknown>)) {
+        if (v != null && typeof v !== "object" && Number.isFinite(Number(v))) {
+          out[k] = Number(v);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeRp100Rows(data: AbRp100AnalyticsResponse | null): Rp100SourceRow[] {
+  if (!data) return [];
+  const compat = data as AbRp100AnalyticsCompat;
+  const raw =
+    compat.rp100?.sources ??
+    compat.rp100?.rows ??
+    compat.source_roi?.sources ??
+    compat.source_roi?.rows ??
+    compat.sources ??
+    (Array.isArray(compat.source_weights) ? compat.source_weights : undefined);
+  const weights = extractRp100WeightMap(compat);
+  const list: Rp100SourceRow[] = [];
+  if (Array.isArray(raw)) {
+    for (const row of raw) {
+      if (!row || typeof row !== "object") continue;
+      const srcName = String(row.lead_source || row.source || "unknown");
+      list.push({
+        ...row,
+        lead_source: srcName,
+        recommended_quota_weight:
+          row.recommended_quota_weight != null && Number.isFinite(Number(row.recommended_quota_weight))
+            ? Number(row.recommended_quota_weight)
+            : weights[srcName] != null
+              ? Number(weights[srcName])
+              : undefined,
+      });
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [k, row] of Object.entries(raw)) {
+      if (!row || typeof row !== "object") continue;
+      const srcName = String(row.lead_source || row.source || k);
+      const fallbackWeight = weights[srcName] ?? weights[k];
+      list.push({
+        ...row,
+        lead_source: srcName,
+        recommended_quota_weight:
+          row.recommended_quota_weight != null && Number.isFinite(Number(row.recommended_quota_weight))
+            ? Number(row.recommended_quota_weight)
+            : fallbackWeight != null
+              ? Number(fallbackWeight)
+              : undefined,
+      });
+    }
+  }
+  return list.sort((a, b) => Number(b.rp100_usd || 0) - Number(a.rp100_usd || 0));
+}
+
+function variantDisplayLabel(key: string, fallback?: string): string {
+  const norm = key.trim().toUpperCase();
+  if (norm === "A") return "Variant A · Direct Pitch";
+  if (norm === "B") return "Variant B · @Dre_Ghost_ Ego Break";
+  return fallback || `Variant ${key}`;
+}
+
+function winnerStatusBadge(status: string) {
+  const st = status.trim().toLowerCase();
+  if (st === "winner_b") {
+    return <span className="status-chip-sm ok">Лидер: @Dre_Ghost_ B</span>;
+  }
+  if (st === "winner_a") {
+    return <span className="status-chip-sm ok">Лидер: Variant A</span>;
+  }
+  if (st === "no_sig_diff") {
+    return <span className="status-chip-sm">Нет стат. разницы</span>;
+  }
+  if (st === "insufficient_sample") {
+    return <span className="status-chip-sm warn">Мало выборки (&lt;100 read)</span>;
+  }
+  if (!st) return null;
+  return <span className="status-chip-sm">{status}</span>;
+}
+
 export function OutreachV7() {
   const [campaigns, setCampaigns] = useState<CampaignRaw[]>([]);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
@@ -138,6 +368,16 @@ export function OutreachV7() {
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [showHealthStrip, setShowHealthStrip] = useState<boolean>(false);
+
+  // Wave C collapsible Account-Pool Health Matrix + Stratified A/B & RP100 panel
+  const [poolPanelOpen, setPoolPanelOpen] = useState<boolean>(false);
+  const [poolPanelLoaded, setPoolPanelLoaded] = useState<boolean>(false);
+  const [poolLoading, setPoolLoading] = useState<boolean>(false);
+  const [healthMatrix, setHealthMatrix] = useState<AccountHealthMatrixResponse | null>(null);
+  const [healthUnavailable, setHealthUnavailable] = useState<boolean>(false);
+  const [abRp100, setAbRp100] = useState<AbRp100AnalyticsResponse | null>(null);
+  const [abUnavailable, setAbUnavailable] = useState<boolean>(false);
+  const [failoverBusyId, setFailoverBusyId] = useState<number | null>(null);
 
   // Toolbar filters
   const [statusFilter, setStatusFilter] = useState<CampaignStatusFilter>("all");
@@ -214,6 +454,69 @@ export function OutreachV7() {
       setLoading(false);
     }
   }, [showToast]);
+
+  const loadPoolAndAbAnalytics = useCallback(async () => {
+    setPoolLoading(true);
+    try {
+      const [matrixRes, abRes] = await Promise.allSettled([
+        fetchAccountHealthMatrix(),
+        fetchAbRp100Analytics(),
+      ]);
+      if (matrixRes.status === "fulfilled" && matrixRes.value) {
+        setHealthMatrix(matrixRes.value);
+        setHealthUnavailable(false);
+      } else {
+        setHealthMatrix(null);
+        setHealthUnavailable(true);
+      }
+      if (abRes.status === "fulfilled" && abRes.value) {
+        setAbRp100(abRes.value);
+        setAbUnavailable(false);
+      } else {
+        setAbRp100(null);
+        setAbUnavailable(true);
+      }
+    } finally {
+      setPoolPanelLoaded(true);
+      setPoolLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (poolPanelOpen && !poolPanelLoaded && !poolLoading) {
+      void loadPoolAndAbAnalytics();
+    }
+  }, [loadPoolAndAbAnalytics, poolLoading, poolPanelLoaded, poolPanelOpen]);
+
+  const handleAccountFailover = useCallback(
+    async (accountId: number) => {
+      if (!accountId || failoverBusyId !== null) return;
+      setFailoverBusyId(accountId);
+      try {
+        const res = await triggerAccountFailover(accountId);
+        const reassigned = Number(res?.reassigned ?? res?.reassigned_count ?? 0);
+        if (reassigned > 0) {
+          showToast(`Переброшено pending (Step 0): ${reassigned}`, "ok");
+        } else {
+          showToast(
+            typeof res?.reason === "string" && res.reason
+              ? res.reason
+              : "Нет pending-получателей (Step 0) для переброса",
+            "ok",
+          );
+        }
+        await Promise.all([loadPoolAndAbAnalytics(), loadData()]);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Не удалось выполнить failover аккаунта",
+          "error",
+        );
+      } finally {
+        setFailoverBusyId(null);
+      }
+    },
+    [failoverBusyId, loadData, loadPoolAndAbAnalytics, showToast],
+  );
 
   useEffect(() => {
     const outreachEl = document.getElementById("outreach");
@@ -535,6 +838,14 @@ export function OutreachV7() {
 
   const totalRecipientsCount =
     activeDetail?.total_recipients != null ? Number(activeDetail.total_recipients) : recipients.length;
+
+  const healthRows = useMemo(() => normalizeHealthRows(healthMatrix), [healthMatrix]);
+  const abNormalized = useMemo(() => normalizeAbReport(abRp100), [abRp100]);
+  const rp100Rows = useMemo(() => normalizeRp100Rows(abRp100), [abRp100]);
+  const poolMedianReadPct = healthMatrix?.pool_median_read_rate_pct ?? null;
+  const autoPausedCount = Array.isArray(healthMatrix?.auto_paused_ids)
+    ? healthMatrix.auto_paused_ids.length
+    : 0;
 
   return (
     <div className="v7-outreach-root">
@@ -1157,6 +1468,370 @@ export function OutreachV7() {
           ) : null}
         </div>
       )}
+
+      {/* Collapsible Account-Pool Health Matrix + Stratified A/B & RP100 ROI Panel */}
+      <section className="v7-wavec-panel" aria-label="Здоровье пула аккаунтов, A/B тест и RP100 ROI">
+        <div className="v7-wavec-panel-hdr">
+          <button
+            type="button"
+            id="outreach-pool-health-toggle"
+            className="v7-wavec-toggle-btn"
+            aria-expanded={poolPanelOpen}
+            aria-controls="outreach-wavec-analytics-body"
+            onClick={() => setPoolPanelOpen((v) => !v)}
+          >
+            <span className="v7-wavec-toggle-title">
+              <Activity size={14} aria-hidden="true" />
+              <span>Матрица пула аккаунтов, Stratified A/B и RP100 ROI</span>
+            </span>
+            <span className="v7-wavec-toggle-meta">
+              {poolPanelLoaded && poolMedianReadPct != null ? (
+                <span className="status-chip-sm">Медиана Read 7д: {fmtPct(poolMedianReadPct)}</span>
+              ) : null}
+              {poolPanelLoaded && autoPausedCount > 0 ? (
+                <span className="status-chip-sm warn">Автопауза: {autoPausedCount}</span>
+              ) : null}
+              {poolPanelOpen ? (
+                <ChevronUp size={14} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={14} aria-hidden="true" />
+              )}
+            </span>
+          </button>
+
+          {poolPanelOpen ? (
+            <button
+              type="button"
+              className="btn-subtle v7-wavec-refresh-btn"
+              disabled={poolLoading}
+              title="Обновить метрики пула и A/B"
+              onClick={() => void loadPoolAndAbAnalytics()}
+            >
+              <RefreshCw size={12} className={poolLoading ? "v7-spin" : undefined} aria-hidden="true" />
+              <span>Обновить</span>
+            </button>
+          ) : null}
+        </div>
+
+        {poolPanelOpen ? (
+          <div id="outreach-wavec-analytics-body" className="v7-wavec-panel-body">
+            {/* Sub-panel 1: Account-Pool Health Matrix */}
+            <div id="outreach-pool-health-matrix" className="v7-wavec-subcard">
+              <div className="v7-wavec-subcard-head">
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: 13.5, fontWeight: 600 }}>
+                    Account-Pool Health Matrix ({healthMatrix?.days ?? 7}д)
+                  </strong>
+                  {poolMedianReadPct != null ? (
+                    <span className="status-chip-sm" style={{ fontFamily: "var(--font-mono)" }}>
+                      Медиана пула: {fmtPct(poolMedianReadPct)}
+                    </span>
+                  ) : null}
+                </div>
+                <span className="v7-wavec-subcard-legend">
+                  CIS (+7) исключён из EN/GCC · GE/TR/EU/US разрешены · Cold Email выключен ($0) · X DM → Maritime x-sidecar
+                </span>
+              </div>
+
+              {poolLoading && !poolPanelLoaded ? (
+                <div className="v7-empty-hint">Загрузка матрицы здоровья аккаунтов…</div>
+              ) : healthUnavailable ? (
+                <div className="v7-empty-hint">
+                  Данные матрицы здоровья пула пока недоступны (`/api/accounts/health-matrix`).
+                </div>
+              ) : !healthRows.length ? (
+                <div className="v7-empty-hint">Нет активных аккаунтов в статистике за 7 дней.</div>
+              ) : (
+                <div className="v7-matrix-scroll">
+                  <table className="v7-matrix-table">
+                    <thead>
+                      <tr>
+                        <th>Аккаунт</th>
+                        <th>SIM geo</th>
+                        <th>7d Read %</th>
+                        <th>Positive Reply %</th>
+                        <th>SpamBot / Cooldown</th>
+                        <th style={{ textAlign: "right" }}>Failover</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {healthRows.map((row, idx) => {
+                        const accId = Number(row.account_id ?? row.id ?? 0);
+                        const handleRaw =
+                          row.telegram_username || row.username || row.name || row.phone || `#${accId || idx + 1}`;
+                        const displayAcc =
+                          row.telegram_username || row.username
+                            ? `@${String(row.telegram_username || row.username).replace(/^@+/, "")}`
+                            : String(handleRaw);
+                        const simGeo = resolveSimGeo(row.sim_geo, row.phone);
+                        const sent7d = Number(row.sent_7d ?? 0);
+                        const read7d = Number(row.read_7d ?? 0);
+                        const readPct =
+                          row.read_rate_pct != null
+                            ? Number(row.read_rate_pct)
+                            : sent7d > 0
+                              ? (read7d / sent7d) * 100
+                              : null;
+                        const pos7d = Number(row.positive_reply_7d ?? 0);
+                        const posPct =
+                          row.positive_reply_rate_pct != null
+                            ? Number(row.positive_reply_rate_pct)
+                            : sent7d > 0
+                              ? (pos7d / sent7d) * 100
+                              : null;
+                        const spamHits = Number(row.spambot_hits ?? 0) + Number(row.peer_flood_hits ?? 0);
+                        const cooldown = row.cooldown_until ? formatSentStamp(row.cooldown_until) : "";
+                        const healthStr = String(row.health || row.health_status || row.status || "ok").trim().toLowerCase();
+                        const isHealthyStatus =
+                          healthStr === "active" ||
+                          healthStr === "ok" ||
+                          healthStr === "healthy" ||
+                          healthStr === "connected";
+                        const isDangerStatus =
+                          healthStr === "frozen" ||
+                          healthStr === "unauthorized" ||
+                          healthStr === "banned" ||
+                          healthStr === "dead";
+                        const isDeadOrWarn =
+                          isDangerStatus ||
+                          healthStr === "cooldown" ||
+                          Boolean(row.unread_drop_flagged);
+                        const busyThis = failoverBusyId === accId;
+
+                        return (
+                          <tr key={accId || `acc-row-${idx}`}>
+                            <td>
+                              <div className="v7-matrix-acc-cell">
+                                <span style={{ fontWeight: 500, color: "var(--text-primary)" }}>
+                                  {displayAcc}
+                                </span>
+                                {row.phone && displayAcc !== row.phone ? (
+                                  <span className="v7-matrix-sub">{row.phone}</span>
+                                ) : null}
+                                {healthStr ? (
+                                  <span
+                                    className={`status-chip-sm ${
+                                      isHealthyStatus ? "ok" : isDangerStatus ? "danger" : "warn"
+                                    }`}
+                                  >
+                                    {healthStr}
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td>
+                              <span
+                                className={`sim-geo-badge ${simGeoToneClass(simGeo)}`}
+                                data-sim-geo={simGeo}
+                                title={simGeoTitle(simGeo)}
+                              >
+                                {simGeo}
+                              </span>
+                            </td>
+                            <td className="v7-matrix-num">
+                              <span>{fmtPct(readPct)}</span>
+                              <span className="v7-matrix-sub">
+                                {" "}
+                                ({read7d}/{sent7d})
+                              </span>
+                              {row.unread_drop_flagged ? (
+                                <span className="status-chip-sm warn" style={{ marginLeft: 6 }}>
+                                  Unread drop
+                                </span>
+                              ) : null}
+                            </td>
+                            <td className="v7-matrix-num">
+                              <span>{fmtPct(posPct)}</span>
+                              <span className="v7-matrix-sub"> ({pos7d})</span>
+                            </td>
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                                {spamHits > 0 ? (
+                                  <span className="status-chip-sm danger">SpamBot: {spamHits}</span>
+                                ) : null}
+                                {cooldown ? (
+                                  <span className="status-chip-sm warn">Cooldown · {cooldown}</span>
+                                ) : null}
+                                {spamHits === 0 && !cooldown ? (
+                                  <span className="status-chip-sm ok">OK</span>
+                                ) : null}
+                              </div>
+                            </td>
+                            <td style={{ textAlign: "right" }}>
+                              {accId > 0 ? (
+                                <button
+                                  type="button"
+                                  className={`btn-subtle v7-failover-btn${isDeadOrWarn ? " is-emphasized" : ""}`}
+                                  data-failover-account-id={String(accId)}
+                                  disabled={failoverBusyId !== null}
+                                  onClick={() => void handleAccountFailover(accId)}
+                                >
+                                  {busyThis ? (
+                                    <Loader2 size={11} className="v7-spin" aria-hidden="true" />
+                                  ) : (
+                                    <ArrowRightLeft size={11} aria-hidden="true" />
+                                  )}
+                                  <span>{busyThis ? "Переброс…" : "Перебросить pending"}</span>
+                                </button>
+                              ) : (
+                                <span className="v7-matrix-sub">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Sub-panel 2: Stratified A/B (Variant A vs @Dre_Ghost_ B) & RP100 ROI */}
+            <div id="outreach-ab-rp100-panel" className="v7-wavec-grid-2">
+              <div className="v7-wavec-subcard">
+                <div className="v7-wavec-subcard-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <BarChart3 size={14} aria-hidden="true" />
+                    <strong style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      Stratified A/B: Variant A vs @Dre_Ghost_ B
+                    </strong>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {winnerStatusBadge(abNormalized.winnerStatus)}
+                    {abNormalized.pValue != null ? (
+                      <span className="status-chip-sm" style={{ fontFamily: "var(--font-mono)" }}>
+                        p={abNormalized.pValue.toFixed(3)}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                {poolLoading && !poolPanelLoaded ? (
+                  <div className="v7-empty-hint">Загрузка Stratified A/B…</div>
+                ) : abUnavailable ? (
+                  <div className="v7-empty-hint">
+                    Эндпоинт `/api/analytics/ab-rp100` пока не подключён.
+                  </div>
+                ) : !abNormalized.variants.length ? (
+                  <div className="v7-empty-hint">
+                    Пока нет отправок по A/B вариантам (50/50 внутри каждого аккаунта).
+                  </div>
+                ) : (
+                  <div className="v7-matrix-scroll">
+                    <table className="v7-matrix-table">
+                      <thead>
+                        <tr>
+                          <th>Вариант</th>
+                          <th>Sent</th>
+                          <th>Read</th>
+                          <th>Позит.</th>
+                          <th>Pos %</th>
+                          <th>Read→Pos</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {abNormalized.variants.map((v) => (
+                          <tr key={v.key} data-ab-variant={v.key}>
+                            <td style={{ fontWeight: 500, color: "var(--text-primary)" }}>
+                              {variantDisplayLabel(v.key, v.label)}
+                            </td>
+                            <td className="v7-matrix-num">{Number(v.sent ?? 0)}</td>
+                            <td className="v7-matrix-num">{Number(v.read ?? 0)}</td>
+                            <td className="v7-matrix-num">{Number(v.positive_replies ?? 0)}</td>
+                            <td className="v7-matrix-num">{fmtPct(v.positive_reply_rate_pct)}</td>
+                            <td className="v7-matrix-num">{fmtPct(v.read_to_positive_pct)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="v7-wavec-subcard">
+                <div className="v7-wavec-subcard-head">
+                  <strong style={{ fontSize: 13.5, fontWeight: 600 }}>
+                    RP100 ROI по источникам ({abRp100?.days ?? 30}д)
+                  </strong>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    Выручка на 100 контактов и вес квоты
+                  </span>
+                </div>
+
+                {poolLoading && !poolPanelLoaded ? (
+                  <div className="v7-empty-hint">Загрузка RP100 аналитики…</div>
+                ) : abUnavailable ? (
+                  <div className="v7-empty-hint">
+                    Данные RP100 появятся после подключения `/api/analytics/ab-rp100`.
+                  </div>
+                ) : !rp100Rows.length ? (
+                  <div className="v7-empty-hint">Нет закрытых атрибуций по источникам за период.</div>
+                ) : (
+                  <div className="v7-matrix-scroll">
+                    <table className="v7-matrix-table">
+                      <thead>
+                        <tr>
+                          <th>Источник</th>
+                          <th>Конт.</th>
+                          <th>Поз.</th>
+                          <th>Созв.</th>
+                          <th>Won ($)</th>
+                          <th>RP100</th>
+                          <th>Junk %</th>
+                          <th>Вес</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rp100Rows.map((src, idx) => {
+                          const weight =
+                            src.recommended_quota_weight != null
+                              ? Number(src.recommended_quota_weight)
+                              : null;
+                          const weightCls =
+                            weight == null
+                              ? ""
+                              : weight <= 0.5
+                                ? "danger"
+                                : weight >= 1.25
+                                  ? "ok"
+                                  : "";
+                          return (
+                            <tr key={src.lead_source || `rp-${idx}`}>
+                              <td style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
+                                {src.lead_source || src.source || "—"}
+                              </td>
+                              <td className="v7-matrix-num">{Number(src.contacted ?? 0)}</td>
+                              <td className="v7-matrix-num">{Number(src.positive_replies ?? 0)}</td>
+                              <td className="v7-matrix-num">{Number(src.calls_booked ?? 0)}</td>
+                              <td className="v7-matrix-num">{fmtUsd(src.won_revenue_usd)}</td>
+                              <td className="v7-matrix-num" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                                {fmtUsd(src.rp100_usd)}
+                              </td>
+                              <td className="v7-matrix-num">{fmtPct(src.junk_rate_pct)}</td>
+                              <td>
+                                {weight != null ? (
+                                  <span
+                                    className={`status-chip-sm ${weightCls}`}
+                                    style={{ fontFamily: "var(--font-mono)" }}
+                                  >
+                                    {weight.toFixed(2)}x
+                                  </span>
+                                ) : (
+                                  <span className="v7-matrix-sub">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
 
       <div className="v7-health-toggle-row">
         <button

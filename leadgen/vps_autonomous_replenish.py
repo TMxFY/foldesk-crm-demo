@@ -38,10 +38,12 @@ if str(WORKTREE_ROOT) not in sys.path:
 
 import app.digest as app_digest
 from app.db import ROOT, as_dict, connect, init_db, resolve_session, utc_now
+from app.funnel_analytics import get_source_roi_weights
 from app.leadgen_settings import (
     _clean_chat_list,
     _resolve_state_dir,
     ensure_whales_tg_campaign_ready,
+    evaluate_private_dm_candidate,
     find_existing_softugc_tg_campaign,
     get_leadgen_config,
     push_discovered_now,
@@ -55,6 +57,7 @@ from leadgen.budget_guard import (
     EnrichmentBudgetState,
     check_balances_and_alert,
     check_and_reserve_budget,
+    get_daily_enrichment_spend,
     is_provider_paid_allowed,
     record_enrichment_spend,
 )
@@ -99,6 +102,7 @@ from leadgen.ru_experts import discover_ru_experts
 from leadgen.supply_side import sanitize_person_and_company, sniper_reject_reason, whale_icp_reject_reason
 from leadgen.tg_group_admins import extract_brand_tg_admins, extract_tg_group_handles_from_row
 from leadgen.tg_identity_bridge import bridge_lead_to_telegram
+from leadgen.trojan_demo_queue import TROJAN_MIN_ICP_SCORE, enqueue_trojan_candidate
 
 _ORIG_BRIDGE_LEAD_TO_TELEGRAM = bridge_lead_to_telegram
 from leadgen.tg_to_gsheet import (
@@ -127,6 +131,44 @@ DEFAULT_SCRAPER_SESSIONS_DIR = "/opt/crmtg/data/scraper_sessions"
 COOLDOWN_ELIGIBLE_SOURCES = frozenset({"buyer_public", "facebook_groups"})
 COOLDOWN_ZERO_STREAK = 3
 COOLDOWN_TTL_SEC = 48 * 3600
+DEPRIORITIZE_ZERO_ROI_DAYS = 14
+LEGACY_DEPRIORITIZABLE_VEINS: dict[str, tuple[str, ...]] = {
+    "buyer_public": ("buyer_public", "buyer_public_leads"),
+    "buyer_catalogs": ("buyer_catalogs",),
+    "facebook_groups": ("facebook_groups", "fb_groups", "ofm_and_groups"),
+    "yc_ph": (
+        "yc_ph",
+        "yc_ph_leads",
+        "yc",
+        "producthunt",
+        "betalist",
+        "microlaunch",
+        "uneed",
+        "indiehackers",
+    ),
+    "social_x_reddit": (
+        "social_x_reddit",
+        "treg_social",
+        "treg_social_leads",
+        "x_reddit",
+        "reddit",
+        "twitter",
+    ),
+    "external": ("external", "creator_external", "creator_external_leads"),
+    "channel_graph": ("channel_graph", "tg_channel_graph"),
+    "tg_ad_spy": ("tg_ad_spy", "ad_spy"),
+    "meta_ads": ("meta_ads", "meta_ad_leads", "meta_ads_library"),
+    "high_yield_veins": (
+        "high_yield_veins",
+        "whop_content_rewards",
+        "tiktok_ads",
+        "tiktok_shop",
+        "app_stores",
+        "ats_hiring",
+        "ph_detailed",
+        "d2c_whatsapp",
+    ),
+}
 _GENERIC_PLATFORM_DOMAINS = frozenset({
     "t.me",
     "telegram.me",
@@ -160,6 +202,8 @@ _NON_PERSONAL_TG_SUFFIXES = (
     "_announcements",
     "_announcement",
     "_community",
+    "community",
+    "officialcommunity",
     "_group",
     "_chat",
     "_support",
@@ -169,6 +213,710 @@ _NON_PERSONAL_TG_SUFFIXES = (
     "bot",
     "_bot",
 )
+
+
+def _lazy_import_dexscreener_collector() -> Callable[..., Any] | None:
+    try:
+        from leadgen.dexscreener_leads import collect_dexscreener_leads
+
+        return collect_dexscreener_leads
+    except ImportError:
+        return None
+
+
+def _lazy_import_rootdata_collector() -> Callable[..., Any] | None:
+    try:
+        from leadgen.rootdata_leads import collect_rootdata_leads
+
+        return collect_rootdata_leads
+    except ImportError:
+        return None
+
+
+def _lazy_import_treg_apollo_collector() -> Callable[..., Any] | None:
+    try:
+        from leadgen.treg_apollo_vein import collect_treg_apollo_leads
+
+        return collect_treg_apollo_leads
+    except ImportError:
+        return None
+
+
+_CLOSED_BACKLOG_STATUSES = frozenset(
+    {
+        "replied",
+        "call_booked",
+        "call_scheduled",
+        "won",
+        "lost",
+        "dnc",
+        "unsubscribed",
+        "bounced",
+        "cancelled",
+        "canceled",
+        "do_not_contact",
+        "junk",
+    }
+)
+
+
+def is_cold_email_enabled() -> bool:
+    """Cold Email (Warmbly) is OFF by default; requires CRMTG_COLD_EMAIL_ENABLED truthy."""
+    return os.environ.get("CRMTG_COLD_EMAIL_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def get_active_outreach_channels(*, cold_email_enabled: bool | None = None) -> list[str]:
+    """Return active outreach channels for the December 3-channel launch (+ warmbly_email only when enabled)."""
+    enabled = is_cold_email_enabled() if cold_email_enabled is None else bool(cold_email_enabled)
+    channels = ["telegram", "whatsapp_non_us", "x_sidecar"]
+    if enabled:
+        channels.append("warmbly_email")
+    return channels
+
+
+def _table_exists_safe(conn: sqlite3.Connection | None, table_name: str) -> bool:
+    if conn is None:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _is_us_phone_for_wa(raw_phone: Any) -> bool:
+    phone = str(raw_phone or "").strip()
+    if not phone:
+        return False
+    try:
+        from app.whatsapp_gateway import is_us_cold_wa_blocked
+
+        blocked, _reason = is_us_cold_wa_blocked(phone)
+        return bool(blocked)
+    except Exception:
+        digits = re.sub(r"\D", "", phone)
+        return len(digits) == 11 and digits.startswith("1")
+
+
+def _has_valid_x_handle(row: Mapping[str, Any]) -> bool:
+    try:
+        from app.x_dm_worker import _extract_x_handle_from_row
+
+        return bool(_extract_x_handle_from_row(row))
+    except Exception:
+        return bool(x_profile_url(row))
+
+
+def _has_active_non_us_whatsapp(row: Mapping[str, Any]) -> bool:
+    if bool(row.get("wa_check_pending")):
+        return False
+    wa_val = whatsapp_url(row.get("whatsapp") or "")
+    if wa_val:
+        digits = re.sub(r"\D", "", wa_val)
+        return bool(digits) and not _is_us_phone_for_wa(f"+{digits}")
+    if str(row.get("provider") or "").strip().lower() == "whatsapp":
+        ph = normalize_e164(str(row.get("phone") or ""))
+        if ph and not _is_us_phone_for_wa(ph):
+            return True
+    return False
+
+
+def count_x_sidecar_candidates(
+    conn: sqlite3.Connection | None,
+    state_dir: Path | None = None,
+) -> int:
+    """Count ready Maritime X-sidecar candidates across `leads` (`social_manual`) and `direct_x_leads.jsonl`."""
+    resolved_dir = state_dir if state_dir is not None else _resolve_state_dir()
+    try:
+        from app.x_dm_worker import load_x_dm_candidates
+
+        cands = load_x_dm_candidates(conn, resolved_dir, limit=10000)
+        return len(cands)
+    except Exception as exc:
+        logger.debug("load_x_dm_candidates fallback in count_x_sidecar_candidates: %s", exc)
+
+    seen_x: set[str] = set()
+    dx_path = resolved_dir / "direct_x_leads.jsonl"
+    for row in _read_jsonl_dicts(dx_path):
+        if str(row.get("x_dm_sent_at") or "").strip():
+            continue
+        if bool(row.get("dnc")) or bool(row.get("do_not_contact")) or bool(row.get("unsubscribed")):
+            continue
+        st = str(row.get("status") or "").strip().lower()
+        at = str(row.get("airtable_status") or "").strip().lower()
+        if st in _CLOSED_BACKLOG_STATUSES or at in _CLOSED_BACKLOG_STATUSES:
+            continue
+        fx = x_profile_url(row)
+        if fx:
+            seen_x.add(fx.casefold())
+    return len(seen_x)
+
+
+def count_email_backlog(
+    conn: sqlite3.Connection | None,
+    state_dir: Path | None = None,
+) -> int:
+    """Count unique email-only backlog leads waiting while Cold Email (Warmbly) is off.
+
+    Deduplicates by lowercased email across `direct_x_leads.jsonl`, `email_backlog.jsonl`,
+    SQLite `leads`, and `kv_settings['wave_c_paid_stars_reroute_queue']`, excluding leads
+    already reachable on active 3-channel messengers (TG / non-US WA / X-sidecar),
+    closed/DNC leads, globally stopped emails, and already-dispatched Warmbly emails.
+    """
+    resolved_dir = state_dir if state_dir is not None else _resolve_state_dir()
+    excluded_emails: set[str] = set()
+
+    if conn is not None:
+        if _table_exists_safe(conn, "global_channel_stops"):
+            try:
+                for row in conn.execute(
+                    "SELECT lower(email) FROM global_channel_stops WHERE email IS NOT NULL AND trim(email) != ''"
+                ).fetchall():
+                    if row[0]:
+                        excluded_emails.add(str(row[0]).strip().casefold())
+            except sqlite3.Error:
+                pass
+        if _table_exists_safe(conn, "warmbly_dispatches"):
+            try:
+                for row in conn.execute(
+                    """
+                    SELECT lower(email) FROM warmbly_dispatches
+                    WHERE status IN ('enqueued', 'replied', 'bounced', 'unsubscribed', 'stopped')
+                      AND email IS NOT NULL AND trim(email) != ''
+                    """
+                ).fetchall():
+                    if row[0]:
+                        excluded_emails.add(str(row[0]).strip().casefold())
+            except sqlite3.Error:
+                pass
+
+    backlog_emails: set[str] = set()
+
+    def _is_row_closed(item: Mapping[str, Any]) -> bool:
+        if bool(item.get("dnc")) or bool(item.get("do_not_contact")) or bool(item.get("unsubscribed")):
+            return True
+        st = str(item.get("status") or "").strip().lower()
+        at = str(item.get("airtable_status") or "").strip().lower()
+        return st in _CLOSED_BACKLOG_STATUSES or at in _CLOSED_BACKLOG_STATUSES
+
+    def _has_active_3ch_messenger(item: Mapping[str, Any]) -> bool:
+        raw_tg = item.get("username") or item.get("telegram_username") or item.get("tg_username") or ""
+        if _is_real_personal_tg_handle(raw_tg) or _is_tg_phone_direct_row(item):
+            return True
+        if _has_active_non_us_whatsapp(item):
+            return True
+        if _has_valid_x_handle(item):
+            return True
+        return False
+
+    # 1. `direct_x_leads.jsonl` (email-only rows without TG, non-US WA, or X handle)
+    for row in _read_jsonl_dicts(resolved_dir / "direct_x_leads.jsonl"):
+        if _is_row_closed(row):
+            continue
+        em = email_of_text(row.get("work_email") or row.get("email") or "")
+        if not em:
+            continue
+        em_low = em.casefold()
+        if em_low in excluded_emails:
+            continue
+        if _has_active_3ch_messenger(row):
+            continue
+        backlog_emails.add(em_low)
+
+    # 2. Optional dedicated `email_backlog.jsonl`
+    for row in _read_jsonl_dicts(resolved_dir / "email_backlog.jsonl"):
+        if _is_row_closed(row):
+            continue
+        em = email_of_text(row.get("work_email") or row.get("email") or "")
+        if not em:
+            continue
+        em_low = em.casefold()
+        if em_low in excluded_emails:
+            continue
+        backlog_emails.add(em_low)
+
+    # 3. SQLite `leads` (email-only / mailto: leads without active 3-channel messenger)
+    if conn is not None and _table_exists_safe(conn, "leads"):
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+            sel_cols = [
+                c
+                for c in (
+                    "id",
+                    "email",
+                    "username",
+                    "telegram_user_id",
+                    "phone",
+                    "provider",
+                    "segment",
+                    "status",
+                    "airtable_status",
+                    "last_contacted",
+                    "manual_action_url",
+                    "url",
+                    "secondary_contact_json",
+                )
+                if c in cols
+            ]
+            if "email" in sel_cols:
+                q_rows = conn.execute(
+                    f"SELECT {', '.join(sel_cols)} FROM leads WHERE email IS NOT NULL AND trim(email) != ''"
+                ).fetchall()
+                for q_row in q_rows:
+                    item = {k: q_row[k] for k in q_row.keys()}
+                    if _is_row_closed(item):
+                        continue
+                    if str(item.get("last_contacted") or "").strip():
+                        continue
+                    em = email_of_text(item.get("email") or "")
+                    if not em:
+                        continue
+                    em_low = em.casefold()
+                    if em_low in excluded_emails:
+                        continue
+                    if _has_active_3ch_messenger(item):
+                        continue
+                    backlog_emails.add(em_low)
+        except sqlite3.Error as exc:
+            logger.debug("count_email_backlog leads scan failed: %s", exc)
+
+    # 4. TG Paid-Stars reroute queue entries explicitly routed to `email_backlog`
+    if conn is not None and _table_exists_safe(conn, "kv_settings"):
+        try:
+            kv_row = conn.execute(
+                "SELECT value FROM kv_settings WHERE key = 'wave_c_paid_stars_reroute_queue' LIMIT 1"
+            ).fetchone()
+            if kv_row and kv_row[0]:
+                q_items = json.loads(str(kv_row[0]))
+                if isinstance(q_items, list):
+                    for entry in q_items:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        fb = entry.get("fallback_channels")
+                        if not isinstance(fb, list) or "email_backlog" not in fb:
+                            continue
+                        em = email_of_text(entry.get("email") or "")
+                        if not em:
+                            continue
+                        em_low = em.casefold()
+                        if em_low in excluded_emails:
+                            continue
+                        backlog_emails.add(em_low)
+        except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    return len(backlog_emails)
+
+
+def maybe_enqueue_warmbly_backlog(
+    conn: sqlite3.Connection | None,
+    leads: list[dict[str, Any]],
+    *,
+    campaign_id: str = "dec_email_backlog",
+    dry_run: bool = True,
+    enqueue_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Guard Warmbly enqueue behind CRMTG_COLD_EMAIL_ENABLED (never triggers live enqueue while Cold Email is OFF)."""
+    cold_email_on = is_cold_email_enabled()
+    if not cold_email_on:
+        return {
+            "skipped": True,
+            "reason": "cold_email_disabled",
+            "cold_email_enabled": False,
+            "enqueued": 0,
+            "backlog_count": len(leads or []),
+        }
+    if not leads:
+        return {
+            "skipped": True,
+            "reason": "empty_leads",
+            "cold_email_enabled": True,
+            "enqueued": 0,
+            "backlog_count": 0,
+        }
+    target_fn = enqueue_fn
+    if target_fn is None:
+        from app.warmbly_bridge import enqueue_leads_to_warmbly
+
+        target_fn = enqueue_leads_to_warmbly
+    res = target_fn(conn, list(leads), campaign_id=campaign_id, dry_run=bool(dry_run))
+    out = dict(res) if isinstance(res, Mapping) else {"result": res}
+    out["cold_email_enabled"] = True
+    return out
+
+
+def filter_private_dm_candidates(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Enforce Strict Private-DM-Only Pre-Ingestion Gate on candidate rows."""
+    allowed: list[dict[str, Any]] = []
+    rejected: list[dict[str, str]] = []
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        item = dict(raw)
+        ok_dm, reason = evaluate_private_dm_candidate(item)
+        if not ok_dm:
+            rejected.append(
+                {
+                    "username": str(
+                        item.get("username")
+                        or item.get("telegram_username")
+                        or item.get("tg_username")
+                        or ""
+                    ),
+                    "company": str(item.get("company") or item.get("name") or ""),
+                    "reason": reason,
+                }
+            )
+            continue
+        allowed.append(item)
+    return allowed, rejected
+
+
+ROI_DEPRIORITIZE_WEIGHT_THRESHOLD = 0.25
+_ROI_SOURCE_ALIASES: dict[str, tuple[str, ...]] = {
+    **LEGACY_DEPRIORITIZABLE_VEINS,
+    "tma_apps": ("tma_apps", "tma", "telegram_mini_apps"),
+    "dexscreener_boosts": ("dexscreener_boosts", "dexscreener", "dexscreener_leads"),
+    "rootdata_funded": ("rootdata_funded", "rootdata", "defillama_funded", "rootdata_leads"),
+    "treg_apollo": ("treg_apollo", "treg_apollo_vein", "apollo"),
+    "follower_graph": ("follower_graph", "follower_graph_leads"),
+    "tg_groups": ("tg_groups", "tg_scrape_posters", "b2b_tg_groups"),
+    "whop_content_rewards": ("whop_content_rewards", "whop"),
+    "tiktok_ads": ("tiktok_ads",),
+    "tiktok_shop": ("tiktok_shop",),
+    "app_stores": ("app_stores",),
+    "ats_hiring": ("ats_hiring",),
+    "ph_detailed": ("ph_detailed",),
+    "d2c_whatsapp": ("d2c_whatsapp",),
+    # Also map web_tasks stage labels directly to their canonical aliases for priority sorting
+    "meta_ad_leads": ("meta_ads", "meta_ad_leads", "meta_ads_library"),
+    "treg_social_leads": (
+        "social_x_reddit",
+        "treg_social",
+        "treg_social_leads",
+        "x_reddit",
+        "reddit",
+        "twitter",
+    ),
+    "yc_ph_leads": (
+        "yc_ph",
+        "yc_ph_leads",
+        "yc",
+        "producthunt",
+        "betalist",
+        "microlaunch",
+        "uneed",
+        "indiehackers",
+    ),
+    "creator_external_leads": ("external", "creator_external", "creator_external_leads"),
+}
+
+
+def _load_source_roi_weights_safe(
+    conn: sqlite3.Connection | None,
+    *,
+    days: int = 30,
+) -> dict[str, float]:
+    """Load live per-source RP100 ROI quota weights from funnel_analytics safely."""
+    if conn is None:
+        return {}
+    try:
+        raw = get_source_roi_weights(conn, days=days)
+    except Exception as exc:
+        logger.debug("get_source_roi_weights failed (defaulting to neutral 1.0): %s", exc)
+        return {}
+    out: dict[str, float] = {}
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            key = str(k or "").strip().lower()
+            if not key:
+                continue
+            try:
+                w = float(v)
+            except (TypeError, ValueError):
+                continue
+            if w >= 0.0:
+                out[key] = round(min(2.5, w), 4)
+    return out
+
+
+def _resolve_source_roi_weight(
+    source_key: str,
+    roi_weights: Mapping[str, float] | None,
+) -> float:
+    """Resolve effective ROI weight multiplier for a leadgen vein (default 1.0)."""
+    if not roi_weights:
+        return 1.0
+    norm_weights = {
+        str(k or "").strip().lower(): float(v)
+        for k, v in roi_weights.items()
+        if str(k or "").strip()
+    }
+    sk = str(source_key or "").strip().lower()
+    if not sk:
+        return 1.0
+    if sk in norm_weights:
+        return max(0.0, min(2.5, norm_weights[sk]))
+    aliases = _ROI_SOURCE_ALIASES.get(sk, (sk,))
+    matched = [norm_weights[a.lower()] for a in aliases if a.lower() in norm_weights]
+    if not matched:
+        return 1.0
+    return max(0.0, min(2.5, round(sum(matched) / len(matched), 4)))
+
+
+def _scale_source_limit(
+    base_limit: int,
+    weight: float,
+    *,
+    min_limit: int = 1,
+    max_limit: int = 200,
+) -> int:
+    """Scale a per-source discovery limit by its live RP100 ROI weight."""
+    if base_limit <= 0:
+        return 0
+    if weight <= 0.0:
+        return 0
+    scaled = int(round(float(base_limit) * float(weight)))
+    return min(max_limit, max(min_limit, scaled))
+
+
+def _follower_graph_row_key(row: Mapping[str, Any]) -> str:
+    """Compute a deterministic fingerprint key for an async follower_graph_latest.jsonl row."""
+    parts = [
+        str(row.get("id") or "").strip().lower(),
+        str(
+            row.get("username")
+            or row.get("telegram_username")
+            or row.get("tg_username")
+            or ""
+        )
+        .strip()
+        .lstrip("@")
+        .lower(),
+        str(row.get("x_handle") or row.get("founder_x") or row.get("x_url") or "")
+        .strip()
+        .lstrip("@")
+        .lower(),
+        str(row.get("instagram_handle") or "").strip().lstrip("@").lower(),
+        str(row.get("project_url") or row.get("website") or row.get("url") or "").strip().lower(),
+        str(row.get("company") or row.get("project") or row.get("name") or "").strip().lower(),
+    ]
+    joined = "|".join(parts)
+    if any(parts):
+        return joined
+    canonical = json.dumps(dict(row), sort_keys=True, ensure_ascii=False)
+    return "sha:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def _load_fresh_async_follower_graph_rows(
+    state_dir: Path,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read unconsumed rows from state_dir/follower_graph_latest.jsonl (crmtg-follower-graph.timer)."""
+    latest_path = state_dir / "follower_graph_latest.jsonl"
+    if not latest_path.is_file():
+        return [], []
+    try:
+        if latest_path.stat().st_size == 0:
+            return [], []
+    except OSError:
+        return [], []
+
+    all_rows = _read_jsonl_dicts(latest_path)
+    if not all_rows:
+        return [], []
+
+    consumed_path = state_dir / "follower_graph_latest_consumed.json"
+    consumed_keys: set[str] = set()
+    if consumed_path.is_file():
+        try:
+            raw_obj = json.loads(consumed_path.read_text(encoding="utf-8"))
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("keys"), list):
+                consumed_keys = {str(k) for k in raw_obj["keys"] if k}
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            consumed_keys = set()
+
+    fresh_rows: list[dict[str, Any]] = []
+    fresh_keys: list[str] = []
+    batch_seen: set[str] = set()
+    for row in all_rows:
+        rkey = _follower_graph_row_key(row)
+        if rkey in consumed_keys or rkey in batch_seen:
+            continue
+        batch_seen.add(rkey)
+        fresh_rows.append(row)
+        fresh_keys.append(rkey)
+    return fresh_rows, fresh_keys
+
+
+def _mark_async_follower_graph_rows_consumed(
+    state_dir: Path,
+    new_keys: list[str],
+    *,
+    max_keys: int = 10000,
+) -> None:
+    """Persist consumed row keys for follower_graph_latest.jsonl so runs don't re-ingest duplicates."""
+    if not new_keys:
+        return
+    consumed_path = state_dir / "follower_graph_latest_consumed.json"
+    existing: list[str] = []
+    if consumed_path.is_file():
+        try:
+            raw_obj = json.loads(consumed_path.read_text(encoding="utf-8"))
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("keys"), list):
+                existing = [str(k) for k in raw_obj["keys"] if k]
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            existing = []
+    seen = set(existing)
+    merged = list(existing)
+    for k in new_keys:
+        ks = str(k)
+        if ks and ks not in seen:
+            seen.add(ks)
+            merged.append(ks)
+    if len(merged) > max_keys:
+        merged = merged[-max_keys:]
+    tmp = consumed_path.with_name(f".{consumed_path.name}.tmp.{os.getpid()}")
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
+            json.dumps({"keys": merged, "updated_at": utc_now()}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp.replace(consumed_path)
+    except OSError as exc:
+        logger.debug("Failed saving follower_graph_latest_consumed.json: %s", exc)
+
+
+def _enqueue_tier1_trojan_candidates(
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    *,
+    min_icp_score: int = TROJAN_MIN_ICP_SCORE,
+) -> dict[str, int]:
+    """Post-qualify wiring: queue Tier-1 whales (ICP >= 88) into manual pending_approval Trojan queue.
+
+    Enforces Rule 5 (strictly status='pending', auto_send=0 — zero unapproved auto-send) and
+    rejects non-private TG bots/channels/unverified guesses as well as legacy branding.
+    """
+    stats = {"evaluated": 0, "enqueued": 0, "duplicates": 0, "skipped": 0}
+    if not rows:
+        return stats
+    floor_icp = max(int(min_icp_score or TROJAN_MIN_ICP_SCORE), TROJAN_MIN_ICP_SCORE)
+    seen_batch: set[tuple[str, str]] = set()
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        try:
+            score = float(raw.get("icp_score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if score < floor_icp:
+            continue
+        stats["evaluated"] += 1
+
+        tg_handle = str(
+            raw.get("username") or raw.get("telegram_username") or raw.get("tg_username") or ""
+        ).strip().lstrip("@")
+        if tg_handle:
+            ok_dm, _dm_reason = evaluate_private_dm_candidate(raw)
+            if not ok_dm:
+                stats["skipped"] += 1
+                continue
+
+        company = str(
+            raw.get("company") or raw.get("brand") or raw.get("project") or raw.get("name") or ""
+        ).strip()
+        if not company:
+            stats["skipped"] += 1
+            continue
+
+        x_handle = str(
+            raw.get("x_handle") or raw.get("founder_x") or raw.get("founder_twitter") or ""
+        ).strip()
+        phone_val = str(raw.get("phone") or raw.get("whatsapp") or "").strip()
+        email_val = str(raw.get("email") or "").strip()
+        contact_handle = str(
+            raw.get("contact_handle") or tg_handle or x_handle or phone_val or email_val or ""
+        ).strip()
+        batch_key = (company.lower(), contact_handle.lower())
+        if batch_key in seen_batch:
+            continue
+        seen_batch.add(batch_key)
+
+        raw_prov = str(raw.get("provider") or raw.get("channel") or "").strip().lower()
+        if tg_handle:
+            channel = "telegram"
+        elif raw_prov in ("whatsapp", "x", "email", "telegram"):
+            channel = raw_prov
+        elif x_handle:
+            channel = "x"
+        elif phone_val:
+            channel = "whatsapp"
+        elif email_val:
+            channel = "email"
+        else:
+            channel = "telegram"
+
+        lead_id = raw.get("lead_id")
+        if lead_id is None:
+            try:
+                if tg_handle:
+                    lrow = conn.execute(
+                        "SELECT id FROM leads WHERE lower(COALESCE(username, '')) = lower(?) ORDER BY id DESC LIMIT 1",
+                        (tg_handle,),
+                    ).fetchone()
+                    if lrow is not None:
+                        lead_id = int(lrow[0])
+                if lead_id is None and company:
+                    lrow = conn.execute(
+                        "SELECT id FROM leads WHERE lower(COALESCE(company, '')) = lower(?) ORDER BY id DESC LIMIT 1",
+                        (company,),
+                    ).fetchone()
+                    if lrow is not None:
+                        lead_id = int(lrow[0])
+            except sqlite3.Error:
+                lead_id = None
+
+        payload: dict[str, Any] = {
+            "lead_id": lead_id,
+            "company": company,
+            "website": str(raw.get("website") or raw.get("project_url") or raw.get("url") or "").strip(),
+            "contact_handle": contact_handle,
+            "username": tg_handle,
+            "x_handle": x_handle,
+            "phone": phone_val,
+            "email": email_val,
+            "channel": channel,
+            "icp_score": score,
+            "product_hook": str(
+                raw.get("product_hook") or raw.get("their_angle") or raw.get("what_they_do") or ""
+            ).strip(),
+            "script_10s": str(raw.get("script_10s") or "").strip(),
+            "demo_video_path": str(raw.get("demo_video_path") or "").strip(),
+            "preview_thumbnail_path": str(raw.get("preview_thumbnail_path") or "").strip(),
+        }
+        try:
+            qres = enqueue_trojan_candidate(conn, payload, min_icp_score=floor_icp)
+            if qres.get("enqueued"):
+                stats["enqueued"] += 1
+            elif qres.get("duplicate"):
+                stats["duplicates"] += 1
+            else:
+                stats["skipped"] += 1
+        except Exception as exc:
+            logger.debug("enqueue_trojan_candidate failed for %r: %s", company, exc)
+            stats["skipped"] += 1
+    return stats
 
 
 def check_treg_ready() -> bool:
@@ -545,6 +1293,14 @@ def split_tg_and_direct_x_leads(
                 if rb_draft.get("tg_link"):
                     row.setdefault("reverse_bridge_tg_link", rb_draft["tg_link"])
             row["route_channel"] = "x" if (fx and not em and not fli and not cform) else "direct"
+            if _has_valid_x_handle(row):
+                row.setdefault("channel_route", "x_dm_sidecar")
+            elif em:
+                if is_cold_email_enabled():
+                    row.setdefault("channel_route", "warmbly_email")
+                else:
+                    row.setdefault("channel_route", "email_backlog")
+                    row.setdefault("needs_messenger_bridge", True)
             d_keys = _direct_x_dedup_keys(row)
             if d_keys and any(k in existing_dx_keys for k in d_keys):
                 continue
@@ -1083,6 +1839,7 @@ _PROTECTED_JSONL_NAMES = frozenset(
         "pending_qualify_queue.jsonl",
         "pending_tg_verify_queue.jsonl",
         "leadgen_run_history.jsonl",
+        "follower_graph_latest.jsonl",
     }
 )
 
@@ -1868,6 +2625,9 @@ def verify_personal_tg_handles_live(
         if verdict == "user":
             if uid is not None:
                 row["telegram_user_id"] = uid
+            row["tg_handle_verified"] = True
+            row["tg_entity_kind"] = "user"
+            row["tg_handle_is_guessed"] = False
             stats["verified_users"] += 1
         elif verdict == "channel":
             _strip_tg_handle_from_row(row, raw_h, move_to_group=True)
@@ -2188,10 +2948,12 @@ def _record_source_yield(
     *,
     now_ts: float | None = None,
 ) -> bool:
-    """Update consecutive 0-yield streak and put empty eligible sources into 48h cooldown after 3 zeros."""
+    """Update consecutive 0-yield streak, 14d observation clock, and 48h cooldown for eligible sources."""
     cur_ts = time.time() if now_ts is None else float(now_ts)
     sources = state.setdefault("sources", {})
     entry = dict(sources.get(source_name) or {})
+    if not entry.get("first_seen_at"):
+        entry["first_seen_at"] = cur_ts
     cnt = max(0, int(rows_count or 0))
     entered_cooldown = False
     if cnt > 0:
@@ -2209,6 +2971,142 @@ def _record_source_yield(
     entry["updated_at"] = cur_ts
     sources[source_name] = entry
     return entered_cooldown
+
+
+def compute_zero_roi_deprioritized_sources(
+    conn: sqlite3.Connection | None,
+    state_dir: Path,
+    *,
+    lookback_days: int = DEPRIORITIZE_ZERO_ROI_DAYS,
+    now_utc: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return legacy veins with 0 ingested leads AND 0 replies over the last `lookback_days` (14d).
+
+    Requires positive 14-day observation evidence (either tracked in source_yield_state.json for >=14d
+    with no nonzero yield in the window, or a mature CRM DB with historical leads >14d old for that
+    vein plus active recent ingestion elsewhere) so fresh DBs / unit tests are never falsely skipped.
+    """
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    days = max(1, int(lookback_days or DEPRIORITIZE_ZERO_ROI_DAYS))
+    cutoff_dt = now - timedelta(days=days)
+    cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    cutoff_ts = cutoff_dt.timestamp()
+
+    yield_state = _load_source_yield_state(state_dir)
+    yield_sources = yield_state.get("sources") if isinstance(yield_state.get("sources"), Mapping) else {}
+
+    db_mature = False
+    has_leads_tbl = False
+    has_recs_tbl = False
+    has_dialogs_tbl = False
+    if conn is not None:
+        try:
+            tbls = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            has_leads_tbl = "leads" in tbls
+            has_recs_tbl = "campaign_recipients" in tbls
+            has_dialogs_tbl = "dialogs" in tbls
+            if has_leads_tbl:
+                row_age = conn.execute(
+                    "SELECT MIN(created_at) AS oldest, SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS recent FROM leads",
+                    (cutoff_iso,),
+                ).fetchone()
+                if row_age and row_age["oldest"]:
+                    oldest_dt = _parse_iso_utc(str(row_age["oldest"]))
+                    if oldest_dt is not None and oldest_dt <= cutoff_dt and int(row_age["recent"] or 0) >= 1:
+                        db_mature = True
+        except sqlite3.Error:
+            db_mature = False
+
+    deprioritized: dict[str, dict[str, Any]] = {}
+    for vein, aliases in LEGACY_DEPRIORITIZABLE_VEINS.items():
+        alias_list = tuple(a.lower() for a in aliases)
+        entry = yield_sources.get(vein) if isinstance(yield_sources, Mapping) else None
+        observed_14d = False
+        if isinstance(entry, Mapping):
+            try:
+                first_seen = float(entry.get("first_seen_at") or 0.0)
+                last_nz = float(entry.get("last_nonzero_at") or 0.0)
+            except (TypeError, ValueError):
+                first_seen, last_nz = 0.0, 0.0
+            if first_seen > 0.0 and first_seen <= cutoff_ts and (last_nz <= 0.0 or last_nz <= cutoff_ts):
+                observed_14d = True
+
+        if not observed_14d and db_mature and conn is not None and has_leads_tbl:
+            try:
+                ph = ",".join("?" for _ in alias_list)
+                hist_cnt = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM leads WHERE lower(COALESCE(lead_source, '')) IN ({ph}) AND created_at < ?",
+                        (*alias_list, cutoff_iso),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if hist_cnt > 0:
+                    observed_14d = True
+            except sqlite3.Error:
+                observed_14d = False
+
+        if not observed_14d:
+            continue
+
+        ingested_14d = 0
+        replies_14d = 0
+        if conn is not None and has_leads_tbl:
+            try:
+                ph = ",".join("?" for _ in alias_list)
+                ingested_14d = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM leads WHERE lower(COALESCE(lead_source, '')) IN ({ph}) AND created_at >= ?",
+                        (*alias_list, cutoff_iso),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if has_recs_tbl:
+                    replies_14d += int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM campaign_recipients cr
+                            JOIN leads l ON l.id = cr.lead_id
+                            WHERE lower(COALESCE(l.lead_source, '')) IN ({ph})
+                              AND lower(COALESCE(cr.status, '')) = 'replied'
+                              AND COALESCE(cr.updated_at, cr.created_at, '') >= ?
+                            """,
+                            (*alias_list, cutoff_iso),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                if has_dialogs_tbl:
+                    replies_14d += int(
+                        conn.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM dialogs d
+                            JOIN leads l ON l.id = d.lead_id
+                            WHERE lower(COALESCE(l.lead_source, '')) IN ({ph})
+                              AND COALESCE(d.last_from_peer, 0) = 1
+                              AND COALESCE(d.last_message_at, d.updated_at, '') >= ?
+                            """,
+                            (*alias_list, cutoff_iso),
+                        ).fetchone()[0]
+                        or 0
+                    )
+            except sqlite3.Error as exc:
+                logger.debug("Zero-ROI 14d DB check skipped for %s: %s", vein, exc)
+
+        if ingested_14d == 0 and replies_14d == 0:
+            deprioritized[vein] = {
+                "ingested_14d": 0,
+                "replies_14d": 0,
+                "lookback_days": days,
+                "reason": "deprioritized_zero_roi_14d",
+            }
+    return deprioritized
 
 
 def _extract_root_domain(raw_val: Any) -> str:
@@ -3678,12 +4576,14 @@ def ingest_v2_routed_leads(
     auto_push: bool = True,
 ) -> dict[str, Any]:
     """Ingest Wave 1-3 routed leads (`social_manual`, `vacancy_assisted`, `vacancy`, `ru_expert`, `whale`)."""
-    stats = {
+    stats: dict[str, Any] = {
         "social_manual_ingested": 0,
         "vacancy_assisted_ingested": 0,
         "vacancy_ingested": 0,
         "ru_experts_ingested": 0,
         "whales_ingested": 0,
+        "rejected_private_dm_gate": 0,
+        "rejected_private_dm_reasons": [],
         "campaigns": {},
     }
     if not rows:
@@ -3709,6 +4609,19 @@ def ingest_v2_routed_leads(
             if _insert_manual_queue_lead(conn, {**item, "segment": seg, "language": lang}):
                 stats["vacancy_assisted_ingested"] += 1
             continue
+
+        # Wave C Strict Private-DM-Only Pre-Ingestion Gate: reject channels/broadcasts/bots/unverified guesses
+        ok_dm, dm_reason = evaluate_private_dm_candidate(item)
+        if not ok_dm:
+            stats["rejected_private_dm_gate"] += 1
+            stats["rejected_private_dm_reasons"].append(dm_reason)
+            logger.info(
+                "Private-DM-Only gate rejected %r (%s) before ingestion",
+                item.get("username") or item.get("company") or item.get("name"),
+                dm_reason,
+            )
+            continue
+
         if seg == "ru_expert":
             camp_name = route_info.target_campaign
             if camp_name not in camp_cache:
@@ -4304,6 +5217,9 @@ def run_autonomous_replenish(
     linkedin_collector_fn: Callable[..., list[dict[str, Any]]] | None = None,
     ru_experts_fn: Callable[..., Any] | None = None,
     catalog_discovery_fn: Callable[..., Any] | None = None,
+    dexscreener_collector_fn: Callable[..., Any] | None = None,
+    rootdata_collector_fn: Callable[..., Any] | None = None,
+    treg_apollo_collector_fn: Callable[..., Any] | None = None,
     max_waves: int | None = None,
     max_wall_clock_sec: int = 1500,
     web_discovery_workers: int | None = None,
@@ -4348,6 +5264,9 @@ def run_autonomous_replenish(
             linkedin_collector_fn=linkedin_collector_fn,
             ru_experts_fn=ru_experts_fn,
             catalog_discovery_fn=catalog_discovery_fn,
+            dexscreener_collector_fn=dexscreener_collector_fn,
+            rootdata_collector_fn=rootdata_collector_fn,
+            treg_apollo_collector_fn=treg_apollo_collector_fn,
             max_waves=max_waves,
             max_wall_clock_sec=max_wall_clock_sec,
             web_discovery_workers=web_discovery_workers,
@@ -4413,6 +5332,9 @@ def _run_autonomous_replenish_locked(
     linkedin_collector_fn: Callable[..., list[dict[str, Any]]] | None = None,
     ru_experts_fn: Callable[..., Any] | None = None,
     catalog_discovery_fn: Callable[..., Any] | None = None,
+    dexscreener_collector_fn: Callable[..., Any] | None = None,
+    rootdata_collector_fn: Callable[..., Any] | None = None,
+    treg_apollo_collector_fn: Callable[..., Any] | None = None,
     max_waves: int | None = None,
     max_wall_clock_sec: int = 1500,
     web_discovery_workers: int | None = None,
@@ -4525,6 +5447,12 @@ def _run_autonomous_replenish_locked(
     waves_executed = 0
     pre_waterfall_deduped = 0
     cooldown_sources: list[str] = []
+    deprioritized_sources: list[str] = []
+    private_dm_gate_rejected = 0
+    source_roi_weights: dict[str, float] = {}
+    effective_source_limits: dict[str, int] = {}
+    trojan_queue_stats: dict[str, int] = {"evaluated": 0, "enqueued": 0, "duplicates": 0, "skipped": 0}
+    async_follower_graph_loaded = 0
     ro_sessions = find_ro_scraper_sessions(
         conn,
         sessions_dir=scraper_sessions_dir,
@@ -4609,6 +5537,7 @@ def _run_autonomous_replenish_locked(
             sub_env["LEADGEN_STATE_DIR"] = str(state_dir)
             sub_env["LEADGEN_CONFIG_PATH"] = str(eff_cfg_path)
             sub_env["BUDGET_PAID_ALLOWED"] = "1" if treg_paid_allowed else "0"
+            sub_env["CRMTG_COLD_EMAIL_ENABLED"] = "1" if is_cold_email_enabled() else "0"
             if primary_ro_session is not None:
                 sub_env["TG_SESSION"] = str(primary_ro_session)
                 sub_env["TG_JOBS_SESSION"] = str(primary_ro_session)
@@ -4744,6 +5673,36 @@ def _run_autonomous_replenish_locked(
                     else (3 if is_real_subprocess_runner else 1)
                 )
                 yield_state = _load_source_yield_state(state_dir)
+                deprioritized_14d = compute_zero_roi_deprioritized_sources(conn, state_dir)
+                source_roi_weights = _load_source_roi_weights_safe(conn)
+
+                def _source_roi_w(src_key: str) -> float:
+                    return _resolve_source_roi_weight(src_key, source_roi_weights)
+
+                def _skip_roi_deprioritized(src_key: str) -> bool:
+                    w = _source_roi_w(src_key)
+                    if w > ROI_DEPRIORITIZE_WEIGHT_THRESHOLD:
+                        return False
+                    logger.info(
+                        "Skipping vein %s: roi_weight_deprioritized (weight=%.2f)",
+                        src_key,
+                        w,
+                    )
+                    _add_reason("roi_weight_deprioritized")
+                    _add_reason(f"roi_weight_deprioritized:{src_key}")
+                    if src_key not in deprioritized_sources:
+                        deprioritized_sources.append(src_key)
+                    return True
+
+                def _skip_deprioritized_14d(src_key: str) -> bool:
+                    if src_key in deprioritized_14d:
+                        logger.info("Skipping vein %s: deprioritized_zero_roi_14d", src_key)
+                        _add_reason("deprioritized_zero_roi_14d")
+                        _add_reason(f"deprioritized_zero_roi_14d:{src_key}")
+                        if src_key not in deprioritized_sources:
+                            deprioritized_sources.append(src_key)
+                        return True
+                    return _skip_roi_deprioritized(src_key)
 
                 # Wave B: 24h auto-replenishment of ad_spy, channel_graph, and comment channel catalogs
                 if (
@@ -4808,6 +5767,9 @@ def _run_autonomous_replenish_locked(
                     external_out = state_dir / f"external_{wave_ts}.jsonl"
                     yc_ph_out = state_dir / f"yc_ph_{wave_ts}.jsonl"
                     tma_apps_out = state_dir / f"tma_apps_{wave_ts}.jsonl"
+                    dexscreener_out = state_dir / f"dexscreener_boosts_{wave_ts}.jsonl"
+                    rootdata_out = state_dir / f"rootdata_funded_{wave_ts}.jsonl"
+                    treg_apollo_out = state_dir / f"treg_apollo_{wave_ts}.jsonl"
                     fb_groups_out = state_dir / f"fb_groups_{wave_ts}.jsonl"
                     b2b_tg_groups_out = state_dir / f"b2b_tg_groups_{wave_ts}.jsonl"
                     follower_graph_out = state_dir / f"follower_graph_{wave_ts}.jsonl"
@@ -4819,30 +5781,37 @@ def _run_autonomous_replenish_locked(
                         or budget_state is None
                         or treg_paid_allowed
                     )
+                    skip_inline_fg = str(
+                        os.environ.get("CRMTG_SKIP_INLINE_FOLLOWER_GRAPH") or ""
+                    ).strip().lower() in (
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    )
+                    fg_roi_skip = False
                     enabled_veins: list[str] = []
-                    if (
-                        sources_cfg.get("whop_content_rewards", False)
-                        and "whop_content_rewards" not in quarantined
+                    for _vein_cfg_key, _vein_arg in (
+                        ("whop_content_rewards", "whop"),
+                        ("tiktok_ads", "tiktok_ads"),
+                        ("tiktok_shop", "tiktok_shop"),
+                        ("app_stores", "app_stores"),
+                        ("ats_hiring", "ats_hiring"),
+                        ("ph_detailed", "ph_detailed"),
+                        ("d2c_whatsapp", "d2c_whatsapp"),
                     ):
-                        enabled_veins.append("whop")
-                    if sources_cfg.get("tiktok_ads", False) and "tiktok_ads" not in quarantined:
-                        enabled_veins.append("tiktok_ads")
-                    if sources_cfg.get("tiktok_shop", False) and "tiktok_shop" not in quarantined:
-                        enabled_veins.append("tiktok_shop")
-                    if sources_cfg.get("app_stores", False) and "app_stores" not in quarantined:
-                        enabled_veins.append("app_stores")
-                    if sources_cfg.get("ats_hiring", False) and "ats_hiring" not in quarantined:
-                        enabled_veins.append("ats_hiring")
-                    if sources_cfg.get("ph_detailed", False) and "ph_detailed" not in quarantined:
-                        enabled_veins.append("ph_detailed")
-                    if sources_cfg.get("d2c_whatsapp", False) and "d2c_whatsapp" not in quarantined:
-                        enabled_veins.append("d2c_whatsapp")
+                        if (
+                            sources_cfg.get(_vein_cfg_key, False)
+                            and _vein_cfg_key not in quarantined
+                            and not _skip_roi_deprioritized(_vein_cfg_key)
+                        ):
+                            enabled_veins.append(_vein_arg)
 
                     web_tasks: list[tuple[str, Callable[[], None]]] = []
                     wave_ran_sources: set[str] = set()
 
                     if sources_cfg.get("buyer_catalogs", True) and "buyer_catalogs" not in quarantined:
-                        if "buyer_public" not in quarantined:
+                        if "buyer_public" not in quarantined and not _skip_deprioritized_14d("buyer_public"):
                             if _is_source_in_cooldown(yield_state, "buyer_public"):
                                 _add_reason("cooldown_48h:buyer_public")
                                 if "buyer_public" not in cooldown_sources:
@@ -4861,21 +5830,26 @@ def _run_autonomous_replenish_locked(
                                 ))
                             else:
                                 _add_reason("budget_guard_skipped:buyer_public")
-                        wave_ran_sources.add("buyer_catalogs")
-                        _bc_cmd = [
-                            py_bin,
-                            str(ROOT / "leadgen" / "buyer_catalogs.py"),
-                            "--output",
-                            str(catalogs_out),
-                            "--seen",
-                            str(state_dir / "buyer_catalogs_seen.json"),
-                        ]
-                        web_tasks.append((
-                            "buyer_catalogs",
-                            lambda c=_bc_cmd: _exec_stage("buyer_catalogs", c),
-                        ))
+                        if not _skip_deprioritized_14d("buyer_catalogs"):
+                            wave_ran_sources.add("buyer_catalogs")
+                            _bc_cmd = [
+                                py_bin,
+                                str(ROOT / "leadgen" / "buyer_catalogs.py"),
+                                "--output",
+                                str(catalogs_out),
+                                "--seen",
+                                str(state_dir / "buyer_catalogs_seen.json"),
+                            ]
+                            web_tasks.append((
+                                "buyer_catalogs",
+                                lambda c=_bc_cmd: _exec_stage("buyer_catalogs", c),
+                            ))
 
-                    if enabled_veins and "high_yield_veins" not in quarantined:
+                    if (
+                        enabled_veins
+                        and "high_yield_veins" not in quarantined
+                        and not _skip_deprioritized_14d("high_yield_veins")
+                    ):
                         if not paid_cli_discovery_allowed:
                             _add_reason("budget_guard_skipped:high_yield_veins")
                         elif treg_ready or monid_ready or not is_real_subprocess_runner:
@@ -4884,7 +5858,14 @@ def _run_autonomous_replenish_locked(
                                 if whales_cfg.get("whop_min_pool_usd") is not None
                                 else 5000
                             )
-                            hy_limit = min(200, max(20, int(limits_cfg.get("high_yield_limit") or 80)))
+                            hy_base = min(200, max(20, int(limits_cfg.get("high_yield_limit") or 80)))
+                            hy_limit = _scale_source_limit(
+                                hy_base,
+                                _source_roi_w("high_yield_veins"),
+                                min_limit=10,
+                                max_limit=250,
+                            )
+                            effective_source_limits["high_yield_veins"] = hy_limit
                             wave_ran_sources.add("high_yield_veins")
                             _hy_cmd = [
                                 py_bin,
@@ -4914,6 +5895,7 @@ def _run_autonomous_replenish_locked(
                     if (
                         sources_cfg.get("facebook_groups", False)
                         and "facebook_groups" not in quarantined
+                        and not _skip_deprioritized_14d("facebook_groups")
                     ):
                         if _is_source_in_cooldown(yield_state, "facebook_groups"):
                             _add_reason("cooldown_48h:facebook_groups")
@@ -4943,7 +5925,11 @@ def _run_autonomous_replenish_locked(
                         else:
                             _add_reason("missing_treg_cli")
 
-                    if sources_cfg.get("meta_ads", True) and "meta_ads" not in quarantined:
+                    if (
+                        sources_cfg.get("meta_ads", True)
+                        and "meta_ads" not in quarantined
+                        and not _skip_deprioritized_14d("meta_ads")
+                    ):
                         if not paid_cli_discovery_allowed:
                             _add_reason("budget_guard_skipped:meta_ad_leads")
                         elif treg_ready or not is_real_subprocess_runner:
@@ -4990,7 +5976,11 @@ def _run_autonomous_replenish_locked(
                         else:
                             _add_reason("missing_treg_cli")
 
-                    if sources_cfg.get("social_x_reddit", True) and "social_x_reddit" not in quarantined:
+                    if (
+                        sources_cfg.get("social_x_reddit", True)
+                        and "social_x_reddit" not in quarantined
+                        and not _skip_deprioritized_14d("social_x_reddit")
+                    ):
                         if not paid_cli_discovery_allowed:
                             _add_reason("budget_guard_skipped:treg_social_leads")
                         elif treg_ready:
@@ -5017,7 +6007,12 @@ def _run_autonomous_replenish_locked(
                         and "follower_graph" not in quarantined
                         and wave_idx == 1
                     ):
-                        if not paid_cli_discovery_allowed:
+                        fg_roi_skip = _skip_roi_deprioritized("follower_graph")
+                        if fg_roi_skip:
+                            pass
+                        elif skip_inline_fg:
+                            _add_reason("skipped_inline_follower_graph_async_timer")
+                        elif not paid_cli_discovery_allowed:
                             _add_reason("budget_guard_skipped:follower_graph")
                         elif treg_ready or not is_real_subprocess_runner:
                             fg_cfg = eff_cfg.get("follower_graph") if isinstance(eff_cfg.get("follower_graph"), Mapping) else {}
@@ -5028,6 +6023,13 @@ def _run_autonomous_replenish_locked(
                             raw_cpl = fg_cfg.get("cpl_stop_usd")
                             fg_cpl = 0.50 if raw_cpl is None else float(raw_cpl)
                             fg_runtime_sec = max(60, min(210, int(stage_timeout) - 60))
+                            fg_per_seed = _scale_source_limit(
+                                int(fg_cfg.get("followers_per_seed_cycle") or 400),
+                                _source_roi_w("follower_graph"),
+                                min_limit=50,
+                                max_limit=1000,
+                            )
+                            effective_source_limits["follower_graph"] = fg_per_seed
                             fg_cmd = [
                                 py_bin,
                                 str(ROOT / "leadgen" / "follower_graph_leads.py"),
@@ -5048,7 +6050,7 @@ def _run_autonomous_replenish_locked(
                                 "--ofm-share-pct",
                                 str(fg_ofm_pct),
                                 "--max-followers-per-seed",
-                                str(int(fg_cfg.get("followers_per_seed_cycle") or 400)),
+                                str(fg_per_seed),
                                 "--max-followers-per-seed-total",
                                 str(int(fg_cfg.get("max_followers_per_seed_total") or 2500)),
                                 "--max-degree",
@@ -5084,10 +6086,23 @@ def _run_autonomous_replenish_locked(
                         sources_cfg.get("yc_ph", True)
                         and "yc_ph" not in quarantined
                         and "yc_ph_leads" not in quarantined
+                        and not _skip_deprioritized_14d("yc_ph")
                     ):
-                        yc_lim = max(1, min(200, int(limits_cfg.get("yc_limit") or 80)))
+                        yc_w = _source_roi_w("yc_ph")
+                        yc_lim = _scale_source_limit(
+                            max(1, min(200, int(limits_cfg.get("yc_limit") or 80))),
+                            yc_w,
+                            min_limit=5,
+                            max_limit=250,
+                        )
+                        effective_source_limits["yc_ph"] = yc_lim
                         raw_ph_lim = limits_cfg.get("ph_limit")
-                        ph_lim = max(0, min(50, int(0 if raw_ph_lim is None else raw_ph_lim)))
+                        ph_base = max(0, min(50, int(0 if raw_ph_lim is None else raw_ph_lim)))
+                        ph_lim = (
+                            _scale_source_limit(ph_base, yc_w, min_limit=1, max_limit=100)
+                            if ph_base > 0
+                            else 0
+                        )
                         yc_cmd = [
                             py_bin,
                             str(ROOT / "leadgen" / "yc_ph_leads.py"),
@@ -5122,8 +6137,19 @@ def _run_autonomous_replenish_locked(
                         web_tasks.append(("yc_ph_leads", _run_yc_ph_stage))
 
                     raw_ext_lim = limits_cfg.get("external_limit")
-                    ext_limit = min(200, max(0, int(40 if raw_ext_lim is None else raw_ext_lim)))
-                    if ext_limit > 0 and "creator_external_leads" not in quarantined:
+                    ext_base = min(200, max(0, int(40 if raw_ext_lim is None else raw_ext_lim)))
+                    if (
+                        ext_base > 0
+                        and "creator_external_leads" not in quarantined
+                        and not _skip_deprioritized_14d("external")
+                    ):
+                        ext_limit = _scale_source_limit(
+                            ext_base,
+                            _source_roi_w("external"),
+                            min_limit=5,
+                            max_limit=250,
+                        )
+                        effective_source_limits["external"] = ext_limit
                         wave_ran_sources.add("external")
                         _ext_cmd = [
                             py_bin,
@@ -5142,9 +6168,20 @@ def _run_autonomous_replenish_locked(
                             lambda c=_ext_cmd: _exec_stage("creator_external_leads", c),
                         ))
 
-                    if sources_cfg.get("tma_apps", True) and "tma_apps" not in quarantined:
+                    if (
+                        sources_cfg.get("tma_apps", True)
+                        and "tma_apps" not in quarantined
+                        and not _skip_roi_deprioritized("tma_apps")
+                    ):
                         wave_ran_sources.add("tma_apps")
-                        tma_lim = min(100, max(10, int(limits_cfg.get("tma_limit") or 40)))
+                        tma_base = min(100, max(10, int(limits_cfg.get("tma_limit") or 40)))
+                        tma_lim = _scale_source_limit(
+                            tma_base,
+                            _source_roi_w("tma_apps"),
+                            min_limit=5,
+                            max_limit=200,
+                        )
+                        effective_source_limits["tma_apps"] = tma_lim
                         _tma_cmd = [
                             py_bin,
                             str(ROOT / "leadgen" / "tma_apps.py"),
@@ -5163,11 +6200,233 @@ def _run_autonomous_replenish_locked(
                             lambda c=_tma_cmd: _exec_stage("tma_apps", c),
                         ))
 
+                    # Wave C: $0 DEXScreener Boosts & Paid Ads vein
+                    if (
+                        sources_cfg.get("dexscreener_boosts", True)
+                        and "dexscreener_boosts" not in quarantined
+                        and not _skip_roi_deprioritized("dexscreener_boosts")
+                    ):
+                        dex_base = min(100, max(10, int(limits_cfg.get("dexscreener_limit") or 40)))
+                        dex_lim = _scale_source_limit(
+                            dex_base,
+                            _source_roi_w("dexscreener_boosts"),
+                            min_limit=5,
+                            max_limit=200,
+                        )
+                        effective_source_limits["dexscreener_boosts"] = dex_lim
+                        dex_fn = dexscreener_collector_fn
+                        if dex_fn is None and (is_real_subprocess_runner or waterfall_http_get_fn is not None):
+                            dex_fn = _lazy_import_dexscreener_collector()
+                        if dex_fn is not None:
+                            wave_ran_sources.add("dexscreener_boosts")
+
+                            def _run_dexscreener_stage(
+                                fn_arg: Callable[..., Any] = dex_fn,
+                                out_arg: Path = dexscreener_out,
+                                seen_arg: Path = state_dir / "dexscreener_seen.json",
+                                lim_arg: int = dex_lim,
+                            ) -> None:
+                                with stage_lock:
+                                    stages_run.append("dexscreener_boosts")
+                                try:
+                                    _call_with_supported_kwargs(
+                                        fn_arg,
+                                        out_arg,
+                                        seen_arg,
+                                        limit=lim_arg,
+                                        min_liquidity_usd=25000.0,
+                                        min_volume_24h_usd=15000.0,
+                                        http_get_fn=waterfall_http_get_fn,
+                                    )
+                                except Exception as exc:
+                                    with stage_lock:
+                                        stage_errors.append(
+                                            {
+                                                "stage": "dexscreener_boosts",
+                                                "returncode": -1,
+                                                "error": f"{type(exc).__name__}: {exc}",
+                                                "at": utc_now(),
+                                            }
+                                        )
+                                    logger.error("Leadgen stage dexscreener_boosts failed: %s", exc)
+
+                            web_tasks.append(("dexscreener_boosts", _run_dexscreener_stage))
+                        elif (ROOT / "leadgen" / "dexscreener_leads.py").is_file() and not is_real_subprocess_runner:
+                            wave_ran_sources.add("dexscreener_boosts")
+                            _dex_cmd = [
+                                py_bin,
+                                str(ROOT / "leadgen" / "dexscreener_leads.py"),
+                                "--output",
+                                str(dexscreener_out),
+                                "--seen",
+                                str(state_dir / "dexscreener_seen.json"),
+                                "--limit",
+                                str(dex_lim),
+                            ]
+                            web_tasks.append((
+                                "dexscreener_boosts",
+                                lambda c=_dex_cmd: _exec_stage("dexscreener_boosts", c),
+                            ))
+
+                    # Wave C: $0 RootData / DefiLlama Freshly Funded vein
+                    if (
+                        sources_cfg.get("rootdata_funded", True)
+                        and "rootdata_funded" not in quarantined
+                        and not _skip_roi_deprioritized("rootdata_funded")
+                    ):
+                        rd_base = min(100, max(10, int(limits_cfg.get("rootdata_limit") or 40)))
+                        rd_lim = _scale_source_limit(
+                            rd_base,
+                            _source_roi_w("rootdata_funded"),
+                            min_limit=5,
+                            max_limit=200,
+                        )
+                        effective_source_limits["rootdata_funded"] = rd_lim
+                        rd_fn = rootdata_collector_fn
+                        if rd_fn is None and (is_real_subprocess_runner or waterfall_http_get_fn is not None):
+                            rd_fn = _lazy_import_rootdata_collector()
+                        if rd_fn is not None:
+                            wave_ran_sources.add("rootdata_funded")
+
+                            def _run_rootdata_stage(
+                                fn_arg: Callable[..., Any] = rd_fn,
+                                out_arg: Path = rootdata_out,
+                                seen_arg: Path = state_dir / "rootdata_seen.json",
+                                lim_arg: int = rd_lim,
+                            ) -> None:
+                                with stage_lock:
+                                    stages_run.append("rootdata_funded")
+                                try:
+                                    _call_with_supported_kwargs(
+                                        fn_arg,
+                                        out_arg,
+                                        seen_arg,
+                                        limit=lim_arg,
+                                        max_age_days=30,
+                                        min_raise_usd=500000.0,
+                                        http_get_fn=waterfall_http_get_fn,
+                                    )
+                                except Exception as exc:
+                                    with stage_lock:
+                                        stage_errors.append(
+                                            {
+                                                "stage": "rootdata_funded",
+                                                "returncode": -1,
+                                                "error": f"{type(exc).__name__}: {exc}",
+                                                "at": utc_now(),
+                                            }
+                                        )
+                                    logger.error("Leadgen stage rootdata_funded failed: %s", exc)
+
+                            web_tasks.append(("rootdata_funded", _run_rootdata_stage))
+                        elif (ROOT / "leadgen" / "rootdata_leads.py").is_file() and not is_real_subprocess_runner:
+                            wave_ran_sources.add("rootdata_funded")
+                            _rd_cmd = [
+                                py_bin,
+                                str(ROOT / "leadgen" / "rootdata_leads.py"),
+                                "--output",
+                                str(rootdata_out),
+                                "--seen",
+                                str(state_dir / "rootdata_seen.json"),
+                                "--limit",
+                                str(rd_lim),
+                            ]
+                            web_tasks.append((
+                                "rootdata_funded",
+                                lambda c=_rd_cmd: _exec_stage("rootdata_funded", c),
+                            ))
+
+                    # Wave C: Pay-per-call treg Apollo whale & tech-stack vein (strict budget_guard)
+                    if (
+                        sources_cfg.get("treg_apollo", True)
+                        and "treg_apollo" not in quarantined
+                        and not _skip_roi_deprioritized("treg_apollo")
+                    ):
+                        if not paid_cli_discovery_allowed:
+                            _add_reason("budget_guard_skipped:treg_apollo")
+                        elif (
+                            treg_apollo_collector_fn is not None
+                            or waterfall_treg_fn is not None
+                            or treg_ready
+                            or not is_real_subprocess_runner
+                        ):
+                            ap_base = min(100, max(10, int(limits_cfg.get("treg_apollo_limit") or 40)))
+                            ap_lim = _scale_source_limit(
+                                ap_base,
+                                _source_roi_w("treg_apollo"),
+                                min_limit=5,
+                                max_limit=200,
+                            )
+                            effective_source_limits["treg_apollo"] = ap_lim
+                            ap_fn = treg_apollo_collector_fn
+                            if ap_fn is None and (is_real_subprocess_runner or waterfall_treg_fn is not None):
+                                ap_fn = _lazy_import_treg_apollo_collector()
+                            if ap_fn is not None:
+                                wave_ran_sources.add("treg_apollo")
+                                ap_guard_fn, ap_cost_fn = _make_budget_callbacks(
+                                    conn, cfg=eff_cfg, state=budget_state
+                                )
+
+                                def _run_treg_apollo_stage(
+                                    fn_arg: Callable[..., Any] = ap_fn,
+                                    out_arg: Path = treg_apollo_out,
+                                    seen_arg: Path = state_dir / "treg_apollo_seen.json",
+                                    lim_arg: int = ap_lim,
+                                    guard_arg: Callable[..., bool] = ap_guard_fn,
+                                    cost_arg: Callable[..., None] = ap_cost_fn,
+                                ) -> None:
+                                    with stage_lock:
+                                        stages_run.append("treg_apollo")
+                                    try:
+                                        _call_with_supported_kwargs(
+                                            fn_arg,
+                                            out_arg,
+                                            seen_arg,
+                                            limit=lim_arg,
+                                            allow_paid=True,
+                                            treg_fn=waterfall_treg_fn,
+                                            budget_guard_fn=guard_arg,
+                                            cost_record_fn=cost_arg,
+                                        )
+                                    except Exception as exc:
+                                        with stage_lock:
+                                            stage_errors.append(
+                                                {
+                                                    "stage": "treg_apollo",
+                                                    "returncode": -1,
+                                                    "error": f"{type(exc).__name__}: {exc}",
+                                                    "at": utc_now(),
+                                                }
+                                            )
+                                        logger.error("Leadgen stage treg_apollo failed: %s", exc)
+
+                                web_tasks.append(("treg_apollo", _run_treg_apollo_stage))
+                            elif (ROOT / "leadgen" / "treg_apollo_vein.py").is_file() and not is_real_subprocess_runner:
+                                wave_ran_sources.add("treg_apollo")
+                                _ap_cmd = [
+                                    py_bin,
+                                    str(ROOT / "leadgen" / "treg_apollo_vein.py"),
+                                    "--output",
+                                    str(treg_apollo_out),
+                                    "--seen",
+                                    str(state_dir / "treg_apollo_seen.json"),
+                                    "--limit",
+                                    str(ap_lim),
+                                ]
+                                web_tasks.append((
+                                    "treg_apollo",
+                                    lambda c=_ap_cmd: _exec_stage("treg_apollo", c),
+                                ))
+                        elif is_real_subprocess_runner:
+                            _add_reason("missing_treg_cli")
+
                     if web_tasks:
+                        if source_roi_weights:
+                            web_tasks.sort(key=lambda item: -_source_roi_w(item[0]))
                         eff_web_workers = (
-                            max(1, min(5, int(web_discovery_workers)))
+                            max(1, min(8, int(web_discovery_workers)))
                             if web_discovery_workers is not None
-                            else (5 if is_real_subprocess_runner else 1)
+                            else (8 if is_real_subprocess_runner else 1)
                         )
                         if eff_web_workers <= 1 or len(web_tasks) <= 1:
                             for _label, fn in web_tasks:
@@ -5193,7 +6452,16 @@ def _run_autonomous_replenish_locked(
                         primary_ro_session is not None
                         and sources_cfg.get("tg_groups", True)
                         and effective_groups
+                        and not _skip_roi_deprioritized("tg_groups")
                     ):
+                        tg_msg_base = min(400, max(50, int(limits_cfg.get("msg_limit") or 400)))
+                        tg_msg_limit = _scale_source_limit(
+                            tg_msg_base,
+                            _source_roi_w("tg_groups"),
+                            min_limit=50,
+                            max_limit=600,
+                        )
+                        effective_source_limits["tg_groups"] = tg_msg_limit
                         scrape_cmd = [
                             py_bin,
                             str(ROOT / "leadgen" / "tg_scrape_posters.py"),
@@ -5204,7 +6472,7 @@ def _run_autonomous_replenish_locked(
                             "--mode",
                             "hybrid",
                             "--msg-limit",
-                            str(min(400, max(50, int(limits_cfg.get("msg_limit") or 400)))),
+                            str(tg_msg_limit),
                             "--delay",
                             "0.8",
                             "--max-runtime-sec",
@@ -5304,7 +6572,9 @@ def _run_autonomous_replenish_locked(
                         primary_ro_session is not None
                         and sources_cfg.get("channel_graph", True)
                         and "channel_graph" not in quarantined
+                        and not _skip_deprioritized_14d("channel_graph")
                     ):
+                        wave_ran_sources.add("channel_graph")
                         graph_sess = ro_sessions[1 % len(ro_sessions)] if ro_sessions else primary_ro_session
                         _exec_stage(
                             "tg_channel_graph",
@@ -5328,7 +6598,9 @@ def _run_autonomous_replenish_locked(
                         primary_ro_session is not None
                         and sources_cfg.get("tg_ad_spy", True)
                         and "tg_ad_spy" not in quarantined
+                        and not _skip_deprioritized_14d("tg_ad_spy")
                     ):
+                        wave_ran_sources.add("tg_ad_spy")
                         ad_sess = ro_sessions[2 % len(ro_sessions)] if ro_sessions else primary_ro_session
                         _exec_stage(
                             "tg_ad_spy",
@@ -5348,6 +6620,26 @@ def _run_autonomous_replenish_locked(
                             ],
                         )
 
+                    async_fg_consumed_keys: list[str] = []
+                    if (
+                        skip_inline_fg
+                        and wave_idx == 1
+                        and sources_cfg.get("follower_graph", False)
+                        and "follower_graph" not in quarantined
+                        and not fg_roi_skip
+                    ):
+                        follower_graph_out.unlink(missing_ok=True)
+                        fg_fresh_rows, async_fg_consumed_keys = _load_fresh_async_follower_graph_rows(
+                            state_dir
+                        )
+                        if fg_fresh_rows:
+                            follower_graph_out.write_text(
+                                "\n".join(json.dumps(r, ensure_ascii=False) for r in fg_fresh_rows) + "\n",
+                                encoding="utf-8",
+                            )
+                            async_follower_graph_loaded += len(fg_fresh_rows)
+                            _add_reason("loaded_async_follower_graph_latest")
+
                     wave_tg_groups_cnt = _count_jsonl_lines(raw_jsonl) + _count_jsonl_lines(b2b_tg_groups_out)
                     per_source_counts["tg_groups"] = per_source_counts.get("tg_groups", 0) + wave_tg_groups_cnt
                     wave_ofm_cnt = max(0, _count_jsonl_lines(ofm_review_path) - pre_ofm_count)
@@ -5363,6 +6655,9 @@ def _run_autonomous_replenish_locked(
                         ("external", external_out),
                         ("yc_ph", yc_ph_out),
                         ("tma_apps", tma_apps_out),
+                        ("dexscreener_boosts", dexscreener_out),
+                        ("rootdata_funded", rootdata_out),
+                        ("treg_apollo", treg_apollo_out),
                         ("channel_graph", channel_graph_out),
                         ("tg_ad_spy", ad_spy_out),
                         ("follower_graph", follower_graph_out),
@@ -5376,11 +6671,14 @@ def _run_autonomous_replenish_locked(
                             except OSError:
                                 pass
 
-                    for cd_src in COOLDOWN_ELIGIBLE_SOURCES & wave_ran_sources:
-                        if _record_source_yield(yield_state, cd_src, wave_source_counts.get(cd_src, 0)):
-                            _add_reason(f"cooldown_48h_triggered:{cd_src}")
-                            if cd_src not in cooldown_sources:
-                                cooldown_sources.append(cd_src)
+                    for ran_src in sorted(wave_ran_sources):
+                        entered_cd = _record_source_yield(
+                            yield_state, ran_src, wave_source_counts.get(ran_src, 0)
+                        )
+                        if entered_cd and ran_src in COOLDOWN_ELIGIBLE_SOURCES:
+                            _add_reason(f"cooldown_48h_triggered:{ran_src}")
+                            if ran_src not in cooldown_sources:
+                                cooldown_sources.append(ran_src)
                     _save_source_yield_state(state_dir, yield_state)
 
                     pending_qualify_queue = state_dir / "pending_qualify_queue.jsonl"
@@ -5398,6 +6696,9 @@ def _run_autonomous_replenish_locked(
                             external_out,
                             yc_ph_out,
                             tma_apps_out,
+                            dexscreener_out,
+                            rootdata_out,
+                            treg_apollo_out,
                             channel_graph_out,
                             ad_spy_out,
                         ],
@@ -5417,6 +6718,8 @@ def _run_autonomous_replenish_locked(
                     wave_ms_ingested = 0
                     wave_stamp_rows: list[dict[str, Any]] = []
                     wave_deferred_rows: list[dict[str, Any]] = []
+                    wave_qualified_rows: list[dict[str, Any]] = []
+                    wave_rejected_dm_handles: set[str] = set()
                     has_fg_rows = follower_graph_out.is_file() and follower_graph_out.stat().st_size > 0
                     if has_new_rows or has_fg_rows or not is_real_subprocess_runner:
                         enriched_jsonl = state_dir / f"raw_{wave_ts}.enriched.jsonl"
@@ -5453,6 +6756,8 @@ def _run_autonomous_replenish_locked(
                                 qualified_jsonl = state_dir / f"raw_{wave_ts}.qualified.jsonl"
                                 curated_jsonl = state_dir / f"raw_{wave_ts}.curated_tmp.jsonl"
                                 final_jsonl = state_dir / f"raw_{wave_ts}.final.jsonl"
+                                qualified_jsonl.unlink(missing_ok=True)
+                                curated_jsonl.unlink(missing_ok=True)
                                 if has_new_rows or not is_real_subprocess_runner:
                                     qual_ok = _exec_stage(
                                         "tg_llm_qualify",
@@ -5487,6 +6792,7 @@ def _run_autonomous_replenish_locked(
                                     and qualified_jsonl.is_file()
                                     and qualified_jsonl.stat().st_size > 0
                                 ):
+                                    wave_qualified_rows = _read_jsonl_dicts(qualified_jsonl)
                                     curate_ok = _exec_stage(
                                         "tg_curate",
                                         [
@@ -5791,6 +7097,23 @@ def _run_autonomous_replenish_locked(
                                                 social_manual_ingested += wave_ms_ingested
                                                 manual_social_jsonl.unlink(missing_ok=True)
                                             wave_stamp_rows = _read_jsonl_dicts(curated_jsonl)
+                                            allowed_final_rows, rejected_final_rows = filter_private_dm_candidates(
+                                                wave_stamp_rows
+                                            )
+                                            if rejected_final_rows:
+                                                private_dm_gate_rejected += len(rejected_final_rows)
+                                                for rej_item in rejected_final_rows:
+                                                    rej_u = str(rej_item.get("username") or "").strip().lstrip("@").lower()
+                                                    if rej_u:
+                                                        wave_rejected_dm_handles.add(rej_u)
+                                                curated_jsonl.write_text(
+                                                    "\n".join(
+                                                        json.dumps(r, ensure_ascii=False) for r in allowed_final_rows
+                                                    )
+                                                    + ("\n" if allowed_final_rows else ""),
+                                                    encoding="utf-8",
+                                                )
+                                                wave_stamp_rows = allowed_final_rows
                                             curated_v2_stamp_rows.extend(wave_stamp_rows)
                                         if curated_jsonl.is_file() and curated_jsonl.stat().st_size > 0:
                                             curated_jsonl.replace(final_jsonl)
@@ -5807,6 +7130,8 @@ def _run_autonomous_replenish_locked(
 
                             pipeline_ok = has_llm_key and enrich_ok and qual_ok and curate_ok
                             if pipeline_ok:
+                                if async_fg_consumed_keys:
+                                    _mark_async_follower_graph_rows_consumed(state_dir, async_fg_consumed_keys)
                                 failed_rows = _read_jsonl_dicts(llm_failed_file) if has_llm_key else []
                                 llm_failed_file.unlink(missing_ok=True)
                                 exclude_key_set: set[str] = set()
@@ -5856,6 +7181,21 @@ def _run_autonomous_replenish_locked(
                     ingested_total += wave_ingested_now
                     if wave_stamp_rows:
                         _stamp_new_lead_v2_fields(conn, wave_stamp_rows)
+                    trojan_pool: list[dict[str, Any]] = list(wave_stamp_rows)
+                    for q_row in wave_qualified_rows:
+                        q_u = str(
+                            q_row.get("username")
+                            or q_row.get("telegram_username")
+                            or q_row.get("tg_username")
+                            or ""
+                        ).strip().lstrip("@").lower()
+                        if q_u and q_u in wave_rejected_dm_handles:
+                            continue
+                        trojan_pool.append(q_row)
+                    if trojan_pool:
+                        t_st = _enqueue_tier1_trojan_candidates(conn, trojan_pool)
+                        for tk, tv in t_st.items():
+                            trojan_queue_stats[tk] = trojan_queue_stats.get(tk, 0) + int(tv)
                     b2b_camp = _find_campaign_by_name(conn, b2b_name) or _resolve_active_b2b_camp_fallback(conn)
                     pending_b2b = _count_pending(conn, b2b_camp["id"] if b2b_camp else None)
                     still_needs_b2b = b2b_active and pending_b2b < int(low_water_mark)
@@ -6063,11 +7403,32 @@ def _run_autonomous_replenish_locked(
     run_timestamp = utc_now()
     zero_streak = 0
     static_repeats: list[dict[str, Any]] = []
+    cold_email_enabled = is_cold_email_enabled()
+    active_channels = get_active_outreach_channels(cold_email_enabled=cold_email_enabled)
+    email_backlog_count = count_email_backlog(conn, state_dir=st_dir)
+    x_sidecar_candidates_count = count_x_sidecar_candidates(conn, state_dir=st_dir)
+    treg_spent_today = 0.0
+    total_spent_today = 0.0
+    if budget_state is not None:
+        try:
+            total_spent_today = max(
+                float(budget_state.spent_usd),
+                float(get_daily_enrichment_spend(conn, day=budget_state.day)),
+            )
+            treg_spent_today = float(
+                get_daily_enrichment_spend(conn, day=budget_state.day, provider="treg")
+            )
+        except Exception:
+            total_spent_today = float(budget_state.spent_usd)
     budget_summary = (
         {
             "day": budget_state.day,
-            "spent_usd": budget_state.spent_usd,
+            "spent_usd": round(total_spent_today, 4),
+            "treg_spent_usd": round(treg_spent_today, 4),
             "daily_cap_usd": budget_state.daily_cap_usd,
+            "remaining_daily_cap_usd": round(
+                max(0.0, float(budget_state.daily_cap_usd) - float(total_spent_today)), 4
+            ),
             "treg_balance_usd": budget_state.treg_balance_usd,
             "monid_balance_usd": budget_state.monid_balance_usd,
             "paid_allowed": budget_state.paid_allowed,
@@ -6121,7 +7482,17 @@ def _run_autonomous_replenish_locked(
         "waves_executed": waves_executed,
         "pre_waterfall_deduped": pre_waterfall_deduped,
         "cooldown_sources": cooldown_sources,
+        "deprioritized_sources": deprioritized_sources,
+        "source_roi_weights": source_roi_weights,
+        "effective_source_limits": effective_source_limits,
+        "trojan_demo_queue": trojan_queue_stats,
+        "async_follower_graph_loaded": async_follower_graph_loaded,
+        "private_dm_gate_rejected": private_dm_gate_rejected,
         "ro_sessions_count": len(ro_sessions),
+        "cold_email_enabled": cold_email_enabled,
+        "active_channels": active_channels,
+        "email_backlog_count": email_backlog_count,
+        "x_sidecar_candidates_count": x_sidecar_candidates_count,
     }
     daily_digest_res: dict[str, Any] | None = None
     should_emit_digest = (
@@ -6185,7 +7556,17 @@ def _run_autonomous_replenish_locked(
                         "waves_executed": waves_executed,
                         "pre_waterfall_deduped": pre_waterfall_deduped,
                         "cooldown_sources": cooldown_sources,
+                        "deprioritized_sources": deprioritized_sources,
+                        "source_roi_weights": source_roi_weights,
+                        "effective_source_limits": effective_source_limits,
+                        "trojan_demo_queue": trojan_queue_stats,
+                        "async_follower_graph_loaded": async_follower_graph_loaded,
+                        "private_dm_gate_rejected": private_dm_gate_rejected,
                         "ro_sessions_count": len(ro_sessions),
+                        "cold_email_enabled": cold_email_enabled,
+                        "active_channels": active_channels,
+                        "email_backlog_count": email_backlog_count,
+                        "x_sidecar_candidates_count": x_sidecar_candidates_count,
                         "daily_digest": daily_digest_res,
                     },
                     ensure_ascii=False,

@@ -1,5 +1,10 @@
 import type {
+  AbRp100AnalyticsResponse,
+  AccountFailoverResponse,
+  AccountHealthMatrixResponse,
   AccountItem,
+  AiDraftMode,
+  AiReplyDraftResponse,
   CalendarEventItem,
   ClientProfileData,
   DialogItem,
@@ -11,6 +16,7 @@ import type {
   MessageReaction,
   NotificationItem,
   PresenceItem,
+  SendAndSnoozeResponse,
   SnippetItem,
   StageItem,
   TodayFocusData,
@@ -626,4 +632,45 @@ export async function fetchLeadsApi(): Promise<LeadItem[]> {
 export async function fetchStagesApi(): Promise<StageItem[]> {
   const res = await apiFetch<StageItem[]>("/api/pipeline/stages");
   return Array.isArray(res) ? res : [];
+}
+
+export async function fetchAiReplyDraft(
+  dialogId: number,
+  mode: AiDraftMode,
+): Promise<AiReplyDraftResponse> {
+  return apiFetch<AiReplyDraftResponse>(`/api/dialogs/${dialogId}/ai-draft`, {
+    method: "POST",
+    body: { mode },
+  });
+}
+
+export async function sendAndSnoozeMessage(
+  dialogId: number,
+  text: string,
+  snoozeHours: number,
+): Promise<SendAndSnoozeResponse> {
+  return apiFetch<SendAndSnoozeResponse>(`/api/dialogs/${dialogId}/send-snooze`, {
+    method: "POST",
+    body: {
+      text,
+      snooze_hours: snoozeHours,
+      snooze_cancel_on_reply: true,
+    },
+  });
+}
+
+export async function fetchAccountHealthMatrix(): Promise<AccountHealthMatrixResponse> {
+  return apiFetch<AccountHealthMatrixResponse>("/api/accounts/health-matrix");
+}
+
+export async function triggerAccountFailover(
+  accountId: number,
+): Promise<AccountFailoverResponse> {
+  return apiFetch<AccountFailoverResponse>(`/api/accounts/${accountId}/failover`, {
+    method: "POST",
+  });
+}
+
+export async function fetchAbRp100Analytics(): Promise<AbRp100AnalyticsResponse> {
+  return apiFetch<AbRp100AnalyticsResponse>("/api/analytics/ab-rp100");
 }

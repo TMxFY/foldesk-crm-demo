@@ -72,7 +72,339 @@ except Exception:
 
 DEFAULT_WA_DAILY_LIMIT = 6
 WA_MIN_COLD_INTERVAL_SECONDS = 480
+WA_REPLY_RATIO_MIN_SENDS = 15
+WA_REPLY_RATIO_MIN_THRESHOLD = 0.35
+WA_COOLDOWN_DEFAULT_HOURS = 72.0
+WA_CSW_WINDOW_SECONDS = 86400
 _ALLOWED_PROXY_SCHEMES = ("socks5://", "socks5h://", "http://", "https://")
+
+_WA_463_TIMELOCK_RE = re.compile(r"\btime[_\-\s]?lock\b", re.IGNORECASE)
+_WA_463_PREFIX_RE = re.compile(
+    r"\b(?:error|err|code|status|iq|wa|whatsapp|protocol|stream|ban|lock|rate)\b[^0-9]{0,12}\b463\b",
+    re.IGNORECASE,
+)
+_WA_463_SUFFIX_RE = re.compile(
+    r"\b463\b[^0-9]{0,24}\b(?:error|timelock|time[_\-\s]?lock|lock|ban|blocked|expired|removed|logout|rate|stream|iq)\b",
+    re.IGNORECASE,
+)
+_WA_463_TOKEN_RE = re.compile(r"(?:^|[\s(\[:=])463(?:[:)\]]|\s*$)")
+
+
+class WhatsAppProtocol463Error(GatewayError):
+    """Raised on WhatsApp protocol Error 463 / timelock — immediate cooldown, zero retry."""
+
+
+def _normalize_wa_e164_digits(phone: str) -> str:
+    """Strip formatting and international exit prefixes (00 / +00 / 011 / +011) to canonical digits."""
+    raw = str(phone or "").strip()
+    if "@" in raw:
+        raw = raw.split("@", 1)[0].split(":", 1)[0]
+    digits = re.sub(r"\D", "", raw)
+    if not digits:
+        return ""
+    while True:
+        if digits.startswith("011") and len(digits) >= 13:
+            digits = digits[3:]
+            continue
+        if digits.startswith("00") and len(digits) >= 12:
+            digits = digits[2:]
+            continue
+        break
+    return digits
+
+
+def is_us_cold_wa_blocked(
+    phone: str,
+    *,
+    active_inbound_csw: bool = False,
+) -> tuple[bool, str]:
+    """Strictly block cold WhatsApp outbound to +1 US/NANPA numbers (Meta Error 131049, Apr 1 2025).
+
+    Strips leading 00 / +00 / 011 / +011 international exit prefixes (including whitespace-separated
+    forms like ``00 1 ...``, ``+001...``, ``011 1 ...``) before checking NANPA +1.
+    Allows non-US geos (GCC/MENA, EU, UK, LATAM, CIS) or explicit active inbound CSW replies.
+    """
+    raw = str(phone or "").strip()
+    digits = _normalize_wa_e164_digits(raw)
+    if not digits:
+        return False, "empty_phone"
+
+    raw_compact = re.sub(r"[\s\-().]+", "", raw)
+    has_explicit_plus_one = (
+        raw_compact.startswith("+1")
+        or raw_compact.startswith("+001")
+        or raw_compact.startswith("+0111")
+    )
+    is_nanpa = (len(digits) == 11 and digits.startswith("1")) or (
+        has_explicit_plus_one and len(digits) >= 10 and digits.startswith("1")
+    )
+    if not is_nanpa:
+        return False, "allowed_non_us"
+
+    if active_inbound_csw:
+        return False, "allowed_active_inbound_csw"
+
+    return True, "blocked_us_nanpa_meta_131049"
+
+
+def is_wa_error_463(exc_or_text: Exception | str | None) -> bool:
+    """Detect WhatsApp protocol Error 463 / timelock without false-positiving on phone numbers."""
+    if isinstance(exc_or_text, WhatsAppProtocol463Error):
+        return True
+    text = str(exc_or_text or "").strip()
+    if not text:
+        return False
+    if _WA_463_TIMELOCK_RE.search(text):
+        return True
+    if _WA_463_PREFIX_RE.search(text) or _WA_463_SUFFIX_RE.search(text):
+        return True
+    if _WA_463_TOKEN_RE.search(text):
+        return True
+    return False
+
+
+def _parse_iso_ts(raw_ts: str | None) -> float | None:
+    s = str(raw_ts or "").strip()
+    if not s:
+        return None
+    if len(s) >= 11 and s[10] == " ":
+        s = s[:10] + "T" + s[11:]
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def mark_wa_account_cooldown(
+    conn: sqlite3.Connection,
+    account_id: int | None = None,
+    *,
+    session_path: str | None = None,
+    reason: str,
+    cooldown_hours: float = WA_COOLDOWN_DEFAULT_HOURS,
+) -> dict:
+    """Immediately mark a WhatsApp account paused/cooldown (health='frozen' + kv cooldown) with zero retries."""
+    now_iso = utc_now()
+    acc_row = None
+    if account_id is not None:
+        acc_row = conn.execute(
+            "SELECT id, session_path FROM accounts WHERE id = ? LIMIT 1",
+            (int(account_id),),
+        ).fetchone()
+    elif session_path:
+        acc_row = conn.execute(
+            "SELECT id, session_path FROM accounts WHERE session_path = ? LIMIT 1",
+            (str(session_path),),
+        ).fetchone()
+
+    resolved_id = int(acc_row[0]) if acc_row is not None else (int(account_id) if account_id is not None else None)
+    clean_reason = str(reason or "wa_cooldown").strip()
+    until_ts = time.time() + max(300.0, float(cooldown_hours or WA_COOLDOWN_DEFAULT_HOURS) * 3600.0)
+    until_iso = datetime.fromtimestamp(until_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    if resolved_id is not None:
+        conn.execute(
+            """
+            UPDATE accounts
+            SET health = 'frozen',
+                last_error = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (clean_reason, now_iso, resolved_id),
+        )
+        has_kv = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_settings' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if has_kv:
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (f"account_cooldown_until:{resolved_id}", str(until_ts), now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (f"wa_cooldown_until:{resolved_id}", str(until_ts), now_iso),
+            )
+            state_blob = json.dumps(
+                {
+                    "state": "cooldown",
+                    "paused": True,
+                    "reason": clean_reason,
+                    "cooldown_until": until_iso,
+                    "cooldown_until_ts": until_ts,
+                },
+                ensure_ascii=False,
+            )
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (f"wa_account_cooldown:{resolved_id}", state_blob, now_iso),
+            )
+        conn.commit()
+    elif session_path:
+        conn.execute(
+            """
+            UPDATE accounts
+            SET health = 'frozen',
+                last_error = ?,
+                updated_at = ?
+            WHERE session_path = ?
+            """,
+            (clean_reason, now_iso, str(session_path)),
+        )
+        has_kv = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_settings' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if has_kv:
+            conn.execute(
+                """
+                INSERT INTO kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (f"wa_cooldown_until:session:{session_path}", str(until_ts), now_iso),
+            )
+        conn.commit()
+
+    return {
+        "ok": resolved_id is not None or bool(session_path),
+        "account_id": resolved_id,
+        "state": "cooldown",
+        "health": "frozen",
+        "paused": True,
+        "reason": clean_reason,
+        "cooldown_until": until_iso,
+        "cooldown_until_ts": until_ts,
+    }
+
+
+def check_wa_reply_ratio_breaker(
+    conn: sqlite3.Connection,
+    account_id: int,
+    *,
+    min_sends: int = WA_REPLY_RATIO_MIN_SENDS,
+    min_reply_ratio: float = WA_REPLY_RATIO_MIN_THRESHOLD,
+    cooldown_hours: float = WA_COOLDOWN_DEFAULT_HOURS,
+    auto_pause: bool = True,
+) -> dict:
+    """Auto-pause WA account if cold reply ratio drops below `min_reply_ratio` (default 35%) on >= `min_sends` (default 15)."""
+    aid = int(account_id)
+    req_sends = max(1, int(min_sends))
+    req_ratio = float(min_reply_ratio)
+
+    sends = 0
+    replies = 0
+
+    has_cr = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'campaign_recipients' LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+    if has_cr:
+        cr_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS sent_cnt,
+                COALESCE(SUM(CASE WHEN status = 'replied' THEN 1 ELSE 0 END), 0) AS reply_cnt
+            FROM campaign_recipients
+            WHERE COALESCE(sent_account_id, assigned_account_id) = ?
+              AND (current_step >= 1 OR last_sent_at IS NOT NULL)
+            """,
+            (aid,),
+        ).fetchone()
+        if cr_row is not None:
+            sends = int(cr_row[0] or 0)
+            replies = int(cr_row[1] or 0)
+
+    # Fallback to user dialogs/messages when cold sends are tracked outside campaign_recipients
+    if sends == 0:
+        has_dlgs = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dialogs' LIMIT 1"
+            ).fetchone()
+            is not None
+            and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if has_dlgs:
+            dlg_row = conn.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT CASE WHEN m.direction = 'out' THEN d.id END) AS sent_cnt,
+                    COUNT(DISTINCT CASE WHEN m.direction = 'in' THEN d.id END) AS reply_cnt
+                FROM dialogs d
+                JOIN messages m ON m.dialog_id = d.id
+                WHERE d.account_id = ?
+                  AND d.peer_type = 'user'
+                  AND EXISTS (
+                      SELECT 1 FROM messages mo
+                      WHERE mo.dialog_id = d.id AND mo.direction = 'out'
+                  )
+                """,
+                (aid,),
+            ).fetchone()
+            if dlg_row is not None:
+                sends = int(dlg_row[0] or 0)
+                replies = int(dlg_row[1] or 0)
+
+    ratio = (replies / sends) if sends > 0 else 1.0
+    tripped = sends >= req_sends and ratio < req_ratio
+    paused = False
+    cooldown_until = None
+    reason = (
+        f"wa_reply_ratio_breaker: {replies}/{sends} ({ratio * 100:.1f}% < {req_ratio * 100:.1f}%)"
+        if tripped
+        else ("insufficient_sample" if sends < req_sends else "healthy")
+    )
+
+    if tripped and auto_pause:
+        cd_res = mark_wa_account_cooldown(
+            conn,
+            account_id=aid,
+            reason=reason,
+            cooldown_hours=cooldown_hours,
+        )
+        paused = bool(cd_res.get("paused"))
+        cooldown_until = cd_res.get("cooldown_until")
+
+    return {
+        "account_id": aid,
+        "sends": sends,
+        "replies": replies,
+        "reply_ratio": round(ratio, 4),
+        "min_sends": req_sends,
+        "min_reply_ratio": req_ratio,
+        "tripped": tripped,
+        "paused": paused,
+        "state": "cooldown" if tripped else "active",
+        "reason": reason,
+        "cooldown_until": cooldown_until,
+    }
 
 
 def _wa_monotonic_mid(raw_wa_id: str, ts_sec: float | None = None) -> int:
@@ -301,11 +633,21 @@ class WhatsAppGateway(TelegramGateway):
         pairing_code: str | None = None,
         connected_info: dict | None = None,
         unauthorized_reason: str | None = None,
+        cooldown_reason: str | None = None,
+        cooldown_hours: float = WA_COOLDOWN_DEFAULT_HOURS,
     ) -> None:
         try:
             if not self._db_path.exists():
                 return
             with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
+                if cooldown_reason:
+                    mark_wa_account_cooldown(
+                        conn,
+                        session_path=session_path,
+                        reason=cooldown_reason,
+                        cooldown_hours=cooldown_hours,
+                    )
+                    return
                 if unauthorized_reason:
                     conn.execute(
                         """
@@ -356,6 +698,159 @@ class WhatsAppGateway(TelegramGateway):
                 conn.commit()
         except Exception:
             pass
+
+    def _is_session_in_cooldown(self, session_path: str) -> tuple[bool, str]:
+        now_ts = time.time()
+        pending = self._pending.get(session_path) or {}
+        if pending.get("state") == "cooldown":
+            raw_until = pending.get("cooldown_until_ts")
+            if raw_until is None:
+                return True, str(pending.get("cooldown_reason") or "WhatsApp cooldown active")
+            try:
+                if float(raw_until) > now_ts:
+                    return True, str(pending.get("cooldown_reason") or "WhatsApp cooldown active")
+            except (TypeError, ValueError):
+                return True, str(pending.get("cooldown_reason") or "WhatsApp cooldown active")
+            self._pending.pop(session_path, None)
+        try:
+            if self._db_path.exists():
+                with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
+                    acc_row = conn.execute(
+                        "SELECT id, health, last_error FROM accounts WHERE session_path = ? LIMIT 1",
+                        (session_path,),
+                    ).fetchone()
+                    if acc_row is not None:
+                        acc_id = int(acc_row[0])
+                        kv_rows = conn.execute(
+                            "SELECT key, value FROM kv_settings WHERE key IN (?, ?, ?)",
+                            (
+                                f"account_cooldown_until:{acc_id}",
+                                f"wa_cooldown_until:{acc_id}",
+                                f"wa_account_cooldown:{acc_id}",
+                            ),
+                        ).fetchall()
+                        best_until = 0.0
+                        best_reason = str(acc_row[2] or "WhatsApp account cooldown active")
+                        for k, v in kv_rows:
+                            if not v:
+                                continue
+                            if k == f"wa_account_cooldown:{acc_id}":
+                                try:
+                                    blob = json.loads(str(v))
+                                    if isinstance(blob, dict):
+                                        ts_b = float(blob.get("cooldown_until_ts") or 0.0)
+                                        if ts_b > best_until:
+                                            best_until = ts_b
+                                        if blob.get("reason"):
+                                            best_reason = str(blob["reason"])
+                                except (TypeError, ValueError, json.JSONDecodeError):
+                                    pass
+                            else:
+                                try:
+                                    ts_v = float(v)
+                                    if ts_v > best_until:
+                                        best_until = ts_v
+                                except (TypeError, ValueError):
+                                    pass
+                        if best_until > now_ts:
+                            self._pending[session_path] = {
+                                "state": "cooldown",
+                                "cooldown_reason": best_reason,
+                                "cooldown_until_ts": best_until,
+                            }
+                            return True, best_reason
+                    else:
+                        kv_row = conn.execute(
+                            "SELECT value FROM kv_settings WHERE key = ? LIMIT 1",
+                            (f"wa_cooldown_until:session:{session_path}",),
+                        ).fetchone()
+                        if kv_row and kv_row[0]:
+                            try:
+                                until_ts = float(kv_row[0])
+                                if until_ts > now_ts:
+                                    reason = "WhatsApp account cooldown active"
+                                    self._pending[session_path] = {
+                                        "state": "cooldown",
+                                        "cooldown_reason": reason,
+                                        "cooldown_until_ts": until_ts,
+                                    }
+                                    return True, reason
+                            except (TypeError, ValueError):
+                                return False, ""
+        except (sqlite3.Error, OSError):
+            return False, ""
+        return False, ""
+
+    def _has_active_inbound_csw(self, session_path: str, peer_key: int) -> bool:
+        now_ts = time.time()
+        current_acc_id: int | None = None
+        if self._db_path.exists():
+            try:
+                with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
+                    acc_row = conn.execute(
+                        "SELECT id FROM accounts WHERE session_path = ? LIMIT 1",
+                        (session_path,),
+                    ).fetchone()
+                    if acc_row is not None:
+                        current_acc_id = int(acc_row[0])
+                        msg_rows = conn.execute(
+                            """
+                            SELECT m.sent_at
+                            FROM messages m
+                            JOIN dialogs d ON d.id = m.dialog_id
+                            WHERE d.account_id = ?
+                              AND d.peer_id = ?
+                              AND m.direction = 'in'
+                              AND m.sent_at IS NOT NULL
+                              AND trim(m.sent_at) != ''
+                            ORDER BY m.sent_at DESC
+                            LIMIT 5
+                            """,
+                            (current_acc_id, int(peer_key)),
+                        ).fetchall()
+                        for msg_row in msg_rows:
+                            if not msg_row or not msg_row[0]:
+                                continue
+                            ts_val = _parse_iso_ts(str(msg_row[0]))
+                            if ts_val is not None and -300.0 <= (now_ts - ts_val) <= WA_CSW_WINDOW_SECONDS:
+                                return True
+            except (sqlite3.Error, OSError):
+                current_acc_id = None
+
+        # Fail-closed in-memory check: require valid parsed sent_at AND matching account/session ownership.
+        for row in reversed(self.history.get(peer_key, [])):
+            if str(row.get("direction") or "").lower() != "in":
+                continue
+            row_sess = str(row.get("session_path") or "").strip()
+            row_acc = row.get("account_id")
+            if not row_sess and row_acc is None:
+                continue
+            if row_sess and row_sess != session_path:
+                continue
+            if row_acc is not None:
+                try:
+                    row_acc_int = int(row_acc)
+                except (TypeError, ValueError):
+                    continue
+                if current_acc_id is None or row_acc_int != current_acc_id:
+                    continue
+            ts_val = _parse_iso_ts(row.get("sent_at"))
+            if ts_val is None:
+                continue
+            if -300.0 <= (now_ts - ts_val) <= WA_CSW_WINDOW_SECONDS:
+                return True
+        return False
+
+    async def _handle_error_463(self, session_path: str, exc: Exception) -> None:
+        reason = f"WA Error 463 instant stop (timelock/no-retry): {exc}"
+        self._sync_db_account_state(session_path, cooldown_reason=reason)
+        await self._close(session_path)
+        self._pending[session_path] = {
+            "state": "cooldown",
+            "cooldown_reason": reason,
+            "cooldown_until_ts": time.time() + WA_COOLDOWN_DEFAULT_HOURS * 3600.0,
+        }
+        raise WhatsAppProtocol463Error(reason) from exc
 
     async def _close(self, session_path: str) -> None:
         client = self._neonize_clients.pop(session_path, None)
@@ -602,6 +1097,7 @@ class WhatsAppGateway(TelegramGateway):
                         "sent_at": sent_at_val,
                         "direction": "out" if is_from_me else "in",
                         "peer_type": "user",
+                        "session_path": session_path,
                     }
                     self.history.setdefault(peer_id, []).append(dict(payload))
                     if is_from_me:
@@ -624,6 +1120,8 @@ class WhatsAppGateway(TelegramGateway):
                     await client.stop()
                 except Exception:
                     pass
+            if is_wa_error_463(exc):
+                await self._handle_error_463(session_path, exc)
             raise GatewayError(
                 f"Не удалось подключиться к WhatsApp WebSocket: {exc}"
             ) from exc
@@ -777,6 +1275,16 @@ class WhatsAppGateway(TelegramGateway):
             }[forced]
             return {"health": forced, "last_error": text}
 
+        in_cd, cd_reason = self._is_session_in_cooldown(session_path)
+        if in_cd:
+            return {
+                "health": "frozen",
+                "last_error": str(
+                    cd_reason
+                    or "Аккаунт WhatsApp на cooldown (Error 463 / circuit breaker)"
+                ),
+            }
+
         pending = self._pending.get(session_path) or {}
         if pending.get("state") == "unauthorized":
             return {
@@ -917,6 +1425,8 @@ class WhatsAppGateway(TelegramGateway):
                 timeout=12.0,
             )
         except Exception as exc:
+            if is_wa_error_463(exc):
+                await self._handle_error_463(session_path, exc)
             raise GatewayError(
                 f"Не удалось проверить номера в WhatsApp (IsOnWhatsApp): {exc}"
             ) from exc
@@ -1017,22 +1527,49 @@ class WhatsAppGateway(TelegramGateway):
         reply_to=None,
         simulate_typing: bool = True,
         image_path: str | None = None,
+        *,
+        is_cold_outreach: bool | None = None,
+        active_inbound_csw: bool = False,
     ) -> dict:
         del image_path
         body = (text or "").strip()
         if not body:
             raise GatewayError("Напишите сообщение")
 
+        in_cd, cd_reason = self._is_session_in_cooldown(session_path)
+        if in_cd:
+            raise WhatsAppProtocol463Error(
+                f"Аккаунт WhatsApp на cooldown/паузе (отправка заблокирована): {cd_reason}"
+            )
+
         if _inspect_whatsmeow_db(session_path) is None:
             raise GatewayError(
                 "Сессия WhatsApp не авторизована: отправка невозможна"
             )
 
-        target_digits = re.sub(r"\D", "", str(peer_id or ""))[-15:]
+        raw_peer_str = str(peer_id or "").strip()
+        target_digits = _normalize_wa_e164_digits(raw_peer_str)[-15:]
         if len(target_digits) < 7:
             raise GatewayError("Некорректный номер получателя WhatsApp")
 
         peer_key = int(target_digits[-15:])
+
+        if is_cold_outreach is not False:
+            has_csw = bool(active_inbound_csw) or self._has_active_inbound_csw(
+                session_path, peer_key
+            )
+            us_blocked, us_reason = is_us_cold_wa_blocked(
+                raw_peer_str, active_inbound_csw=has_csw
+            )
+            if not us_blocked:
+                us_blocked, us_reason = is_us_cold_wa_blocked(
+                    f"+{target_digits}", active_inbound_csw=has_csw
+                )
+            if us_blocked:
+                raise GatewayError(
+                    f"Холодная отправка WhatsApp на +1 US/NANPA запрещена (Meta Error 131049): +{target_digits} ({us_reason})"
+                )
+
         client = await self._ensure_neonize_client(session_path, fresh_qr=False)
 
         if target_digits not in self._verified_wa_numbers:
@@ -1096,6 +1633,8 @@ class WhatsAppGateway(TelegramGateway):
         try:
             send_resp = await client.send_message(target_jid_str, body)
         except Exception as exc:
+            if is_wa_error_463(exc):
+                await self._handle_error_463(session_path, exc)
             raise GatewayError(f"Ошибка отправки в WhatsApp: {exc}") from exc
 
         external_message_id = str(getattr(send_resp, "ID", "") or "").strip()
@@ -1131,6 +1670,7 @@ class WhatsAppGateway(TelegramGateway):
             "direction": "out",
             "reply_to_telegram_message_id": int(reply_to) if reply_to else None,
             "presence": "composing" if simulate_typing else "available",
+            "session_path": session_path,
         }
         self.history.setdefault(peer_key, []).append(dict(record))
         return record

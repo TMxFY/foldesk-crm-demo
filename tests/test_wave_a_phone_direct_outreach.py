@@ -62,6 +62,7 @@ def _insert_tg_account(
     tg_uid: int,
     tg_username: str,
     daily_limit: int = 20,
+    access_scope: str = "workspace",
 ) -> int:
     now = utc_now()
     cur = conn.execute(
@@ -69,10 +70,10 @@ def _insert_tg_account(
         INSERT INTO accounts (
             phone, session_path, status, telegram_user_id,
             telegram_username, telegram_name, created_at,
-            health, updated_at, daily_limit, sent_today, provider
-        ) VALUES (?, ?, 'connected', ?, ?, ?, ?, 'active', ?, ?, 0, 'telegram')
+            health, updated_at, daily_limit, sent_today, access_scope, provider
+        ) VALUES (?, ?, 'connected', ?, ?, ?, ?, 'active', ?, ?, 0, ?, 'telegram')
         """,
-        (phone, session_path, tg_uid, tg_username, tg_username, now, now, daily_limit),
+        (phone, session_path, tg_uid, tg_username, tg_username, now, now, daily_limit, access_scope),
     )
     conn.commit()
     return int(cur.lastrowid)
@@ -345,6 +346,7 @@ def test_outreach_phone_direct_send_fallback_cap_rotation_and_identity_sync(isol
         tg_uid=90001,
         tg_username="sender_one",
         daily_limit=30,
+        access_scope="phone_disposable",
     )
     acc2 = _insert_tg_account(
         conn,
@@ -353,6 +355,7 @@ def test_outreach_phone_direct_send_fallback_cap_rotation_and_identity_sync(isol
         tg_uid=90002,
         tg_username="sender_two",
         daily_limit=30,
+        access_scope="phone_disposable",
     )
 
     camp = create_campaign(
@@ -593,7 +596,7 @@ def test_outreach_phone_direct_send_fallback_cap_rotation_and_identity_sync(isol
 
 
 def test_wave_a_leadgen_settings_defaults_and_ro_fallback_normalization() -> None:
-    assert DEFAULT_LEADGEN_CONFIG["enrichment"]["daily_budget_cap_usd"] == 10.0
+    assert DEFAULT_LEADGEN_CONFIG["enrichment"]["daily_budget_cap_usd"] == 25.0
     assert DEFAULT_LEADGEN_CONFIG["whales"]["max_dms_per_company"] == 3
     assert DEFAULT_LEADGEN_CONFIG["whales"]["phone_tg_checker_daily_limit"] == 200
     assert DEFAULT_LEADGEN_CONFIG["whales"]["allow_phone_checker_ro_fallback"] is True
