@@ -16,7 +16,8 @@ import re
 import signal
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -125,6 +126,7 @@ ARABIC_GCC_SEARCH_QUERIES = (
 )
 CAP = int(os.getenv("META_ADS_CAP", "80"))
 SEEN_DAYS = 90
+CREATIVE_FATIGUE_THRESHOLD_DAYS = 21
 _NON_PERSONAL_TG_SUFFIXES = (
     "_official",
     "official",
@@ -656,6 +658,152 @@ def extract_social_metadata(item: dict, snapshot: dict) -> dict[str, str]:
     }
 
 
+_AD_START_EPOCH_MIN = 946_684_800.0   # 2000-01-01T00:00:00Z
+_AD_START_EPOCH_MAX = 4_102_444_800.0  # 2100-01-01T00:00:00Z
+_AD_DATE_STRPTIME_FORMATS = (
+    "%Y-%m-%d",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y/%m/%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%d %b %Y",
+    "%d %B %Y",
+    "%b %d %Y",
+    "%B %d %Y",
+)
+
+
+def _parse_ad_start_datetime_utc(start_date_raw: Any) -> datetime | None:
+    """Parse Meta Ad Library start_date / ad_delivery_start_time into UTC datetime."""
+    if start_date_raw is None or isinstance(start_date_raw, bool):
+        return None
+    if isinstance(start_date_raw, datetime):
+        return (
+            start_date_raw.replace(tzinfo=timezone.utc)
+            if start_date_raw.tzinfo is None
+            else start_date_raw.astimezone(timezone.utc)
+        )
+    if isinstance(start_date_raw, date):
+        return datetime(start_date_raw.year, start_date_raw.month, start_date_raw.day, tzinfo=timezone.utc)
+
+    if isinstance(start_date_raw, (int, float)):
+        ts = float(start_date_raw)
+        if ts > 1e11:
+            ts /= 1000.0
+        if _AD_START_EPOCH_MIN <= ts <= _AD_START_EPOCH_MAX:
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
+
+    text = str(start_date_raw or "").strip()
+    if not text:
+        return None
+
+    # Numeric epoch string (seconds or milliseconds)
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        try:
+            ts = float(text)
+        except ValueError:
+            return None
+        if ts > 1e11:
+            ts /= 1000.0
+        if _AD_START_EPOCH_MIN <= ts <= _AD_START_EPOCH_MAX:
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
+
+    # ISO-8601 (YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ, +0000 / +00:00)
+    iso_cand = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+    if iso_cand.endswith(("Z", "z")):
+        iso_cand = iso_cand[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(iso_cand)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
+    for fmt in _AD_DATE_STRPTIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed is not None:
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        pass
+
+    return None
+
+
+def compute_creative_fatigue_days(
+    start_date_raw: Any,
+    *,
+    now_utc: datetime | None = None,
+) -> int | None:
+    """Return whole days an active ad creative has been running until now_utc (None if unparseable)."""
+    start_dt = _parse_ad_start_datetime_utc(start_date_raw)
+    if start_dt is None:
+        return None
+    if now_utc is None:
+        ref_dt = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        ref_dt = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        ref_dt = now_utc.astimezone(timezone.utc)
+    delta_days = int((ref_dt - start_dt).total_seconds() // 86400)
+    return max(0, delta_days)
+
+
+def _extract_ad_start_date_raw(item: dict, snapshot: dict) -> Any:
+    for container in (item, snapshot):
+        if not isinstance(container, dict):
+            continue
+        for key in (
+            "ad_delivery_start_time",
+            "adDeliveryStartTime",
+            "start_date",
+            "startDate",
+            "start_date_formatted",
+            "start_date_string",
+        ):
+            val = container.get(key)
+            if val is not None and not isinstance(val, bool) and str(val).strip() != "":
+                return val
+    for container in (item, snapshot):
+        if not isinstance(container, dict):
+            continue
+        for key in ("creation_time", "created_time"):
+            val = container.get(key)
+            if val is not None and not isinstance(val, bool) and str(val).strip() != "":
+                return val
+    return None
+
+
+def _item_active_ads_count(item: dict, snapshot: dict) -> int:
+    for container in (item, snapshot):
+        if not isinstance(container, dict):
+            continue
+        for key in ("active_video_ads_count", "collation_count", "collationCount"):
+            raw = container.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+    return 1
+
+
 def _is_video_ad(item: dict) -> bool:
     if item.get("is_active") is False or item.get("isActive") is False:
         return False
@@ -672,7 +820,12 @@ def _is_video_ad(item: dict) -> bool:
     return False
 
 
-def parse_ad_candidates(payload: dict | None, *, country_code: str = "") -> list[dict]:
+def parse_ad_candidates(
+    payload: dict | None,
+    *,
+    country_code: str = "",
+    now_utc: datetime | None = None,
+) -> list[dict]:
     if not isinstance(payload, dict):
         return []
     output = payload.get("output") if isinstance(payload.get("output"), dict) else payload
@@ -687,6 +840,9 @@ def parse_ad_candidates(payload: dict | None, *, country_code: str = "") -> list
         return []
     default_cc = str(country_code or "").strip().upper() or "US"
     candidates: list[dict] = []
+    adv_stats: dict[str, dict[str, Any]] = {}
+    cand_adv_keys: list[str] = []
+
     for item in items:
         if not isinstance(item, dict) or not _is_video_ad(item):
             continue
@@ -715,6 +871,30 @@ def parse_ad_candidates(payload: dict | None, *, country_code: str = "") -> list
             what_they_do = f"Active Meta video ads ({cta_text}): {body_text}"[:200]
         else:
             what_they_do = f"Active Meta video ads ({cta_text})"[:200]
+
+        start_raw = _extract_ad_start_date_raw(item, snapshot)
+        start_dt = _parse_ad_start_datetime_utc(start_raw)
+        fatigue_days = compute_creative_fatigue_days(start_dt, now_utc=now_utc) if start_dt is not None else None
+        ad_start_iso = start_dt.date().isoformat() if start_dt is not None else ""
+        item_ad_count = _item_active_ads_count(item, snapshot)
+
+        adv_key = (
+            f"fb:{social['fb_page_id']}"
+            if social["fb_page_id"]
+            else (f"dom:{domain.casefold()}" if domain else f"name:{page_name.casefold()}")
+        )
+        agg = adv_stats.get(adv_key)
+        if agg is None:
+            agg = {"count": 0, "max_fatigue_days": None, "earliest_start_date": ""}
+            adv_stats[adv_key] = agg
+        agg["count"] += item_ad_count
+        if fatigue_days is not None and (
+            agg["max_fatigue_days"] is None or fatigue_days > agg["max_fatigue_days"]
+        ):
+            agg["max_fatigue_days"] = fatigue_days
+            agg["earliest_start_date"] = ad_start_iso
+
+        cand_adv_keys.append(adv_key)
         candidates.append({
             "page_name": page_name,
             "domain": domain,
@@ -728,8 +908,42 @@ def parse_ad_candidates(payload: dict | None, *, country_code: str = "") -> list
             "instagram_handle": social["instagram_handle"],
             "instagram_url": social["instagram_url"],
             "country_code": item_cc,
+            "creative_fatigue_days": fatigue_days,
+            "is_fatigued_creative": bool(
+                fatigue_days is not None and fatigue_days >= CREATIVE_FATIGUE_THRESHOLD_DAYS
+            ),
+            "active_video_ads_count": item_ad_count,
+            "ad_start_date": ad_start_iso,
         })
+
+    for cand, adv_key in zip(candidates, cand_adv_keys):
+        agg = adv_stats[adv_key]
+        max_fatigue = agg["max_fatigue_days"]
+        cand["creative_fatigue_days"] = max_fatigue
+        cand["is_fatigued_creative"] = bool(
+            max_fatigue is not None and max_fatigue >= CREATIVE_FATIGUE_THRESHOLD_DAYS
+        )
+        cand["active_video_ads_count"] = max(1, int(agg["count"]))
+        if agg["earliest_start_date"]:
+            cand["ad_start_date"] = agg["earliest_start_date"]
+
     return candidates
+
+
+def _call_parse_ad_candidates(
+    payload: dict | None,
+    *,
+    country_code: str,
+    now_utc: datetime | None,
+) -> list[dict]:
+    try:
+        sig = inspect.signature(parse_ad_candidates)
+    except (TypeError, ValueError):
+        return parse_ad_candidates(payload, country_code=country_code)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if "now_utc" in sig.parameters or has_var_kw:
+        return parse_ad_candidates(payload, country_code=country_code, now_utc=now_utc)
+    return parse_ad_candidates(payload, country_code=country_code)
 
 
 def _default_search(query: str, country: str = "US") -> dict | None:
@@ -1040,6 +1254,11 @@ def collect(
     store_resolver_fn=None,
 ) -> tuple[list[dict], dict[str, str]]:
     today = day or date.today()
+    ref_now_utc = (
+        datetime(today.year, today.month, today.day, 23, 59, 59, tzinfo=timezone.utc)
+        if day is not None
+        else datetime.now(timezone.utc)
+    )
     current = fresh_seen(seen or {}, today)
     stamp = today.isoformat()
     caller = _default_search if search_fn is None else search_fn
@@ -1091,7 +1310,7 @@ def collect(
                 payload = _call_search(caller, query, country)
             except Exception:
                 payload = None
-            for cand in parse_ad_candidates(payload, country_code=country):
+            for cand in _call_parse_ad_candidates(payload, country_code=country, now_utc=ref_now_utc):
                 if len(rows) >= cap or _deadline_expired(deadline):
                     stopped = True
                     break
@@ -1225,6 +1444,21 @@ def collect(
                     )
                 )
                 provider = "telegram" if username else ("whatsapp" if wa_url else "")
+                fatigue_days = cand.get("creative_fatigue_days")
+                is_fatigued = bool(
+                    cand.get("is_fatigued_creative")
+                    if "is_fatigued_creative" in cand
+                    else (fatigue_days is not None and int(fatigue_days) >= CREATIVE_FATIGUE_THRESHOLD_DAYS)
+                )
+                active_video_ads_count = max(1, int(cand.get("active_video_ads_count") or 1))
+                ad_start_date = str(cand.get("ad_start_date") or "").strip()
+                extra_meta: dict[str, Any] = {
+                    "creative_fatigue_days": fatigue_days,
+                    "is_fatigued_creative": is_fatigued,
+                    "active_video_ads_count": active_video_ads_count,
+                }
+                if ad_start_date:
+                    extra_meta["ad_start_date"] = ad_start_date
                 row = {
                     "id": f"meta_ads:{slug}",
                     "name": page_name,
@@ -1258,6 +1492,10 @@ def collect(
                     "monetization": "subscription",
                     "icp_match": True,
                     "lead_tier": "A",
+                    "creative_fatigue_days": fatigue_days,
+                    "is_fatigued_creative": is_fatigued,
+                    "active_video_ads_count": active_video_ads_count,
+                    "extra": extra_meta,
                 }
                 rows.append(row)
                 current[name_key] = stamp
