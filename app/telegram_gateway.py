@@ -19,9 +19,53 @@ from urllib.parse import unquote, urlparse
 
 from datetime import datetime, timezone
 
-from app.db import DEFAULT_DB, resolve_session, utc_now
+from app.db import DEFAULT_DB, INBOX_MEDIA_DIR, resolve_session, utc_now
 
 logger = logging.getLogger(__name__)
+
+_LIVE_STT_MEDIA_TYPES = ("voice", "video_note")
+_LIVE_STT_MAX_MEDIA_BYTES = 10 * 1024 * 1024  # 10 MB
+_LIVE_STT_DOWNLOAD_TIMEOUT = 12.0
+
+
+def _has_stt_api_key() -> bool:
+    return bool(
+        (os.environ.get("GROQ_API_KEY") or "").strip()
+        or (os.environ.get("OPENAI_API_KEY") or "").strip()
+    )
+
+
+def _extract_message_media_size(msg) -> int | None:
+    doc = getattr(msg, "document", None) or getattr(getattr(msg, "media", None), "document", None)
+    raw_size = getattr(doc, "size", None) if doc is not None else None
+    if raw_size is None:
+        file_obj = getattr(msg, "file", None)
+        raw_size = getattr(file_obj, "size", None) if file_obj is not None else None
+    if raw_size is None:
+        return None
+    try:
+        return int(raw_size)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_live_media_ext(
+    media_type: str, media_filename: str | None, media_mime: str | None
+) -> str:
+    if media_filename:
+        suffix = Path(str(media_filename)).suffix.lower()
+        if suffix in (".ogg", ".oga", ".mp4", ".wav", ".mp3", ".webm", ".m4a"):
+            return suffix
+    mime = str(media_mime or "").strip().lower()
+    if "mp4" in mime or media_type == "video_note":
+        return ".mp4"
+    if "mpeg" in mime or "mp3" in mime:
+        return ".mp3"
+    if "wav" in mime:
+        return ".wav"
+    if "webm" in mime:
+        return ".webm"
+    return ".ogg"
 
 
 def _should_use_global_db_fallback(session_path: str | None = None) -> bool:
@@ -4326,8 +4370,137 @@ class TelethonGateway(TelegramGateway):
         rows.reverse()
         return rows[-cap:]
 
+    async def _maybe_cache_live_voice_media(
+        self, payload: dict, message, *, client=None
+    ) -> None:
+        """Timeout-bounded, non-blocking cache of inbound voice/video_note <= 10 MB for auto-STT."""
+        media_type = str(payload.get("media_type") or "").strip().lower()
+        if media_type not in _LIVE_STT_MEDIA_TYPES:
+            return
+        if not _has_stt_api_key():
+            return
+        declared_size = _extract_message_media_size(message)
+        if declared_size is not None and (
+            declared_size <= 0 or declared_size > _LIVE_STT_MAX_MEDIA_BYTES
+        ):
+            return
+
+        client_dl = getattr(client, "download_media", None) if client is not None else None
+        msg_dl = getattr(message, "download_media", None)
+        if not callable(client_dl) and not callable(msg_dl):
+            return
+
+        peer_id = int(payload.get("telegram_user_id") or 0)
+        tg_mid = int(payload.get("telegram_message_id") or 0)
+        if peer_id <= 0 or tg_mid <= 0:
+            return
+
+        ext = _safe_live_media_ext(
+            media_type,
+            payload.get("media_filename"),
+            payload.get("media_mime"),
+        )
+        dest_name = f"live_{media_type}_{peer_id}_{tg_mid}{ext}"
+        media_dir = Path(INBOX_MEDIA_DIR)
+        dest_path = media_dir / dest_name
+
+        try:
+            if dest_path.is_file():
+                existing_size = dest_path.stat().st_size
+                if 0 < existing_size <= _LIVE_STT_MAX_MEDIA_BYTES:
+                    cached_bytes = await asyncio.to_thread(dest_path.read_bytes)
+                    if 0 < len(cached_bytes) <= _LIVE_STT_MAX_MEDIA_BYTES:
+                        payload["media_url"] = f"/media/inbox/{dest_path.name}"
+                        payload["media_path"] = str(dest_path)
+                        payload["media_bytes"] = cached_bytes
+                        return
+        except OSError:
+            pass
+
+        try:
+            env_timeout = float(
+                os.environ.get("CRMTG_LIVE_STT_DOWNLOAD_TIMEOUT") or _LIVE_STT_DOWNLOAD_TIMEOUT
+            )
+        except (TypeError, ValueError):
+            env_timeout = _LIVE_STT_DOWNLOAD_TIMEOUT
+        rpc_cap = float(
+            getattr(self, "_rpc_timeout", _LIVE_STT_DOWNLOAD_TIMEOUT)
+            or _LIVE_STT_DOWNLOAD_TIMEOUT
+        )
+        dl_timeout = max(0.05, min(env_timeout, rpc_cap))
+
+        tmp_path = media_dir / f".tmp_{dest_name}.{os.getpid()}.{time.monotonic_ns()}.part"
+        try:
+            await asyncio.to_thread(media_dir.mkdir, parents=True, exist_ok=True)
+            dl_call = (
+                client_dl(message, file=str(tmp_path))
+                if callable(client_dl)
+                else msg_dl(file=str(tmp_path))
+            )
+            if inspect.isawaitable(dl_call):
+                saved = await asyncio.wait_for(dl_call, timeout=dl_timeout)
+            else:
+                saved = dl_call
+            if not saved:
+                return
+
+            raw_bytes: bytes | None = None
+            if isinstance(saved, (bytes, bytearray, memoryview)):
+                cand_bytes = bytes(saved)
+                if 0 < len(cand_bytes) <= _LIVE_STT_MAX_MEDIA_BYTES:
+                    raw_bytes = cand_bytes
+                    await asyncio.to_thread(tmp_path.write_bytes, raw_bytes)
+                    await asyncio.to_thread(tmp_path.replace, dest_path)
+            else:
+                saved_path = Path(str(saved))
+                if saved_path.is_file():
+                    file_size = saved_path.stat().st_size
+                    if 0 < file_size <= _LIVE_STT_MAX_MEDIA_BYTES:
+                        raw_bytes = await asyncio.to_thread(saved_path.read_bytes)
+                        if saved_path.resolve() == tmp_path.resolve() or (
+                            saved_path.parent.resolve() == media_dir.resolve()
+                            and saved_path.name.startswith(".tmp_")
+                        ):
+                            await asyncio.to_thread(saved_path.replace, dest_path)
+                        elif saved_path.resolve() != dest_path.resolve():
+                            await asyncio.to_thread(shutil.copyfile, saved_path, dest_path)
+                    elif saved_path.name.startswith(".tmp_"):
+                        try:
+                            saved_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+            if raw_bytes and 0 < len(raw_bytes) <= _LIVE_STT_MAX_MEDIA_BYTES and dest_path.is_file():
+                payload["media_url"] = f"/media/inbox/{dest_path.name}"
+                payload["media_path"] = str(dest_path)
+                payload["media_bytes"] = raw_bytes
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(
+                "Live %s media download timed out after %.2fs (peer_id=%s mid=%s)",
+                media_type,
+                dl_timeout,
+                peer_id,
+                tg_mid,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Live %s media cache skipped (peer_id=%s mid=%s): %s",
+                media_type,
+                peer_id,
+                tg_mid,
+                exc,
+            )
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     async def _private_payload(
-        self, event, *, is_edit: bool = False, allow_outgoing: bool = False
+        self, event, *, is_edit: bool = False, allow_outgoing: bool = False, client=None
     ):
         # Groups and channels are not the inbox. Outgoing requires allow_outgoing=True.
         if not getattr(event, "is_private", False):
@@ -4441,6 +4614,9 @@ class TelethonGateway(TelegramGateway):
         }
         if is_edit:
             payload["is_edit"] = True
+        elif not is_out and media_info["media_type"] in _LIVE_STT_MEDIA_TYPES:
+            dl_client = client if client is not None else getattr(event, "client", None)
+            await self._maybe_cache_live_voice_media(payload, message, client=dl_client)
         return payload
 
     async def mark_dialog_read(
@@ -4529,7 +4705,7 @@ class TelethonGateway(TelegramGateway):
             self._loop = asyncio.get_running_loop()
 
             async def handler(event):
-                payload = await self._private_payload(event)
+                payload = await self._private_payload(event, client=client)
                 if payload is None:
                     return
                 await on_message(payload)

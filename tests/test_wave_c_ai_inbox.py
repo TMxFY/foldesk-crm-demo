@@ -674,3 +674,210 @@ def test_sla_breaches_dedup_alerts_and_inbox_chips_hot_sla_and_ghosting(tmp_path
     assert counts["hot_sla"] == 2
     assert counts["ghosting_rescue"] == 1
     conn.close()
+
+
+def test_apply_incoming_auto_stt_local_media_url_fallback_and_live_cache(tmp_path: Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from telethon.tl.types import User
+    import app.inbox as inbox_mod
+    import app.media_pipeline as media_pipe_mod
+    import app.telegram_gateway as tg_gw_mod
+
+    media_dir = tmp_path / "inbox_media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    outside_file = tmp_path / "outside_secret.ogg"
+    outside_file.write_bytes(b"OggS-SECRET-OUTSIDE-DIR")
+    local_voice = media_dir / "lead_voice_901.ogg"
+    local_voice.write_bytes(b"OggS-LOCAL-VOICE-BYTES")
+    local_audio = media_dir / "lead_audio_902.mp3"
+    local_audio.write_bytes(b"ID3-LOCAL-AUDIO-BYTES")
+
+    monkeypatch.setattr(inbox_mod, "INBOX_MEDIA_DIR", media_dir)
+    monkeypatch.setattr(tg_gw_mod, "INBOX_MEDIA_DIR", media_dir)
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    stt_calls: list[tuple[bytes, str]] = []
+
+    def _fake_whisper(file_bytes: bytes, *, filename: str = "audio.ogg") -> dict:
+        stt_calls.append((bytes(file_bytes), filename))
+        if b"AUDIO" in file_bytes:
+            return {
+                "status": "done",
+                "text": "Can you send 3 demo reels and case studies?",
+                "engine": "groq:whisper-large-v3-turbo",
+            }
+        return {
+            "status": "done",
+            "text": "Hey! How much does SoftUGC cost per month?",
+            "engine": "groq:whisper-large-v3-turbo",
+        }
+
+    monkeypatch.setattr(media_pipe_mod, "transcribe_media_whisper", _fake_whisper)
+
+    conn = connect(tmp_path / "local_stt.db")
+    init_db(conn)
+    acc_id = _seed_account(conn)
+    _seed_lead(conn, acc_id, tg_uid=8801, username="voice_whale", name="Voice Whale")
+
+    # 1. Local /media/inbox/... fallback without media_bytes -> reads disk file, transcribes, triages intent!
+    dlg = apply_incoming(
+        conn,
+        acc_id,
+        {
+            "telegram_user_id": 8801,
+            "peer_type": "user",
+            "direction": "in",
+            "username": "voice_whale",
+            "name": "Voice Whale",
+            "telegram_message_id": 901,
+            "text": "",
+            "media_type": "voice",
+            "media_url": "/media/inbox/lead_voice_901.ogg",
+            "sent_at": utc_now(),
+        },
+    )
+    assert len(stt_calls) == 1
+    assert stt_calls[0][0] == b"OggS-LOCAL-VOICE-BYTES"
+    assert stt_calls[0][1] == "lead_voice_901.ogg"
+    assert dlg["ai_intent"] == "pricing_question"
+    mrow = conn.execute(
+        "SELECT transcript_text, transcript_status, transcript_engine FROM messages WHERE dialog_id = ? AND telegram_message_id = 901",
+        (dlg["id"],),
+    ).fetchone()
+    assert mrow["transcript_status"] == "done"
+    assert mrow["transcript_engine"] == "groq:whisper-large-v3-turbo"
+    assert "SoftUGC" in str(mrow["transcript_text"])
+
+    # 2. Safe media_path under INBOX_MEDIA_DIR for media_type='audio' without media_bytes
+    dlg2 = apply_incoming(
+        conn,
+        acc_id,
+        {
+            "telegram_user_id": 8801,
+            "peer_type": "user",
+            "direction": "in",
+            "username": "voice_whale",
+            "name": "Voice Whale",
+            "telegram_message_id": 902,
+            "text": "",
+            "media_type": "audio",
+            "media_path": str(local_audio),
+            "sent_at": utc_now(),
+        },
+    )
+    assert len(stt_calls) == 2
+    assert stt_calls[1][0] == b"ID3-LOCAL-AUDIO-BYTES"
+    assert dlg2["ai_intent"] == "demo_request"
+
+    # 3. Path traversal / outside-directory media_url and media_path MUST be rejected safely!
+    apply_incoming(
+        conn,
+        acc_id,
+        {
+            "telegram_user_id": 8801,
+            "peer_type": "user",
+            "direction": "in",
+            "username": "voice_whale",
+            "name": "Voice Whale",
+            "telegram_message_id": 903,
+            "text": "",
+            "media_type": "voice",
+            "media_url": "/media/inbox/../outside_secret.ogg",
+            "media_path": str(outside_file),
+            "sent_at": utc_now(),
+        },
+    )
+    assert len(stt_calls) == 2
+
+    # 4. Live TelethonGateway._private_payload caches inbound voice <= 10 MB, skips > 10 MB, and bounds timeout
+    gw = tg_gw_mod.TelethonGateway()
+    gw._rpc_timeout = 0.15
+    peer_user = User(id=8801, first_name="Voice", last_name="Whale", username="voice_whale")
+
+    async def _mk_voice_event(msg_id: int, size: int, dl_fn):
+        msg = SimpleNamespace(
+            id=msg_id,
+            out=False,
+            message=None,
+            date=datetime.now(timezone.utc),
+            edit_date=None,
+            reply_to=None,
+            voice=True,
+            video_note=False,
+            sticker=None,
+            gif=None,
+            photo=None,
+            document=SimpleNamespace(mime_type="audio/ogg", size=size, attributes=[]),
+            file=SimpleNamespace(mime_type="audio/ogg", name=None, size=size, duration=4),
+            entities=[],
+        )
+        fake_client = SimpleNamespace(download_media=dl_fn)
+
+        async def _get_sender():
+            return peer_user
+
+        ev = SimpleNamespace(
+            is_private=True,
+            is_group=False,
+            is_channel=False,
+            message=msg,
+            client=fake_client,
+            get_sender=_get_sender,
+        )
+        return await gw._private_payload(ev, client=fake_client)
+
+    async def _fast_dl(_msg, file: str):
+        Path(file).write_bytes(b"OggS-LIVE-CACHED-VOICE")
+        return file
+
+    live_payload = asyncio.run(_mk_voice_event(910, 22, _fast_dl))
+    assert live_payload is not None
+    assert live_payload["media_bytes"] == b"OggS-LIVE-CACHED-VOICE"
+    assert live_payload["media_url"] == "/media/inbox/live_voice_8801_910.ogg"
+    assert Path(live_payload["media_path"]).is_file()
+
+    # Full live pipe: payload from TelethonGateway -> apply_incoming -> auto-STT -> DB transcript & intent
+    dlg_live = apply_incoming(conn, acc_id, live_payload)
+    assert len(stt_calls) == 3
+    assert stt_calls[2][0] == b"OggS-LIVE-CACHED-VOICE"
+    assert dlg_live["ai_intent"] == "pricing_question"
+
+    # Oversized > 10 MB must NOT invoke download_media
+    dl_called_oversize = False
+
+    async def _should_not_dl(_msg, file: str):
+        nonlocal dl_called_oversize
+        dl_called_oversize = True
+        return file
+
+    big_payload = asyncio.run(_mk_voice_event(911, 11 * 1024 * 1024, _should_not_dl))
+    assert big_payload is not None
+    assert dl_called_oversize is False
+    assert "media_bytes" not in big_payload
+
+    # Slow download must time out quickly without hanging or raising
+    async def _slow_dl(_msg, file: str):
+        await asyncio.sleep(2.0)
+        return file
+
+    slow_payload = asyncio.run(_mk_voice_event(912, 1024, _slow_dl))
+    assert slow_payload is not None
+    assert "media_bytes" not in slow_payload
+
+    # Without GROQ_API_KEY / OPENAI_API_KEY, live gateway skips media download completely
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    dl_called_no_key = False
+
+    async def _should_not_dl_nokey(_msg, file: str):
+        nonlocal dl_called_no_key
+        dl_called_no_key = True
+        return file
+
+    nokey_payload = asyncio.run(_mk_voice_event(913, 512, _should_not_dl_nokey))
+    assert nokey_payload is not None
+    assert dl_called_no_key is False
+    assert "media_bytes" not in nokey_payload
+    conn.close()
