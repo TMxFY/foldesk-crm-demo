@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Plus, Search, X } from "lucide-react";
+import { Check, CheckCheck, Plus, Search, X } from "lucide-react";
 import {
   addLeadNoteApi,
   apiFetch,
@@ -18,6 +18,17 @@ type PipeLead = LeadItem & {
   last_message_at?: string | null;
   segment?: string | null;
   is_waiting_our_answer?: boolean;
+  read_status?: "replied" | "read" | "unread" | "not_sent";
+  last_message_is_read?: boolean | null;
+  read_at?: string | null;
+  read_outbox_max_id?: number;
+};
+
+type InboxMapEntry = {
+  dialogId: number;
+  avatarUrl?: string;
+  lastMessageIsRead?: boolean;
+  lastFromPeer?: number;
 };
 
 type PipeMode = "kanban" | "table";
@@ -129,6 +140,48 @@ function renderVideoChip(videoStatus: string | null | undefined) {
   return null;
 }
 
+function renderLeadReadChip(
+  lead: PipeLead,
+  inboxInfo?: { lastMessageIsRead?: boolean; lastFromPeer?: number },
+  showTime?: boolean,
+) {
+  if (lead.read_status === "replied") {
+    return (
+      <span className="read-pill-sm is-replied" title="Лид ответил">
+        <CheckCheck size={11} strokeWidth={2.3} aria-hidden="true" /> Ответил
+      </span>
+    );
+  }
+  if (
+    lead.read_status === "read" ||
+    lead.last_message_is_read === true ||
+    (inboxInfo?.lastFromPeer === 0 && inboxInfo?.lastMessageIsRead === true)
+  ) {
+    const timeLabel = showTime && lead.read_at ? formatShortTime(lead.read_at) : "";
+    return (
+      <span
+        className="read-pill-sm is-read"
+        title={lead.read_at ? `Прочитал: ${lead.read_at}` : "Лид прочитал сообщение"}
+      >
+        <CheckCheck size={11} strokeWidth={2.3} aria-hidden="true" /> Прочитал
+        {timeLabel ? ` · ${timeLabel}` : ""}
+      </span>
+    );
+  }
+  if (
+    lead.read_status === "unread" ||
+    lead.last_message_is_read === false ||
+    (inboxInfo?.lastFromPeer === 0 && inboxInfo?.lastMessageIsRead === false)
+  ) {
+    return (
+      <span className="read-pill-sm is-unread" title="Отправлено, лид ещё не прочитал">
+        <Check size={11} strokeWidth={2.2} aria-hidden="true" /> Не прочитал
+      </span>
+    );
+  }
+  return null;
+}
+
 function normalizeWebsiteHref(raw: string | null | undefined): string | undefined {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return undefined;
@@ -151,7 +204,7 @@ function normalizeSocialHref(raw: string | null | undefined, kind: "tg" | "ig"):
 export function PipelineV7() {
   const [leads, setLeads] = useState<PipeLead[]>([]);
   const [stages, setStages] = useState<StageItem[]>([]);
-  const [inboxMap, setInboxMap] = useState<Record<number, { dialogId: number; avatarUrl?: string }>>({});
+  const [inboxMap, setInboxMap] = useState<Record<number, InboxMapEntry>>({});
   const [loading, setLoading] = useState<boolean>(true);
   const [mode, setMode] = useState<PipeMode>("kanban");
   const [filter, setFilter] = useState<PipeFilter>("all");
@@ -188,7 +241,15 @@ export function PipelineV7() {
       const [leadsRes, stagesRes, inboxRes] = await Promise.all([
         fetchLeadsApi(),
         fetchStagesApi().catch(() => []),
-        apiFetch<{ dialogs?: Array<{ id?: number; lead_id?: number | null; avatar_url?: string | null }> }>(
+        apiFetch<{
+          dialogs?: Array<{
+            id?: number;
+            lead_id?: number | null;
+            avatar_url?: string | null;
+            last_message_is_read?: boolean | null;
+            last_from_peer?: number | null;
+          }>;
+        }>(
           "/api/inbox?limit=200&crm_only=1",
         ).catch(() => null),
       ]);
@@ -196,7 +257,7 @@ export function PipelineV7() {
       if (Array.isArray(stagesRes) && stagesRes.length) {
         setStages(stagesRes);
       }
-      const nextMap: Record<number, { dialogId: number; avatarUrl?: string }> = {};
+      const nextMap: Record<number, InboxMapEntry> = {};
       const dialogs = Array.isArray(inboxRes?.dialogs) ? inboxRes.dialogs : [];
       for (const dlg of dialogs) {
         const lid = Number(dlg?.lead_id);
@@ -205,6 +266,12 @@ export function PipelineV7() {
           nextMap[lid] = {
             dialogId: did,
             avatarUrl: typeof dlg?.avatar_url === "string" ? dlg.avatar_url : undefined,
+            lastMessageIsRead:
+              typeof dlg?.last_message_is_read === "boolean" ? dlg.last_message_is_read : undefined,
+            lastFromPeer:
+              dlg?.last_from_peer != null && Number.isFinite(Number(dlg.last_from_peer))
+                ? Number(dlg.last_from_peer)
+                : undefined,
           };
         }
       }
@@ -555,6 +622,22 @@ export function PipelineV7() {
 
   const drawerAvatarUrl =
     (effDrawerLead ? resolveLeadAvatar(effDrawerLead) : undefined) || safeHref(drawerTg?.avatar_url);
+  const drawerProfileLead = drawerProfile?.lead as PipeLead | null | undefined;
+  const drawerReadLead: PipeLead | null = effDrawerLead
+    ? {
+        ...effDrawerLead,
+        read_status: drawerProfileLead?.read_status ?? effDrawerLead.read_status,
+        last_message_is_read:
+          drawerProfileLead?.last_message_is_read !== undefined
+            ? drawerProfileLead.last_message_is_read
+            : effDrawerLead.last_message_is_read,
+        read_at: drawerProfileLead?.read_at ?? effDrawerLead.read_at,
+        read_outbox_max_id: drawerProfileLead?.read_outbox_max_id ?? effDrawerLead.read_outbox_max_id,
+      }
+    : null;
+  const drawerReadChip = drawerReadLead
+    ? renderLeadReadChip(drawerReadLead, inboxMap[Number(drawerReadLead.id)], true)
+    : null;
 
   return (
     <div className="v7-subview-root">
@@ -735,6 +818,7 @@ export function PipelineV7() {
                       const subLabel =
                         lead.company || normalizeHandle(lead.username) || lead.niche || "Telegram CRM";
                       const vChip = renderVideoChip(lead.video_status);
+                      const readChip = renderLeadReadChip(lead, inboxMap[Number(lead.id)]);
                       const timeLabel = formatShortTime(lead.last_message_at || lead.last_contacted);
                       return (
                         <button
@@ -773,11 +857,23 @@ export function PipelineV7() {
                           </div>
 
                           <div className="kanban-card-meta">
-                            {vChip || (
-                              <span className="kanban-card-source">
-                                {lead.lead_source || "Telegram CRM"}
-                              </span>
-                            )}
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                flexWrap: "wrap",
+                                minWidth: 0,
+                              }}
+                            >
+                              {readChip}
+                              {vChip ||
+                                (!readChip ? (
+                                  <span className="kanban-card-source">
+                                    {lead.lead_source || "Telegram CRM"}
+                                  </span>
+                                ) : null)}
+                            </span>
                             <span className="kanban-card-time">{timeLabel || "—"}</span>
                           </div>
 
@@ -830,10 +926,13 @@ export function PipelineV7() {
                         </div>
                       </td>
                       <td>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          <span className="stage-dot" style={{ background: st.color }} />
-                          {st.label}
-                        </span>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <span className="stage-dot" style={{ background: st.color }} />
+                            {st.label}
+                          </span>
+                          {renderLeadReadChip(lead, inboxMap[Number(lead.id)])}
+                        </div>
                       </td>
                       <td>{renderVideoChip(lead.video_status) || <span style={{ color: "var(--text-muted)" }}>—</span>}</td>
                       <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
@@ -880,6 +979,11 @@ export function PipelineV7() {
                       .filter(Boolean)
                       .join(" · ") || "Telegram CRM"}
                   </div>
+                  {drawerReadChip ? (
+                    <div style={{ marginTop: 6, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {drawerReadChip}
+                    </div>
+                  ) : null}
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
@@ -1097,19 +1201,43 @@ export function PipelineV7() {
                       : dir === "out"
                         ? "var(--accent)"
                         : "var(--text-primary)";
+                  const isOutRead = dir === "out" && Boolean(m.is_read || m.read_at);
+                  const readAtStr = typeof m.read_at === "string" && m.read_at ? m.read_at : null;
                   return (
                     <div key={`msg-${String(m.id ?? idx)}`} className="drawer-msg-preview">
                       <div
                         style={{
                           display: "flex",
                           justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
                           fontSize: 11,
                           color: "var(--text-muted)",
                           marginBottom: 3,
                         }}
                       >
                         <strong style={{ color: senderColor }}>{senderLabel}</strong>
-                        <span>{formatShortTime(String(m.sent_at || ""))}</span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <span>{formatShortTime(String(m.sent_at || ""))}</span>
+                          {dir === "out" ? (
+                            <span
+                              className={`drawer-msg-read${isOutRead ? " is-read" : ""}`}
+                              title={
+                                isOutRead
+                                  ? readAtStr
+                                    ? `Прочитано: ${readAtStr}`
+                                    : "Лид прочитал"
+                                  : "Отправлено, не прочитано"
+                              }
+                            >
+                              {isOutRead ? (
+                                <CheckCheck size={12} strokeWidth={2.3} aria-hidden="true" />
+                              ) : (
+                                <Check size={11} strokeWidth={2.2} aria-hidden="true" />
+                              )}
+                            </span>
+                          ) : null}
+                        </span>
                       </div>
                       <div>{String(m.text || (m.media_type ? `[${m.media_type}]` : "Медиа"))}</div>
                     </div>

@@ -783,3 +783,565 @@ def test_cloud_persistence_skips_presence_typing_and_enforces_vps_cooldown(
     asyncio.run(_run_cooldown_check())
     assert len(recorded_waits) == 1
     assert recorded_waits[0] >= 295.0
+
+
+def test_index_html_uses_dynamic_asset_version_cache_buster(v7_client, tmp_path, monkeypatch):
+    import re
+    from app.main import _compute_static_asset_version
+
+    client, _, _, _ = v7_client
+    expected_v = _compute_static_asset_version()
+    assert re.fullmatch(r"[0-9a-f]{10}", expected_v), f"Unexpected asset_v: {expected_v!r}"
+
+    resp = client.get("/")
+    assert resp.status_code == 200, resp.text
+    html = resp.text
+    assert "20261122acc2" not in html
+    assert "20261124waveb" not in html
+    assert f'/static/app.css?v={expected_v}' in html
+    assert f'/static/inbox-v2/inbox-v2.css?v={expected_v}' in html
+    assert f'/static/app.js?v={expected_v}' in html
+    assert f'/static/inbox-v2/inbox-v2.js?v={expected_v}' in html
+
+    # Fallback to "v7" when static files do not exist
+    monkeypatch.setattr("app.main.BASE", tmp_path / "missing_app_base")
+    assert _compute_static_asset_version() == "v7"
+
+
+def test_leads_and_profile_canonical_read_status(v7_client):
+    client, conn, _, _ = v7_client
+    now = utc_now()
+
+    # Lead 101 (seeded): dialog 201 has last_from_peer=1 -> replied
+    conn.execute("UPDATE dialogs SET read_outbox_max_id = 8003 WHERE id = 201")
+
+    # Lead 102 (seeded): dialog 202 has last_from_peer=0 -> add outgoing msg 8101 & read_outbox_max_id=8101 -> read
+    conn.execute("UPDATE dialogs SET read_outbox_max_id = 8101 WHERE id = 202")
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (310, 202, 8101, 'out', 'Привет Bob, кейсы SoftUGC', '2026-11-28T11:00:00', ?, ?)
+        """,
+        (now, now),
+    )
+
+    # Lead 103: outgoing msg 8202, read_outbox_max_id=8200 -> unread
+    conn.execute(
+        """
+        INSERT INTO leads (
+            id, account_id, telegram_user_id, username, name, status, created_at, updated_at
+        ) VALUES (103, 1, 700103, 'charlie_unread', 'Charlie Unread', 'talking', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO dialogs (
+            id, account_id, peer_type, peer_id, username, title,
+            unread_count, last_message_at, last_message_preview, last_from_peer,
+            read_outbox_max_id, lead_id, created_at, updated_at
+        ) VALUES (203, 1, 'user', 700103, 'charlie_unread', 'Charlie Unread', 0, ?, 'Отправили оффер', 0, 8200, 103, ?, ?)
+        """,
+        (now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (311, 203, 8202, 'out', 'Отправили оффер SoftUGC', '2026-11-28T11:05:00', ?, ?)
+        """,
+        (now, now),
+    )
+
+    # Lead 104: no dialog, no campaign -> not_sent
+    conn.execute(
+        """
+        INSERT INTO leads (
+            id, account_id, telegram_user_id, username, name, status, created_at, updated_at
+        ) VALUES (104, 1, 700104, 'dana_new', 'Dana New', 'new', ?, ?)
+        """,
+        (now, now),
+    )
+
+    # Lead 105: outreach recipient with real read_at and step 1, no dialog -> read (read_at preserved)
+    conn.execute(
+        """
+        INSERT INTO leads (
+            id, account_id, telegram_user_id, username, name, status, created_at, updated_at
+        ) VALUES (105, 1, 700105, 'evan_read_at', 'Evan ReadAt', 'talking', ?, ?)
+        """,
+        (now, now),
+    )
+    r_camp = client.post(
+        "/api/campaigns",
+        json={
+            "name": "Read Status Camp",
+            "account_id": 1,
+            "daily_limit": 20,
+            "steps": [{"step_order": 1, "delay_hours": 0, "template_text": "Привет!"}],
+        },
+    )
+    assert r_camp.status_code == 200, r_camp.text
+    cid = r_camp.json()["id"]
+    real_read_at = "2026-11-29T12:00:00"
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, name,
+            status, current_step, last_sent_at, read_at, created_at, updated_at
+        ) VALUES (?, 105, 700105, 'evan_read_at', 'Evan ReadAt', 'in_progress', 1, ?, ?, ?, ?)
+        """,
+        (cid, now, real_read_at, now, now),
+    )
+    conn.commit()
+
+    expected = {
+        101: ("replied", True, 8003, None),
+        102: ("read", True, 8101, None),
+        103: ("unread", False, 8200, None),
+        104: ("not_sent", None, 0, None),
+        105: ("read", True, 0, real_read_at),
+    }
+
+    r_list = client.get("/api/leads")
+    assert r_list.status_code == 200, r_list.text
+    leads_by_id = {int(item["id"]): item for item in r_list.json()}
+    for lid, (exp_status, exp_is_read, exp_outbox, exp_read_at) in expected.items():
+        row = leads_by_id[lid]
+        assert row["read_status"] == exp_status, (lid, row)
+        assert row["last_message_is_read"] is exp_is_read, (lid, row)
+        assert row["read_outbox_max_id"] == exp_outbox, (lid, row)
+        assert row["read_at"] == exp_read_at, (lid, row)
+
+        r_prof = client.get(f"/api/leads/{lid}/profile")
+        assert r_prof.status_code == 200, r_prof.text
+        prof_lead = r_prof.json()["lead"]
+        assert prof_lead["read_status"] == exp_status, (lid, prof_lead)
+        assert prof_lead["last_message_is_read"] is exp_is_read, (lid, prof_lead)
+        assert prof_lead["read_outbox_max_id"] == exp_outbox, (lid, prof_lead)
+        assert prof_lead["read_at"] == exp_read_at, (lid, prof_lead)
+
+
+def test_campaign_recipients_is_read_from_outbox_and_read_at(v7_client):
+    client, conn, _, _ = v7_client
+    now = utc_now()
+
+    # Dialog 202 (lead 102): read via read_outbox_max_id >= max outgoing tg_id (without read_at)
+    conn.execute("UPDATE dialogs SET read_outbox_max_id = 8305, last_from_peer = 0 WHERE id = 202")
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (320, 202, 8301, 'out', 'Шаг 1 SoftUGC', '2026-11-28T12:00:00', ?, ?)
+        """,
+        (now, now),
+    )
+
+    # Dialog 204 (peer 700204): unread (max_out_tg_id=8402 > read_outbox_max_id=8400)
+    conn.execute(
+        """
+        INSERT INTO dialogs (
+            id, account_id, peer_type, peer_id, username, title,
+            unread_count, last_message_at, last_message_preview, last_from_peer,
+            read_outbox_max_id, lead_id, created_at, updated_at
+        ) VALUES (204, 1, 'user', 700204, 'frank_unread', 'Frank Unread', 0, ?, 'Шаг 1', 0, 8400, NULL, ?, ?)
+        """,
+        (now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (321, 204, 8402, 'out', 'Шаг 1 SoftUGC', '2026-11-28T12:01:00', ?, ?)
+        """,
+        (now, now),
+    )
+
+    r_camp = client.post(
+        "/api/campaigns",
+        json={
+            "name": "Recipient IsRead Check",
+            "account_id": 1,
+            "daily_limit": 25,
+            "steps": [{"step_order": 1, "delay_hours": 0, "template_text": "Привет!"}],
+        },
+    )
+    assert r_camp.status_code == 200, r_camp.text
+    cid = r_camp.json()["id"]
+    real_read_at = "2026-11-29T09:30:00"
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, name,
+            status, current_step, last_sent_at, read_at, created_at, updated_at
+        ) VALUES
+            (?, 102, 700102, 'bob_ecom', 'Bob Ecom', 'in_progress', 1, ?, NULL, ?, ?),
+            (?, NULL, 700204, 'frank_unread', 'Frank Unread', 'in_progress', 1, ?, NULL, ?, ?),
+            (?, NULL, 700205, 'gina_read_at', 'Gina ReadAt', 'in_progress', 1, ?, ?, ?, ?),
+            (?, NULL, 700206, 'hank_replied', 'Hank Replied', 'replied', 1, ?, NULL, ?, ?)
+        """,
+        (
+            cid, now, now, now,
+            cid, now, now, now,
+            cid, now, real_read_at, now, now,
+            cid, now, now, now,
+        ),
+    )
+    conn.commit()
+
+    r_get = client.get(f"/api/campaigns/{cid}")
+    assert r_get.status_code == 200, r_get.text
+    recs_by_uname = {r["username"]: r for r in r_get.json()["recipients"]}
+
+    assert recs_by_uname["bob_ecom"]["is_read"] is True
+    assert recs_by_uname["bob_ecom"]["read_at"] is None
+    assert recs_by_uname["frank_unread"]["is_read"] is False
+    assert recs_by_uname["frank_unread"]["read_at"] is None
+    assert recs_by_uname["gina_read_at"]["is_read"] is True
+    assert recs_by_uname["gina_read_at"]["read_at"] == real_read_at
+    assert recs_by_uname["hank_replied"]["is_read"] is True
+    assert recs_by_uname["hank_replied"]["read_at"] is None
+
+
+def test_get_thread_refreshes_live_read_outbox_max_id(v7_client):
+    import asyncio
+    from types import SimpleNamespace
+    from app.inbox import get_thread
+    from app.telegram_gateway import TelethonGateway
+
+    _, conn, gw, _ = v7_client
+    conn.execute(
+        "UPDATE dialogs SET read_outbox_max_id = 0, last_from_peer = 0 WHERE id = 201"
+    )
+    conn.commit()
+
+    calls: list[tuple[str, object]] = []
+
+    async def _fake_fetch_outbox(session_path: str, peer_id):
+        calls.append((session_path, peer_id))
+        return 8003
+
+    gw.fetch_peer_read_outbox_max_id = _fake_fetch_outbox
+
+    msgs = asyncio.run(get_thread(conn, 201, gw, limit=50))
+    assert calls == [("data/sessions/v7_test_acc.session", 700101)]
+
+    dlg_row = conn.execute(
+        "SELECT read_outbox_max_id FROM dialogs WHERE id = 201"
+    ).fetchone()
+    assert int(dlg_row["read_outbox_max_id"]) == 8003
+
+    by_tg_id = {m["telegram_message_id"]: m for m in msgs if m.get("telegram_message_id")}
+    assert by_tg_id[8003]["is_read"] is True
+    assert by_tg_id[8003]["read_at"] is None
+
+    # Error in fetch_peer_read_outbox_max_id must never break message fetch
+    async def _failing_fetch_outbox(session_path: str, peer_id):
+        raise RuntimeError("transient rpc error")
+
+    gw.fetch_peer_read_outbox_max_id = _failing_fetch_outbox
+    msgs_after_err = asyncio.run(get_thread(conn, 201, gw, limit=50))
+    assert any(m.get("telegram_message_id") == 8003 for m in msgs_after_err)
+
+    # Verify TelethonGateway.fetch_peer_read_outbox_max_id calls GetPeerDialogsRequest cleanly
+    tg_gw = TelethonGateway()
+    seen_reqs: list[object] = []
+
+    class _FakeTelethonClient:
+        def is_connected(self):
+            return True
+
+        async def get_input_entity(self, target):
+            return SimpleNamespace(user_id=int(target))
+
+        async def __call__(self, req):
+            seen_reqs.append(req)
+            return SimpleNamespace(dialogs=[SimpleNamespace(read_outbox_max_id=9123)])
+
+    async def _fake_open(session_path: str):
+        return _FakeTelethonClient(), False
+
+    tg_gw._open = _fake_open  # type: ignore[method-assign]
+    outbox_val = asyncio.run(
+        tg_gw.fetch_peer_read_outbox_max_id("data/sessions/test.session", 700101)
+    )
+    assert outbox_val == 9123
+    assert len(seen_reqs) == 1
+    assert type(seen_reqs[0]).__name__ == "GetPeerDialogsRequest"
+
+
+def test_client_full_profile_recent_messages_is_read_and_no_fake_read_at(v7_client):
+    client, conn, _, _ = v7_client
+    now = utc_now()
+
+    # Dialog 202 (lead 102): older out 8501 (read via outbox), newer out 8502 (unread),
+    # and verify no fabricated read_at on any recent_messages entry.
+    conn.execute(
+        "UPDATE dialogs SET read_outbox_max_id = 8501, last_from_peer = 0 WHERE id = 202"
+    )
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES
+            (340, 202, 8501, 'out', 'Шаг 1 SoftUGC', '2026-11-28T10:00:00', ?, ?),
+            (341, 202, 8502, 'out', 'Шаг 2 SoftUGC', '2026-11-28T11:00:00', ?, ?)
+        """,
+        (now, now, now, now),
+    )
+
+    # Dialog 201 (lead 101): read_outbox_max_id=0, earlier out 8001 has later in 8002 -> is_read=True;
+    # incoming 8002 -> is_read=False; out 8003 after in 8002 with outbox=0 and no newer snapshot -> is_read=False.
+    conn.execute(
+        """
+        UPDATE dialogs
+        SET read_outbox_max_id = 0,
+            last_from_peer = 0,
+            last_message_at = '2026-11-28T10:10:00',
+            last_message_preview = 'Готовим подборку на 15 UGC'
+        WHERE id = 201
+        """
+    )
+    conn.commit()
+
+    r_prof_102 = client.get("/api/leads/102/profile")
+    assert r_prof_102.status_code == 200, r_prof_102.text
+    msgs_102 = {
+        int(m["telegram_message_id"]): m
+        for m in r_prof_102.json()["recent_messages"]
+        if m.get("telegram_message_id")
+    }
+    assert msgs_102[8501]["is_read"] is True
+    assert msgs_102[8501].get("read_at") is None
+    assert msgs_102[8502]["is_read"] is False
+    assert msgs_102[8502].get("read_at") is None
+
+    r_prof_101 = client.get("/api/leads/101/profile")
+    assert r_prof_101.status_code == 200, r_prof_101.text
+    msgs_101 = {
+        int(m["telegram_message_id"]): m
+        for m in r_prof_101.json()["recent_messages"]
+        if m.get("telegram_message_id")
+    }
+    assert msgs_101[8001]["is_read"] is True
+    assert msgs_101[8001].get("read_at") is None
+    assert msgs_101[8002]["is_read"] is False
+    assert msgs_101[8003]["is_read"] is False
+    assert msgs_101[8003].get("read_at") is None
+
+
+def test_enrich_lead_step2_unread_and_zero_max_out_strict_read_status(v7_client):
+    client, conn, _, _ = v7_client
+    now = utc_now()
+
+    r_camp = client.post(
+        "/api/campaigns",
+        json={
+            "name": "Step2 Strict Read Camp",
+            "account_id": 1,
+            "daily_limit": 20,
+            "steps": [
+                {"step_order": 1, "delay_hours": 0, "template_text": "Шаг 1 SoftUGC"},
+                {"step_order": 2, "delay_hours": 24, "template_text": "Шаг 2 SoftUGC"},
+            ],
+        },
+    )
+    assert r_camp.status_code == 200, r_camp.text
+    cid = r_camp.json()["id"]
+
+    # Case A: Step 1 had rec_read_at and read_outbox_max_id=8601, but Step 2 sent tg_id=8605 (> 8601) -> MUST be unread
+    conn.execute(
+        """
+        INSERT INTO leads (
+            id, account_id, telegram_user_id, username, name, status, created_at, updated_at
+        ) VALUES (111, 1, 700111, 'step2_unread', 'Step2 Unread', 'talking', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO dialogs (
+            id, account_id, peer_type, peer_id, username, title,
+            unread_count, last_message_at, last_message_preview, last_from_peer,
+            read_outbox_max_id, lead_id, created_at, updated_at
+        ) VALUES (211, 1, 'user', 700111, 'step2_unread', 'Step2 Unread', 0, ?, 'Шаг 2', 0, 8601, 111, ?, ?)
+        """,
+        (now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO messages (
+            id, dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES
+            (350, 211, 8601, 'out', 'Шаг 1 SoftUGC', '2026-11-28T10:00:00', ?, ?),
+            (351, 211, 8605, 'out', 'Шаг 2 SoftUGC', '2026-11-29T10:00:00', ?, ?)
+        """,
+        (now, now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, name,
+            status, current_step, last_sent_at, read_at, created_at, updated_at
+        ) VALUES (?, 111, 700111, 'step2_unread', 'Step2 Unread', 'in_progress', 2, ?, '2026-11-28T12:00:00', ?, ?)
+        """,
+        (cid, now, now, now),
+    )
+
+    # Case B: max_out_tg_id == 0 (no outgoing message rows), read_outbox_max_id > 0, rec_read_at is None -> MUST NOT be "read"
+    conn.execute(
+        """
+        INSERT INTO leads (
+            id, account_id, telegram_user_id, username, name, status, created_at, updated_at
+        ) VALUES (112, 1, 700112, 'no_out_msg', 'No Out Msg', 'talking', ?, ?)
+        """,
+        (now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO dialogs (
+            id, account_id, peer_type, peer_id, username, title,
+            unread_count, last_message_at, last_message_preview, last_from_peer,
+            read_outbox_max_id, lead_id, created_at, updated_at
+        ) VALUES (212, 1, 'user', 700112, 'no_out_msg', 'No Out Msg', 0, ?, 'Превью без сообщений', 0, 9999, 112, ?, ?)
+        """,
+        (now, now, now),
+    )
+    conn.commit()
+
+    # Check cached path (/api/leads) AND uncached path (/api/leads/{id}/profile) for exact parity
+    leads_by_id = {int(item["id"]): item for item in client.get("/api/leads").json()}
+
+    assert leads_by_id[111]["read_status"] == "unread"
+    assert leads_by_id[111]["last_message_is_read"] is False
+    prof_111 = client.get("/api/leads/111/profile").json()["lead"]
+    assert prof_111["read_status"] == "unread"
+    assert prof_111["last_message_is_read"] is False
+
+    assert leads_by_id[112]["read_status"] == "unread"
+    assert leads_by_id[112]["last_message_is_read"] is False
+    prof_112 = client.get("/api/leads/112/profile").json()["lead"]
+    assert prof_112["read_status"] == "unread"
+    assert prof_112["last_message_is_read"] is False
+
+
+def test_get_thread_minimal_db_without_campaign_recipients_does_not_crash(tmp_path: Path):
+    import asyncio
+    import sqlite3
+    from app.funnel_analytics import apply_read_outbox_update
+    from app.inbox import get_thread
+
+    conn = connect(tmp_path / "no_campaign_recipients.db")
+    init_db(conn)
+    now = utc_now()
+    conn.execute(
+        "INSERT INTO accounts (id, phone, session_path, status, created_at, updated_at) VALUES (1, '+10000000001', 'data/sessions/minimal.session', 'connected', ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO dialogs (id, account_id, peer_type, peer_id, username, title, created_at, updated_at) VALUES (1, 1, 'user', 555001, 'min_peer', 'Minimal Peer', ?, ?)",
+        (now, now),
+    )
+    conn.execute("DROP TABLE campaign_recipients")
+    conn.commit()
+
+    class _MinimalGateway:
+        async def fetch_messages(self, session_path: str, peer_id, limit: int):
+            return [
+                {
+                    "telegram_message_id": 42,
+                    "direction": "out",
+                    "text": "Привет SoftUGC",
+                    "sent_at": "2026-11-29T10:00:00",
+                }
+            ]
+
+        async def fetch_peer_read_outbox_max_id(self, session_path: str, peer_id):
+            return 42
+
+    try:
+        msgs = asyncio.run(get_thread(conn, 1, _MinimalGateway(), limit=20))
+        assert len(msgs) == 1
+        assert msgs[0]["telegram_message_id"] == 42
+        # Confirm direct apply_read_outbox_update indeed raises OperationalError
+        # once outgoing message 42 is cached and campaign_recipients is missing.
+        with pytest.raises(sqlite3.OperationalError):
+            apply_read_outbox_update(conn, 1, 555001, 42)
+    finally:
+        conn.close()
+
+
+def test_fetch_peer_read_outbox_max_id_invalid_peer_owned_close_and_lock_timeout():
+    import asyncio
+    from types import SimpleNamespace
+    from app.telegram_gateway import TelethonGateway
+
+    tg_gw = TelethonGateway()
+    assert (
+        asyncio.run(
+            tg_gw.fetch_peer_read_outbox_max_id("data/sessions/test.session", "--123")
+        )
+        is None
+    )
+
+    # Verify owned=True calls _close AFTER releasing _session_lock (no deadlock)
+    closed_paths: list[str] = []
+
+    class _FakeClient:
+        def is_connected(self):
+            return True
+
+        async def get_input_entity(self, target):
+            return SimpleNamespace(user_id=int(target))
+
+        async def __call__(self, req):
+            return SimpleNamespace(dialogs=[SimpleNamespace(read_outbox_max_id=777)])
+
+    async def _fake_open_owned(session_path: str):
+        return _FakeClient(), True
+
+    orig_close = tg_gw._close
+
+    async def _spy_close(session_path: str):
+        closed_paths.append(session_path)
+        await orig_close(session_path)
+
+    tg_gw._open = _fake_open_owned  # type: ignore[method-assign]
+    tg_gw._close = _spy_close  # type: ignore[method-assign]
+
+    async def _run_owned_and_timeout():
+        res = await asyncio.wait_for(
+            tg_gw.fetch_peer_read_outbox_max_id("data/sessions/owned.session", 700101),
+            timeout=2.0,
+        )
+        assert res == 777
+        assert closed_paths == ["data/sessions/owned.session"]
+
+        # Verify waiting on a held _session_lock respects timeout_s cleanly
+        tg_gw._rpc_timeout = 0.05
+        lock = tg_gw._session_lock("data/sessions/locked.session")
+        async with lock:
+            timed_out = await asyncio.wait_for(
+                tg_gw.fetch_peer_read_outbox_max_id("data/sessions/locked.session", 700101),
+                timeout=1.0,
+            )
+            assert timed_out is None
+
+    asyncio.run(_run_owned_and_timeout())
+
+
+def test_login_html_uses_dynamic_asset_version_cache_buster(v7_client):
+    import re
+    from app.main import _compute_static_asset_version
+
+    client, _, _, _ = v7_client
+    expected_v = _compute_static_asset_version()
+    assert re.fullmatch(r"[0-9a-f]{10}", expected_v), f"Unexpected asset_v: {expected_v!r}"
+
+    resp = client.get("/login")
+    assert resp.status_code == 200, resp.text
+    html = resp.text
+    assert "20261124waveb" not in html
+    assert "20261122acc2" not in html
+    assert f'/static/app.css?v={expected_v}' in html

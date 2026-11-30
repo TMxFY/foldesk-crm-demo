@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import importlib
 import inspect
 import json
@@ -178,8 +179,14 @@ from app.snippets import create_snippet, delete_snippet, list_snippets
 from app.whatsapp_gateway import WhatsAppGateway
 from app.analytics import get_analytics_summary, get_deep_outreach_bucket
 
+from app.static_assets import compute_static_asset_version
+
 BASE = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE / "templates"))
+
+
+def _compute_static_asset_version() -> str:
+    return compute_static_asset_version(BASE)
 
 
 def _load_hygiene_module():
@@ -3446,7 +3453,11 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         return templates.TemplateResponse(
             request,
             "index.html",
-            {"request": request, "default_view_mode": default_view_mode},
+            {
+                "request": request,
+                "default_view_mode": default_view_mode,
+                "asset_v": _compute_static_asset_version(),
+            },
         )
 
     @app.get("/landing", response_class=HTMLResponse)
@@ -7230,7 +7241,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
     from app.crm_auth import register_auth_routes
 
-    register_auth_routes(app, templates)
+    register_auth_routes(app, templates, asset_version_fn=_compute_static_asset_version)
 
     from app.mcp_server import register_mcp_routes
 

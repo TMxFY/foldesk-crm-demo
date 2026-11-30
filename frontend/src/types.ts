@@ -101,6 +101,10 @@ export interface LeadItem {
   snooze_cancel_on_reply?: boolean | number | null;
   call_at?: string | null;
   call_link?: string | null;
+  read_status?: "replied" | "read" | "unread" | "not_sent";
+  last_message_is_read?: boolean | null;
+  read_at?: string | null;
+  read_outbox_max_id?: number;
   properties?: LeadProperty[];
   notes?: LeadNoteItem[];
   events?: LeadEventItem[];
@@ -151,6 +155,7 @@ export interface DialogItem {
   last_message_at?: string | null;
   last_message_preview?: string | null;
   last_from_peer?: number | null;
+  last_message_direction?: "in" | "out" | string | null;
   read_outbox_max_id?: number;
   last_message_is_read?: boolean;
   waiting_our_answer?: boolean | null;

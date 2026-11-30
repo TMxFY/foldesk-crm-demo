@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Avatar } from "@astryxdesign/core/Avatar";
 import {
+  Check,
+  CheckCheck,
   ChevronLeft,
   ChevronRight,
   ExternalLink,
@@ -48,6 +50,7 @@ type ExtLeadItem = LeadItem & {
 type ExtMessageItem = MessageItem & {
   deleted_at?: string | null;
   transcript_text?: string | null;
+  localStatus?: "sending" | "failed";
 };
 
 interface ClientContextPanelProps {
@@ -197,6 +200,96 @@ export function ClientContextPanel({
     selectedProfile?.telegram_profile?.avatar_url ||
     selectedDialog?.avatar_url ||
     (selectedDialog?.id ? `/api/dialogs/${selectedDialog.id}/avatar` : undefined);
+
+  const readSummary = useMemo(() => {
+    const nonDeleted = (messages as ExtMessageItem[]).filter(
+      (m) => !m.deleted_at && m.direction !== "note",
+    );
+    const lastMsg = nonDeleted.length ? nonDeleted[nonDeleted.length - 1] : null;
+    let lastOutMsg: ExtMessageItem | null = null;
+    for (let i = nonDeleted.length - 1; i >= 0; i -= 1) {
+      if (nonDeleted[i].direction === "out") {
+        lastOutMsg = nonDeleted[i];
+        break;
+      }
+    }
+    const readOutboxMaxId = Math.max(
+      Number(selectedDialog?.read_outbox_max_id || 0),
+      Number(effectiveLead?.read_outbox_max_id || 0),
+    );
+    const lastOutTgId = Number(lastOutMsg?.telegram_message_id || 0);
+    const lastOutReadByOutbox =
+      readOutboxMaxId > 0 && lastOutTgId > 0 && lastOutTgId <= readOutboxMaxId;
+
+    let status: "replied" | "read" | "unread" | "not_sent" = "not_sent";
+
+    if (lastMsg) {
+      if (lastMsg.direction === "in") {
+        status = "replied";
+      } else if (lastMsg.direction === "out") {
+        const isPendingOrFailed =
+          lastOutMsg?.localStatus === "sending" || lastOutMsg?.localStatus === "failed";
+        const isRead =
+          Boolean(lastOutMsg) &&
+          !isPendingOrFailed &&
+          Boolean(
+            lastOutMsg?.is_read === true || lastOutMsg?.read_at || lastOutReadByOutbox,
+          );
+        status = isRead ? "read" : "unread";
+      }
+    } else {
+      const dlgIsOut =
+        Boolean(selectedDialog) &&
+        (selectedDialog?.last_message_direction === "out" ||
+          (Number(selectedDialog?.last_from_peer || 0) === 0 &&
+            Boolean(selectedDialog?.last_message_preview)));
+      if (Number(selectedDialog?.last_from_peer || 0) === 1) {
+        status = "replied";
+      } else if (dlgIsOut) {
+        if (selectedDialog?.last_message_is_read === false) {
+          status = "unread";
+        } else if (
+          selectedDialog?.last_message_is_read === true ||
+          effectiveLead?.read_status === "read" ||
+          (effectiveLead?.read_status !== "replied" &&
+            effectiveLead?.last_message_is_read === true)
+        ) {
+          status = "read";
+        } else {
+          status = "unread";
+        }
+      } else if (effectiveLead?.read_status === "replied") {
+        status = "replied";
+      } else if (
+        effectiveLead?.read_status === "read" ||
+        effectiveLead?.last_message_is_read === true
+      ) {
+        status = "read";
+      } else if (
+        effectiveLead?.read_status === "unread" ||
+        effectiveLead?.last_message_is_read === false
+      ) {
+        status = "unread";
+      }
+    }
+
+    const readAtRaw =
+      status === "read"
+        ? lastOutMsg
+          ? lastOutMsg.read_at || effectiveLead?.read_at || null
+          : effectiveLead?.read_at || null
+        : null;
+    const readAtLabel = readAtRaw ? formatShortTime(readAtRaw) : "";
+
+    return { status, readAtLabel, readAtRaw };
+  }, [
+    effectiveLead?.last_message_is_read,
+    effectiveLead?.read_at,
+    effectiveLead?.read_outbox_max_id,
+    effectiveLead?.read_status,
+    messages,
+    selectedDialog,
+  ]);
 
   const mediaBuckets = useMemo(() => {
     const extMsgs = (messages as ExtMessageItem[]).filter((m) => !m.deleted_at);
@@ -482,6 +575,40 @@ export function ClientContextPanel({
                     <span className="dossier-sec-title">Свойства сделки</span>
                   </div>
                   <div className="prop-rows">
+                    <div className="prop-row">
+                      <span className="prop-label">Прочтение</span>
+                      <div className="prop-val">
+                        {readSummary.status === "replied" ? (
+                          <span className="lead-read-pill is-replied" title="Лид ответил">
+                            <CheckCheck size={12} strokeWidth={2.3} aria-hidden="true" /> Ответил
+                          </span>
+                        ) : readSummary.status === "read" ? (
+                          <span
+                            className="lead-read-pill is-read"
+                            title={
+                              readSummary.readAtRaw
+                                ? `Лид прочитал: ${readSummary.readAtRaw}`
+                                : "Лид прочитал сообщение"
+                            }
+                          >
+                            <CheckCheck size={12} strokeWidth={2.3} aria-hidden="true" /> Лид прочитал
+                            {readSummary.readAtLabel ? ` · ${readSummary.readAtLabel}` : ""}
+                          </span>
+                        ) : readSummary.status === "unread" ? (
+                          <span
+                            className="lead-read-pill is-unread"
+                            title="Отправлено, лид ещё не прочитал"
+                          >
+                            <Check size={12} strokeWidth={2.2} aria-hidden="true" /> Не прочитал
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>
+                            Ещё не писали
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
                     <div className="prop-row">
                       <span className="prop-label">Стадия</span>
                       <div className="prop-val">

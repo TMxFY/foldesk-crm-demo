@@ -42,6 +42,7 @@ from app.digest import (
     is_closed_lead_status,
     is_ineligible_reply_notify_peer,
 )
+from app.funnel_analytics import apply_read_outbox_update
 from app.media_pipeline import (
     MediaPipelineError,
     compute_audio_waveform,
@@ -4069,14 +4070,16 @@ async def get_thread(conn, dialog_id: int, gateway, limit: int = 50) -> list:
     if _is_synthetic_peer_id(peer_id) or gateway is None:
         with locked_conn(conn):
             return list_messages(conn, dialog_id, cap)
+    fetch_peer_target = peer_id
     try:
         try:
             fetched = await gateway.fetch_messages(account["session_path"], peer_id, cap)
         except Exception as exc:
             uname = clean_tg_username_lookup(dialog.get("username"))
             if uname and "could not find the input entity" in str(exc).casefold():
+                fetch_peer_target = f"@{uname}"
                 fetched = await gateway.fetch_messages(
-                    account["session_path"], f"@{uname}", cap
+                    account["session_path"], fetch_peer_target, cap
                 )
             else:
                 raise
@@ -4092,8 +4095,32 @@ async def get_thread(conn, dialog_id: int, gateway, limit: int = 50) -> list:
         if cached:
             return cached
         raise GatewayError("История без списка")
+    outbox_max: int | None = None
+    if hasattr(gateway, "fetch_peer_read_outbox_max_id"):
+        try:
+            raw_outbox = await gateway.fetch_peer_read_outbox_max_id(
+                account["session_path"], fetch_peer_target
+            )
+            if (
+                isinstance(raw_outbox, int)
+                and not isinstance(raw_outbox, bool)
+                and raw_outbox > 0
+            ):
+                outbox_max = raw_outbox
+        except Exception:
+            outbox_max = None
     with locked_conn(conn):
         _cache_messages(conn, dialog_id, fetched[-cap:])
+        if outbox_max is not None and outbox_max > 0:
+            try:
+                apply_read_outbox_update(
+                    conn,
+                    int(dialog["account_id"]),
+                    int(peer_id),
+                    int(outbox_max),
+                )
+            except Exception as exc:
+                logger.debug("apply_read_outbox_update skipped in get_thread: %s", exc)
         return list_messages(conn, dialog_id, cap)
 
 

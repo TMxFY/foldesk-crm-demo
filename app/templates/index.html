@@ -18,8 +18,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap&subset=cyrillic,latin">
   <link rel="stylesheet" href="/design/tokens.css">
-  <link rel="stylesheet" href="/static/app.css?v=20261124waveb">
-  <link rel="stylesheet" href="/static/inbox-v2/inbox-v2.css?v=20261122acc2">
+  <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/inbox-v2/inbox-v2.css?v={{ asset_v }}">
   <script src="https://telegram.org/js/telegram-web-app.js" async></script>
 </head>
 <body>
@@ -2117,8 +2117,8 @@
       </div>
     </div>
   </dialog>
-  <script src="/static/app.js?v=20261124waveb"></script>
-  <script type="module" src="/static/inbox-v2/inbox-v2.js?v=20261122acc2"></script>
+  <script src="/static/app.js?v={{ asset_v }}"></script>
+  <script type="module" src="/static/inbox-v2/inbox-v2.js?v={{ asset_v }}"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {

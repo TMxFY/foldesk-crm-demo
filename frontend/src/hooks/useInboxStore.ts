@@ -980,14 +980,16 @@ export function useInboxStore() {
         [dlgId]: mergeMessageLists(prev[dlgId] || [], loadedMsgs),
       }));
       if (loadedMsgs.length > 0) {
-        const newest = loadedMsgs[loadedMsgs.length - 1];
-        if (newest.direction === "out" && (newest.is_read || newest.read_at)) {
+        const nonDeleted = loadedMsgs.filter((m) => !m.deleted_at && m.direction !== "note");
+        const newest = nonDeleted.length ? nonDeleted[nonDeleted.length - 1] : null;
+        if (newest && newest.direction === "out") {
+          const newestRead = Boolean(newest.is_read || newest.read_at);
           setDialogsById((prev) => {
             const row = prev[dlgId];
-            if (!row || row.last_message_is_read) return prev;
+            if (!row || Boolean(row.last_message_is_read) === newestRead) return prev;
             return {
               ...prev,
-              [dlgId]: { ...row, last_message_is_read: true },
+              [dlgId]: { ...row, last_message_is_read: newestRead },
             };
           });
         }
@@ -1612,6 +1614,98 @@ export function useInboxStore() {
     }
   }, [loadingOlderMessages, messagesByDialog, selectedDialogId]);
 
+  const applyOutgoingSentDialogReset = useCallback(
+    (dlg: DialogItem, preview: string, sentAt: string) => {
+      const sentPatch: Partial<DialogItem> = {
+        last_message_preview: preview,
+        last_from_peer: 0,
+        last_message_direction: "out",
+        last_message_is_read: false,
+        last_message_at: sentAt,
+        unread_count: 0,
+        waiting_our_answer: false,
+        is_waiting_our_answer: false,
+      };
+      const dlgIdNum = Number(dlg.id);
+      setDialogsById((prev) => {
+        const curRow = prev[dlg.id] || dlg;
+        const nextPeers = Array.isArray(curRow.peer_dialogs)
+          ? curRow.peer_dialogs.map((p) =>
+              Number(p.dialog_id) === dlgIdNum
+                ? {
+                    ...p,
+                    last_from_peer: 0,
+                    last_message_at: sentAt,
+                    last_message_is_read: false,
+                    unread_count: 0,
+                    is_waiting_our_answer: false,
+                  }
+                : p,
+            )
+          : curRow.peer_dialogs;
+        return {
+          ...prev,
+          [dlg.id]: {
+            ...curRow,
+            ...sentPatch,
+            ...(nextPeers ? { peer_dialogs: nextPeers } : {}),
+          },
+        };
+      });
+      setAllDialogsPool((prevPool) =>
+        prevPool.map((row) => {
+          const isDirect = Number(row.id) === dlgIdNum;
+          const hasPeer = Boolean(row.peer_dialogs?.some((p) => Number(p.dialog_id) === dlgIdNum));
+          if (!isDirect && !hasPeer) return row;
+          const nextPeers = Array.isArray(row.peer_dialogs)
+            ? row.peer_dialogs.map((p) =>
+                Number(p.dialog_id) === dlgIdNum
+                  ? {
+                      ...p,
+                      last_from_peer: 0,
+                      last_message_at: sentAt,
+                      last_message_is_read: false,
+                      unread_count: 0,
+                      is_waiting_our_answer: false,
+                    }
+                  : p,
+              )
+            : row.peer_dialogs;
+          return {
+            ...row,
+            ...sentPatch,
+            ...(nextPeers ? { peer_dialogs: nextPeers } : {}),
+          };
+        }),
+      );
+      const matchedLead = matchLeadForDialog(dlg, stateRef.current.leads);
+      const targetLeadId = dlg.lead_id ?? matchedLead?.id ?? null;
+      if (targetLeadId != null) {
+        const lidNum = Number(targetLeadId);
+        setLeads((prev) =>
+          prev.map((l) =>
+            Number(l.id) === lidNum
+              ? { ...l, read_status: "unread", last_message_is_read: false }
+              : l,
+          ),
+        );
+        setCardsByLeadId((prev) =>
+          prev[lidNum]
+            ? {
+                ...prev,
+                [lidNum]: {
+                  ...prev[lidNum],
+                  read_status: "unread",
+                  last_message_is_read: false,
+                },
+              }
+            : prev,
+        );
+      }
+    },
+    [],
+  );
+
   const handleSendText = useCallback(
     async (
       text: string,
@@ -1684,6 +1778,8 @@ export function useInboxStore() {
         sent_at: new Date().toISOString(),
         schedule_date: opts?.schedule_date || null,
         reply_to_telegram_message_id: replyId ? Number(replyId) : null,
+        is_read: false,
+        read_at: null,
         clientTempId: tempId,
         localStatus: "sending",
       };
@@ -1699,25 +1795,19 @@ export function useInboxStore() {
         const sent = await sendDialogMessage(dlg.id, clean, replyId ? Number(replyId) : null, {
           schedule_date: opts?.schedule_date || null,
         });
+        const confirmedSent: MessageItem = {
+          ...sent,
+          is_read: Boolean(sent.is_read),
+          read_at: sent.read_at ?? null,
+        };
         const hadUnread = Number(dlg.unread_count || 0) > 0;
         setMessagesByDialog((prev) => {
           const filtered = (prev[dlg.id] || []).filter((m) => m.clientTempId !== tempId);
-          return { ...prev, [dlg.id]: mergeMessageLists(filtered, [sent]) };
+          return { ...prev, [dlg.id]: mergeMessageLists(filtered, [confirmedSent]) };
         });
         setPinnedDialogId(dlg.id);
         if (!opts?.schedule_date) {
-          setDialogsById((prev) => ({
-            ...prev,
-            [dlg.id]: {
-              ...(prev[dlg.id] || dlg),
-              last_message_preview: clean,
-              last_from_peer: 0,
-              last_message_at: sent.sent_at || new Date().toISOString(),
-              unread_count: 0,
-              waiting_our_answer: false,
-              is_waiting_our_answer: false,
-            },
-          }));
+          applyOutgoingSentDialogReset(dlg, clean, confirmedSent.sent_at || new Date().toISOString());
         } else {
           notifyToast("Сообщение запланировано", "ok");
         }
@@ -1747,7 +1837,7 @@ export function useInboxStore() {
         return isClientRejection ? "rejected" : "failed-bubble";
       }
     },
-    [accounts, editingMessage, replyToMessage, selectedDialog],
+    [accounts, applyOutgoingSentDialogReset, editingMessage, replyToMessage, selectedDialog],
   );
 
   const handleSendScheduledText = useCallback(
@@ -1781,30 +1871,29 @@ export function useInboxStore() {
           ...payload,
           reply_to_msg_id: replyId ? Number(replyId) : null,
         });
+        const confirmedSent: MessageItem = {
+          ...sent,
+          is_read: Boolean(sent.is_read),
+          read_at: sent.read_at ?? null,
+        };
         const hadUnread = Number(dlg.unread_count || 0) > 0;
         setMessagesByDialog((prev) => ({
           ...prev,
-          [dlg.id]: mergeMessageLists(prev[dlg.id] || [], [sent]),
+          [dlg.id]: mergeMessageLists(prev[dlg.id] || [], [confirmedSent]),
         }));
         setPinnedDialogId(dlg.id);
-        setDialogsById((prev) => ({
-          ...prev,
-          [dlg.id]: {
-            ...(prev[dlg.id] || dlg),
-            last_message_preview:
-              sent.text ||
-              (payload.media_type === "voice"
-                ? "Голосовое сообщение"
-                : payload.media_type === "video_note"
-                  ? "Видеокружок"
-                  : payload.filename),
-            last_from_peer: 0,
-            last_message_at: sent.sent_at || new Date().toISOString(),
-            unread_count: 0,
-            waiting_our_answer: false,
-            is_waiting_our_answer: false,
-          },
-        }));
+        const mediaPreview =
+          confirmedSent.text ||
+          (payload.media_type === "voice"
+            ? "Голосовое сообщение"
+            : payload.media_type === "video_note"
+              ? "Видеокружок"
+              : payload.filename);
+        applyOutgoingSentDialogReset(
+          dlg,
+          mediaPreview,
+          confirmedSent.sent_at || new Date().toISOString(),
+        );
         setReplyToMessage(null);
         writeDraft(dlg, "");
         setDraftRevision((r) => r + 1);
@@ -1817,7 +1906,7 @@ export function useInboxStore() {
         return false;
       }
     },
-    [replyToMessage, selectedDialog],
+    [applyOutgoingSentDialogReset, replyToMessage, selectedDialog],
   );
 
   const handleSendMediaMultipart = useCallback(
@@ -1836,32 +1925,31 @@ export function useInboxStore() {
       }
       try {
         const sent = await sendDialogMediaMultipart(dlg.id, formData);
+        const confirmedSent: MessageItem = {
+          ...sent,
+          is_read: Boolean(sent.is_read),
+          read_at: sent.read_at ?? null,
+        };
         const hadUnread = Number(dlg.unread_count || 0) > 0;
         setMessagesByDialog((prev) => ({
           ...prev,
-          [dlg.id]: mergeMessageLists(prev[dlg.id] || [], [sent]),
+          [dlg.id]: mergeMessageLists(prev[dlg.id] || [], [confirmedSent]),
         }));
         setPinnedDialogId(dlg.id);
         const mType = previewMeta?.media_type || String(formData.get("media_type") || "");
         const fName = previewMeta?.filename || String(formData.get("filename") || "файл");
-        setDialogsById((prev) => ({
-          ...prev,
-          [dlg.id]: {
-            ...(prev[dlg.id] || dlg),
-            last_message_preview:
-              sent.text ||
-              (mType === "voice"
-                ? "Голосовое сообщение"
-                : mType === "video_note"
-                  ? "Видеокружок"
-                  : fName),
-            last_from_peer: 0,
-            last_message_at: sent.sent_at || new Date().toISOString(),
-            unread_count: 0,
-            waiting_our_answer: false,
-            is_waiting_our_answer: false,
-          },
-        }));
+        const mediaPreview =
+          confirmedSent.text ||
+          (mType === "voice"
+            ? "Голосовое сообщение"
+            : mType === "video_note"
+              ? "Видеокружок"
+              : fName);
+        applyOutgoingSentDialogReset(
+          dlg,
+          mediaPreview,
+          confirmedSent.sent_at || new Date().toISOString(),
+        );
         setReplyToMessage(null);
         writeDraft(dlg, "");
         setDraftRevision((r) => r + 1);
@@ -1874,7 +1962,7 @@ export function useInboxStore() {
         return false;
       }
     },
-    [replyToMessage, selectedDialog],
+    [applyOutgoingSentDialogReset, replyToMessage, selectedDialog],
   );
 
   const handleReactMessage = useCallback(

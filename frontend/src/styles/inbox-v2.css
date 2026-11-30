@@ -830,8 +830,12 @@ html[data-theme="light"] .avatar.is-monogram { color: #FFFFFF; }
 }
 
 .chat-read-check.is-read {
-  color: var(--accent);
+  color: #30D158;
   opacity: 1;
+}
+
+html[data-theme="light"] .chat-read-check.is-read {
+  color: #16A34A;
 }
 
 .chat-row.selected .chat-read-check {
@@ -847,7 +851,7 @@ html[data-theme="light"] .chat-row.selected .chat-read-check {
 }
 
 html[data-theme="light"] .chat-row.selected .chat-read-check.is-read {
-  color: var(--accent);
+  color: #16A34A;
 }
 
 .chat-time,
@@ -1049,6 +1053,91 @@ html[data-theme="light"] .ambient-glow {
 }
 
 .thread-subtitle .is-online { color: var(--accent); }
+
+.thread-subtitle-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Read status visibility pills (Thread Header, Lead Dossier, PipelineV7, OutreachV7) */
+.thread-read-pill,
+.lead-read-pill,
+.read-pill-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.thread-read-pill.is-read,
+.lead-read-pill.is-read,
+.read-pill-sm.is-read {
+  background: rgba(48, 209, 88, 0.16);
+  color: #30D158;
+  border: 1px solid rgba(48, 209, 88, 0.34);
+}
+
+.thread-read-pill.is-unread,
+.lead-read-pill.is-unread,
+.read-pill-sm.is-unread {
+  background: rgba(255, 159, 10, 0.14);
+  color: #FFB340;
+  border: 1px solid rgba(255, 159, 10, 0.30);
+}
+
+.thread-read-pill.is-replied,
+.lead-read-pill.is-replied,
+.read-pill-sm.is-replied {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38BDF8;
+  border: 1px solid rgba(56, 189, 248, 0.30);
+}
+
+[data-theme="light"] .thread-read-pill.is-read,
+[data-theme="light"] .lead-read-pill.is-read,
+[data-theme="light"] .read-pill-sm.is-read {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803D;
+  border-color: rgba(22, 163, 74, 0.28);
+}
+
+[data-theme="light"] .thread-read-pill.is-unread,
+[data-theme="light"] .lead-read-pill.is-unread,
+[data-theme="light"] .read-pill-sm.is-unread {
+  background: rgba(217, 119, 6, 0.12);
+  color: #B45309;
+  border-color: rgba(217, 119, 6, 0.28);
+}
+
+[data-theme="light"] .thread-read-pill.is-replied,
+[data-theme="light"] .lead-read-pill.is-replied,
+[data-theme="light"] .read-pill-sm.is-replied {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369A1;
+  border-color: rgba(2, 132, 199, 0.28);
+}
+
+.drawer-msg-read {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+}
+
+.drawer-msg-read.is-read {
+  color: #30D158;
+}
+
+html[data-theme="light"] .drawer-msg-read.is-read,
+[data-theme="light"] .drawer-msg-read.is-read {
+  color: #15803D;
+}
 
 .presence-inline {
   display: inline-flex;
@@ -1516,11 +1605,22 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
 .msg-read-check {
   display: inline-flex;
   align-items: center;
-  color: rgba(255, 255, 255, 0.62);
-  transition: color 150ms ease;
+  gap: 3px;
+  color: rgba(255, 255, 255, 0.72);
+  transition: color 150ms ease, opacity 150ms ease;
 }
 .msg-read-check.is-read {
   color: #FFFFFF;
+  opacity: 0.96;
+  font-weight: 600;
+}
+.msg-read-label {
+  font-size: 10.5px;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: #FFFFFF;
+  opacity: 0.96;
 }
 .msg-edited-badge {
   font-size: 10.5px;
@@ -1872,12 +1972,14 @@ html[data-theme="light"] #inbox-v2-host #s05 #messages > li.in .bubble {
   align-items: center;
 }
 .vnote-meta-line .msg-read-check {
-  color: rgba(255, 255, 255, 0.62);
+  color: rgba(255, 255, 255, 0.68);
   display: inline-flex;
   align-items: center;
+  gap: 3px;
 }
 .vnote-meta-line .msg-read-check.is-read {
   color: #FFFFFF;
+  opacity: 0.96;
 }
 
 /* ==================== PHOTO ALBUMS, STICKERS, GIFS, DOCS ==================== */

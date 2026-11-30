@@ -2915,13 +2915,37 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
         ).fetchall()
         now_iso = utc_now()
 
+        dlg_cols = _table_columns_set(conn, "dialogs")
+        read_outbox_select = (
+            "COALESCE(d.read_outbox_max_id, 0) AS read_outbox_max_id"
+            if "read_outbox_max_id" in dlg_cols
+            else "0 AS read_outbox_max_id"
+        )
+        max_out_tg_by_dlg: dict[int, int] = {}
+        for mrow in conn.execute(
+            """
+            SELECT dialog_id, MAX(COALESCE(telegram_message_id, 0)) AS max_out_tg_id
+            FROM messages
+            WHERE direction = 'out'
+            GROUP BY dialog_id
+            """
+        ).fetchall():
+            if mrow["dialog_id"] is not None:
+                max_out_tg_by_dlg[int(mrow["dialog_id"])] = int(mrow["max_out_tg_id"] or 0)
+
         out_by_lead_id: dict[int, str] = {}
         out_by_peer_id: dict[int, str] = {}
         out_by_uname: dict[str, str] = {}
         out_by_phone: dict[str, str] = {}
+        read_by_lead_id: dict[int, bool] = {}
+        read_by_peer_id: dict[int, bool] = {}
+        read_by_uname: dict[str, bool] = {}
+        read_by_phone: dict[str, bool] = {}
         for drow in conn.execute(
-            """
-            SELECT d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
+            f"""
+            SELECT d.id, d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
+                   COALESCE(d.last_from_peer, 0) AS last_from_peer,
+                   {read_outbox_select},
                    (
                        SELECT m.text FROM messages m
                        WHERE m.dialog_id = d.id AND m.direction = 'out'
@@ -2933,19 +2957,39 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
             ORDER BY d.last_message_at DESC, d.id DESC
             """
         ).fetchall():
+            d_id = safe_int(drow["id"])
+            d_lid = safe_int(drow["lead_id"])
+            d_pid = safe_int(drow["peer_id"])
+            d_uname_raw = str(drow["uname"]).strip().lower() if drow["uname"] else ""
+            d_uname = d_uname_raw.lstrip("@")
+            d_phone = str(drow["phone"]).strip() if drow["phone"] else ""
+
+            outbox_max = int(drow["read_outbox_max_id"] or 0)
+            max_out_tg = max_out_tg_by_dlg.get(d_id, 0) if d_id is not None else 0
+            dlg_is_read = bool(
+                int(drow["last_from_peer"] or 0) == 1
+                or (outbox_max > 0 and max_out_tg > 0 and max_out_tg <= outbox_max)
+            )
+            if d_lid is not None:
+                read_by_lead_id.setdefault(d_lid, dlg_is_read)
+            if d_pid is not None:
+                read_by_peer_id.setdefault(d_pid, dlg_is_read)
+            if d_uname:
+                read_by_uname.setdefault(d_uname, dlg_is_read)
+            if d_phone:
+                read_by_phone.setdefault(d_phone, dlg_is_read)
+
             txt = drow["last_out_text"]
             if not txt:
                 continue
-            d_lid = safe_int(drow["lead_id"])
             if d_lid is not None:
                 out_by_lead_id.setdefault(d_lid, txt)
-            d_pid = safe_int(drow["peer_id"])
             if d_pid is not None:
                 out_by_peer_id.setdefault(d_pid, txt)
-            if drow["uname"]:
-                out_by_uname.setdefault(str(drow["uname"]).strip().lower(), txt)
-            if drow["phone"]:
-                out_by_phone.setdefault(str(drow["phone"]).strip(), txt)
+            if d_uname_raw:
+                out_by_uname.setdefault(d_uname_raw, txt)
+            if d_phone:
+                out_by_phone.setdefault(d_phone, txt)
 
         for r in rec_rows:
             rd = as_dict(r)
@@ -3028,6 +3072,23 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
                     prev_step_ctx, prev_idx, rd, campaign_name=camp.get("name")
                 )
             rd["last_sent_text"] = last_sent_text
+
+            matched_dialog_is_read: bool | None = None
+            if rec_lid is not None and rec_lid in read_by_lead_id:
+                matched_dialog_is_read = read_by_lead_id[rec_lid]
+            if matched_dialog_is_read is None and rec_tuid is not None and rec_tuid in read_by_peer_id:
+                matched_dialog_is_read = read_by_peer_id[rec_tuid]
+            rec_uname_norm = str(rd.get("username") or "").strip().lower().lstrip("@")
+            if matched_dialog_is_read is None and rec_uname_norm and rec_uname_norm in read_by_uname:
+                matched_dialog_is_read = read_by_uname[rec_uname_norm]
+            rec_phone_norm = str(rd.get("phone") or "").strip()
+            if matched_dialog_is_read is None and rec_phone_norm and rec_phone_norm in read_by_phone:
+                matched_dialog_is_read = read_by_phone[rec_phone_norm]
+            rd["is_read"] = bool(
+                str(rd.get("read_at") or "").strip()
+                or str(rd.get("status") or "").strip().lower() == "replied"
+                or bool(matched_dialog_is_read)
+            )
 
             recipients.append(rd)
 
