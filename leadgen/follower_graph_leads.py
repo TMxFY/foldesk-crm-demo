@@ -30,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import sys
 import time
@@ -1006,6 +1007,10 @@ def collect_follower_leads(
     max_degree: int = 2,
     fit_threshold: float = 1.5,
     cpl_stop_usd: float = 0.50,
+    max_runtime_sec: float = 0.0,
+    max_seed_runtime_sec: float = 45.0,
+    clock_fn: Callable[[], float] | None = None,
+    checkpoint_fn: Callable[[list[dict[str, Any]], dict[str, Any], dict[str, Any]], None] | None = None,
     conn: sqlite3.Connection | None = None,
     cfg: Mapping[str, Any] | None = None,
     treg_call_fn: Callable[..., tuple[int | None, dict[str, Any] | None, float]] | None = None,
@@ -1013,14 +1018,21 @@ def collect_follower_leads(
     jev_cache_path: Path | None = DEFAULT_JEV_CACHE_PATH,
     dry_run: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
-    """Run Follower API discovery across X & Instagram with strict budget & CPL guards."""
+    """Run Follower API discovery across X & Instagram with strict budget, wall-clock & CPL guards."""
     today = day or date.today()
     stamp = today.isoformat()
-    cur_state = dict(state or _load_state(DEFAULT_STATE_PATH))
+    now_mono = clock_fn or time.monotonic
+    run_started = now_mono()
+    eff_max_runtime = max(0.0, float(max_runtime_sec or 0.0))
+    run_deadline = (run_started + eff_max_runtime) if eff_max_runtime > 0 else None
+    cur_state = dict(state if state is not None else _load_state(DEFAULT_STATE_PATH))
     seen_map = _fresh_seen(cur_state.get("seen") or {}, today)
     cursors: dict[str, str] = dict(cur_state.get("cursors") or {})
     seed_totals: dict[str, int] = {str(k): int(v) for k, v in (cur_state.get("seed_totals") or {}).items()}
     second_queue: list[dict[str, str]] = list(cur_state.get("second_degree_queue") or [])
+    seed_rr_offsets: dict[str, int] = {
+        str(k): int(v) for k, v in (cur_state.get("seed_rr_offsets") or {}).items()
+    }
 
     active_platforms = [p.strip().lower() for p in platforms if p.strip().lower() in {"x", "instagram"}]
     if not active_platforms:
@@ -1072,6 +1084,7 @@ def collect_follower_leads(
             "cursors": cursors,
             "seed_totals": seed_totals,
             "second_degree_queue": second_queue,
+            "seed_rr_offsets": seed_rr_offsets,
         }, stats
 
     if treg_call_fn is None and not check_treg_ready():
@@ -1081,6 +1094,7 @@ def collect_follower_leads(
             "cursors": cursors,
             "seed_totals": seed_totals,
             "second_degree_queue": second_queue,
+            "seed_rr_offsets": seed_rr_offsets,
         }, stats
 
     def _can_spend(lane_spent: float, lane_cap: float, est_cost: float) -> bool:
@@ -1160,35 +1174,108 @@ def collect_follower_leads(
     leads_out: list[dict[str, Any]] = []
     seen_seed_handles = {s.casefold() for s in (*x_seeds, *ig_seeds, *ofm_x, *ofm_ig)}
 
+    def _build_state_snapshot() -> dict[str, Any]:
+        return {
+            "seen": seen_map,
+            "cursors": cursors,
+            "seed_totals": seed_totals,
+            "second_degree_queue": second_queue[:200],
+            "seed_rr_offsets": seed_rr_offsets,
+            "updated_at": utc_now(),
+        }
+
+    def _emit_checkpoint() -> None:
+        if jev_cache_path is not None and jev_cache:
+            _save_jev_cache(jev_cache_path, jev_cache)
+        if checkpoint_fn is not None:
+            stats["cpl_usd"] = (
+                round(stats["spent_usd"] / max(1, stats["leads_found"]), 4)
+                if stats["spent_usd"] > 0
+                else 0.0
+            )
+            try:
+                checkpoint_fn(list(leads_out), _build_state_snapshot(), dict(stats))
+            except Exception:
+                pass
+
+    def _is_run_deadline_hit() -> bool:
+        if run_deadline is not None and now_mono() >= run_deadline:
+            if not stats["stop_reason"]:
+                stats["stop_reason"] = f"wall_clock_cap:{int(round(eff_max_runtime))}s"
+            return True
+        return False
+
     def _run_lane(
         *,
         lane_name: str,
         lane_cap: float,
         seeds_by_platform: dict[str, list[tuple[str, int]]],
         is_ofm: bool,
+        lane_deadline: float | None = None,
     ) -> None:
-        if lane_cap <= 0:
+        if lane_cap <= 0 or _is_run_deadline_hit():
             return
         lane_spent = [0.0]
         lane_evals = 0
         lane_leads = 0
-        per_plat_cap = round(lane_cap / max(1, len(active_platforms)), 4)
+        nonempty_plats = [p for p in active_platforms if seeds_by_platform.get(p)]
+        per_plat_cap = round(lane_cap / max(1, len(nonempty_plats)), 4)
         product_ctx = PRODUCT_CONTEXT_OFM if is_ofm else PRODUCT_CONTEXT_GCC
 
-        for plat in active_platforms:
+        for plat_idx, plat in enumerate(active_platforms):
+            if _is_run_deadline_hit():
+                return
+            if lane_deadline is not None and now_mono() >= lane_deadline:
+                return
             plat_spent = 0.0
-            plat_seeds = list(seeds_by_platform.get(plat) or [])
-            for seed_handle, degree in plat_seeds:
+            raw_plat_seeds = list(seeds_by_platform.get(plat) or [])
+            if not raw_plat_seeds:
+                continue
+            rr_key = f"{lane_name}:{plat}"
+            start_offset = int(seed_rr_offsets.get(rr_key, 0) or 0) % len(raw_plat_seeds)
+            plat_seeds = raw_plat_seeds[start_offset:] + raw_plat_seeds[:start_offset]
+
+            plat_deadline: float | None = lane_deadline
+            rem_plats = max(1, len(nonempty_plats) - (nonempty_plats.index(plat) if plat in nonempty_plats else 0))
+            eff_bound = lane_deadline if lane_deadline is not None else run_deadline
+            if eff_bound is not None and rem_plats > 1:
+                rem_sec = max(0.0, eff_bound - now_mono())
+                plat_deadline = now_mono() + (rem_sec / rem_plats)
+
+            for seed_idx, (seed_handle, degree) in enumerate(plat_seeds):
+                if _is_run_deadline_hit():
+                    _emit_checkpoint()
+                    return
+                if plat_deadline is not None and now_mono() >= plat_deadline:
+                    break
                 if lane_spent[0] >= lane_cap - 1e-9 or plat_spent >= per_plat_cap - 1e-9:
                     break
                 seed_key = f"{plat}:{seed_handle.casefold()}"
                 already_pulled = seed_totals.get(seed_key, 0)
                 if already_pulled >= max_followers_per_seed_total:
+                    seed_rr_offsets[rr_key] = (start_offset + seed_idx + 1) % len(raw_plat_seeds)
                     continue
+
+                seed_started = now_mono()
+                seed_deadline: float | None = None
+                if run_deadline is not None and len(plat_seeds) > 1 and max_seed_runtime_sec > 0:
+                    seed_deadline = seed_started + float(max_seed_runtime_sec)
+                    if plat_deadline is not None:
+                        seed_deadline = min(seed_deadline, plat_deadline)
+                    seed_deadline = min(seed_deadline, run_deadline)
 
                 seed_pulled = 0
                 cur_cursor = cursors.get(seed_key, "")
+                seed_rr_offsets[rr_key] = (start_offset + seed_idx + 1) % len(raw_plat_seeds)
+                seed_exhausted = False
                 while seed_pulled < max_followers_per_seed and (already_pulled + seed_pulled) < max_followers_per_seed_total:
+                    if _is_run_deadline_hit():
+                        _emit_checkpoint()
+                        return
+                    if seed_deadline is not None and now_mono() >= seed_deadline:
+                        break
+                    if plat_deadline is not None and now_mono() >= plat_deadline:
+                        break
                     est_page_cost = EST_COST_X_FOLLOWERS if plat == "x" else EST_COST_IG_FOLLOWERS
                     if plat_spent + est_page_cost > per_plat_cap + 1e-9 or not _can_spend(lane_spent[0], lane_cap, est_page_cost):
                         break
@@ -1211,21 +1298,33 @@ def collect_follower_leads(
                         break
                     followers, next_cur, has_more = _extract_follower_items(page_body, plat)
                     if not followers:
+                        seed_exhausted = True
                         break
 
                     stats["followers_pulled"] += len(followers)
                     seed_pulled += len(followers)
                     seed_totals[seed_key] = already_pulled + seed_pulled
-                    if next_cur:
-                        cursors[seed_key] = next_cur
 
+                    page_completed = True
                     for raw_user in followers:
+                        if _is_run_deadline_hit():
+                            page_completed = False
+                            _emit_checkpoint()
+                            return
+                        if seed_deadline is not None and now_mono() >= seed_deadline:
+                            page_completed = False
+                            break
+                        if plat_deadline is not None and now_mono() >= plat_deadline:
+                            page_completed = False
+                            break
                         if lane_spent[0] >= lane_cap - 1e-9 or plat_spent >= per_plat_cap - 1e-9:
+                            page_completed = False
                             break
                         if cpl_stop_usd > 0 and lane_evals >= 20 and lane_spent[0] > 0.50:
                             cur_cpl = lane_spent[0] / max(1, lane_leads)
                             if cur_cpl > cpl_stop_usd:
                                 stats["stop_reason"] = f"cpl_stop_loss:{lane_name}:{cur_cpl:.3f}>{cpl_stop_usd:.2f}"
+                                _emit_checkpoint()
                                 return
 
                         u_key = f"{plat}:{raw_user['handle'].casefold()}"
@@ -1242,6 +1341,7 @@ def collect_follower_leads(
                         if not profile.get("bio"):
                             est_prof = EST_COST_X_PROFILE if plat == "x" else EST_COST_IG_PROFILE
                             if plat_spent + est_prof > per_plat_cap + 1e-9 or not _can_spend(lane_spent[0], lane_cap, est_prof):
+                                page_completed = False
                                 break
                             if plat == "x":
                                 pst, pbody, pr_cost = caller(
@@ -1299,7 +1399,12 @@ def collect_follower_leads(
                             float(judgment.get("enough") or 0.0) < 0.5
                             and float(judgment.get("fit") or 0.0) >= 0.4
                         )
-                        if need_pass2 and plat == "x" and _can_spend(lane_spent[0], lane_cap, EST_COST_X_POSTS):
+                        if (
+                            need_pass2
+                            and plat == "x"
+                            and not _is_run_deadline_hit()
+                            and _can_spend(lane_spent[0], lane_cap, EST_COST_X_POSTS)
+                        ):
                             post_st, post_body, post_cost = caller(
                                 EP_X_POSTS,
                                 method="POST",
@@ -1321,20 +1426,22 @@ def collect_follower_leads(
                                 ):
                                     stats["dropped_inactive"] += 1
                                     continue
-                                judgment = _judge_jev(
-                                    profile,
-                                    product_ctx=product_ctx,
-                                    posts=posts,
-                                    company_info=None,
-                                    lane_spent_ref=lane_spent,
-                                    lane_cap=lane_cap,
-                                ) or judgment
+                                if not _is_run_deadline_hit():
+                                    judgment = _judge_jev(
+                                        profile,
+                                        product_ctx=product_ctx,
+                                        posts=posts,
+                                        company_info=None,
+                                        lane_spent_ref=lane_spent,
+                                        lane_cap=lane_cap,
+                                    ) or judgment
 
                         dom = prelim_contacts.get("company_domain") or ""
                         if (
                             float(judgment.get("enough") or 0.0) < 0.5
                             and float(judgment.get("fit") or 0.0) >= 0.4
                             and dom
+                            and not _is_run_deadline_hit()
                         ):
                             if dom in company_cache:
                                 company_info = company_cache[dom]
@@ -1352,7 +1459,7 @@ def collect_follower_leads(
                                 stats["companies_enriched"] += 1
                                 company_info = _extract_company_fields(co_body) if co_st == 200 else {}
                                 company_cache[dom] = company_info
-                            if company_info:
+                            if company_info and not _is_run_deadline_hit():
                                 judgment = _judge_jev(
                                     profile,
                                     product_ctx=product_ctx,
@@ -1367,7 +1474,12 @@ def collect_follower_leads(
                             continue
 
                         # Fetch recent posts for final leads if not yet read, for recency gate + pain_quote
-                        if not posts and plat == "x" and _can_spend(lane_spent[0], lane_cap, EST_COST_X_POSTS):
+                        if (
+                            not posts
+                            and plat == "x"
+                            and not _is_run_deadline_hit()
+                            and _can_spend(lane_spent[0], lane_cap, EST_COST_X_POSTS)
+                        ):
                             post_st, post_body, post_cost = caller(
                                 EP_X_POSTS,
                                 method="POST",
@@ -1503,49 +1615,80 @@ def collect_follower_leads(
                             )
                             stats["second_degree_promoted"] += 1
 
-                    if not has_more or not next_cur:
+                    if page_completed and next_cur:
+                        cursors[seed_key] = next_cur
+                    if page_completed and (not has_more or not next_cur):
+                        seed_exhausted = True
+                    _emit_checkpoint()
+                    if not page_completed or not has_more or not next_cur:
                         break
                     cur_cursor = next_cur
+                if degree >= 2 and not is_ofm and (
+                    seed_exhausted or (already_pulled + seed_pulled) >= max_followers_per_seed_total
+                ):
+                    second_queue[:] = [
+                        e
+                        for e in second_queue
+                        if not (
+                            str(e.get("platform") or "").lower() == plat
+                            and str(e.get("handle") or "").strip().lstrip("@").casefold() == seed_handle.casefold()
+                        )
+                    ]
+                _emit_checkpoint()
 
     gcc_seeds_map: dict[str, list[tuple[str, int]]] = {
         "x": [(h, 1) for h in x_seeds],
         "instagram": [(h, 1) for h in ig_seeds],
     }
     if max_degree >= 2 and second_queue:
-        consumed: list[dict[str, str]] = []
-        remaining_q: list[dict[str, str]] = []
+        added_2nd = 0
         for entry in second_queue:
             plat = str(entry.get("platform") or "").lower()
             h = str(entry.get("handle") or "").strip().lstrip("@")
             deg = int(entry.get("degree") or 2)
-            if plat in gcc_seeds_map and h and len(consumed) < 4 and deg <= max_degree:
+            if plat in gcc_seeds_map and h and added_2nd < 4 and deg <= max_degree:
                 gcc_seeds_map[plat].append((h, deg))
-                consumed.append(entry)
-            else:
-                remaining_q.append(entry)
-        second_queue = remaining_q
+                added_2nd += 1
 
-    _run_lane(lane_name="gcc", lane_cap=gcc_budget, seeds_by_platform=gcc_seeds_map, is_ofm=False)
-    if ofm_budget > 0:
+    has_ofm_lane = bool(ofm_budget > 0 and (ofm_x or ofm_ig))
+    gcc_deadline = (
+        run_started + eff_max_runtime * (0.8 if has_ofm_lane else 1.0)
+        if run_deadline is not None
+        else None
+    )
+    _run_lane(
+        lane_name="gcc",
+        lane_cap=gcc_budget,
+        seeds_by_platform=gcc_seeds_map,
+        is_ofm=False,
+        lane_deadline=gcc_deadline,
+    )
+    if has_ofm_lane and not _is_run_deadline_hit():
         _run_lane(
             lane_name="ofm",
             lane_cap=ofm_budget,
             seeds_by_platform={"x": [(h, 1) for h in ofm_x], "instagram": [(h, 1) for h in ofm_ig]},
             is_ofm=True,
+            lane_deadline=run_deadline,
         )
 
     if jev_cache_path is not None and jev_cache:
         _save_jev_cache(jev_cache_path, jev_cache)
 
     stats["cpl_usd"] = round(stats["spent_usd"] / max(1, stats["leads_found"]), 4) if stats["spent_usd"] > 0 else 0.0
-    new_state = {
-        "seen": seen_map,
-        "cursors": cursors,
-        "seed_totals": seed_totals,
-        "second_degree_queue": second_queue[:200],
-        "updated_at": utc_now(),
-    }
+    new_state = _build_state_snapshot()
     return leads_out, new_state, stats
+
+
+class _SigtermStop(BaseException):
+    pass
+
+
+def _write_atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1568,21 +1711,61 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--max-degree", type=int, default=2)
     parser.add_argument("--fit-threshold", type=float, default=1.5)
     parser.add_argument("--cpl-stop-usd", type=float, default=0.50)
+    parser.add_argument("--max-runtime-sec", type=float, default=210.0)
+    parser.add_argument("--max-seed-runtime-sec", type=float, default=45.0)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
+    out_path = Path(args.output)
     state_path = Path(args.state)
+    summary_path = Path(args.summary_out) if args.summary_out else None
     state = _load_state(state_path)
-    conn: sqlite3.Connection | None = None
-    if args.db:
-        conn = sqlite3.connect(args.db)
-        conn.row_factory = sqlite3.Row
-
     seeds_x = [s.strip().lstrip("@") for s in args.seeds_x.split(",") if s.strip()] if args.seeds_x.strip() else None
     seeds_ig = [s.strip().lstrip("@") for s in args.seeds_ig.split(",") if s.strip()] if args.seeds_ig.strip() else None
     seeds_ofm = [s.strip().lstrip("@") for s in args.seeds_ofm.split(",") if s.strip()] if args.seeds_ofm.strip() else None
 
+    latest_snapshot: list[Any] = [[], state, {}]
+
+    def _persist_checkpoint(
+        cur_leads: list[dict[str, Any]],
+        cur_state: dict[str, Any],
+        cur_stats: dict[str, Any],
+    ) -> None:
+        latest_snapshot[0] = cur_leads
+        latest_snapshot[1] = cur_state
+        latest_snapshot[2] = cur_stats
+        _write_atomic_text(
+            out_path,
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in cur_leads),
+        )
+        if not args.dry_run:
+            _save_state(state_path, cur_state)
+        if summary_path is not None:
+            _write_atomic_text(summary_path, json.dumps(cur_stats, ensure_ascii=False, indent=2))
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise _SigtermStop("follower_graph terminated by SIGTERM")
+
+    prev_sigterm = None
     try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass
+
+    conn: sqlite3.Connection | None = None
+    leads: list[dict[str, Any]] = []
+    new_state: dict[str, Any] = state
+    stats: dict[str, Any] = {}
+    sigterm_hit = False
+    try:
+        if args.db:
+            conn = sqlite3.connect(args.db, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout = 30000")
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.OperationalError:
+                pass
         leads, new_state, stats = collect_follower_leads(
             state=state,
             market_profile=args.market_profile,
@@ -1600,25 +1783,30 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_degree=args.max_degree,
             fit_threshold=args.fit_threshold,
             cpl_stop_usd=args.cpl_stop_usd,
+            max_runtime_sec=args.max_runtime_sec,
+            max_seed_runtime_sec=args.max_seed_runtime_sec,
+            checkpoint_fn=_persist_checkpoint,
             conn=conn,
             dry_run=args.dry_run,
         )
+    except _SigtermStop:
+        sigterm_hit = True
+        leads, new_state, stats = latest_snapshot[0], latest_snapshot[1], latest_snapshot[2]
+        if isinstance(stats, dict) and not stats.get("stop_reason"):
+            stats["stop_reason"] = "sigterm_checkpoint"
     finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
         if conn is not None:
             conn.close()
 
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in leads),
-        encoding="utf-8",
-    )
-    _save_state(state_path, new_state)
-    if args.summary_out:
-        s_path = Path(args.summary_out)
-        s_path.parent.mkdir(parents=True, exist_ok=True)
-        s_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    _persist_checkpoint(leads, new_state, stats)
     print(json.dumps(stats, ensure_ascii=False), flush=True)
+    if sigterm_hit:
+        raise SystemExit(143)
 
 
 if __name__ == "__main__":

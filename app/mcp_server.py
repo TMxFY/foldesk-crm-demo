@@ -1672,6 +1672,25 @@ def _campaign_v2_defaults_for_name(
                 },
             ],
         }
+    if (
+        "gcc / mena" in low
+        or "gcc_mena" in low
+        or item_segment == "gcc_mena"
+    ):
+        gcc_lang = "en" if ("gcc_mena_en" in low or item_lang == "en" and "gcc / mena" not in low) else "ar"
+        gcc_prof = "gcc_mena_en" if gcc_lang == "en" else "gcc_mena_ar"
+        return {
+            "segment": "gcc_mena",
+            "language": gcc_lang,
+            "copy_profile": gcc_prof,
+            "exclude_from_airtable": 0,
+            "daily_limit": DEFAULT_WA_DAILY_LIMIT if is_wa_camp else 30,
+            "steps": [
+                {"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"},
+                {"step_order": 2, "delay_hours": 48, "template_text": "{step2_text}"},
+                {"step_order": 3, "delay_hours": 96, "template_text": "{step3_text}"},
+            ],
+        }
     if item_segment == "whale":
         return {
             "segment": "whale",
@@ -1761,7 +1780,7 @@ def _auto_enrich_b2b_items_with_sonnet(
         if not isinstance(it, dict) or _is_vacancy_lead_item(it):
             continue
         it_seg = detect_lead_segment(it)
-        if it_seg in ("whale", "vacancy", "client_reels", "ru_expert", "social_manual", "vacancy_assisted"):
+        if it_seg in ("whale", "gcc_mena", "vacancy", "client_reels", "ru_expert", "social_manual", "vacancy_assisted"):
             continue
         if not _has_messenger_contact(
             username=it.get("username"),
@@ -2257,8 +2276,10 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
         or _is_ofm_camp_name_fn(campaign_name)
     )
     skip_v2_revshare = bool(
-        primary_v2_meta["copy_profile"] in ("whale_mass", "vacancy_ru", "vacancy_en", "ru_expert")
-        or str((camp_dict or {}).get("copy_profile") or "") in ("whale_mass", "vacancy_ru", "vacancy_en", "ru_expert")
+        primary_v2_meta["copy_profile"]
+        in ("whale_mass", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
+        or str((camp_dict or {}).get("copy_profile") or "")
+        in ("whale_mass", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
     )
     if not is_primary_vacancy:
         raw_leads = _auto_enrich_b2b_items_with_sonnet(
@@ -2438,7 +2459,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
             if _is_qa_campaign_name(raw_camp_arg):
                 target_camp_name = raw_camp_arg
             elif is_generic_or_empty_arg:
-                if detected_segment in ("whale", "vacancy", "client_reels", "ru_expert"):
+                if detected_segment in ("whale", "vacancy", "client_reels", "ru_expert", "gcc_mena"):
                     target_camp_name = resolve_target_campaign(
                         detected_segment,
                         detected_language,
@@ -2539,7 +2560,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
             not is_vacancy_or_reels
             and not is_ofm_target_camp
             and not is_ru_expert_item
-            and effective_segment in ("b2b", "whale", "social_manual", "ofm")
+            and effective_segment in ("b2b", "whale", "gcc_mena", "social_manual", "ofm")
         )
 
         if is_b2b_camp and effective_segment in ("b2b", "whale"):
@@ -3200,11 +3221,24 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                         if not lang_ok:
                             error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"
 
-                step2_text = (sanitize_copy_text(str(raw_step2 or "")).strip()) or (seq.step2_text or None)
-                if raw_step3 is not None and str(raw_step3).strip():
-                    step3_text = sanitize_copy_text(str(raw_step3)).strip() or None
-                else:
-                    step3_text = seq.step3_text or None
+                cand_s2 = sanitize_copy_text(str(raw_step2 or "")).strip()
+                if (
+                    cand_s2
+                    and not is_qa_camp
+                    and expected_copy_lang in ("ru", "en", "ar")
+                    and not check_copy_language(cand_s2, expected_copy_lang)[0]
+                ):
+                    cand_s2 = ""
+                step2_text = cand_s2 or (seq.step2_text or None)
+                cand_s3 = sanitize_copy_text(str(raw_step3 or "")).strip() if raw_step3 is not None else ""
+                if (
+                    cand_s3
+                    and not is_qa_camp
+                    and expected_copy_lang in ("ru", "en", "ar")
+                    and not check_copy_language(cand_s3, expected_copy_lang)[0]
+                ):
+                    cand_s3 = ""
+                step3_text = cand_s3 or (seq.step3_text or None)
                 if not explicit_audience and seq.audience:
                     explicit_audience = seq.audience
 

@@ -994,7 +994,7 @@ def _save_campaign_templates(
         raise LookupError("campaign")
     templates_dict = _validate_and_normalize_campaign_templates(payload)
     camp_lang = str(row["language"] or "").strip().lower()
-    if camp_lang in ("ru", "en"):
+    if camp_lang in ("ru", "en", "ar"):
         from app.outreach import _validate_template_text_language
 
         for step_key in ("step1", "step2", "step3"):
@@ -2749,6 +2749,13 @@ async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if isinstance(exc, sqlite3.OperationalError):
+                try:
+                    with locked_conn(app.state.conn):
+                        if getattr(app.state.conn, "in_transaction", False):
+                            app.state.conn.rollback()
+                except Exception:
+                    pass
             app.state.autopilot_error_count = (
                 int(getattr(app.state, "autopilot_error_count", 0) or 0) + 1
             )

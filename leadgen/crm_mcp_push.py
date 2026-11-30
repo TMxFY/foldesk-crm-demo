@@ -92,6 +92,10 @@ except ImportError:
         is_supply_side,
         pick_best_product_url,
     )
+try:
+    from language_router import is_gcc_mena_lead
+except ImportError:
+    from leadgen.language_router import is_gcc_mena_lead
 
 SHEET_ID = "1Z4KwmUMNuA9Q562y3Vvxa40AFcqGaMyAXAqr7QlbmOQ"
 TAB = "Все2"
@@ -324,6 +328,25 @@ def _should_auto_sonnet() -> bool:
         return True
 
 
+def _should_skip_legacy_en_sonnet(rec: dict[str, Any]) -> bool:
+    """Return True for GCC/MENA, non-English, RU-expert, vacancy, or manual-queue leads.
+
+    Legacy EN Vlad Sonnet copy must NEVER overwrite Arabic/GCC/RU/vacancy leads.
+    """
+    seg = str(rec.get("segment") or "").strip().lower()
+    if seg in {"gcc_mena", "ru_expert", "vacancy", "client_reels", "vacancy_assisted", "social_manual"}:
+        return True
+    lang = str(rec.get("language") or rec.get("language_hint") or "").strip().lower()
+    if lang in {"ar", "ru"}:
+        return True
+    cp = str(rec.get("copy_profile") or "").strip().lower()
+    if cp in {"gcc_mena_ar", "gcc_mena_en", "ru_expert", "vacancy", "client_reels"}:
+        return True
+    if isinstance(rec, dict) and is_gcc_mena_lead(rec):
+        return True
+    return False
+
+
 def _apply_sonnet_batch_to_records(records: list[dict[str, Any]]) -> None:
     """In-place generate first_touch + followup_1 ({audience}) + followup_2 via claude-sonnet-5 for B2B records lacking canonical Vlad copy."""
     if not records or not _should_auto_sonnet():
@@ -333,7 +356,7 @@ def _apply_sonnet_batch_to_records(records: list[dict[str, Any]]) -> None:
     for idx, rec in enumerate(records):
         src = str(rec.get("lead_source") or rec.get("source") or "")
         cat = str(rec.get("category") or rec.get("niche") or "")
-        if _is_vacancy_source_or_cat(src, cat):
+        if _is_vacancy_source_or_cat(src, cat) or _should_skip_legacy_en_sonnet(rec):
             continue
         raw_ft = str(rec.get("first_touch") or rec.get("step1_text") or "").strip()
         if _has_canonical_vlad_copy(raw_ft):
@@ -618,6 +641,7 @@ def build_lead_payload_from_dict(
     if (
         mode != "micro_ping"
         and not _is_vacancy_source_or_cat(source, category)
+        and not _should_skip_legacy_en_sonnet(record)
         and not _has_canonical_vlad_copy(raw_first_touch)
         and _should_auto_sonnet()
     ):

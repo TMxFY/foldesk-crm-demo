@@ -908,32 +908,46 @@ def _heal_crm_hygiene(conn) -> dict:
 
 
 def _heal_lead_dialog_links(conn: sqlite3.Connection) -> dict:
-    """Backfill NULL leads.dialog_id from latest linked user dialog (d.lead_id = l.id)."""
+    """Backfill NULL or dangling leads.dialog_id from latest linked user dialog (d.lead_id = l.id)."""
     rows = conn.execute(
         """
         SELECT l.id AS lead_id,
                (
                    SELECT d.id
                    FROM dialogs d
-                   WHERE d.lead_id = l.id AND d.peer_type = 'user'
-                   ORDER BY COALESCE(d.last_message_at, d.updated_at) DESC, d.id DESC
+                   WHERE d.lead_id = l.id
+                     AND d.peer_type = 'user'
+                     AND COALESCE(d.is_group, 0) = 0
+                   ORDER BY replace(COALESCE(d.last_message_at, d.updated_at, ''), 'T', ' ') DESC, d.id DESC
                    LIMIT 1
                ) AS dlg_id
         FROM leads l
-        WHERE l.dialog_id IS NULL
-          AND EXISTS (
-              SELECT 1 FROM dialogs d2
-              WHERE d2.lead_id = l.id AND d2.peer_type = 'user'
+        WHERE (
+            l.dialog_id IS NULL
+            OR NOT EXISTS (
+                SELECT 1 FROM dialogs d0
+                WHERE d0.id = l.dialog_id
+                  AND d0.peer_type = 'user'
+                  AND COALESCE(d0.is_group, 0) = 0
+            )
+        )
+          AND (
+              l.dialog_id IS NOT NULL
+              OR EXISTS (
+                  SELECT 1 FROM dialogs d2
+                  WHERE d2.lead_id = l.id
+                    AND d2.peer_type = 'user'
+                    AND COALESCE(d2.is_group, 0) = 0
+              )
           )
         """
     ).fetchall()
     repaired_ids: list[int] = []
     for row in rows:
-        if row["dlg_id"] is None:
-            continue
+        new_dlg_id = int(row["dlg_id"]) if row["dlg_id"] is not None else None
         conn.execute(
-            "UPDATE leads SET dialog_id = ? WHERE id = ? AND dialog_id IS NULL",
-            (int(row["dlg_id"]), int(row["lead_id"])),
+            "UPDATE leads SET dialog_id = ? WHERE id = ?",
+            (new_dlg_id, int(row["lead_id"])),
         )
         repaired_ids.append(int(row["lead_id"]))
     if repaired_ids:
@@ -1175,7 +1189,7 @@ def _extract_custom_step1_texts(custom_raw: str) -> list[str]:
 
 
 def _audit_ru_language_campaigns(conn: sqlite3.Connection) -> dict:
-    """Verify RU and EN campaigns never hold mismatched-language templates/copies or CreatorOS."""
+    """Verify RU, EN, and AR campaigns never hold mismatched-language templates/copies or CreatorOS."""
     camp_cols = _table_columns(conn, "campaigns")
     if "language" not in camp_cols:
         return {"ok": True, "checked_campaigns": 0, "violation_count": 0, "violations": []}
@@ -1186,7 +1200,7 @@ def _audit_ru_language_campaigns(conn: sqlite3.Connection) -> dict:
         f"""
         SELECT id, name, status, lower(trim(COALESCE(language, ''))) AS lang {sel_custom}
         FROM campaigns
-        WHERE lower(trim(COALESCE(language, ''))) IN ('ru', 'en')
+        WHERE lower(trim(COALESCE(language, ''))) IN ('ru', 'en', 'ar')
         ORDER BY id ASC
         """
     ).fetchall()
@@ -2147,6 +2161,23 @@ def _run_self_test() -> int:
             if _audit_ssot_statistics(conn).get("ok") is not True:
                 print(f"SELFTEST FAILED: clean SSOT stats failed: {_audit_ssot_statistics(conn)}", file=sys.stderr)
                 return 1
+
+            # (g2) Dangling leads.dialog_id (deleted old dialog while active linked dialog exists)
+            conn.execute("UPDATE dialogs SET last_from_peer = 1 WHERE id = ?", (drift_dlg_id,))
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("UPDATE leads SET dialog_id = 999999 WHERE id = ?", (bloat_lead_id,))
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys = ON")
+            dangling_fail = _audit_ssot_statistics(conn)
+            if dangling_fail.get("ok") is not False:
+                print(f"SELFTEST FAILED: dangling leads.dialog_id parity mismatch missed: {dangling_fail}", file=sys.stderr)
+                return 1
+            healed_dangling = _heal_lead_dialog_links(conn)
+            if int(healed_dangling.get("repaired") or 0) < 1 or _audit_ssot_statistics(conn).get("ok") is not True:
+                print(f"SELFTEST FAILED: _heal_lead_dialog_links failed to heal dangling dialog_id: {healed_dangling}", file=sys.stderr)
+                return 1
+            conn.execute("UPDATE dialogs SET last_from_peer = 0 WHERE id = ?", (drift_dlg_id,))
+            conn.commit()
 
             # (i) Rotating proxy WARNING vs --strict-static-proxy FAIL + live health endpoint gates
             conn.execute(

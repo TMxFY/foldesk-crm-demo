@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -212,11 +213,12 @@ def lead_view(i, r):
     }
 
 
-def call_llm(batch, model):
+def call_llm(batch, model, timeout=None):
     """Send one batch to Relay Fast; return parsed list or raise."""
     api_key = (os.getenv("RELAYFAST_API_KEY") or os.getenv("LLM_API_KEY") or API_KEY or "").strip()
     if not api_key:
         raise RuntimeError("RELAYFAST_API_KEY / LLM_API_KEY not configured")
+    eff_timeout = TIMEOUT if timeout is None else max(3.0, float(timeout))
     payload = {
         "model": model,
         "messages": [
@@ -231,7 +233,7 @@ def call_llm(batch, model):
         headers={"Authorization": f"Bearer {api_key}",
                  "Content-Type": "application/json"},
         json=payload,
-        timeout=TIMEOUT,
+        timeout=(min(5.0, eff_timeout), eff_timeout),
     )
     resp.raise_for_status()
     data = resp.json()
@@ -254,13 +256,24 @@ def call_llm(batch, model):
     return json.loads(m.group(0))
 
 
-def call_llm_retry(batch):
+def call_llm_retry(batch, *, deadline_mono: float | None = None):
     last = None
     models = chain()
+    supports_timeout = "timeout" in inspect.signature(call_llm).parameters
     for index, model in enumerate(models):
+        clamped_by_deadline = False
+        if deadline_mono is not None:
+            rem = deadline_mono - time.monotonic()
+            if rem <= 1.0:
+                raise TimeoutError("qualify_wall_clock_deadline")
         try:
             if index:
                 print(f"    using model {model}", file=sys.stderr)
+            if deadline_mono is not None and supports_timeout:
+                rem_budget = max(3.0, deadline_mono - time.monotonic() - 0.5)
+                req_timeout = min(float(TIMEOUT), rem_budget)
+                clamped_by_deadline = req_timeout < float(TIMEOUT) - 0.5
+                return call_llm(batch, model, timeout=req_timeout)
             return call_llm(batch, model)
         except requests.HTTPError as exc:
             last = exc
@@ -274,6 +287,8 @@ def call_llm_retry(batch):
         except (requests.RequestException, TimeoutError, ValueError, KeyError, IndexError) as exc:
             last = exc
             if isinstance(exc, (requests.Timeout, TimeoutError, FuturesTimeoutError)):
+                if clamped_by_deadline:
+                    raise TimeoutError("qualify_wall_clock_deadline") from exc
                 # Immediately retire a timed-out model for this process so remaining batches jump to fast fallbacks.
                 note_failure(model, 408, "timeout")
                 note_failure(model, 408, "timeout")
@@ -283,7 +298,9 @@ def call_llm_retry(batch):
                 print(f"    {model} failed ({exc.__class__.__name__}), next model", file=sys.stderr)
                 continue
             raise
-    raise last
+    if last is not None:
+        raise last
+    raise RuntimeError("no LLM models available in chain")
 
 
 def _default_monetization_for_category(cat: str, is_lead: bool) -> str:
@@ -537,8 +554,12 @@ def qualify_loaded(
         print(f"    - supply/pre-gate: {row.get('name')} (@{row.get('username') or '-'}) {reason}",
               file=sys.stderr)
     rows = kept
+    route_models = chain()  # Warm catalog once on main thread (capped at 15s) before stage deadline.
+    stage_started = time.monotonic()
+    stage_deadline = stage_started + DEADLINE_SEC
+
     print(f"Qualifying {input_total} leads in batches of {batch_size} "
-          f"(route {' → '.join(chain())})", file=sys.stderr)
+          f"(route {' → '.join(route_models)})", file=sys.stderr)
 
     out = []
     fast_path = os.getenv("TYPESAFE_FAST_PATH", "0").lower() in {"1", "true", "yes"}
@@ -619,29 +640,49 @@ def qualify_loaded(
     batch_slices = [rows[start:start + batch_size] for start in range(0, total, batch_size)]
     nbatches = len(batch_slices)
     batch_outcomes: list[tuple[str, Any]] = []
-    qualify_started = time.monotonic()
-    if nbatches > 1:
-        chain()  # Warm catalog on main thread before submitting worker pool.
-        pool = ThreadPoolExecutor(max_workers=min(6, nbatches))
-        try:
-            futs = [pool.submit(call_llm_retry, b) for b in batch_slices]
-            for fut in futs:
-                rem = max(0.05, DEADLINE_SEC - (time.monotonic() - qualify_started))
-                try:
-                    batch_outcomes.append(("ok", fut.result(timeout=rem)))
-                except (TimeoutError, FuturesTimeoutError):
-                    fut.cancel()
-                    batch_outcomes.append(("err", TimeoutError("qualify_wall_clock_deadline")))
-                except Exception as exc:
-                    fut.cancel()
-                    batch_outcomes.append(("err", exc))
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
-    elif nbatches == 1:
-        try:
-            batch_outcomes.append(("ok", call_llm_retry(batch_slices[0])))
-        except Exception as exc:
-            batch_outcomes.append(("err", exc))
+    retry_supports_deadline = "deadline_mono" in inspect.signature(call_llm_retry).parameters
+
+    def _invoke_retry(b):
+        if retry_supports_deadline:
+            return call_llm_retry(b, deadline_mono=stage_deadline)
+        return call_llm_retry(b)
+
+    if nbatches >= 1:
+        sem = threading.Semaphore(min(6, nbatches))
+        slots: list[tuple[str, Any] | None] = [None] * nbatches
+        done_events = [threading.Event() for _ in range(nbatches)]
+
+        def _daemon_worker(idx: int, batch_slice: list[dict]) -> None:
+            acquired = False
+            try:
+                rem_acquire = stage_deadline - time.monotonic()
+                if rem_acquire <= 0.0:
+                    slots[idx] = ("err", TimeoutError("qualify_wall_clock_deadline"))
+                    return
+                acquired = sem.acquire(timeout=rem_acquire)
+                if not acquired or time.monotonic() >= stage_deadline:
+                    slots[idx] = ("err", TimeoutError("qualify_wall_clock_deadline"))
+                    return
+                slots[idx] = ("ok", _invoke_retry(batch_slice))
+            except Exception as exc:
+                slots[idx] = ("err", exc)
+            finally:
+                if acquired:
+                    sem.release()
+                done_events[idx].set()
+
+        threads: list[threading.Thread] = []
+        for idx, b in enumerate(batch_slices):
+            t = threading.Thread(target=_daemon_worker, args=(idx, b), daemon=True)
+            t.start()
+            threads.append(t)
+
+        for idx, ev in enumerate(done_events):
+            rem = max(0.0, stage_deadline - time.monotonic())
+            if (ev.is_set() or ev.wait(timeout=rem)) and slots[idx] is not None:
+                batch_outcomes.append(slots[idx])  # type: ignore[arg-type]
+            else:
+                batch_outcomes.append(("err", TimeoutError("qualify_wall_clock_deadline")))
 
     failed_batches_rows: list[dict] = []
     for bno, (batch, (status_tag, outcome)) in enumerate(zip(batch_slices, batch_outcomes), start=1):

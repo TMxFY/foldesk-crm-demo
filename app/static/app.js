@@ -10315,6 +10315,12 @@ function buildDeepOutreachNode(deepData, hostPrefix) {
     ? activeList.filter((item) => item.sender_account === activeAccFilter)
     : activeList;
 
+  const waitingTotal = deepData.waiting_items_total != null ? Number(deepData.waiting_items_total) : waitingItems.length;
+  const stalledTotal = deepData.stalled_items_total != null ? Number(deepData.stalled_items_total) : stalledItems.length;
+  const positiveTotal = deepData.positive_items_total != null ? Number(deepData.positive_items_total) : positiveItems.length;
+  const activeTabTotal = activeTabKey === "stalled"
+    ? stalledTotal
+    : (activeTabKey === "positive" ? positiveTotal : waitingTotal);
   const accCounts = s.waiting_by_account || {};
   const accFilterBtns = [
     el("button", {
@@ -10325,7 +10331,7 @@ function buildDeepOutreachNode(deepData, hostPrefix) {
         state[`${hostPrefix}_acc`] = "";
         renderDeepOutreachAnalytics(state.analytics);
       },
-    }, [`Все аккаунты (${activeList.length})`]),
+    }, [`Все аккаунты (${activeTabTotal})`]),
     ...Object.entries(accCounts).map(([accHandle, cnt]) => el("button", {
       type: "button",
       className: `chip ${activeAccFilter === accHandle ? "is-active" : ""}`,
@@ -10351,7 +10357,7 @@ function buildDeepOutreachNode(deepData, hostPrefix) {
             state[`${hostPrefix}_tab`] = "waiting";
             renderDeepOutreachAnalytics(state.analytics);
           },
-        }, [`🔥 Ждут нашего ответа (${waitingItems.length})`]),
+        }, [`🔥 Ждут нашего ответа (${waitingTotal})`]),
         el("button", {
           type: "button",
           className: `btn ${activeTabKey === "stalled" ? "primary" : "ghost"} sm`,
@@ -10359,7 +10365,7 @@ function buildDeepOutreachNode(deepData, hostPrefix) {
             state[`${hostPrefix}_tab`] = "stalled";
             renderDeepOutreachAnalytics(state.analytics);
           },
-        }, [`💬 Прочитали наш ответ — нужен пинг (${stalledItems.length})`]),
+        }, [`💬 Прочитали наш ответ — нужен пинг (${stalledTotal})`]),
         el("button", {
           type: "button",
           className: `btn ${activeTabKey === "positive" ? "primary" : "ghost"} sm`,
@@ -10367,7 +10373,7 @@ function buildDeepOutreachNode(deepData, hostPrefix) {
             state[`${hostPrefix}_tab`] = "positive";
             renderDeepOutreachAnalytics(state.analytics);
           },
-        }, [`➕ Все целевые + Позитив (${positiveItems.length})`]),
+        }, [`➕ Все целевые + Позитив (${positiveTotal})`]),
       ]),
     ]),
     el("div", { className: "chips", role: "group" }, accFilterBtns),

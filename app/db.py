@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import uuid
 
 from app.runtime_config import is_ephemeral_runtime
@@ -175,32 +176,111 @@ def locked_conn(conn: sqlite3.Connection | None):
         yield conn
 
 
+_READ_ONLY_SQL_PREFIXES = ("select", "pragma", "explain", "begin")
+_SQL_LEADING_COMMENT_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)+")
+_SQL_WRITE_KEYWORD_RE = re.compile(r"\b(?:insert|update|delete|replace|create|drop|alter|vacuum|reindex|attach|detach)\b", re.IGNORECASE)
+_SQLITE_BUSY_SNAPSHOT_CODE = 517
+
+
+def _is_sqlite_busy_snapshot(exc: sqlite3.OperationalError) -> bool:
+    ext_code = getattr(exc, "sqlite_errorcode", None)
+    if ext_code is not None:
+        return int(ext_code) == _SQLITE_BUSY_SNAPSHOT_CODE
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _is_sqlite_locked_error(exc: sqlite3.OperationalError) -> bool:
+    return _is_sqlite_busy_snapshot(exc)
+
+
+def _sql_may_write(sql: str) -> bool:
+    cleaned = _SQL_LEADING_COMMENT_RE.sub("", sql or "").lstrip()
+    if not cleaned:
+        return False
+    low = cleaned.split(None, 1)[0].lower()
+    if low == "with":
+        return bool(_SQL_WRITE_KEYWORD_RE.search(cleaned))
+    return low not in _READ_ONLY_SQL_PREFIXES
+
+
 class ThreadSafeCursor(sqlite3.Cursor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._buffered_rows: list[Any] | None = None
         self._buf_pos: int = 0
 
+    def _sync_write_flag(self, sql: str) -> None:
+        conn = self.connection
+        if getattr(conn, "_has_uncommitted_write", None) is None:
+            return
+        in_tx_after = sqlite3.Connection.in_transaction.__get__(conn, sqlite3.Connection)
+        if not in_tx_after:
+            conn._has_uncommitted_write = False
+        elif _sql_may_write(sql):
+            conn._has_uncommitted_write = True
+
+    def _can_recover_busy_snapshot(self, exc: sqlite3.OperationalError) -> bool:
+        if not _is_sqlite_busy_snapshot(exc):
+            return False
+        conn = self.connection
+        explicit_depth = int(getattr(conn, "_explicit_tx_depth", 0) or 0)
+        has_dirty_write = bool(getattr(conn, "_has_uncommitted_write", False))
+        in_tx = sqlite3.Connection.in_transaction.__get__(conn, sqlite3.Connection)
+        return explicit_depth == 0 and not has_dirty_write and in_tx
+
     def execute(self, sql, parameters=()):
         with locked_conn(self.connection):
             self._buffered_rows = None
             self._buf_pos = 0
-            res = super().execute(sql, parameters)
-            if self.description is not None:
-                self._buffered_rows = super().fetchall()
-            return res
+            conn = self.connection
+            max_attempts = 4
+            for attempt in range(max_attempts):
+                try:
+                    res = super().execute(sql, parameters)
+                    self._sync_write_flag(sql)
+                    if self.description is not None:
+                        self._buffered_rows = super().fetchall()
+                    return res
+                except sqlite3.OperationalError as exc:
+                    if attempt >= max_attempts - 1 or not self._can_recover_busy_snapshot(exc):
+                        raise
+                    try:
+                        sqlite3.Connection.rollback(conn)
+                    except sqlite3.Error:
+                        pass
+                    time.sleep(0.015 * (attempt + 1))
+                    continue
 
     def executemany(self, sql, seq_of_parameters):
         with locked_conn(self.connection):
             self._buffered_rows = None
             self._buf_pos = 0
-            return super().executemany(sql, seq_of_parameters)
+            conn = self.connection
+            params_list = list(seq_of_parameters)
+            max_attempts = 4
+            for attempt in range(max_attempts):
+                try:
+                    res = super().executemany(sql, params_list)
+                    self._sync_write_flag(sql)
+                    return res
+                except sqlite3.OperationalError as exc:
+                    if attempt >= max_attempts - 1 or not self._can_recover_busy_snapshot(exc):
+                        raise
+                    try:
+                        sqlite3.Connection.rollback(conn)
+                    except sqlite3.Error:
+                        pass
+                    time.sleep(0.015 * (attempt + 1))
+                    continue
 
     def executescript(self, sql_script):
         with locked_conn(self.connection):
             self._buffered_rows = None
             self._buf_pos = 0
-            return super().executescript(sql_script)
+            res = super().executescript(sql_script)
+            self._sync_write_flag(sql_script)
+            return res
 
     def fetchone(self):
         with locked_conn(self.connection):
@@ -259,6 +339,8 @@ class ThreadSafeConnection(sqlite3.Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._lock = threading.RLock()
+        self._explicit_tx_depth: int = 0
+        self._has_uncommitted_write: bool = False
 
     @property
     def in_transaction(self):
@@ -279,41 +361,60 @@ class ThreadSafeConnection(sqlite3.Connection):
 
     def executescript(self, sql_script):
         with self._lock:
-            return self.cursor().executescript(sql_script)
+            res = self.cursor().executescript(sql_script)
+            if not super().in_transaction:
+                self._has_uncommitted_write = False
+            return res
 
     def commit(self):
         with self._lock:
-            return super().commit()
+            res = super().commit()
+            if not super().in_transaction:
+                self._has_uncommitted_write = False
+            return res
 
     def rollback(self):
         with self._lock:
-            return super().rollback()
+            res = super().rollback()
+            if not super().in_transaction:
+                self._has_uncommitted_write = False
+            return res
 
     @contextmanager
     def transaction(self):
         with self._lock:
-            if super().in_transaction:
-                sp_name = f"sp_{uuid.uuid4().hex[:12]}"
-                super().execute(f"SAVEPOINT {sp_name}")
-                try:
-                    yield self
-                except BaseException:
-                    super().execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-                    super().execute(f"RELEASE SAVEPOINT {sp_name}")
-                    raise
+            self._explicit_tx_depth += 1
+            try:
+                if super().in_transaction:
+                    sp_name = f"sp_{uuid.uuid4().hex[:12]}"
+                    prev_dirty = self._has_uncommitted_write
+                    super().execute(f"SAVEPOINT {sp_name}")
+                    try:
+                        yield self
+                    except BaseException:
+                        super().execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        super().execute(f"RELEASE SAVEPOINT {sp_name}")
+                        self._has_uncommitted_write = prev_dirty and bool(super().in_transaction)
+                        raise
+                    else:
+                        super().execute(f"RELEASE SAVEPOINT {sp_name}")
                 else:
-                    super().execute(f"RELEASE SAVEPOINT {sp_name}")
-            else:
-                super().execute("BEGIN IMMEDIATE")
-                try:
-                    yield self
-                except BaseException:
-                    if super().in_transaction:
-                        super().rollback()
-                    raise
-                else:
-                    if super().in_transaction:
-                        super().commit()
+                    super().execute("BEGIN IMMEDIATE")
+                    try:
+                        yield self
+                    except BaseException:
+                        if super().in_transaction:
+                            super().rollback()
+                        if not super().in_transaction:
+                            self._has_uncommitted_write = False
+                        raise
+                    else:
+                        if super().in_transaction:
+                            super().commit()
+                        if not super().in_transaction:
+                            self._has_uncommitted_write = False
+            finally:
+                self._explicit_tx_depth = max(0, self._explicit_tx_depth - 1)
 
     def close(self):
         with self._lock:
@@ -322,8 +423,10 @@ class ThreadSafeConnection(sqlite3.Connection):
     def __enter__(self):
         self._lock.acquire()
         try:
+            self._explicit_tx_depth += 1
             return super().__enter__()
         except BaseException:
+            self._explicit_tx_depth = max(0, self._explicit_tx_depth - 1)
             self._lock.release()
             raise
 
@@ -331,6 +434,9 @@ class ThreadSafeConnection(sqlite3.Connection):
         try:
             return super().__exit__(exc_type, exc_val, exc_tb)
         finally:
+            if not super().in_transaction:
+                self._has_uncommitted_write = False
+            self._explicit_tx_depth = max(0, self._explicit_tx_depth - 1)
             self._lock.release()
 
     def backup(self, target, *, pages=-1, progress=None, name="main", sleep=0.25):

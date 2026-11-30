@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -122,7 +123,7 @@ def _inspect_whatsmeow_db(session_path: str) -> dict | None:
     try:
         if path.stat().st_size < 4096:
             return None
-        with sqlite3.connect(path) as sconn:
+        with contextlib.closing(sqlite3.connect(path)) as sconn:
             row = sconn.execute(
                 "SELECT jid, push_name, business_name FROM whatsmeow_device WHERE jid IS NOT NULL AND jid != '' LIMIT 1"
             ).fetchone()
@@ -183,7 +184,7 @@ class WhatsAppGateway(TelegramGateway):
         db_max = 0
         try:
             if self._db_path.exists():
-                with sqlite3.connect(self._db_path) as conn:
+                with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
                     row = conn.execute(
                         "SELECT COALESCE(MAX(telegram_message_id), 0) FROM messages"
                     ).fetchone()
@@ -272,7 +273,7 @@ class WhatsAppGateway(TelegramGateway):
     def _resolve_proxy_url(self, session_path: str) -> str | None:
         try:
             if self._db_path.exists():
-                with sqlite3.connect(self._db_path) as conn:
+                with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
                     row = conn.execute(
                         "SELECT proxy_url FROM accounts WHERE session_path = ? LIMIT 1",
                         (session_path,),
@@ -304,7 +305,7 @@ class WhatsAppGateway(TelegramGateway):
         try:
             if not self._db_path.exists():
                 return
-            with sqlite3.connect(self._db_path) as conn:
+            with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
                 if unauthorized_reason:
                     conn.execute(
                         """
@@ -804,7 +805,7 @@ class WhatsAppGateway(TelegramGateway):
         if _inspect_whatsmeow_db(session_path) is not None:
             path = resolve_session(session_path)
             try:
-                with sqlite3.connect(path) as sconn:
+                with contextlib.closing(sqlite3.connect(path)) as sconn:
                     crows = sconn.execute(
                         """
                         SELECT their_jid, full_name, first_name, push_name, business_name

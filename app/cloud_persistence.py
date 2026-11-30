@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import datetime
 import fcntl
 import gzip
@@ -259,7 +260,7 @@ def _resolve_r2_config(conn: sqlite3.Connection | None = None) -> dict[str, str]
             ).fetchall()
             kv_vals = {str(r[0]): str(r[1] or "") for r in rows}
         elif DEFAULT_DB.exists():
-            with sqlite3.connect(DEFAULT_DB) as c:
+            with contextlib.closing(sqlite3.connect(DEFAULT_DB, timeout=15.0)) as c:
                 rows = c.execute(
                     "SELECT key, value FROM kv_settings WHERE key IN ('r2_account_id', 'r2_access_key', 'r2_secret_key', 'r2_bucket')"
                 ).fetchall()
@@ -405,8 +406,9 @@ def backup_to_cloud(
             if use_separate_conn
             else conn
         )
-        dst_conn = sqlite3.connect(tmp_path, timeout=30.0)
+        dst_conn = None
         try:
+            dst_conn = sqlite3.connect(tmp_path, timeout=30.0)
             with locked_raw_connection(src_conn) as raw_src:
                 raw_src.backup(dst_conn)
                 try:
@@ -422,7 +424,8 @@ def backup_to_cloud(
                 except Exception:
                     pass
         finally:
-            dst_conn.close()
+            if dst_conn is not None:
+                dst_conn.close()
             if use_separate_conn:
                 src_conn.close()
         db_bytes = tmp_path.read_bytes()
@@ -737,13 +740,13 @@ def restore_from_cloud(
         db_path.write_bytes(raw_db_bytes)
         if existing_auth_sessions:
             try:
-                with sqlite3.connect(db_path, timeout=5.0) as dconn:
-                    for srow in existing_auth_sessions:
-                        dconn.execute(
-                            "INSERT OR IGNORE INTO crm_auth_sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-                            (srow[0], srow[1], srow[2], srow[3]),
-                        )
-                    dconn.commit()
+                with contextlib.closing(sqlite3.connect(db_path, timeout=5.0)) as dconn:
+                    with dconn:
+                        for srow in existing_auth_sessions:
+                            dconn.execute(
+                                "INSERT OR IGNORE INTO crm_auth_sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                                (srow[0], srow[1], srow[2], srow[3]),
+                            )
             except Exception:
                 pass
 

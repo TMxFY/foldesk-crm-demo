@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -58,7 +59,7 @@ def _inspect_telethon_session(session_path: str) -> tuple[int, bytes] | None:
     try:
         if path.stat().st_size < 4096:
             return None
-        with sqlite3.connect(path) as sconn:
+        with contextlib.closing(sqlite3.connect(path)) as sconn:
             row = sconn.execute(
                 "SELECT dc_id, auth_key FROM sessions WHERE auth_key IS NOT NULL AND length(auth_key) = 256 LIMIT 1"
             ).fetchone()
