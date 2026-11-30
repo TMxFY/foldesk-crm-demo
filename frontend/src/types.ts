@@ -2,11 +2,19 @@ export type Provider = "telegram" | "whatsapp";
 
 export type InboxMode = "unified" | "all";
 export type SearchMode = "crm" | "telegram";
-export type ChipKey = "waiting" | "our_turn" | "unread" | "muted";
+export type ChipKey =
+  | "waiting"
+  | "our_turn"
+  | "unread"
+  | "muted"
+  | "hot_sla"
+  | "ghosting_rescue";
 export type VladQueueKey = "all" | "waiting_videos" | "videos_silent_24h" | "whales" | "unread";
 export type InboxViewState = "loading" | "empty" | "none" | "filled" | "error";
 export type ThreadViewState = "empty" | "loading" | "filled";
 export type ThemeMode = "dark" | "light";
+export type AiDraftMode = "draft" | "the_go" | "price_deflect" | "calm_bump";
+export type DialogSlaLevel = "none" | "warn_5m" | "breach_15m";
 
 export interface AccountItem {
   id: number;
@@ -15,6 +23,7 @@ export interface AccountItem {
   health?: string | null;
   health_status?: string | null;
   provider?: string | null;
+  sim_geo?: string | null;
   telegram_username?: string | null;
   username?: string | null;
   telegram_name?: string | null;
@@ -172,6 +181,11 @@ export interface DialogItem {
   lead_airtable_url?: string | null;
   avatar_url?: string | null;
   peer_dialogs?: PeerDialogSummary[];
+  ai_intent?: string | null;
+  ai_intent_confidence?: number | null;
+  sla_level?: DialogSlaLevel | string | null;
+  sla_wait_minutes?: number | null;
+  is_ghosting_rescue?: boolean | null;
 }
 
 export interface InboxCounts {
@@ -183,6 +197,8 @@ export interface InboxCounts {
   waiting_videos?: number;
   videos_silent_24h?: number;
   whales?: number;
+  hot_sla?: number;
+  ghosting_rescue?: number;
 }
 
 export interface InboxResponsePayload {
@@ -378,6 +394,131 @@ export interface ClientProfileData {
     campaigns_count?: number;
     last_contact_at?: string | null;
   };
+}
+
+export interface AiReplyDraftResponse {
+  ok?: boolean;
+  draft?: string;
+  text?: string;
+  mode?: AiDraftMode | string;
+  intent?: string | null;
+  used_llm?: boolean;
+  warnings?: string[];
+}
+
+export interface SendAndSnoozeResponse {
+  ok?: boolean;
+  message?: MessageItem | null;
+  snooze_until?: string | null;
+  snooze_hours?: number;
+  snooze_cancel_on_reply?: boolean | number;
+  [key: string]: unknown;
+}
+
+export interface AccountHealthRow {
+  id?: number;
+  account_id?: number;
+  phone?: string | null;
+  name?: string | null;
+  username?: string | null;
+  telegram_username?: string | null;
+  telegram_name?: string | null;
+  sim_geo?: string | null;
+  status?: string | null;
+  health?: string | null;
+  health_status?: string | null;
+  sent_7d?: number;
+  read_7d?: number;
+  read_rate_pct?: number;
+  reply_7d?: number;
+  positive_reply_7d?: number;
+  positive_reply_rate_pct?: number;
+  spambot_hits?: number;
+  peer_flood_hits?: number;
+  unread_drop_flagged?: boolean;
+  cooldown_until?: string | null;
+  pending_count?: number;
+}
+
+export interface AccountHealthMatrixResponse {
+  ok?: boolean;
+  accounts?: AccountHealthRow[];
+  rows?: AccountHealthRow[];
+  items?: AccountHealthRow[];
+  days?: number;
+  pool_median_read_rate_pct?: number | null;
+  auto_paused_ids?: number[];
+}
+
+export interface AccountFailoverResponse {
+  ok?: boolean;
+  dead_account_id?: number;
+  reassigned?: number;
+  reassigned_count?: number;
+  skipped?: number;
+  target_accounts?: number[];
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface StratifiedAbVariantStats {
+  variant?: string;
+  variant_key?: string;
+  label?: string;
+  sent?: number;
+  read?: number;
+  raw_replies?: number;
+  positive_replies?: number;
+  positive_reply_rate_pct?: number;
+  read_to_positive_pct?: number;
+}
+
+export interface StratifiedAbReport {
+  variants?: Record<string, StratifiedAbVariantStats> | StratifiedAbVariantStats[];
+  z_score?: number | null;
+  p_value?: number | null;
+  winner_status?: string | null;
+  balanced?: boolean | null;
+  min_read_per_variant?: number;
+}
+
+export interface Rp100SourceRow {
+  lead_source?: string;
+  source?: string;
+  contacted?: number;
+  read?: number;
+  positive_replies?: number;
+  calls_booked?: number;
+  won_count?: number;
+  won_revenue_usd?: number;
+  rp100_usd?: number;
+  junk_rate_pct?: number;
+  recommended_quota_weight?: number;
+}
+
+export interface AbRp100AnalyticsResponse {
+  ok?: boolean;
+  ab?: StratifiedAbReport | null;
+  stratified_ab?: StratifiedAbReport | null;
+  ab_report?: StratifiedAbReport | null;
+  variants?: Record<string, StratifiedAbVariantStats> | StratifiedAbVariantStats[];
+  winner_status?: string | null;
+  p_value?: number | null;
+  z_score?: number | null;
+  rp100?: {
+    sources?: Rp100SourceRow[] | Record<string, Rp100SourceRow>;
+    rows?: Rp100SourceRow[];
+    total_revenue_usd?: number;
+    total_won_revenue_usd?: number;
+    overall_rp100_usd?: number;
+  } | null;
+  source_roi?: {
+    sources?: Rp100SourceRow[] | Record<string, Rp100SourceRow>;
+    rows?: Rp100SourceRow[];
+  } | null;
+  sources?: Rp100SourceRow[] | Record<string, Rp100SourceRow>;
+  source_weights?: Record<string, number>;
+  days?: number;
 }
 
 export interface CrmBridge {

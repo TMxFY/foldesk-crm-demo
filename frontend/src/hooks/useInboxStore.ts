@@ -29,6 +29,7 @@ import {
   pinDialogMessage,
   runVideoMacro,
   searchTelegramInbox,
+  sendAndSnoozeMessage,
   sendDialogMedia,
   sendDialogMediaMultipart,
   sendDialogMessage,
@@ -83,7 +84,26 @@ const EMPTY_COUNTS: InboxCounts = {
   waiting_videos: 0,
   videos_silent_24h: 0,
   whales: 0,
+  hot_sla: 0,
+  ghosting_rescue: 0,
 };
+
+const HOT_AI_INTENTS = new Set(["hot_positive", "pricing_question", "demo_request"]);
+
+function isHotSlaDialog(d: DialogItem, lead: LeadItem | null): boolean {
+  const sla = String(d.sla_level || "none").trim().toLowerCase();
+  if (sla === "warn_5m" || sla === "breach_15m") return true;
+  const intent = String(d.ai_intent || "").trim().toLowerCase();
+  if (HOT_AI_INTENTS.has(intent)) {
+    const st = String(lead?.status || d.lead_status || "").trim().toLowerCase();
+    if (st !== "won" && st !== "lost") return true;
+  }
+  return false;
+}
+
+function isGhostingRescueDialog(d: DialogItem): boolean {
+  return Boolean(d.is_ghosting_rescue);
+}
 
 const MESSAGE_PAGE_LIMIT = 50;
 
@@ -176,6 +196,8 @@ function computeLocalCounts(
     waiting_videos: 0,
     videos_silent_24h: 0,
     whales: 0,
+    hot_sla: 0,
+    ghosting_rescue: 0,
   };
   for (const d of dialogs) {
     if (Boolean(d.archived)) continue;
@@ -195,6 +217,8 @@ function computeLocalCounts(
       counts.videos_silent_24h = (counts.videos_silent_24h || 0) + 1;
     }
     if (dialogMatchesQueue(d, "whales", lead)) counts.whales = (counts.whales || 0) + 1;
+    if (isHotSlaDialog(d, lead)) counts.hot_sla = (counts.hot_sla || 0) + 1;
+    if (isGhostingRescueDialog(d)) counts.ghosting_rescue = (counts.ghosting_rescue || 0) + 1;
   }
   return counts;
 }
@@ -228,6 +252,11 @@ function resolveCountsFromResponse(
           ? Number(incoming.videos_silent_24h)
           : local.videos_silent_24h,
       whales: incoming.whales != null ? Number(incoming.whales) : local.whales,
+      hot_sla: incoming.hot_sla != null ? Number(incoming.hot_sla) : local.hot_sla,
+      ghosting_rescue:
+        incoming.ghosting_rescue != null
+          ? Number(incoming.ghosting_rescue)
+          : local.ghosting_rescue,
     };
   }
   return local;
@@ -322,6 +351,14 @@ function patchGroupWithRawDialog(
       if (incoming.read_outbox_max_id != null) {
         base.read_outbox_max_id =
           incReadMax > 0 ? Math.max(prevReadMax, incReadMax) : incoming.read_outbox_max_id;
+      }
+      if (incoming.ai_intent !== undefined) base.ai_intent = incoming.ai_intent;
+      if (incoming.sla_level !== undefined) base.sla_level = incoming.sla_level;
+      if (incoming.sla_wait_minutes !== undefined) {
+        base.sla_wait_minutes = incoming.sla_wait_minutes;
+      }
+      if (incoming.is_ghosting_rescue !== undefined) {
+        base.is_ghosting_rescue = incoming.is_ghosting_rescue;
       }
     }
     if (base.lead_id == null && incoming.lead_id != null) base.lead_id = incoming.lead_id;
@@ -1365,6 +1402,8 @@ export function useInboxStore() {
       if (activeChips.includes("our_turn") && Number(dialog.last_from_peer || 0) !== 0) return false;
       if (activeChips.includes("unread") && Number(dialog.unread_count || 0) <= 0) return false;
       if (activeChips.includes("muted") && !dialog.muted) return false;
+      if (activeChips.includes("hot_sla") && !isHotSlaDialog(dialog, lead)) return false;
+      if (activeChips.includes("ghosting_rescue") && !isGhostingRescueDialog(dialog)) return false;
       return true;
     });
 
@@ -1524,8 +1563,10 @@ export function useInboxStore() {
         next = prev.filter((c) => c !== chip);
       } else {
         next = [...prev, chip];
-        if (chip === "waiting") next = next.filter((c) => c !== "our_turn");
-        if (chip === "our_turn") next = next.filter((c) => c !== "waiting");
+        if (chip === "waiting") next = next.filter((c) => c !== "our_turn" && c !== "ghosting_rescue");
+        if (chip === "our_turn") next = next.filter((c) => c !== "waiting" && c !== "hot_sla");
+        if (chip === "hot_sla") next = next.filter((c) => c !== "ghosting_rescue" && c !== "our_turn");
+        if (chip === "ghosting_rescue") next = next.filter((c) => c !== "hot_sla" && c !== "waiting");
       }
       setActiveChips(next);
       if (!stateRef.current.telegramSubmittedQuery) {
@@ -1848,6 +1889,89 @@ export function useInboxStore() {
       return handleSendText(text, { schedule_date: scheduleDate });
     },
     [handleSendText],
+  );
+
+  const handleSendAndSnooze = useCallback(
+    async (
+      text: string,
+      snoozeHours = 48,
+    ): Promise<"sent" | "failed-bubble" | "rejected"> => {
+      const dlg = selectedDialog;
+      setThreadError("");
+      if (!dlg?.id) {
+        setThreadError("Выберите разговор");
+        return "rejected";
+      }
+      const clean = text.trim();
+      if (!clean) {
+        setThreadError("Напишите сообщение");
+        return "rejected";
+      }
+      try {
+        const res = await sendAndSnoozeMessage(dlg.id, clean, snoozeHours);
+        const nowIso = new Date().toISOString();
+        const confirmed: MessageItem = res?.message
+          ? {
+              ...res.message,
+              is_read: Boolean(res.message.is_read),
+              read_at: res.message.read_at ?? null,
+            }
+          : {
+              id: -Date.now(),
+              dialog_id: dlg.id,
+              direction: "out",
+              text: clean,
+              sent_at: nowIso,
+              is_read: false,
+              read_at: null,
+            };
+        setMessagesByDialog((prev) => ({
+          ...prev,
+          [dlg.id]: mergeMessageLists(prev[dlg.id] || [], [confirmed]),
+        }));
+        setPinnedDialogId(dlg.id);
+        applyOutgoingSentDialogReset(dlg, clean, confirmed.sent_at || nowIso);
+        const snoozeUntil =
+          res?.snooze_until || new Date(Date.now() + snoozeHours * 3600 * 1000).toISOString();
+        const matchedLead = matchLeadForDialog(dlg, stateRef.current.leads);
+        const targetLeadId = dlg.lead_id ?? matchedLead?.id ?? null;
+        if (targetLeadId != null) {
+          const lidNum = Number(targetLeadId);
+          setLeads((prev) =>
+            prev.map((l) =>
+              Number(l.id) === lidNum
+                ? { ...l, snooze_until: snoozeUntil, snooze_cancel_on_reply: 1 }
+                : l,
+            ),
+          );
+          setCardsByLeadId((prev) =>
+            prev[lidNum]
+              ? {
+                  ...prev,
+                  [lidNum]: {
+                    ...prev[lidNum],
+                    snooze_until: snoozeUntil,
+                    snooze_cancel_on_reply: 1,
+                  },
+                }
+              : prev,
+          );
+        }
+        setDialogsById((prev) =>
+          prev[dlg.id] ? { ...prev, [dlg.id]: { ...prev[dlg.id], snooze_until: snoozeUntil } } : prev,
+        );
+        writeDraft(dlg, "");
+        setDraftRevision((r) => r + 1);
+        notifyToast(`Отправлено · Напомним через ${snoozeHours}ч`, "ok");
+        return "sent";
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Ошибка отправки + Snooze";
+        setThreadError(msg);
+        notifyToast(msg, "error");
+        return "rejected";
+      }
+    },
+    [applyOutgoingSentDialogReset, selectedDialog],
   );
 
   const handleSendMedia = useCallback(
@@ -2802,6 +2926,7 @@ export function useInboxStore() {
     handleLoadOlderMessages,
     handleSendText,
     handleSendScheduledText,
+    handleSendAndSnooze,
     handleSendMedia,
     handleSendMediaMultipart,
     handleReactMessage,

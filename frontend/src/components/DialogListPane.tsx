@@ -118,6 +118,29 @@ const QUEUE_LABELS: Record<string, string> = {
   unread: "Непрочитанные",
 };
 
+const AI_INTENT_BADGES: Record<string, { label: string; cls: string; title: string }> = {
+  hot_positive: {
+    label: "🔥 Горячий",
+    cls: "intent-hot",
+    title: "AI-триаж: горячий позитивный ответ",
+  },
+  pricing_question: {
+    label: "💰 Цена",
+    cls: "intent-price",
+    title: "AI-триаж: вопрос о цене",
+  },
+  demo_request: {
+    label: "📅 Демо",
+    cls: "intent-demo",
+    title: "AI-триаж: запрос демо / созвона",
+  },
+  later_ooo: {
+    label: "⏰ OOO",
+    cls: "intent-ooo",
+    title: "AI-триаж: вернётся позже / OOO",
+  },
+};
+
 function isOlderThan24h(rawStamp: string | null | undefined): boolean {
   if (!rawStamp) return false;
   const ms = Date.parse(normalizeDialogStamp(rawStamp));
@@ -434,7 +457,9 @@ export function DialogListPane({
     activeTab !== "all" ||
     activeQueue !== "all" ||
     selectedFolderId != null ||
-    showArchived;
+    showArchived ||
+    activeChips.includes("hot_sla") ||
+    activeChips.includes("ghosting_rescue");
 
   const effectiveViewState: InboxViewState =
     inboxViewState === "filled" && visibleFilteredDialogs.length === 0
@@ -450,9 +475,20 @@ export function DialogListPane({
     } else if (activeChips.includes("waiting")) {
       onToggleChip("waiting");
     }
-    if (tab === "all" && activeQueue !== "all") {
-      onQueueChange?.("all");
+    if (tab === "all") {
+      if (activeChips.includes("hot_sla")) onToggleChip("hot_sla");
+      if (activeChips.includes("ghosting_rescue")) onToggleChip("ghosting_rescue");
+      if (activeQueue !== "all") {
+        onQueueChange?.("all");
+      }
     }
+  };
+
+  const handleSmartTriageChip = (chip: "hot_sla" | "ghosting_rescue") => {
+    if (activeTab !== "all") {
+      setActiveTab("all");
+    }
+    onToggleChip(chip);
   };
 
   const handleRowClick = (dialog: ExtDialogItem) => {
@@ -551,6 +587,10 @@ export function DialogListPane({
   };
 
   const waitingCount = Number(counts.waiting ?? 0) || 0;
+  const hotSlaCount = Number(counts.hot_sla ?? 0) || 0;
+  const ghostingCount = Number(counts.ghosting_rescue ?? 0) || 0;
+  const hotSlaActive = activeChips.includes("hot_sla");
+  const ghostingActive = activeChips.includes("ghosting_rescue");
   const showSearchModeStrip = query.trim().length > 0 || searchMode === "telegram";
 
   return (
@@ -933,8 +973,8 @@ export function DialogListPane({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === "all" && activeQueue === "all"}
-            className={`filter-tab${activeTab === "all" && activeQueue === "all" ? " active" : ""}`}
+            aria-selected={activeTab === "all" && activeQueue === "all" && !hotSlaActive && !ghostingActive}
+            className={`filter-tab${activeTab === "all" && activeQueue === "all" && !hotSlaActive && !ghostingActive ? " active" : ""}`}
             data-filter="all"
             onClick={() => handleTabClick("all")}
           >
@@ -975,6 +1015,46 @@ export function DialogListPane({
             onClick={() => handleTabClick("videos_silent_24h")}
           >
             &gt;24ч
+          </button>
+        </div>
+
+        {/* Smart AI Triage Chips (strictly additive) */}
+        <div className="ai-triage-chips-row" role="group" aria-label="AI-триаж и SLA">
+          <button
+            type="button"
+            className={`ai-triage-chip chip-hot-sla${hotSlaActive ? " active" : ""}`}
+            data-chip="hot_sla"
+            data-count={String(hotSlaCount)}
+            aria-pressed={hotSlaActive ? "true" : "false"}
+            title="Горячие ответы и SLA предупреждения (5м / 15м)"
+            onClick={() => handleSmartTriageChip("hot_sla")}
+          >
+            <span aria-hidden="true">🔥</span>
+            <span>Горячие / SLA</span>
+            <span
+              className={hotSlaCount > 0 ? "ai-chip-count" : "sr-only"}
+              data-chip-count="hot_sla"
+            >
+              {hotSlaCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`ai-triage-chip chip-ghosting${ghostingActive ? " active" : ""}`}
+            data-chip="ghosting_rescue"
+            data-count={String(ghostingCount)}
+            aria-pressed={ghostingActive ? "true" : "false"}
+            title="Тёплые диалоги с тишиной 48–72ч после позитивного ответа"
+            onClick={() => handleSmartTriageChip("ghosting_rescue")}
+          >
+            <span aria-hidden="true">👻</span>
+            <span>Ghosting 48–72ч</span>
+            <span
+              className={ghostingCount > 0 ? "ai-chip-count" : "sr-only"}
+              data-chip-count="ghosting_rescue"
+            >
+              {ghostingCount}
+            </span>
           </button>
         </div>
 
@@ -1202,6 +1282,54 @@ export function DialogListPane({
                       </span>
                       {unread > 0 ? <span className="count unread-badge">{unread}</span> : null}
                     </span>
+
+                    {(() => {
+                      const intentKey = String(dialog.ai_intent || "").trim().toLowerCase();
+                      const intentBadge = AI_INTENT_BADGES[intentKey] || null;
+                      const slaRaw = String(dialog.sla_level || "none").trim().toLowerCase();
+                      const hasSla = slaRaw === "warn_5m" || slaRaw === "breach_15m";
+                      const slaMins = Math.max(
+                        slaRaw === "breach_15m" ? 15 : 5,
+                        Math.round(Number(dialog.sla_wait_minutes ?? (slaRaw === "breach_15m" ? 15 : 5))),
+                      );
+                      const isGhost = Boolean(dialog.is_ghosting_rescue);
+                      if (!intentBadge && !hasSla && !isGhost) return null;
+                      return (
+                        <span className="chat-row-ai-badges">
+                          {intentBadge ? (
+                            <span
+                              className={`ai-intent-pill ${intentBadge.cls}`}
+                              data-ai-intent={intentKey}
+                              title={intentBadge.title}
+                            >
+                              {intentBadge.label}
+                            </span>
+                          ) : null}
+                          {hasSla ? (
+                            <span
+                              className={`sla-pill ${slaRaw === "breach_15m" ? "sla-breach" : "sla-warn"}`}
+                              data-sla-level={slaRaw}
+                              title={
+                                slaRaw === "breach_15m"
+                                  ? `SLA просрочен (>15 мин): ждёт ответа ${slaMins} мин`
+                                  : `SLA предупреждение (>5 мин): ждёт ответа ${slaMins} мин`
+                              }
+                            >
+                              {slaRaw === "breach_15m" ? `SLA ${slaMins}м` : `⏱ ${slaMins}м`}
+                            </span>
+                          ) : null}
+                          {isGhost && !hasSla ? (
+                            <span
+                              className="ai-intent-pill intent-ghost"
+                              data-ghosting-rescue="true"
+                              title="Тёплый лид молчит 48–72ч — нужен мягкий бамп"
+                            >
+                              👻 48ч+
+                            </span>
+                          ) : null}
+                        </span>
+                      );
+                    })()}
                   </span>
                 </button>
               </li>
