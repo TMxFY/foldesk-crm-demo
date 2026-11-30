@@ -23,7 +23,13 @@ import urllib.parse
 
 from app.db import utc_now
 from app.events import ensure_events_table, record_lead_event
-from app.warmbly_bridge import has_creatoros_brand, is_lead_globally_stopped
+from app.warmbly_bridge import (
+    STOP_AIRTABLE_STATUSES,
+    STOP_EVENT_TYPES,
+    STOP_LEAD_STATUSES,
+    has_creatoros_brand,
+    is_lead_globally_stopped,
+)
 
 MAX_X_DM_PER_ACCOUNT_DAY = 15
 MAX_X_DM_WAVE_DAY = 50
@@ -86,10 +92,8 @@ _ANTI_NEEDY_RE = re.compile(
     r"(?:just\s+checking\s+in|would\s+love\s+to\s+hop\s+on|no\s+worries\s+if\s+not|is\s+there\s+any\s+chance|doing\s+me\s+dirty)",
     re.IGNORECASE,
 )
-_CLOSED_LEAD_STATUSES = frozenset(
-    {"won", "lost", "dnc", "unsubscribed", "bounced", "cancelled", "do_not_contact"}
-)
-_CLOSED_AIRTABLE_STATUSES = frozenset({"cancelled", "lost", "do not contact", "dnc"})
+_CLOSED_LEAD_STATUSES = STOP_LEAD_STATUSES
+_CLOSED_AIRTABLE_STATUSES = STOP_AIRTABLE_STATUSES
 
 
 class XDMDriverError(RuntimeError):
@@ -240,7 +244,14 @@ def validate_x_proxy_url(proxy_url: str | None) -> str:
 
 def _proxy_identity_key(proxy_url: str) -> str:
     parsed = urllib.parse.urlparse(proxy_url)
-    return f"{(parsed.scheme or '').lower()}://{(parsed.hostname or '').lower()}:{parsed.port}"
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    user = urllib.parse.unquote(parsed.username or "")
+    pwd = urllib.parse.unquote(parsed.password or "")
+    if user or pwd:
+        return f"{scheme}://{user}:{pwd}@{host}:{port}"
+    return f"{scheme}://{host}:{port}"
 
 
 def compute_poisson_jitter_seconds(
@@ -308,13 +319,15 @@ def _is_handle_or_lead_excluded(
             return True, "campaign_recipient_replied"
 
     if lead_id is not None and _table_exists(conn, "lead_events"):
+        stop_ev_types = sorted(STOP_EVENT_TYPES | {"x_dm_sent"})
+        ph = ",".join("?" for _ in stop_ev_types)
         ev = conn.execute(
-            """
+            f"""
             SELECT event_type FROM lead_events
-            WHERE lead_id = ? AND event_type IN ('x_dm_sent', 'global_reply_stop', 'email_unsubscribe', 'email_bounce', 'dnc')
+            WHERE lead_id = ? AND event_type IN ({ph})
             LIMIT 1
             """,
-            (int(lead_id),),
+            (int(lead_id), *stop_ev_types),
         ).fetchone()
         if ev is not None:
             return True, f"lead_event:{ev['event_type']}"
@@ -434,10 +447,11 @@ def load_x_dm_candidates(
     for row in _read_jsonl_rows(direct_x_path):
         if str(row.get("x_dm_sent_at") or "").strip():
             continue
-        if bool(row.get("dnc")) or bool(row.get("do_not_contact")):
+        if bool(row.get("dnc")) or bool(row.get("do_not_contact")) or bool(row.get("unsubscribed")):
             continue
         st = str(row.get("status") or "").strip().lower()
-        if st in _CLOSED_LEAD_STATUSES:
+        at = str(row.get("airtable_status") or "").strip().lower()
+        if st in _CLOSED_LEAD_STATUSES or at in _CLOSED_AIRTABLE_STATUSES:
             continue
         handle = _extract_x_handle_from_row(row)
         if not handle:
@@ -613,11 +627,11 @@ def send_x_dm_via_playwright(
         raise XDMDriverError("Missing valid X session cookies; refusing unauthenticated DM send")
 
     has_auth_cookie = any(
-        str(c.get("name") or "").lower() in {"auth_token", "ct0"} and str(c.get("value") or "").strip()
+        str(c.get("name") or "").lower() == "auth_token" and str(c.get("value") or "").strip()
         for c in cookies
     )
     if not has_auth_cookie:
-        raise XDMDriverError("X cookie jar missing auth_token/ct0; refusing fake send")
+        raise XDMDriverError("X cookie jar missing auth_token; refusing fake/unauthenticated send")
 
     handle = _extract_x_handle_from_row(candidate)
     if not handle:
@@ -692,6 +706,22 @@ def _count_account_sent_today(
     return int(row[0] or 0) if row else 0
 
 
+def _count_wave_sent_today(
+    conn: sqlite3.Connection | None,
+    today_str: str,
+) -> int:
+    if conn is None or not _table_exists(conn, "x_dm_dispatches"):
+        return 0
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM x_dm_dispatches
+        WHERE sent_date = ? AND status = 'sent'
+        """,
+        (today_str,),
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 def run_x_dm_wave(
     conn: sqlite3.Connection | None,
     accounts: list[dict[str, Any]],
@@ -753,16 +783,25 @@ def run_x_dm_wave(
                 **acc,
                 "_account_key": acc_id,
                 "proxy_url": validated_proxy,
+                "_already_sent_today": already_sent,
                 "_remaining_today": remaining,
                 "_sent_in_wave": 0,
             }
         )
+
+    db_wave_sent_today = _count_wave_sent_today(conn, today)
+    wave_already_sent = max(
+        db_wave_sent_today,
+        sum(int(a["_already_sent_today"]) for a in valid_accounts),
+    )
+    remaining_wave_today = max(0, hard_wave_cap - wave_already_sent)
 
     result: dict[str, Any] = {
         "ok": True,
         "dry_run": bool(dry_run),
         "max_per_account_day": hard_per_acc_cap,
         "daily_wave_cap": hard_wave_cap,
+        "wave_sent_today_before": wave_already_sent,
         "eligible_accounts": len(valid_accounts),
         "skipped_accounts": skipped_accounts,
         "planned": 0,
@@ -784,7 +823,7 @@ def run_x_dm_wave(
             result["errors"].append("No eligible X accounts with valid unique 1:1 proxy_url")
         return result
 
-    # Filter candidates & build round-robin plan respecting <= 15/account/day and <= 50/wave
+    # Filter candidates & build round-robin plan respecting <= 15/account/day and <= 50/day persisted wave cap
     plan: list[dict[str, Any]] = []
     seen_handles: set[str] = set()
     rr_cursor = 0
@@ -802,6 +841,18 @@ def run_x_dm_wave(
         except (TypeError, ValueError):
             lead_id = None
 
+        cand_status = str(cand.get("status") or "").strip().lower()
+        cand_at_status = str(cand.get("airtable_status") or "").strip().lower()
+        if (
+            bool(cand.get("dnc"))
+            or bool(cand.get("do_not_contact"))
+            or bool(cand.get("unsubscribed"))
+            or cand_status in _CLOSED_LEAD_STATUSES
+            or cand_at_status in _CLOSED_AIRTABLE_STATUSES
+        ):
+            result["skipped_stopped"] += 1
+            continue
+
         excluded, stop_reason = _is_handle_or_lead_excluded(
             conn,
             lead_id=lead_id,
@@ -813,7 +864,7 @@ def run_x_dm_wave(
             result["skipped_stopped"] += 1
             continue
 
-        if len(plan) >= hard_wave_cap:
+        if len(plan) >= remaining_wave_today:
             result["skipped_cap"] += 1
             continue
 
@@ -893,6 +944,23 @@ def run_x_dm_wave(
                 sleep_fn(item["jitter_sec"])
             elif not no_jitter_env:
                 time.sleep(item["jitter_sec"])
+
+        if conn is not None:
+            live_acc_sent = _count_account_sent_today(conn, item["account_id"], today)
+            live_wave_sent = _count_wave_sent_today(conn, today)
+            if live_acc_sent >= hard_per_acc_cap or live_wave_sent >= hard_wave_cap:
+                result["skipped_cap"] += 1
+                continue
+            live_stopped, _ = is_lead_globally_stopped(
+                conn,
+                lead_id=item["lead_id"],
+                x_handle=item["x_handle"],
+                email=str(item["candidate"].get("email") or ""),
+                username=str(item["candidate"].get("username") or ""),
+            )
+            if live_stopped:
+                result["skipped_stopped"] += 1
+                continue
 
         acc_clean = {k: v for k, v in item["account"].items() if not k.startswith("_")}
         now = utc_now()

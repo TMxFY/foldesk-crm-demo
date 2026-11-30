@@ -1,7 +1,7 @@
 """Wave C Telegram outreach hygiene, SIM geo-routing, $0 Stars policy, unread-drop detector, A2A warmup & atomic failover."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -10,11 +10,79 @@ import sqlite3
 import statistics
 import sys
 import time
-from typing import Any
+from typing import Any, TypeVar
+import uuid
 
-from app.db import as_dict, utc_now, utc_today
+from app.db import _is_sqlite_busy_snapshot, as_dict, locked_conn, utc_now, utc_today
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+def _is_retryable_wal_error(exc: sqlite3.OperationalError) -> bool:
+    if _is_sqlite_busy_snapshot(exc):
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def run_wal_immediate(
+    conn: sqlite3.Connection,
+    fn: Callable[[], _T],
+    *,
+    max_attempts: int = 6,
+) -> _T:
+    """Execute ``fn`` inside a WAL-safe ``BEGIN IMMEDIATE`` transaction with BUSY_SNAPSHOT retry.
+
+    Acquires SQLite's write reservation before the first read (preventing DEFERRED->write
+    ``SQLITE_BUSY_SNAPSHOT`` failures and read-then-write TOCTOU races). Falls back to a
+    unique nested ``SAVEPOINT`` only when called inside an already-open caller transaction.
+    """
+    attempts = max(1, int(max_attempts))
+    with locked_conn(conn):
+        nested = bool(conn.in_transaction)
+        if nested:
+            if hasattr(conn, "transaction"):
+                with conn.transaction():
+                    return fn()
+            sp_name = f"sp_{uuid.uuid4().hex[:12]}"
+            conn.execute(f"SAVEPOINT {sp_name}")
+            try:
+                res = fn()
+            except BaseException:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                raise
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            return res
+
+        for attempt in range(attempts):
+            try:
+                if hasattr(conn, "transaction"):
+                    with conn.transaction():
+                        return fn()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    res = fn()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                if conn.in_transaction:
+                    conn.commit()
+                return res
+            except sqlite3.OperationalError as exc:
+                if conn.in_transaction:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                if attempt >= attempts - 1 or not _is_retryable_wal_error(exc):
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+                continue
+
+        raise RuntimeError("WAL immediate transaction retry loop exhausted")
 
 # Telegram system/service IDs that must never receive outreach DMs.
 _SERVICE_PEER_IDS = frozenset((777000, 178220800, 1271266957, 93372553))
@@ -368,7 +436,13 @@ def is_private_human_tg_target(entity_or_meta: dict[str, Any] | Any) -> tuple[bo
 
     # 6. Username / URL inspection.
     raw_username = str(_get("username") or _get("telegram_username") or _get("handle") or "").strip()
-    raw_tg_link = str(_get("tg_link") or _get("telegram_url") or _get("url") or "").strip()
+    explicit_tg_link = str(_get("tg_link") or _get("telegram_url") or "").strip()
+    generic_url = str(_get("url") or "").strip()
+    raw_tg_link = explicit_tg_link
+    if not raw_tg_link and generic_url:
+        low_u = generic_url.lower()
+        if "t.me/" in low_u or "telegram.me/" in low_u or low_u.startswith("tg://"):
+            raw_tg_link = generic_url
 
     for link_val in (raw_username, raw_tg_link):
         if link_val and _NON_PRIVATE_TG_URL_RE.search(link_val):
@@ -520,107 +594,104 @@ def failover_dead_account_pending(
     now_epoch = now_dt.timestamp()
     today = eff_now[:10] if len(eff_now) >= 10 else utc_today()
 
-    dead_row = conn.execute(
-        "SELECT id, provider FROM accounts WHERE id = ?",
-        (dead_id,),
-    ).fetchone()
-    dead_provider = str(as_dict(dead_row).get("provider") or "telegram").strip().lower() if dead_row else "telegram"
+    def _do_failover() -> dict[str, Any]:
+        dead_row = conn.execute(
+            "SELECT id, provider FROM accounts WHERE id = ?",
+            (dead_id,),
+        ).fetchone()
+        dead_provider = str(as_dict(dead_row).get("provider") or "telegram").strip().lower() if dead_row else "telegram"
 
-    cooldowns = _load_active_cooldowns(conn, now_epoch)
+        cooldowns = _load_active_cooldowns(conn, now_epoch)
 
-    # Pre-load accounts map.
-    acc_rows = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
-    accounts_by_id: dict[int, dict[str, Any]] = {}
-    remaining_cap: dict[int, int] = {}
-    for raw in acc_rows:
-        acc = as_dict(raw)
-        aid = int(acc["id"])
-        accounts_by_id[aid] = acc
-        daily_limit = max(0, int(acc.get("daily_limit") if acc.get("daily_limit") is not None else 20))
-        sent_today = int(acc.get("sent_today") or 0) if str(acc.get("sent_date") or "") == today else 0
-        remaining_cap[aid] = max(0, daily_limit - sent_today)
+        # Pre-load accounts map inside BEGIN IMMEDIATE to prevent TOCTOU capacity races.
+        acc_rows = conn.execute("SELECT * FROM accounts ORDER BY id ASC").fetchall()
+        accounts_by_id: dict[int, dict[str, Any]] = {}
+        remaining_cap: dict[int, int] = {}
+        for raw in acc_rows:
+            acc = as_dict(raw)
+            aid = int(acc["id"])
+            accounts_by_id[aid] = acc
+            daily_limit = max(0, int(acc.get("daily_limit") if acc.get("daily_limit") is not None else 20))
+            sent_today = int(acc.get("sent_today") or 0) if str(acc.get("sent_date") or "") == today else 0
+            remaining_cap[aid] = max(0, daily_limit - sent_today)
 
-    # Count current pending load per account for balanced tie-breaking.
-    pending_load: dict[int, int] = {}
-    for prow in conn.execute(
-        """
-        SELECT assigned_account_id, COUNT(*) AS cnt
-        FROM campaign_recipients
-        WHERE assigned_account_id IS NOT NULL
-          AND COALESCE(current_step, 0) = 0
-          AND status IN ('pending', 'queued')
-        GROUP BY assigned_account_id
-        """
-    ).fetchall():
-        if prow[0] is not None:
-            pending_load[int(prow[0])] = int(prow[1] or 0)
+        # Count current pending load per account for balanced tie-breaking.
+        pending_load: dict[int, int] = {}
+        for prow in conn.execute(
+            """
+            SELECT assigned_account_id, COUNT(*) AS cnt
+            FROM campaign_recipients
+            WHERE assigned_account_id IS NOT NULL
+              AND COALESCE(current_step, 0) = 0
+              AND status IN ('pending', 'queued')
+            GROUP BY assigned_account_id
+            """
+        ).fetchall():
+            if prow[0] is not None:
+                pending_load[int(prow[0])] = int(prow[1] or 0)
 
-    # Count follow-ups (current_step >= 1) pinned to the dead account that MUST NOT be reassigned.
-    followup_row = conn.execute(
-        """
-        SELECT COUNT(*) AS cnt
-        FROM campaign_recipients
-        WHERE (assigned_account_id = ? OR sent_account_id = ?)
-          AND COALESCE(current_step, 0) >= 1
-        """,
-        (dead_id, dead_id),
-    ).fetchone()
-    skipped_followups = int(followup_row[0] or 0) if followup_row else 0
+        # Count follow-ups (current_step >= 1) pinned to the dead account that MUST NOT be reassigned.
+        followup_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM campaign_recipients
+            WHERE (assigned_account_id = ? OR sent_account_id = ?)
+              AND COALESCE(current_step, 0) >= 1
+            """,
+            (dead_id, dead_id),
+        ).fetchone()
+        skipped_followups = int(followup_row[0] or 0) if followup_row else 0
 
-    candidates = conn.execute(
-        """
-        SELECT id, campaign_id
-        FROM campaign_recipients
-        WHERE assigned_account_id = ?
-          AND COALESCE(current_step, 0) = 0
-          AND sent_account_id IS NULL
-          AND status IN ('pending', 'queued')
-        ORDER BY campaign_id ASC, id ASC
-        """,
-        (dead_id,),
-    ).fetchall()
+        candidates = conn.execute(
+            """
+            SELECT id, campaign_id
+            FROM campaign_recipients
+            WHERE assigned_account_id = ?
+              AND COALESCE(current_step, 0) = 0
+              AND sent_account_id IS NULL
+              AND status IN ('pending', 'queued')
+            ORDER BY campaign_id ASC, id ASC
+            """,
+            (dead_id,),
+        ).fetchall()
 
-    camp_cache: dict[int, dict[str, Any]] = {}
-    eligible_by_campaign: dict[int, list[int]] = {}
-    reassignments: list[dict[str, int]] = []
-    by_target: dict[int, int] = {}
-    by_campaign: dict[int, int] = {}
-    unassigned_count = 0
+        camp_cache: dict[int, dict[str, Any]] = {}
+        eligible_by_campaign: dict[int, list[int]] = {}
+        reassignments: list[dict[str, int]] = []
+        by_target: dict[int, int] = {}
+        by_campaign: dict[int, int] = {}
+        unassigned_count = 0
 
-    def _get_campaign_healthy_pool(cid: int) -> list[int]:
-        if cid in eligible_by_campaign:
-            return eligible_by_campaign[cid]
-        crow = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone()
-        camp = as_dict(crow) if crow is not None else {}
-        camp_cache[cid] = camp
-        pool: list[int] = []
-        for aid in _campaign_account_ids(camp):
-            if aid == dead_id:
-                continue
-            acc = accounts_by_id.get(aid)
-            if not acc:
-                continue
-            if str(acc.get("status") or "").strip().lower() != "connected":
-                continue
-            health_val = str(acc.get("health") or "active").strip().lower()
-            if health_val != "active":
-                continue
-            acc_provider = str(acc.get("provider") or "telegram").strip().lower()
-            if acc_provider != dead_provider:
-                continue
-            if aid in cooldowns:
-                continue
-            geo_ok, _geo_reason = is_account_geo_allowed_for_campaign(acc, camp)
-            if not geo_ok:
-                continue
-            pool.append(aid)
-        eligible_by_campaign[cid] = pool
-        return pool
+        def _get_campaign_healthy_pool(cid: int) -> list[int]:
+            if cid in eligible_by_campaign:
+                return eligible_by_campaign[cid]
+            crow = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone()
+            camp = as_dict(crow) if crow is not None else {}
+            camp_cache[cid] = camp
+            pool: list[int] = []
+            for aid in _campaign_account_ids(camp):
+                if aid == dead_id:
+                    continue
+                acc = accounts_by_id.get(aid)
+                if not acc:
+                    continue
+                if str(acc.get("status") or "").strip().lower() != "connected":
+                    continue
+                health_val = str(acc.get("health") or "active").strip().lower()
+                if health_val != "active":
+                    continue
+                acc_provider = str(acc.get("provider") or "telegram").strip().lower()
+                if acc_provider != dead_provider:
+                    continue
+                if aid in cooldowns:
+                    continue
+                geo_ok, _geo_reason = is_account_geo_allowed_for_campaign(acc, camp)
+                if not geo_ok:
+                    continue
+                pool.append(aid)
+            eligible_by_campaign[cid] = pool
+            return pool
 
-    was_in_tx = bool(conn.in_transaction)
-    sp_name = "wave_c_failover_dead_account"
-    conn.execute(f"SAVEPOINT {sp_name}")
-    try:
         for row in candidates:
             rec_id = int(row[0])
             cid = int(row[1])
@@ -661,26 +732,21 @@ def failover_dead_account_pending(
                 )
             else:
                 unassigned_count += 1
-        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        if not was_in_tx:
-            conn.commit()
-    except Exception:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        raise
 
-    return {
-        "ok": True,
-        "dead_account_id": dead_id,
-        "reassigned": len(reassignments),
-        "unassigned": unassigned_count,
-        "skipped_followups": skipped_followups,
-        "by_target_account": by_target,
-        "by_campaign": by_campaign,
-        "reassigned_recipient_ids": [item["recipient_id"] for item in reassignments],
-        "assignments": reassignments,
-        "updated_at": eff_now,
-    }
+        return {
+            "ok": True,
+            "dead_account_id": dead_id,
+            "reassigned": len(reassignments),
+            "unassigned": unassigned_count,
+            "skipped_followups": skipped_followups,
+            "by_target_account": by_target,
+            "by_campaign": by_campaign,
+            "reassigned_recipient_ids": [item["recipient_id"] for item in reassignments],
+            "assignments": reassignments,
+            "updated_at": eff_now,
+        }
+
+    return run_wal_immediate(conn, _do_failover)
 
 
 def _load_spambot_hits_by_account(conn: sqlite3.Connection, cutoff_iso: str) -> dict[int, int]:
@@ -1151,25 +1217,24 @@ def detect_and_cooldown_unread_drop(
     """Flag accounts whose 7d read_rate drops below pool_median * (1 - drop_ratio) and set 72h cooldown in kv_settings."""
     now_dt, eff_now = _now_dt_and_iso(now_iso)
     now_epoch = now_dt.timestamp()
-    matrix = build_account_pool_health_matrix(
-        conn,
-        days=days,
-        now_iso=eff_now,
-        min_sends=min_sends,
-        drop_ratio=drop_ratio,
-    )
-    pool_median = float(matrix.get("pool_median_read_rate_pct") or 0.0)
-    if pool_median <= 0.0:
-        return []
-    threshold = pool_median * (1.0 - float(drop_ratio))
     new_until_ts = now_epoch + max(1.0, float(cooldown_hours)) * 3600.0
-    existing_cooldowns = _load_active_cooldowns(conn, now_epoch)
 
-    flagged_ids: list[int] = []
-    was_in_tx = bool(conn.in_transaction)
-    sp_name = "wave_c_unread_drop_cd"
-    conn.execute(f"SAVEPOINT {sp_name}")
-    try:
+    def _do_detect() -> tuple[list[int], dict[int, float]]:
+        matrix = build_account_pool_health_matrix(
+            conn,
+            days=days,
+            now_iso=eff_now,
+            min_sends=min_sends,
+            drop_ratio=drop_ratio,
+        )
+        pool_median = float(matrix.get("pool_median_read_rate_pct") or 0.0)
+        if pool_median <= 0.0:
+            return [], {}
+        threshold = pool_median * (1.0 - float(drop_ratio))
+        existing_cooldowns = _load_active_cooldowns(conn, now_epoch)
+
+        flagged: list[int] = []
+        until_map: dict[int, float] = {}
         for row in matrix.get("accounts") or []:
             if str(row.get("status") or "").strip().lower() != "connected":
                 continue
@@ -1212,22 +1277,18 @@ def detect_and_cooldown_unread_drop(
                 """,
                 (f"account_unread_drop_flag:{aid}", flag_payload, eff_now),
             )
-            flagged_ids.append(aid)
+            flagged.append(aid)
+            until_map[aid] = eff_until
+        return flagged, until_map
 
-        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        if not was_in_tx:
-            conn.commit()
-    except Exception:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        raise
+    flagged_ids, synced_until_map = run_wal_immediate(conn, _do_detect)
 
     # Keep app.outreach in-memory cooldown cache synchronized if already imported.
     outreach_mod = sys.modules.get("app.outreach")
     if outreach_mod is not None and hasattr(outreach_mod, "set_account_cooldown_until"):
         for aid in flagged_ids:
             try:
-                eff_until = max(float(existing_cooldowns.get(aid) or 0.0), new_until_ts)
+                eff_until = synced_until_map.get(aid, new_until_ts)
                 outreach_mod.set_account_cooldown_until(conn, aid, eff_until)
             except Exception as exc:
                 logger.debug("Failed syncing outreach cooldown cache for acc=%s: %s", aid, exc)
