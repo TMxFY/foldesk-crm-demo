@@ -35,7 +35,17 @@ from app.db import (
     status_to_airtable,
     utc_now,
 )
+from app.ai_inbox import (
+    HOT_INTENTS,
+    apply_intent_side_effects,
+    classify_incoming_intent,
+    compute_dialog_sla,
+    ensure_ai_inbox_columns,
+    is_dialog_ghosting_rescue,
+    maybe_auto_transcribe_message,
+)
 from app.digest import (
+    _check_lead_or_recipient_backing,
     _norm_ts,
     build_ineligible_peer_context,
     ensure_dialog_notify_columns,
@@ -473,6 +483,14 @@ def _public(row) -> dict:
         out["account_username"] = data["account_username"]
     if "lead_status" in data and data["lead_status"] is not None:
         out["lead_status"] = data["lead_status"]
+    out["ai_intent"] = data.get("ai_intent") or None
+    if data.get("ai_intent_confidence") is not None:
+        out["ai_intent_confidence"] = data["ai_intent_confidence"]
+    if data.get("ooo_return_date") is not None:
+        out["ooo_return_date"] = data["ooo_return_date"]
+    out["sla_level"] = data.get("sla_level") or "none"
+    out["sla_wait_minutes"] = data.get("sla_wait_minutes")
+    out["is_ghosting_rescue"] = bool(data.get("is_ghosting_rescue"))
     out["is_waiting_our_answer"] = is_waiting_our_answer(
         out["last_from_peer"], out.get("lead_status")
     )
@@ -1744,6 +1762,7 @@ def apply_incoming(conn, account_id: int, message: dict, opener=None) -> dict:
     now = utc_now()
     fields = _prepare_message_fields(conn, account_id, message, now)
     ensure_dialog_notify_columns(conn)
+    ensure_ai_inbox_columns(conn)
 
     peer_id = fields["peer_id"]
     is_edit = fields["is_edit"]
@@ -1963,6 +1982,86 @@ def apply_incoming(conn, account_id: int, message: dict, opener=None) -> dict:
             except Exception as exc:
                 logger.debug("cancel_snooze_on_incoming_reply skipped: %s", exc)
                 snooze_res = {"cancelled_count": 0}
+            # Fallback snooze clear when lead matched by normalized username/phone without telegram_user_id
+            try:
+                extra_clauses: list[str] = []
+                extra_params: list = []
+                if row["lead_id"] is not None:
+                    extra_clauses.append("id = ?")
+                    extra_params.append(int(row["lead_id"]))
+                norm_u = clean_tg_username_lookup(row["username"])
+                if norm_u:
+                    extra_clauses.append(
+                        f"(username IS NOT NULL AND {_sql_norm_uname_expr('username')} = ?)"
+                    )
+                    extra_params.append(norm_u)
+                if extra_clauses:
+                    cur_snz = conn.execute(
+                        f"""
+                        UPDATE leads
+                        SET snooze_until = NULL, updated_at = ?
+                        WHERE ({' OR '.join(extra_clauses)})
+                          AND snooze_until IS NOT NULL
+                          AND COALESCE(snooze_cancel_on_reply, 1) = 1
+                        """,
+                        [now, *extra_params],
+                    )
+                    if cur_snz.rowcount:
+                        snooze_res = {
+                            **snooze_res,
+                            "cancelled_count": int(snooze_res.get("cancelled_count") or 0) + int(cur_snz.rowcount),
+                        }
+            except Exception as exc:
+                logger.debug("fallback snooze clear skipped in apply_incoming: %s", exc)
+
+            # Wave C AI Intent Triage & side effects (strictly for direction='in' real DB leads)
+            if not row_is_bot:
+                try:
+                    inelig_ai, _ = is_ineligible_reply_notify_peer(
+                        conn,
+                        peer_id=int(row["peer_id"]),
+                        username=row["username"],
+                        phone=row["phone"],
+                        account_id=account_id,
+                        is_bot=row_is_bot,
+                    )
+                    if not inelig_ai:
+                        backed_ai, _ = _check_lead_or_recipient_backing(
+                            conn,
+                            lead_id=row["lead_id"],
+                            peer_id=int(row["peer_id"]),
+                            username=row["username"],
+                            phone=row["phone"],
+                            require_backing=True,
+                        )
+                        if backed_ai:
+                            incoming_text = str(fields.get("text") or "").strip()
+                            if not incoming_text and message.get("transcript_text"):
+                                incoming_text = str(message.get("transcript_text") or "").strip()
+                            if incoming_text:
+                                intent_res = classify_incoming_intent(incoming_text)
+                                apply_intent_side_effects(
+                                    conn,
+                                    int(row["id"]),
+                                    intent_res,
+                                    now_iso=now,
+                                    commit=False,
+                                )
+                            elif (
+                                str(fields.get("media_type") or "").strip().lower() in ("voice", "video_note")
+                                and message.get("media_bytes")
+                                and mid is not None
+                            ):
+                                maybe_auto_transcribe_message(
+                                    conn,
+                                    int(row["id"]),
+                                    int(mid),
+                                    bytes(message["media_bytes"]),
+                                    filename=str(fields.get("media_filename") or "voice.ogg"),
+                                )
+                except Exception as exc:
+                    logger.debug("Wave C AI intent triage skipped in apply_incoming: %s", exc)
+
             if should_notify and not row_is_bot:
                 inelig_peer, _ = is_ineligible_reply_notify_peer(
                     conn,
@@ -2010,6 +2109,7 @@ def apply_live_outgoing(conn, account_id: int, message: dict) -> dict | None:
     now = utc_now()
     fields = _prepare_message_fields(conn, account_id, message, now)
     ensure_dialog_notify_columns(conn)
+    ensure_ai_inbox_columns(conn)
 
     peer_id = fields["peer_id"]
     sent_at = fields["sent_at"]
@@ -2743,6 +2843,144 @@ def _attach_last_message_is_read(conn, dialogs: list[dict]) -> None:
             d["last_message_is_read"] = False
 
 
+_SLA_LEVEL_RANK = {"none": 0, "warn_5m": 1, "breach_15m": 2}
+
+
+def _is_hot_sla_row(row: dict) -> bool:
+    if row.get("sla_level") in ("warn_5m", "breach_15m"):
+        return True
+    return bool(
+        row.get("ai_intent") in HOT_INTENTS
+        and int(row.get("last_from_peer") or 0) == 1
+        and int(row.get("is_group") or 0) == 0
+        and int(row.get("is_bot") or 0) == 0
+        and not is_closed_lead_status(
+            row.get("lead_status"), row.get("lead_airtable_status")
+        )
+    )
+
+
+def _attach_ai_inbox_signals(conn, dialogs: list[dict], *, now_utc=None) -> None:
+    """Attach ai_intent, sla_level, sla_wait_minutes & is_ghosting_rescue in batched queries."""
+    if not dialogs:
+        return
+    ensure_ai_inbox_columns(conn)
+
+    # Batched airtable_status lookup when not yet attached on flat rows
+    at_status_by_lid: dict[int, str] = {}
+    need_at_lids = sorted(
+        {
+            int(d["lead_id"])
+            for d in dialogs
+            if d.get("lead_id") is not None and "lead_airtable_status" not in d
+        }
+    )
+    for start in range(0, len(need_at_lids), 400):
+        chunk = need_at_lids[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            for lr in conn.execute(
+                f"SELECT id, airtable_status FROM leads WHERE id IN ({ph})",
+                chunk,
+            ).fetchall():
+                if lr["airtable_status"]:
+                    at_status_by_lid[int(lr["id"])] = str(lr["airtable_status"])
+        except sqlite3.OperationalError as exc:
+            logger.debug("airtable_status batch lookup skipped: %s", exc)
+
+    # Identify ghosting candidates needing inbound message hot-intent verification
+    ghost_check_ids: list[int] = []
+    for d in dialogs:
+        if (
+            d.get("id") is not None
+            and int(d.get("last_from_peer") or 0) == 0
+            and int(d.get("is_group") or 0) == 0
+            and int(d.get("is_bot") or 0) == 0
+            and str(d.get("ai_intent") or "").strip().lower() != "not_interested"
+            and d.get("ai_intent") not in HOT_INTENTS
+            and d.get("last_message_at")
+        ):
+            lid = d.get("lead_id")
+            at_st = d.get("lead_airtable_status") or (
+                at_status_by_lid.get(int(lid)) if lid is not None else None
+            )
+            if is_dialog_ghosting_rescue(
+                ai_intent=None,
+                had_hot_inbound=True,
+                last_from_peer=0,
+                last_message_at=d.get("last_message_at"),
+                lead_status=d.get("lead_status"),
+                lead_airtable_status=at_st,
+                is_group=d.get("is_group"),
+                is_bot=d.get("is_bot"),
+                now_utc=now_utc,
+            ):
+                ghost_check_ids.append(int(d["id"]))
+
+    hot_in_dlg_ids: set[int] = set()
+    if ghost_check_ids:
+        try:
+            msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            has_tr = "transcript_text" in msg_cols
+            tr_sel = ", transcript_text" if has_tr else ", NULL AS transcript_text"
+            for start in range(0, len(ghost_check_ids), 400):
+                chunk = ghost_check_ids[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                for mrow in conn.execute(
+                    f"""
+                    SELECT dialog_id, text {tr_sel}
+                    FROM messages
+                    WHERE direction = 'in' AND dialog_id IN ({ph})
+                    ORDER BY id DESC
+                    """,
+                    chunk,
+                ).fetchall():
+                    did_m = int(mrow["dialog_id"])
+                    if did_m in hot_in_dlg_ids:
+                        continue
+                    combined = " ".join(
+                        p for p in (str(mrow["text"] or ""), str(mrow["transcript_text"] or "")) if p.strip()
+                    )
+                    if combined and classify_incoming_intent(combined).get("is_hot"):
+                        hot_in_dlg_ids.add(did_m)
+        except sqlite3.OperationalError as exc:
+            logger.debug("ghosting inbound check skipped: %s", exc)
+
+    for d in dialogs:
+        lid = d.get("lead_id")
+        at_st = d.get("lead_airtable_status") or (
+            at_status_by_lid.get(int(lid)) if lid is not None else None
+        )
+        ai_intent = str(d.get("ai_intent") or "").strip().lower() or None
+        d["ai_intent"] = ai_intent
+
+        sla_level, sla_wait_min = compute_dialog_sla(
+            ai_intent=ai_intent,
+            last_from_peer=d.get("last_from_peer"),
+            last_message_at=d.get("last_message_at"),
+            lead_status=d.get("lead_status"),
+            lead_airtable_status=at_st,
+            is_group=d.get("is_group"),
+            is_bot=d.get("is_bot"),
+            now_utc=now_utc,
+        )
+        d["sla_level"] = sla_level
+        d["sla_wait_minutes"] = sla_wait_min
+
+        did_val = int(d["id"]) if d.get("id") is not None else None
+        d["is_ghosting_rescue"] = is_dialog_ghosting_rescue(
+            ai_intent=ai_intent,
+            had_hot_inbound=bool(did_val is not None and did_val in hot_in_dlg_ids),
+            last_from_peer=d.get("last_from_peer"),
+            last_message_at=d.get("last_message_at"),
+            lead_status=d.get("lead_status"),
+            lead_airtable_status=at_st,
+            is_group=d.get("is_group"),
+            is_bot=d.get("is_bot"),
+            now_utc=now_utc,
+        )
+
+
 def _query_inbox_rows(
     conn,
     account_id: int | None = None,
@@ -2786,6 +3024,7 @@ def _query_inbox_rows(
     if crm_only:
         found = _filter_crm_only_rows(conn, found)
     _attach_last_message_is_read(conn, found)
+    _attach_ai_inbox_signals(conn, found)
 
     raw_status = (status or "").strip()
     if raw_status:
@@ -2852,8 +3091,8 @@ def _query_inbox_rows(
     return found
 
 
-def compute_inbox_counts(dialogs: list[dict]) -> dict:
-    return {
+def compute_inbox_counts(dialogs: list[dict], *, include_ai_counts: bool = False) -> dict:
+    out = {
         "waiting": sum(
             1
             for d in dialogs
@@ -2864,6 +3103,13 @@ def compute_inbox_counts(dialogs: list[dict]) -> dict:
         "groups": sum(1 for d in dialogs if int(d.get("is_group") or 0) == 1),
         "muted": sum(1 for d in dialogs if int(d.get("muted") or 0) == 1),
     }
+    hot_sla = sum(1 for d in dialogs if _is_hot_sla_row(d))
+    ghosting_rescue = sum(1 for d in dialogs if bool(d.get("is_ghosting_rescue")))
+    if include_ai_counts or hot_sla > 0:
+        out["hot_sla"] = hot_sla
+    if include_ai_counts or ghosting_rescue > 0:
+        out["ghosting_rescue"] = ghosting_rescue
+    return out
 
 
 def get_workspace_total_dialogs(conn, *, crm_only: bool = True) -> int:
@@ -2877,6 +3123,8 @@ def get_inbox_counts(
     provider: str | None = None,
     status: str | None = None,
     crm_only: bool = False,
+    *,
+    include_ai_counts: bool = False,
 ) -> dict:
     base_rows = _query_inbox_rows(
         conn,
@@ -2886,7 +3134,7 @@ def get_inbox_counts(
         status=status,
         crm_only=crm_only,
     )
-    return compute_inbox_counts(base_rows)
+    return compute_inbox_counts(base_rows, include_ai_counts=include_ai_counts)
 
 
 def _matches_chips(row: dict, chips: set[str]) -> bool:
@@ -2901,6 +3149,10 @@ def _matches_chips(row: dict, chips: set[str]) -> bool:
     if "groups" in chips and int(row.get("is_group") or 0) != 1:
         return False
     if "muted" in chips and int(row.get("muted") or 0) != 1:
+        return False
+    if "hot_sla" in chips and not _is_hot_sla_row(row):
+        return False
+    if "ghosting_rescue" in chips and not bool(row.get("is_ghosting_rescue")):
         return False
     return True
 
@@ -2990,7 +3242,9 @@ def _unified_row_sort_key(row: dict, *, waiting: bool | None = None) -> tuple:
     wait_flag = (
         bool(row.get("is_waiting_our_answer")) if waiting is None else bool(waiting)
     )
+    hot_pin = 1 if (row.get("ai_intent") in HOT_INTENTS and wait_flag) else 0
     return (
+        hot_pin,
         1 if ts_norm else 0,
         ts_norm,
         1 if wait_flag else 0,
@@ -2998,8 +3252,8 @@ def _unified_row_sort_key(row: dict, *, waiting: bool | None = None) -> tuple:
     )
 
 
-def _compute_grouped_inbox_counts(groups: list[dict]) -> dict:
-    return {
+def _compute_grouped_inbox_counts(groups: list[dict], *, include_ai_counts: bool = False) -> dict:
+    out = {
         "waiting": sum(1 for g in groups if bool(g.get("is_waiting_our_answer"))),
         "our_turn": sum(
             1
@@ -3011,6 +3265,13 @@ def _compute_grouped_inbox_counts(groups: list[dict]) -> dict:
         "groups": sum(1 for g in groups if int(g.get("is_group") or 0) == 1),
         "muted": sum(1 for g in groups if int(g.get("muted") or 0) == 1),
     }
+    hot_sla = sum(1 for g in groups if _is_hot_sla_row(g))
+    ghosting_rescue = sum(1 for g in groups if bool(g.get("is_ghosting_rescue")))
+    if include_ai_counts or hot_sla > 0:
+        out["hot_sla"] = hot_sla
+    if include_ai_counts or ghosting_rescue > 0:
+        out["ghosting_rescue"] = ghosting_rescue
+    return out
 
 
 def _matches_grouped_chips(row: dict, chips: set[str]) -> bool:
@@ -3208,6 +3469,10 @@ def list_unified_inbox(
                 "read_outbox_max_id": int(r.get("read_outbox_max_id") or 0),
                 "last_message_is_read": bool(r.get("last_message_is_read")),
                 "is_waiting_our_answer": bool(w),
+                "ai_intent": r.get("ai_intent"),
+                "sla_level": r.get("sla_level") or "none",
+                "sla_wait_minutes": r.get("sla_wait_minutes"),
+                "is_ghosting_rescue": bool(r.get("is_ghosting_rescue")),
             }
             for r, w in peers_with_waiting
         ]
@@ -3223,6 +3488,29 @@ def list_unified_inbox(
         grouped["last_message_is_read"] = bool(primary_row.get("last_message_is_read"))
         grouped["is_waiting_our_answer"] = any(
             bool(p["is_waiting_our_answer"]) for p in peer_dialogs
+        )
+        grouped["ai_intent"] = primary_row.get("ai_intent") or next(
+            (r.get("ai_intent") for r in grp_rows if r.get("ai_intent")), None
+        )
+        worst_sla = max(
+            (str(r.get("sla_level") or "none") for r in grp_rows),
+            key=lambda lv: _SLA_LEVEL_RANK.get(lv, 0),
+            default="none",
+        )
+        grouped["sla_level"] = worst_sla
+        wait_vals = [
+            float(r["sla_wait_minutes"])
+            for r in grp_rows
+            if r.get("sla_wait_minutes") is not None
+        ]
+        grouped["sla_wait_minutes"] = max(wait_vals) if wait_vals else None
+        grouped["is_ghosting_rescue"] = (
+            not grouped["is_waiting_our_answer"]
+            and str(eff_lead_status_from_db or "").strip().lower()
+            not in ("won", "lost", "call_booked", "call_scheduled")
+            and str(eff_at_status_from_db or "").strip().lower()
+            not in ("signed", "cancelled", "closed won", "closed lost", "call scheduled", "call booked")
+            and any(bool(r.get("is_ghosting_rescue")) for r in grp_rows)
         )
         grouped["peer_dialogs"] = peer_dialogs
 
@@ -3311,6 +3599,7 @@ def _load_dialog_public(conn, dialog_id: int) -> dict:
     out = _public(row)
     _resolve_missing_lead_status_by_phone(conn, [out])
     _attach_last_message_is_read(conn, [out])
+    _attach_ai_inbox_signals(conn, [out])
     return out
 
 
