@@ -1870,6 +1870,420 @@ if main_py_file.is_file():
                         "bare TelegramClient(...) without device fingerprint kwargs"
                     )
 
+# Gate AB: Maritime x-sidecar, No-Local-Headless-Playwright, Cold-Email-Off & +995 GE Geo Invariants
+def _env_get_has_truthy_default_ab(tree: ast.AST, env_var: str) -> bool:
+    for _nd in ast.walk(tree):
+        if not isinstance(_nd, ast.Call):
+            continue
+        _fn_name = (
+            _nd.func.id
+            if isinstance(_nd.func, ast.Name)
+            else (_nd.func.attr if isinstance(_nd.func, ast.Attribute) else "")
+        )
+        if _fn_name not in ("get", "getenv"):
+            continue
+        if not _nd.args or not isinstance(_nd.args[0], ast.Constant) or _nd.args[0].value != env_var:
+            continue
+        _def_node = (
+            _nd.args[1]
+            if len(_nd.args) >= 2
+            else next((_kw.value for _kw in _nd.keywords if _kw.arg == "default"), None)
+        )
+        if isinstance(_def_node, ast.Constant):
+            _dv = _def_node.value
+            if _dv is True or (isinstance(_dv, (int, float)) and not isinstance(_dv, bool) and _dv != 0):
+                return True
+            if isinstance(_dv, str) and _dv.strip().lower() in ("1", "true", "yes", "on"):
+                return True
+    return False
+
+
+def _if_test_gates_flag_ab(
+    test_node: ast.AST,
+    *,
+    env_var: str | None = None,
+    fn_name: str | None = None,
+) -> bool:
+    if isinstance(test_node, ast.UnaryOp) and isinstance(test_node.op, ast.Not):
+        return False
+    if isinstance(test_node, ast.BoolOp):
+        if isinstance(test_node.op, ast.And):
+            return any(
+                _if_test_gates_flag_ab(_v, env_var=env_var, fn_name=fn_name)
+                for _v in test_node.values
+            )
+        return False
+    if isinstance(test_node, ast.Compare) and any(
+        isinstance(_op, (ast.NotEq, ast.NotIn, ast.IsNot)) for _op in test_node.ops
+    ):
+        _neg_lits = {
+            str(_c.value).strip().lower()
+            for _comp in test_node.comparators
+            for _c in ast.walk(_comp)
+            if isinstance(_c, ast.Constant) and _c.value is not None
+        }
+        if _neg_lits & {"1", "true", "yes", "on"}:
+            return False
+    if env_var is not None:
+        return any(
+            isinstance(_c, ast.Constant) and _c.value == env_var for _c in ast.walk(test_node)
+        )
+    if fn_name is not None:
+        return any(
+            isinstance(_c, ast.Call)
+            and (
+                (isinstance(_c.func, ast.Name) and _c.func.id == fn_name)
+                or (isinstance(_c.func, ast.Attribute) and _c.func.attr == fn_name)
+            )
+            for _c in ast.walk(test_node)
+        )
+    return False
+
+
+def _find_unguarded_nodes_ab(
+    node: ast.AST,
+    *,
+    is_target_fn,
+    gate_predicate,
+    gated: bool = False,
+) -> list[int]:
+    bad_lines: list[int] = []
+    if is_target_fn(node):
+        if not gated:
+            bad_lines.append(int(getattr(node, "lineno", 0)))
+        return bad_lines
+    if isinstance(node, ast.If):
+        bad_lines.extend(
+            _find_unguarded_nodes_ab(
+                node.test, is_target_fn=is_target_fn, gate_predicate=gate_predicate, gated=gated
+            )
+        )
+        body_gated = gated or gate_predicate(node.test)
+        for _stmt in node.body:
+            bad_lines.extend(
+                _find_unguarded_nodes_ab(
+                    _stmt, is_target_fn=is_target_fn, gate_predicate=gate_predicate, gated=body_gated
+                )
+            )
+        for _stmt in node.orelse:
+            bad_lines.extend(
+                _find_unguarded_nodes_ab(
+                    _stmt, is_target_fn=is_target_fn, gate_predicate=gate_predicate, gated=gated
+                )
+            )
+        return bad_lines
+    for _child in ast.iter_child_nodes(node):
+        bad_lines.extend(
+            _find_unguarded_nodes_ab(
+                _child, is_target_fn=is_target_fn, gate_predicate=gate_predicate, gated=gated
+            )
+        )
+    return bad_lines
+
+
+_x_sidecar_dir_ab = root / "deploy" / "x-sidecar"
+_x_sidecar_df_ab = _x_sidecar_dir_ab / "Dockerfile"
+_x_sidecar_compose_ab = _x_sidecar_dir_ab / "docker-compose.yml"
+_x_sidecar_browser_ab = _x_sidecar_dir_ab / "app" / "browser.py"
+_x_sidecar_reqs_ab = _x_sidecar_dir_ab / "requirements.txt"
+
+if _x_sidecar_dir_ab.is_dir():
+    if not _x_sidecar_df_ab.is_file():
+        errors.append("Gate AB violation: missing deploy/x-sidecar/Dockerfile")
+    if not _x_sidecar_compose_ab.is_file():
+        errors.append("Gate AB violation: missing deploy/x-sidecar/docker-compose.yml")
+    if not _x_sidecar_browser_ab.is_file():
+        errors.append("Gate AB violation: missing deploy/x-sidecar/app/browser.py")
+
+if _x_sidecar_df_ab.is_file():
+    _df_src_ab = _x_sidecar_df_ab.read_text(encoding="utf-8")
+    _user_dirs_ab = [
+        _m.group(1)
+        for _ln in _df_src_ab.splitlines()
+        for _m in (re.match(r"^\s*USER\s+(\S+)\s*$", _ln, flags=re.IGNORECASE),)
+        if _m
+    ]
+    if not _user_dirs_ab or _user_dirs_ab[-1] != "softugc":
+        errors.append(
+            "Gate AB violation in deploy/x-sidecar/Dockerfile: final runtime USER must be 'USER softugc'"
+        )
+
+if _x_sidecar_compose_ab.is_file():
+    _compose_src_ab = _x_sidecar_compose_ab.read_text(encoding="utf-8")
+    _in_ports_ab = False
+    _ports_indent_ab = 0
+    _port_mappings_ab: list[str] = []
+    for _raw_ln_ab in _compose_src_ab.splitlines():
+        _stripped_ab = _raw_ln_ab.strip()
+        if not _stripped_ab or _stripped_ab.startswith("#"):
+            continue
+        _indent_ab = len(_raw_ln_ab) - len(_raw_ln_ab.lstrip(" "))
+        if re.match(r"^ports\s*:\s*(?:#.*)?$", _stripped_ab):
+            _in_ports_ab = True
+            _ports_indent_ab = _indent_ab
+            continue
+        if _in_ports_ab:
+            if _indent_ab <= _ports_indent_ab and not _stripped_ab.startswith("-"):
+                _in_ports_ab = False
+                continue
+            _m_port_ab = re.match(r"^-\s*['\"]?([^'\"#\s]+)['\"]?", _stripped_ab)
+            if _m_port_ab:
+                _port_mappings_ab.append(_m_port_ab.group(1))
+    for _req_port_ab in ("127.0.0.1:8821:", "127.0.0.1:6080:"):
+        if not any(_pm.startswith(_req_port_ab) for _pm in _port_mappings_ab):
+            errors.append(
+                f"Gate AB violation in deploy/x-sidecar/docker-compose.yml: missing loopback port bind '{_req_port_ab[:-1]}'"
+            )
+    for _pm_ab in _port_mappings_ab:
+        if not _pm_ab.startswith("127.0.0.1:"):
+            errors.append(
+                f"Gate AB violation in deploy/x-sidecar/docker-compose.yml: non-loopback port bind '{_pm_ab}' forbidden"
+            )
+
+_forbidden_captcha_libs_ab = (
+    "2captcha",
+    "anticaptcha",
+    "capsolver",
+    "playwright_stealth",
+    "playwright-stealth",
+)
+if _x_sidecar_browser_ab.is_file():
+    _browser_src_ab = _x_sidecar_browser_ab.read_text(encoding="utf-8")
+    _browser_low_ab = _browser_src_ab.lower()
+    for _clib_ab in _forbidden_captcha_libs_ab:
+        if _clib_ab in _browser_low_ab:
+            errors.append(
+                f"Gate AB violation in deploy/x-sidecar/app/browser.py: forbidden CAPTCHA/stealth bypass library '{_clib_ab}'"
+            )
+    try:
+        _browser_tree_ab = ast.parse(_browser_src_ab, filename=str(_x_sidecar_browser_ab))
+    except SyntaxError as _exc_ab:
+        errors.append(f"Gate AB violation in deploy/x-sidecar/app/browser.py: SyntaxError: {_exc_ab}")
+        _browser_tree_ab = None
+    if _browser_tree_ab is not None:
+        _launch_fn_ab = next(
+            (
+                _n
+                for _n in _browser_tree_ab.body
+                if isinstance(_n, ast.FunctionDef) and _n.name == "build_launch_options"
+            ),
+            None,
+        )
+        _headless_scope_ab: ast.AST = _launch_fn_ab if _launch_fn_ab is not None else _browser_tree_ab
+        _has_headless_false_ab = False
+        _bad_headless_lines_ab: list[int] = []
+        for _node_ab in ast.walk(_headless_scope_ab):
+            if isinstance(_node_ab, ast.Dict):
+                for _k_ab, _v_ab in zip(_node_ab.keys, _node_ab.values):
+                    if isinstance(_k_ab, ast.Constant) and _k_ab.value == "headless":
+                        if isinstance(_v_ab, ast.Constant) and _v_ab.value is False:
+                            _has_headless_false_ab = True
+                        else:
+                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
+            elif isinstance(_node_ab, ast.Call):
+                for _kw_ab in _node_ab.keywords:
+                    if _kw_ab.arg == "headless":
+                        if isinstance(_kw_ab.value, ast.Constant) and _kw_ab.value.value is False:
+                            _has_headless_false_ab = True
+                        else:
+                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
+        for _node_ab in ast.walk(_browser_tree_ab):
+            if isinstance(_node_ab, ast.Dict):
+                for _k_ab, _v_ab in zip(_node_ab.keys, _node_ab.values):
+                    if isinstance(_k_ab, ast.Constant) and _k_ab.value == "headless":
+                        if not (isinstance(_v_ab, ast.Constant) and _v_ab.value is False):
+                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
+            elif isinstance(_node_ab, ast.Call):
+                for _kw_ab in _node_ab.keywords:
+                    if _kw_ab.arg == "headless":
+                        if not (isinstance(_kw_ab.value, ast.Constant) and _kw_ab.value.value is False):
+                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
+        if not _has_headless_false_ab or _bad_headless_lines_ab:
+            errors.append(
+                'Gate AB violation in deploy/x-sidecar/app/browser.py: must enforce "headless": False with zero headless=True overrides'
+            )
+
+if _x_sidecar_reqs_ab.is_file():
+    _reqs_low_ab = _x_sidecar_reqs_ab.read_text(encoding="utf-8").lower()
+    for _clib_ab in _forbidden_captcha_libs_ab:
+        if _clib_ab in _reqs_low_ab:
+            errors.append(
+                f"Gate AB violation in deploy/x-sidecar/requirements.txt: forbidden CAPTCHA/stealth bypass library '{_clib_ab}'"
+            )
+
+_xdm_file_ab = root / "app" / "x_dm_worker.py"
+if _xdm_file_ab.is_file():
+    _xdm_src_ab = _xdm_file_ab.read_text(encoding="utf-8")
+    try:
+        _xdm_tree_ab = ast.parse(_xdm_src_ab, filename=str(_xdm_file_ab))
+    except SyntaxError:
+        _xdm_tree_ab = None
+    if _xdm_tree_ab is not None:
+        _disabled_defs_ab = [
+            _n
+            for _n in ast.walk(_xdm_tree_ab)
+            if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and _n.name == "_disabled_local_driver"
+        ]
+        _disabled_loaded_ab = any(
+            isinstance(_n, ast.Name) and _n.id == "_disabled_local_driver" and isinstance(_n.ctx, ast.Load)
+            for _n in ast.walk(_xdm_tree_ab)
+        )
+        _disabled_raises_ab = any(
+            isinstance(_sub, ast.Raise) for _fn in _disabled_defs_ab for _sub in ast.walk(_fn)
+        )
+        if not _disabled_defs_ab or not _disabled_loaded_ab or not _disabled_raises_ab:
+            errors.append(
+                "Gate AB violation in app/x_dm_worker.py: missing fail-closed _disabled_local_driver default when X_SIDECAR_URL is unset"
+            )
+        _xdm_str_lits_ab = {
+            _n.value
+            for _n in ast.walk(_xdm_tree_ab)
+            if isinstance(_n, ast.Constant) and isinstance(_n.value, str)
+        }
+        if "X_SIDECAR_URL" not in _xdm_str_lits_ab or "CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT" not in _xdm_str_lits_ab:
+            errors.append(
+                "Gate AB violation in app/x_dm_worker.py: must route via X_SIDECAR_URL and gate local Playwright behind CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT"
+            )
+        if _env_get_has_truthy_default_ab(_xdm_tree_ab, "CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT"):
+            errors.append(
+                "Gate AB violation in app/x_dm_worker.py: CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT must default to disabled (empty/false)"
+            )
+        _unguarded_pw_ab = _find_unguarded_nodes_ab(
+            _xdm_tree_ab,
+            is_target_fn=lambda _n: (
+                isinstance(_n, ast.Name)
+                and _n.id == "send_x_dm_via_playwright"
+                and isinstance(_n.ctx, ast.Load)
+            ),
+            gate_predicate=lambda _t: _if_test_gates_flag_ab(_t, env_var="CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT"),
+        )
+        if _unguarded_pw_ab:
+            errors.append(
+                f"Gate AB violation in app/x_dm_worker.py: unguarded send_x_dm_via_playwright fallback at lines {_unguarded_pw_ab} (must require CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT)"
+            )
+
+_outreach_file_ab = root / "app" / "outreach.py"
+if _outreach_file_ab.is_file():
+    _outreach_src_ab = _outreach_file_ab.read_text(encoding="utf-8")
+    _outreach_has_warmbly_scope_ab = any(
+        _tok in _outreach_src_ab.lower()
+        for _tok in (
+            "warmbly",
+            "_enqueue_paid_stars_multichannel_fallback",
+            "is_cold_email_enabled",
+            "def run_campaign_batch(",
+        )
+    )
+    if _outreach_has_warmbly_scope_ab:
+        try:
+            _outreach_tree_ab = ast.parse(_outreach_src_ab, filename=str(_outreach_file_ab))
+        except SyntaxError:
+            _outreach_tree_ab = None
+        if _outreach_tree_ab is not None:
+            _cold_fn_ab = next(
+                (
+                    _n
+                    for _n in _outreach_tree_ab.body
+                    if isinstance(_n, ast.FunctionDef) and _n.name == "is_cold_email_enabled"
+                ),
+                None,
+            )
+            if _cold_fn_ab is None:
+                errors.append(
+                    "Gate AB violation in app/outreach.py: missing is_cold_email_enabled() guard for CRMTG_COLD_EMAIL_ENABLED"
+                )
+            else:
+                _cold_lits_ab = {
+                    _n.value
+                    for _n in ast.walk(_cold_fn_ab)
+                    if isinstance(_n, ast.Constant) and isinstance(_n.value, str)
+                }
+                _cold_returns_true_ab = any(
+                    isinstance(_n, ast.Return)
+                    and isinstance(_n.value, ast.Constant)
+                    and _n.value.value is True
+                    for _n in ast.walk(_cold_fn_ab)
+                )
+                if (
+                    "CRMTG_COLD_EMAIL_ENABLED" not in _cold_lits_ab
+                    or _cold_returns_true_ab
+                    or _env_get_has_truthy_default_ab(_cold_fn_ab, "CRMTG_COLD_EMAIL_ENABLED")
+                ):
+                    errors.append(
+                        "Gate AB violation in app/outreach.py: is_cold_email_enabled() must gate behind CRMTG_COLD_EMAIL_ENABLED with default False"
+                    )
+            _unguarded_warmbly_ab = _find_unguarded_nodes_ab(
+                _outreach_tree_ab,
+                is_target_fn=lambda _n: (
+                    (
+                        isinstance(_n, ast.Call)
+                        and (
+                            (isinstance(_n.func, ast.Name) and _n.func.id == "enqueue_leads_to_warmbly")
+                            or (isinstance(_n.func, ast.Attribute) and _n.func.attr == "enqueue_leads_to_warmbly")
+                        )
+                    )
+                    or (
+                        isinstance(_n, ast.Name)
+                        and _n.id == "enqueue_leads_to_warmbly"
+                        and isinstance(_n.ctx, ast.Load)
+                    )
+                    or (
+                        isinstance(_n, ast.ImportFrom)
+                        and _n.module == "app.warmbly_bridge"
+                        and any(_a.name == "enqueue_leads_to_warmbly" for _a in _n.names)
+                    )
+                ),
+                gate_predicate=lambda _t: _if_test_gates_flag_ab(_t, fn_name="is_cold_email_enabled"),
+            )
+            if _unguarded_warmbly_ab:
+                errors.append(
+                    f"Gate AB violation in app/outreach.py: unguarded Warmbly enqueue at lines {_unguarded_warmbly_ab} (must be gated by is_cold_email_enabled())"
+                )
+
+_tg_guards_ab = root / "app" / "tg_outreach_guards.py"
+if _tg_guards_ab.is_file():
+    _tg_guards_src_ab = _tg_guards_ab.read_text(encoding="utf-8")
+    try:
+        _tg_guards_tree_ab = ast.parse(_tg_guards_src_ab, filename=str(_tg_guards_ab))
+    except SyntaxError:
+        _tg_guards_tree_ab = None
+    if _tg_guards_tree_ab is not None:
+        _sim_geo_val_ab = None
+        for _stmt_ab in _tg_guards_tree_ab.body:
+            _val_node_ab = None
+            if (
+                isinstance(_stmt_ab, ast.Assign)
+                and any(isinstance(_t, ast.Name) and _t.id == "_SIM_GEO_PREFIXES" for _t in _stmt_ab.targets)
+            ):
+                _val_node_ab = _stmt_ab.value
+            elif (
+                isinstance(_stmt_ab, ast.AnnAssign)
+                and isinstance(_stmt_ab.target, ast.Name)
+                and _stmt_ab.target.id == "_SIM_GEO_PREFIXES"
+                and _stmt_ab.value is not None
+            ):
+                _val_node_ab = _stmt_ab.value
+            if _val_node_ab is not None:
+                try:
+                    _sim_geo_val_ab = ast.literal_eval(_val_node_ab)
+                except Exception:
+                    _sim_geo_val_ab = None
+                break
+        _ge_mapped_ok_ab = False
+        if isinstance(_sim_geo_val_ab, (tuple, list)):
+            _geo_pairs_ab = [
+                (str(_item[0]), str(_item[1]))
+                for _item in _sim_geo_val_ab
+                if isinstance(_item, (tuple, list)) and len(_item) == 2
+            ]
+            _first_995_ab = next((_b for _p, _b in _geo_pairs_ab if "995".startswith(_p)), None)
+            _ge_mapped_ok_ab = ("995", "GE") in _geo_pairs_ab and _first_995_ab == "GE"
+        if not _ge_mapped_ok_ab:
+            errors.append(
+                'Gate AB violation in app/tg_outreach_guards.py: _SIM_GEO_PREFIXES must map ("995", "GE") without prefix shadowing'
+            )
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)
