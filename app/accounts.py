@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 import zipfile
 
 from app.db import DEFAULT_DB, ROOT, as_dict, resolve_session, utc_now, utc_today
-from app.tg_outreach_guards import classify_account_sim_geo
+from app.tg_outreach_guards import classify_account_sim_geo, run_wal_immediate
 
 logger = logging.getLogger(__name__)
 ORPHAN_DEAD_ACCOUNT_ERROR = "Цепочка остановлена: исходный аккаунт деавторизован (unauthorized)"
@@ -2443,7 +2443,7 @@ def acquire_single_session_lease(
     ttl_seconds: float = DEFAULT_SINGLE_SESSION_LEASE_TTL_SECONDS,
     now_epoch: float | None = None,
 ) -> tuple[bool, str]:
-    """Atomically acquire or renew a single-session lease for an account in kv_settings."""
+    """Atomically acquire or renew a single-session lease for an account in kv_settings (WAL BEGIN IMMEDIATE)."""
     clean_owner = str(owner_id or "").strip()
     if not clean_owner:
         raise ValueError("owner_id is required to acquire single-session lease")
@@ -2453,10 +2453,7 @@ def acquire_single_session_lease(
     key = f"{_ACCOUNT_SESSION_LEASE_PREFIX}{aid}"
     now_iso = utc_now()
 
-    was_in_tx = bool(conn.in_transaction)
-    sp_name = "wave_c_session_lease_sp"
-    conn.execute(f"SAVEPOINT {sp_name}")
-    try:
+    def _do_acquire() -> tuple[bool, str]:
         ok, reason = check_single_session_lease(
             conn,
             aid,
@@ -2465,7 +2462,6 @@ def acquire_single_session_lease(
             now_epoch=now_ts,
         )
         if not ok:
-            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
             return False, reason
 
         payload = {
@@ -2485,15 +2481,9 @@ def acquire_single_session_lease(
             """,
             (key, json.dumps(payload, ensure_ascii=False), now_iso),
         )
-        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        if not was_in_tx:
-            conn.commit()
-    except Exception:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        raise
+        return True, "lease_acquired"
 
-    return True, "lease_acquired"
+    return run_wal_immediate(conn, _do_acquire)
 
 
 def release_single_session_lease(
@@ -2503,29 +2493,32 @@ def release_single_session_lease(
     owner_id: str | None = None,
     now_epoch: float | None = None,
 ) -> bool:
-    """Release an account's single-session lease (restricted to owner_id when provided)."""
+    """Release an account's single-session lease atomically (restricted to owner_id when provided)."""
     aid = int(account_id)
     key = f"{_ACCOUNT_SESSION_LEASE_PREFIX}{aid}"
-    lease = _read_single_session_lease(conn, aid)
-    if not lease:
-        return False
-    holder_owner = str(lease.get("owner_id") or "").strip()
     caller_owner = str(owner_id or "").strip()
-    if caller_owner and holder_owner and holder_owner != caller_owner:
-        return False
     now_ts = float(now_epoch) if now_epoch is not None else time.time()
-    lease["released"] = True
-    lease["released_epoch"] = now_ts
-    lease["expires_epoch"] = min(float(lease.get("expires_epoch") or now_ts), now_ts)
     now_iso = utc_now()
-    conn.execute(
-        """
-        INSERT INTO kv_settings (key, value, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-        """,
-        (key, json.dumps(lease, ensure_ascii=False), now_iso),
-    )
-    conn.commit()
-    return True
+
+    def _do_release() -> bool:
+        lease = _read_single_session_lease(conn, aid)
+        if not lease:
+            return False
+        holder_owner = str(lease.get("owner_id") or "").strip()
+        if caller_owner and holder_owner and holder_owner != caller_owner:
+            return False
+        lease["released"] = True
+        lease["released_epoch"] = now_ts
+        lease["expires_epoch"] = min(float(lease.get("expires_epoch") or now_ts), now_ts)
+        conn.execute(
+            """
+            INSERT INTO kv_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(lease, ensure_ascii=False), now_iso),
+        )
+        return True
+
+    return run_wal_immediate(conn, _do_release)
 

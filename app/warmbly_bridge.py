@@ -18,6 +18,7 @@ import re
 import sqlite3
 from typing import Any, Callable, Mapping
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from app.db import clean_tg_username_lookup, sql_norm_tg_username_expr, utc_now
@@ -28,13 +29,46 @@ DEFAULT_WARMBLY_BASE_URL = "http://127.0.0.1:3090"
 _CREATOROS_RE = re.compile(r"\bCreator\s*OS\b|creatoros", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 
-_DNC_LEAD_STATUSES = frozenset(
-    {"lost", "won", "dnc", "unsubscribed", "bounced", "cancelled", "do_not_contact"}
+STOP_LEAD_STATUSES = frozenset(
+    {
+        "replied",
+        "call_booked",
+        "call_scheduled",
+        "won",
+        "lost",
+        "dnc",
+        "unsubscribed",
+        "bounced",
+        "cancelled",
+        "canceled",
+        "do_not_contact",
+    }
 )
-_DNC_AIRTABLE_STATUSES = frozenset({"cancelled", "lost", "do not contact", "dnc"})
-_STOP_EVENT_TYPES = frozenset(
-    {"global_reply_stop", "email_unsubscribe", "email_bounce", "dnc"}
+STOP_AIRTABLE_STATUSES = frozenset(
+    {
+        "replied",
+        "call booked",
+        "call_booked",
+        "call scheduled",
+        "call_scheduled",
+        "signed",
+        "won",
+        "cancelled",
+        "canceled",
+        "lost",
+        "do not contact",
+        "do_not_contact",
+        "dnc",
+        "unsubscribed",
+        "bounced",
+    }
 )
+STOP_EVENT_TYPES = frozenset(
+    {"global_reply_stop", "call_booked", "email_unsubscribe", "email_bounce", "dnc"}
+)
+_DNC_LEAD_STATUSES = STOP_LEAD_STATUSES
+_DNC_AIRTABLE_STATUSES = STOP_AIRTABLE_STATUSES
+_STOP_EVENT_TYPES = STOP_EVENT_TYPES
 
 _WEBHOOK_EVENT_MAP: dict[str, str] = {
     "email_reply": "EMAIL_REPLY",
@@ -152,14 +186,16 @@ def is_lead_globally_stopped(
     email: str | None = None,
     x_handle: str | None = None,
     username: str | None = None,
+    phone: str | None = None,
 ) -> tuple[bool, str]:
-    """Return (stopped, reason) if a lead has a Global Reply-Stop, DNC, bounce, or unsubscribe."""
+    """Return (stopped, reason) if a lead has a Global Reply-Stop, call_booked, DNC, bounce, or unsubscribe."""
     if conn is None:
         return False, ""
 
     norm_email = _normalize_email(email)
     norm_x = _normalize_x_handle(x_handle)
     norm_user = clean_tg_username_lookup(username) if username else ""
+    norm_phone = str(phone or "").strip()
 
     if _table_exists(conn, "global_channel_stops"):
         clauses: list[str] = []
@@ -176,6 +212,14 @@ def is_lead_globally_stopped(
         if norm_user:
             clauses.append("lower(COALESCE(username, '')) = ?")
             params.append(norm_user)
+        if norm_phone:
+            digits = re.sub(r"\D", "", norm_phone)[-15:]
+            variants = {norm_phone}
+            if len(digits) >= 7:
+                variants.update({digits, f"+{digits}"})
+            ph_p = ",".join("?" for _ in variants)
+            clauses.append(f"(phone IS NOT NULL AND phone IN ({ph_p}))")
+            params.extend(sorted(variants))
         if clauses:
             row = conn.execute(
                 f"SELECT source_channel, reason FROM global_channel_stops WHERE {' OR '.join(clauses)} ORDER BY id DESC LIMIT 1",
@@ -210,6 +254,27 @@ def is_lead_globally_stopped(
         lrow = conn.execute(
             "SELECT id, status, airtable_status FROM leads WHERE lower(COALESCE(email, '')) = ? LIMIT 1",
             (norm_email,),
+        ).fetchone()
+        if lrow is not None:
+            st = str(lrow["status"] or "").strip().lower()
+            at = str(lrow["airtable_status"] or "").strip().lower()
+            if st in _DNC_LEAD_STATUSES:
+                return True, f"lead_status:{st}"
+            if at in _DNC_AIRTABLE_STATUSES:
+                return True, f"airtable_status:{at}"
+            if _table_exists(conn, "lead_events"):
+                ph = ",".join("?" for _ in _STOP_EVENT_TYPES)
+                ev = conn.execute(
+                    f"SELECT event_type FROM lead_events WHERE lead_id = ? AND event_type IN ({ph}) ORDER BY id DESC LIMIT 1",
+                    (int(lrow["id"]), *sorted(_STOP_EVENT_TYPES)),
+                ).fetchone()
+                if ev is not None:
+                    return True, f"lead_event:{ev['event_type']}"
+
+    if lead_id is None and norm_user and _table_exists(conn, "leads"):
+        lrow = conn.execute(
+            f"SELECT id, status, airtable_status FROM leads WHERE {sql_norm_tg_username_expr('username')} = ? LIMIT 1",
+            (norm_user,),
         ).fetchone()
         if lrow is not None:
             st = str(lrow["status"] or "").strip().lower()
@@ -275,6 +340,18 @@ def _collect_copy_strings(lead: Mapping[str, Any], subject: str, body: str) -> l
     return texts
 
 
+def _validate_http_url(url: str) -> str:
+    """Strictly require http:// or https:// with a non-empty network host (blocks file://, ftp://, etc.)."""
+    clean = str(url or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Unsupported Warmbly URL scheme or missing host: {scheme or '<empty>'}"
+        )
+    return clean
+
+
 def _default_http_post(
     url: str,
     payload: dict[str, Any],
@@ -282,8 +359,9 @@ def _default_http_post(
     *,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
+    safe_url = _validate_http_url(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    req = urllib.request.Request(safe_url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
@@ -415,7 +493,10 @@ def enqueue_leads_to_warmbly(
             or lead_status in _DNC_LEAD_STATUSES
             or at_status in _DNC_AIRTABLE_STATUSES
         ):
-            skipped_dnc += 1
+            if lead_status == "replied" or at_status == "replied":
+                skipped_replied += 1
+            else:
+                skipped_dnc += 1
             continue
 
         # Cross-channel DB checks: global stops, DNC status, replied campaign_recipients, dup dispatch
@@ -425,9 +506,10 @@ def enqueue_leads_to_warmbly(
             email=email,
             x_handle=lead.get("x_handle") or lead.get("founder_x"),
             username=lead.get("username"),
+            phone=lead.get("phone"),
         )
         if stopped:
-            if "reply" in stop_reason.lower():
+            if "reply" in stop_reason.lower() or "replied" in stop_reason.lower():
                 skipped_replied += 1
             else:
                 skipped_dnc += 1
@@ -529,12 +611,20 @@ def enqueue_leads_to_warmbly(
         api_key if api_key is not None else os.environ.get("WARMBLY_API_KEY", "")
     ).strip()
 
+    try:
+        resolved_base = _validate_http_url(resolved_base).rstrip("/")
+    except ValueError as exc:
+        result["ok"] = False
+        result["errors"].append(str(exc))
+        return result
+
     if http_post_fn is None and not resolved_key:
         result["ok"] = False
         result["errors"].append("WARMBLY_API_KEY is not configured; refusing unauthenticated live send")
         return result
 
-    endpoint = f"{resolved_base}/api/v1/campaigns/{clean_campaign_id}/leads"
+    quoted_campaign_id = urllib.parse.quote(clean_campaign_id, safe="")
+    endpoint = f"{resolved_base}/api/v1/campaigns/{quoted_campaign_id}/leads"
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -867,17 +957,19 @@ def verify_warmbly_webhook_signature(
     signature: str | None,
     secret: str | None,
 ) -> bool:
-    """Verify optional HMAC-SHA256 webhook signature from Warmbly."""
+    """Strictly verify HMAC-SHA256 webhook signature from Warmbly (fail-closed, no raw secret fallback)."""
     clean_secret = str(secret or "").strip()
     if not clean_secret:
-        return True
+        return False
+    if not isinstance(raw_body, (bytes, bytearray)):
+        return False
     clean_sig = str(signature or "").strip()
     if clean_sig.lower().startswith("sha256="):
         clean_sig = clean_sig[7:].strip()
-    if not clean_sig:
+    if not clean_sig or not re.fullmatch(r"[0-9a-fA-F]{64}", clean_sig):
         return False
     expected = hmac.new(
-        clean_secret.encode("utf-8"), raw_body, hashlib.sha256
+        clean_secret.encode("utf-8"), bytes(raw_body), hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected.lower(), clean_sig.lower())
 

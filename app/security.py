@@ -88,6 +88,13 @@ _BLOCKED_UA_SUBSTRINGS = (
     "httpx",
 )
 
+_HMAC_WEBHOOK_PATHS = frozenset(
+    {
+        "/api/webhooks/calcom",
+        "/api/webhooks/warmbly",
+    }
+)
+
 _PUBLIC_EXACT_PATHS = {
     "/api/health",
     "/robots.txt",
@@ -99,9 +106,16 @@ _PUBLIC_EXACT_PATHS = {
     "/favicon.ico",
     "/mcp",
     "/mcp/sse",
+    "/api/webhooks/calcom",
+    "/api/webhooks/warmbly",
 }
 
 _MUTATION_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _is_hmac_webhook_path(path: str) -> bool:
+    norm = (path or "/").rstrip("/") or "/"
+    return norm in _HMAC_WEBHOOK_PATHS
 
 
 def is_auth_enforced() -> bool:
@@ -234,6 +248,8 @@ def has_valid_bot_webhook_secret(request: Request) -> bool:
 def is_blocked_user_agent(request: Request, path: str) -> bool:
     if path in ("/api/health", "/robots.txt", "/mcp", "/mcp/sse"):
         return False
+    if _is_hmac_webhook_path(path):
+        return False
     if path.startswith("/api/") and (
         (request.headers.get("authorization") or "").strip()
         or (request.headers.get("x-foldesk-token") or "").strip()
@@ -254,14 +270,22 @@ def is_blocked_user_agent(request: Request, path: str) -> bool:
 
 
 def _is_public_path(path: str) -> bool:
-    if path in _PUBLIC_EXACT_PATHS:
+    if path in _PUBLIC_EXACT_PATHS or _is_hmac_webhook_path(path):
         return True
     if path == "/static" or path.startswith("/static/"):
         return True
     return False
 
 
+_ADMIN_MUTATION_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"/api/campaigns/[^/]+/run/?"),
+    re.compile(r"/api/accounts/[^/]+/failover/?"),
+    re.compile(r"/api/trojan/[^/]+/decision/?"),
+)
+
+
 def _requires_admin_role(path: str, method: str) -> bool:
+    eff_method = (method or "").upper()
     if (
         path == "/api/cloud"
         or path.startswith("/api/cloud/")
@@ -276,7 +300,7 @@ def _requires_admin_role(path: str, method: str) -> bool:
         or path.startswith("/api/demo/")
     ):
         return True
-    if method in _MUTATION_METHODS and (
+    if eff_method in _MUTATION_METHODS and (
         path == "/api/leadgen"
         or path.startswith("/api/leadgen/")
         or path == "/api/leads/bulk"
@@ -285,7 +309,7 @@ def _requires_admin_role(path: str, method: str) -> bool:
         or path.startswith("/api/outreach/autopilot/")
         or path == "/api/folders"
         or path.startswith("/api/folders/")
-        or bool(re.fullmatch(r"/api/campaigns/[^/]+/run/?", path))
+        or any(pat.fullmatch(path) for pat in _ADMIN_MUTATION_PATH_PATTERNS)
     ):
         return True
     return False
@@ -293,6 +317,8 @@ def _requires_admin_role(path: str, method: str) -> bool:
 
 def _is_cross_origin_mutation(request: Request) -> bool:
     if request.method.upper() not in _MUTATION_METHODS:
+        return False
+    if _is_hmac_webhook_path(request.url.path or "/"):
         return False
     origin = (request.headers.get("origin") or "").strip()
     if not origin:

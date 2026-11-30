@@ -2351,6 +2351,21 @@ def record_calcom_booking(
         except sqlite3.OperationalError:
             pass
 
+    global_stop_res: dict[str, Any] | None = None
+    if not is_cancelled and not is_duplicate:
+        from app.warmbly_bridge import global_stop_all_channels_for_lead
+
+        global_stop_res = global_stop_all_channels_for_lead(
+            conn,
+            lid,
+            reason="call_booked",
+            source_channel="calcom",
+            extra_meta={
+                "booking_uid": booking_uid or None,
+                "trigger_event": info["trigger_event"],
+            },
+        )
+
     conn.commit()
     return {
         "ok": True,
@@ -2365,6 +2380,8 @@ def record_calcom_booking(
         "event_id": event_id,
         "booking_uid": booking_uid,
         "duplicate": is_duplicate,
+        "global_stop_triggered": bool(global_stop_res and global_stop_res.get("ok")),
+        "global_stop": global_stop_res,
     }
 
 

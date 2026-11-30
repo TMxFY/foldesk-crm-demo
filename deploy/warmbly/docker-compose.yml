@@ -4,7 +4,10 @@ name: softugc-warmbly
 # Strictly isolated from crmtg core SQLite storage:
 #   - Warmbly Web/API binds localhost-only on 127.0.0.1:3090
 #   - Postgres & Redis run strictly inside warmbly_internal bridge network (no host ports)
-#   - Webhooks push to crmtg on host.docker.internal:18084/api/webhooks/warmbly
+#   - Production VPS note: crmtg listens on host loopback 127.0.0.1:18084, which is NOT directly
+#     reachable via Docker bridge host-gateway on Linux; default WARMBLY_WEBHOOK_URL routes through
+#     Caddy HTTPS (https://crm.softugc.com/api/webhooks/warmbly). For local Docker Desktop or a
+#     bridge-bound dev listener, override WARMBLY_WEBHOOK_URL=http://host.docker.internal:18084/api/webhooks/warmbly
 
 services:
   warmbly-postgres:
@@ -13,7 +16,7 @@ services:
     environment:
       POSTGRES_DB: ${WARMBLY_POSTGRES_DB:-warmbly}
       POSTGRES_USER: ${WARMBLY_POSTGRES_USER:-warmbly}
-      POSTGRES_PASSWORD: ${WARMBLY_POSTGRES_PASSWORD:-change_me_warmbly_pg}
+      POSTGRES_PASSWORD: ${WARMBLY_PG_PASSWORD:?set in .env}
     volumes:
       - warmbly_pgdata:/var/lib/postgresql/data
     networks:
@@ -53,10 +56,10 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
-      DATABASE_URL: postgresql://${WARMBLY_POSTGRES_USER:-warmbly}:${WARMBLY_POSTGRES_PASSWORD:-change_me_warmbly_pg}@warmbly-postgres:5432/${WARMBLY_POSTGRES_DB:-warmbly}
+      DATABASE_URL: postgresql://${WARMBLY_POSTGRES_USER:-warmbly}:${WARMBLY_PG_PASSWORD:?set in .env}@warmbly-postgres:5432/${WARMBLY_POSTGRES_DB:-warmbly}
       REDIS_URL: redis://warmbly-redis:6379/0
       WARMBLY_API_KEY: ${WARMBLY_API_KEY:-}
-      WARMBLY_WEBHOOK_URL: ${WARMBLY_WEBHOOK_URL:-http://host.docker.internal:18084/api/webhooks/warmbly}
+      WARMBLY_WEBHOOK_URL: ${WARMBLY_WEBHOOK_URL:-https://crm.softugc.com/api/webhooks/warmbly}
       WARMBLY_WEBHOOK_SECRET: ${WARMBLY_WEBHOOK_SECRET:-}
       WARMBLY_DAILY_LIMIT_PER_MAILBOX: ${WARMBLY_DAILY_LIMIT_PER_MAILBOX:-20}
     networks:

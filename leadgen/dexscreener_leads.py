@@ -30,7 +30,7 @@ import re
 import tempfile
 import time
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import requests
 
@@ -752,6 +752,11 @@ def is_rug_or_junk_token(
     return False, ""
 
 
+def _is_allowed_http_url(url: str) -> bool:
+    parsed = urlparse(str(url or "").strip())
+    return (parsed.scheme or "").lower() in ("http", "https") and bool(parsed.netloc)
+
+
 def _http_get_json(
     url: str,
     *,
@@ -759,6 +764,9 @@ def _http_get_json(
     timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
 ) -> tuple[int, Any]:
     """Fetch JSON safely, returning ``(status_code, parsed_json_or_None)``."""
+    if not _is_allowed_http_url(url):
+        logger.warning("dexscreener rejected non-HTTP(S) URL: %r", url)
+        return 0, None
     try:
         if http_get_fn is not None:
             resp = _call_with_supported_kwargs(
@@ -1229,8 +1237,8 @@ def collect_dexscreener_leads(
         for start in range(0, len(addrs), MAX_TOKENS_PER_BATCH):
             batch = addrs[start : start + MAX_TOKENS_PER_BATCH]
             url = DEXSCREENER_TOKENS_URL_TEMPLATE.format(
-                chain_id=cid,
-                token_addresses=",".join(batch),
+                chain_id=quote(cid, safe=""),
+                token_addresses=",".join(quote(addr, safe="") for addr in batch),
             )
             status, payload = _fetch(url)
             if status != 200 or payload is None:

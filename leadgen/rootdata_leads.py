@@ -41,7 +41,7 @@ import re
 import tempfile
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -513,6 +513,11 @@ def _unwrap_json_response(resp: Any) -> tuple[int, Any]:
     return status, None
 
 
+def _is_allowed_http_url(url: str) -> bool:
+    parsed = urlparse(str(url or "").strip())
+    return (parsed.scheme or "").lower() in ("http", "https") and bool(parsed.netloc)
+
+
 def _http_get_json(
     url: str,
     *,
@@ -520,6 +525,9 @@ def _http_get_json(
     http_get_fn: Callable[..., Any] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
 ) -> tuple[int, Any]:
+    if not _is_allowed_http_url(url):
+        logger.warning("rootdata_leads rejected non-HTTP(S) GET URL: %r", url)
+        return 0, None
     req_headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -547,6 +555,9 @@ def _http_post_json(
     http_post_fn: Callable[..., Any] | None = None,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
 ) -> tuple[int, Any]:
+    if not _is_allowed_http_url(url):
+        logger.warning("rootdata_leads rejected non-HTTP(S) POST URL: %r", url)
+        return 0, None
     req_headers = {
         "User-Agent": _USER_AGENT,
         "Accept": "application/json",
@@ -1429,7 +1440,9 @@ def fetch_coingecko_trending(
             and (not cand["website"] or not cand["twitter_url"])
             and detail_fetches < max(0, int(max_detail_fetches))
         ):
-            detail_url = COINGECKO_COIN_DETAIL_URL_TMPL.format(coin_id=cg_id)
+            detail_url = COINGECKO_COIN_DETAIL_URL_TMPL.format(
+                coin_id=quote(cg_id, safe="")
+            )
             if http_get_fn is None and detail_fetches > 0:
                 time.sleep(0.2)
             d_status, d_payload = _http_get_json(detail_url, http_get_fn=http_get_fn, timeout=8.0)
