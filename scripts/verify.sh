@@ -21,6 +21,8 @@ fi
 
 echo "== [1/4] Python AST & Sacred Rules static harness =="
 "$PYTHON_BIN" - <<'PY'
+from __future__ import annotations
+
 import ast
 from pathlib import Path
 import re
@@ -1729,6 +1731,144 @@ if qual_file_z.is_file():
     qual_src_aa = qual_file_z.read_text(encoding="utf-8")
     if "def call_llm_retry(" in qual_src_aa and "deadline_mono" not in qual_src_aa:
         errors.append("Gate AA violation in leadgen/tg_llm_qualify.py: call_llm_retry must enforce deadline_mono")
+
+# Gate AA (Wave C Sacred Invariants):
+# 1. Zero Paid Stars auto-spend ($0 Paid Stars policy)
+# 2. deploy/systemd/crmtg-follower-graph.service (when present) obeys Gate E (HOME=/root + .venv/bin PATH)
+# 3. app/whatsapp_gateway.py (when updated) has US +1 block + 463 guard + reply-ratio circuit breaker
+# 4. app/main.py (when updated) has zero bare TelegramClient( without device fingerprint kwargs
+for _scan_dir_wc in ("app", "leadgen"):
+    _dir_wc = root / _scan_dir_wc
+    if not _dir_wc.is_dir():
+        continue
+    for _py_wc in sorted(_dir_wc.rglob("*.py")):
+        _src_wc = _py_wc.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r'["\']paid_stars_enabled["\']\s*:\s*True\b', _src_wc):
+            errors.append(
+                f"Gate AA (Wave C) violation in {_py_wc.relative_to(root)}: paid_stars_enabled must NEVER default to True ($0 Paid Stars policy)"
+            )
+        try:
+            _tree_wc = ast.parse(_src_wc, filename=str(_py_wc))
+        except SyntaxError:
+            continue
+        for _node_wc in ast.walk(_tree_wc):
+            if isinstance(_node_wc, ast.Call):
+                for _kw_wc in _node_wc.keywords:
+                    if _kw_wc.arg in ("allow_paid_stars", "paid_stars_enabled", "pay_stars"):
+                        _val_wc = _kw_wc.value
+                        if isinstance(_val_wc, ast.Constant):
+                            if _val_wc.value is True or (
+                                isinstance(_val_wc.value, (int, float))
+                                and not isinstance(_val_wc.value, bool)
+                                and _val_wc.value > 0
+                            ):
+                                errors.append(
+                                    f"Gate AA (Wave C) violation in {_py_wc.relative_to(root)}:{_node_wc.lineno}: "
+                                    f"hardcoded positive {_kw_wc.arg}={_val_wc.value!r} violates $0 Paid Stars policy"
+                                )
+                        elif (
+                            isinstance(_val_wc, ast.UnaryOp)
+                            and isinstance(_val_wc.op, ast.UAdd)
+                            and isinstance(_val_wc.operand, ast.Constant)
+                            and isinstance(_val_wc.operand.value, (int, float))
+                            and _val_wc.operand.value > 0
+                        ):
+                            errors.append(
+                                f"Gate AA (Wave C) violation in {_py_wc.relative_to(root)}:{_node_wc.lineno}: "
+                                f"hardcoded positive {_kw_wc.arg} violates $0 Paid Stars policy"
+                            )
+
+if ls_file_y.is_file():
+    _ls_wc_src = ls_file_y.read_text(encoding="utf-8")
+    if "DEFAULT_LEADGEN_CONFIG" in _ls_wc_src and "whales" in _ls_wc_src:
+        if '"paid_stars_enabled": False' not in _ls_wc_src:
+            errors.append(
+                "Gate AA (Wave C) violation in app/leadgen_settings.py: whales.paid_stars_enabled must default to False"
+            )
+
+_tg_guards_wc = root / "app" / "tg_outreach_guards.py"
+if _tg_guards_wc.is_file():
+    _tg_guards_src = _tg_guards_wc.read_text(encoding="utf-8")
+    if "def evaluate_contact_requirement(" not in _tg_guards_src:
+        errors.append(
+            "Gate AA (Wave C) violation in app/tg_outreach_guards.py: missing evaluate_contact_requirement ($0 Paid Stars guard)"
+        )
+
+_fg_svc_wc = root / "deploy" / "systemd" / "crmtg-follower-graph.service"
+if _fg_svc_wc.is_file():
+    _fg_svc_src = _fg_svc_wc.read_text(encoding="utf-8")
+    if "HOME=/root" not in _fg_svc_src:
+        errors.append(
+            "Gate AA (Wave C) violation in deploy/systemd/crmtg-follower-graph.service: missing HOME=/root (Gate E)"
+        )
+    if not re.search(r'PATH=[^\n"\']*\.venv/bin', _fg_svc_src):
+        errors.append(
+            "Gate AA (Wave C) violation in deploy/systemd/crmtg-follower-graph.service: missing .venv/bin in PATH (Gate E)"
+        )
+
+_wa_gw_wc = root / "app" / "whatsapp_gateway.py"
+if _wa_gw_wc.is_file():
+    _wa_gw_src = _wa_gw_wc.read_text(encoding="utf-8")
+    _wa_wave_c_updated = (
+        any(
+            tok in _wa_gw_src
+            for tok in ("is_us_cold_wa_blocked", "check_wa_reply_ratio_breaker", "131049", "reply_ratio")
+        )
+        or (root / "app" / "warmbly_bridge.py").is_file()
+        or (root / "app" / "x_dm_worker.py").is_file()
+    )
+    if _wa_wave_c_updated:
+        if "is_us_cold_wa_blocked" not in _wa_gw_src and "131049" not in _wa_gw_src:
+            errors.append(
+                "Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing US +1 cold WA block (is_us_cold_wa_blocked / 131049)"
+            )
+        if "463" not in _wa_gw_src:
+            errors.append(
+                "Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing Error 463 instant-stop guard"
+            )
+        if "check_wa_reply_ratio_breaker" not in _wa_gw_src and "reply_ratio" not in _wa_gw_src:
+            errors.append(
+                "Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing reply-ratio circuit breaker"
+            )
+
+if main_py_file.is_file():
+    _main_wc_src = main_py_file.read_text(encoding="utf-8")
+    _main_wave_c_updated = any(
+        tok in _main_wc_src
+        for tok in (
+            "/api/accounts/health-matrix",
+            "/api/analytics/ab-rp100",
+            "/ai-draft",
+            "deterministic_device_profile",
+        )
+    )
+    if _main_wave_c_updated:
+        try:
+            _main_wc_tree = ast.parse(_main_wc_src, filename=str(main_py_file))
+        except SyntaxError:
+            _main_wc_tree = None
+        if _main_wc_tree is not None:
+            for _node_m in ast.walk(_main_wc_tree):
+                if not isinstance(_node_m, ast.Call):
+                    continue
+                _callee = _node_m.func
+                _is_tgc = (
+                    (isinstance(_callee, ast.Name) and _callee.id == "TelegramClient")
+                    or (isinstance(_callee, ast.Attribute) and _callee.attr == "TelegramClient")
+                )
+                if not _is_tgc:
+                    continue
+                _kw_names = {kw.arg for kw in _node_m.keywords if kw.arg is not None}
+                _has_star_kwargs = any(kw.arg is None for kw in _node_m.keywords)
+                _has_fp = (
+                    "device_model" in _kw_names
+                    and ("system_version" in _kw_names or "app_version" in _kw_names)
+                )
+                if not _has_fp and not _has_star_kwargs:
+                    errors.append(
+                        f"Gate AA (Wave C) violation in app/main.py:{_node_m.lineno}: "
+                        "bare TelegramClient(...) without device fingerprint kwargs"
+                    )
 
 if errors:
     for err in errors:

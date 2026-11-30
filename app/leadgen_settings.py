@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 import glob
 import json
@@ -182,6 +183,9 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
             "tg_group_admins": True,
             "tma_apps": True,
             "tg_catalog_discovery": True,
+            "dexscreener_boosts": True,
+            "rootdata_funded": True,
+            "treg_apollo": True,
             "whop_content_rewards": True,
             "tiktok_ads": True,
             "tiktok_shop": True,
@@ -241,7 +245,7 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
         },
     },
     "enrichment": {
-        "daily_budget_cap_usd": 10.0,
+        "daily_budget_cap_usd": 25.0,
         "per_lead_cap_usd": 0.05,
         "super_whale_cap_usd": 0.15,
         "contactout_verified_cap_usd": 0.25,
@@ -279,6 +283,8 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
         "phone_tg_checker_daily_limit": 200,
         "phone_tg_checker_batch_size": 15,
         "allow_phone_checker_ro_fallback": True,
+        "mobile_enrich_min_icp": 85,
+        "paid_stars_enabled": False,
     },
     "vacancies": {
         "enabled": False,
@@ -604,6 +610,15 @@ def _normalize_whales_config(raw: Any) -> dict[str, Any]:
             defaults["allow_phone_checker_ro_fallback"],
             "whales.allow_phone_checker_ro_fallback",
         ),
+        "mobile_enrich_min_icp": _parse_int_range(
+            wh.get("mobile_enrich_min_icp"),
+            defaults["mobile_enrich_min_icp"],
+            0,
+            100,
+            "whales.mobile_enrich_min_icp",
+        ),
+        # Hard $0 Paid Stars Sacred Invariant (never auto-spend Paid Stars)
+        "paid_stars_enabled": False,
     }
 
 
@@ -707,6 +722,9 @@ def _normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     new_vein_keys = {
         "tma_apps",
         "tg_catalog_discovery",
+        "dexscreener_boosts",
+        "rootdata_funded",
+        "treg_apollo",
         "whop_content_rewards",
         "tiktok_ads",
         "tiktok_shop",
@@ -1912,6 +1930,134 @@ def ensure_whales_tg_campaign_ready(
     }
 
 
+_PRIVATE_DM_NOISE_HANDLES: frozenset[str] = frozenset(
+    {"joinchat", "share", "addstickers", "proxy", "iv", "s", "c", "boost", "socks"}
+)
+_PRIVATE_DM_NON_PERSONAL_SUFFIXES: tuple[str, ...] = (
+    "_official",
+    "official",
+    "_channel",
+    "channel",
+    "_news",
+    "_announcements",
+    "_announcement",
+    "_community",
+    "community",
+    "officialcommunity",
+    "_group",
+    "_chat",
+    "_support",
+    "_helpdesk",
+    "_updates",
+    "_alerts",
+    "_broadcast",
+    "broadcast",
+    "bot",
+    "_bot",
+)
+_PRIVATE_DM_NON_USER_KINDS: frozenset[str] = frozenset(
+    {
+        "channel",
+        "broadcast",
+        "megagroup",
+        "supergroup",
+        "group",
+        "chat",
+        "bot",
+        "deleted",
+        "not_found",
+        "invalid",
+        "unknown_non_user",
+    }
+)
+
+
+def evaluate_private_dm_candidate(row: Mapping[str, Any]) -> tuple[bool, str]:
+    """Strict Wave C Private-DM-Only Pre-Ingestion Gate.
+
+    Rejects any candidate whose Telegram username is a public channel, broadcast group,
+    megagroup, bot, deleted peer, invite URL, or unverified heuristic guess.
+    Non-Telegram candidates without a Telegram username pass cleanly.
+    """
+    if not isinstance(row, Mapping):
+        return False, "blocked_invalid_row"
+
+    raw_u = str(
+        row.get("username") or row.get("telegram_username") or row.get("tg_username") or ""
+    ).strip()
+    if not raw_u:
+        return True, "ok_no_tg_username"
+
+    raw_low = raw_u.lower()
+    if (
+        "t.me/+" in raw_low
+        or "telegram.me/+" in raw_low
+        or "joinchat" in raw_low
+        or "/c/" in raw_low
+        or "/s/" in raw_low
+    ):
+        return False, "blocked_non_private_url"
+
+    handle = raw_u.lstrip("@").strip()
+    low = handle.lower()
+    if not handle or len(handle) < 4 or len(handle) > 32:
+        return False, "blocked_invalid_tg_handle"
+    if low in _PRIVATE_DM_NOISE_HANDLES:
+        return False, "blocked_noise_tg_handle"
+    if low.endswith(("bot", "_bot")):
+        return False, "blocked_bot_handle"
+    if any(low.endswith(sfx) for sfx in _PRIVATE_DM_NON_PERSONAL_SUFFIXES):
+        return False, "blocked_channel_or_non_personal_handle"
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", handle):
+        return False, "blocked_invalid_tg_handle"
+
+    kind = str(
+        row.get("tg_entity_kind") or row.get("peer_type") or row.get("entity_type") or ""
+    ).strip().lower()
+    if kind in _PRIVATE_DM_NON_USER_KINDS:
+        return False, f"blocked_non_private_entity:{kind}"
+    if any(
+        bool(row.get(flag))
+        for flag in ("is_channel", "broadcast", "megagroup", "is_group", "is_bot", "deleted")
+    ):
+        return False, "blocked_non_private_flag"
+
+    if row.get("tg_handle_verified") is False:
+        return False, "blocked_unverified_tg_handle"
+    if bool(row.get("tg_verify_deferred")):
+        return False, "blocked_deferred_unverified_tg_handle"
+
+    match_tag = str(row.get("tg_bridge_match") or "").strip().lower()
+    src_tag = str(row.get("tg_handle_source") or "").strip().lower()
+    is_guessed = (
+        bool(row.get("tg_handle_is_guessed"))
+        or match_tag.startswith(("guessed", "heuristic", "stage3b", "stage4"))
+        or src_tag in {"guess", "guessed", "heuristic", "inferred", "unverified_guess"}
+    )
+    is_verified = row.get("tg_handle_verified") is True or kind == "user"
+    if is_guessed and not is_verified:
+        return False, "blocked_unverified_heuristic_guess"
+
+    try:
+        from app.tg_outreach_guards import is_private_human_tg_target
+    except ImportError:
+        is_private_human_tg_target = None  # type: ignore[assignment]
+    if is_private_human_tg_target is not None:
+        probe = dict(row)
+        probe["username"] = handle
+        try:
+            guard_res = is_private_human_tg_target(probe)
+            if isinstance(guard_res, tuple) and len(guard_res) >= 1 and not bool(guard_res[0]):
+                reason = str(
+                    guard_res[1] if len(guard_res) > 1 and guard_res[1] else "blocked_by_tg_outreach_guard"
+                )
+                return False, reason
+        except Exception as exc:
+            logger.debug("Optional is_private_human_tg_target check failed: %s", exc)
+
+    return True, "ok_private_dm"
+
+
 def _ingest_leads_without_campaign_limit_mutation(
     conn: sqlite3.Connection,
     *,
@@ -1924,6 +2070,19 @@ def _ingest_leads_without_campaign_limit_mutation(
 ) -> tuple[int, int]:
     if not leads_slice:
         return 0, 0
+    filtered_slice: list[dict[str, Any]] = []
+    for item in leads_slice:
+        ok_dm, dm_reason = evaluate_private_dm_candidate(item)
+        if not ok_dm:
+            logger.info(
+                "Private-DM-Only pre-ingestion gate rejected candidate %r (%s)",
+                item.get("username") or item.get("company") or item.get("name"),
+                dm_reason,
+            )
+            continue
+        filtered_slice.append(item)
+    if not filtered_slice:
+        return 0, 0
     before_ids = {
         int(r["id"]) for r in conn.execute("SELECT id FROM campaigns").fetchall()
     }
@@ -1931,7 +2090,7 @@ def _ingest_leads_without_campaign_limit_mutation(
         conn,
         "ingest_discovered_leads",
         {
-            "leads": leads_slice,
+            "leads": filtered_slice,
             "enroll_in_campaign": enroll_in_campaign,
             "campaign_name": campaign_name,
         },
@@ -2492,6 +2651,14 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
                 )
                 sheet_probe = {**cand, "whatsapp": cand["phone"]} if is_tg_phone_direct else cand
                 if not keep_for_sheet(sheet_probe):
+                    continue
+                ok_dm_cand, dm_cand_reason = evaluate_private_dm_candidate(cand)
+                if not ok_dm_cand:
+                    logger.info(
+                        "Private-DM-Only gate rejected push candidate %r (%s)",
+                        cand.get("username") or cand.get("company") or cand.get("name"),
+                        dm_cand_reason,
+                    )
                     continue
 
                 built = _crm_mcp_push.build_lead_payload_from_dict(cand, touch_mode=touch_mode_val)

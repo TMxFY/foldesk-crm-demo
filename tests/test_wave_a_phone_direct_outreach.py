@@ -593,7 +593,7 @@ def test_outreach_phone_direct_send_fallback_cap_rotation_and_identity_sync(isol
 
 
 def test_wave_a_leadgen_settings_defaults_and_ro_fallback_normalization() -> None:
-    assert DEFAULT_LEADGEN_CONFIG["enrichment"]["daily_budget_cap_usd"] == 10.0
+    assert DEFAULT_LEADGEN_CONFIG["enrichment"]["daily_budget_cap_usd"] == 25.0
     assert DEFAULT_LEADGEN_CONFIG["whales"]["max_dms_per_company"] == 3
     assert DEFAULT_LEADGEN_CONFIG["whales"]["phone_tg_checker_daily_limit"] == 200
     assert DEFAULT_LEADGEN_CONFIG["whales"]["allow_phone_checker_ro_fallback"] is True

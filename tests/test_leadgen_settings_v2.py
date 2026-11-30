@@ -61,7 +61,7 @@ def test_default_leadgen_config_and_disk_json_v2_sections(
         # Enrichment budget & alert guardrails
         enr = cfg["enrichment"]
         assert enr == {
-            "daily_budget_cap_usd": 10.0,
+            "daily_budget_cap_usd": 25.0,
             "per_lead_cap_usd": 0.05,
             "super_whale_cap_usd": 0.15,
             "contactout_verified_cap_usd": 0.25,
