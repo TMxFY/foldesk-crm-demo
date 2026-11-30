@@ -1,7 +1,10 @@
 import json
+import math
 import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
+from typing import Any, Mapping
+from urllib.parse import parse_qs, urlparse
 
 from app.db import (
     as_dict,
@@ -29,6 +32,9 @@ STAGE_ORDER = (
 )
 
 VARIANT_LABELS = {
+    "A": "Variant A · SoftUGC Pitch",
+    "B": "Variant B · @Dre_Ghost_ Ego Break",
+    "whale_egobreak": "Variant B · @Dre_Ghost_ Ego Break",
     "sonnet5_vlad_v1": "SoftUGC · Sonnet 5 (новый)",
     "vlad_softugc_v1": "SoftUGC · Шаблон Влада",
     "legacy_creatoros": "Старый архив (до ребрендинга)",
@@ -40,12 +46,14 @@ _POSITIVE_LEAD_STAGES = frozenset(
     {
         "qualified",
         "interested",
+        "call_booked",
         "call_scheduled",
         "proposal",
         "won",
         "signed",
         "offer sent",
         "call scheduled",
+        "call booked",
     }
 )
 
@@ -1434,3 +1442,1303 @@ def sync_untouched_recipient_drafts(
 
     conn.commit()
     return {"ok": True, "updated": len(updated_ids), "skipped": skipped}
+
+
+# ---------------------------------------------------------------------------
+# Wave C: Stratified A/B Testing, Cal.com Closed-Loop Attribution & RP100 ROI
+# ---------------------------------------------------------------------------
+
+_POSITIVE_AI_INTENTS = frozenset({"hot_positive", "demo_request", "pricing_question"})
+_NEGATIVE_AI_INTENTS = frozenset({"not_interested", "noise"})
+_WON_LEAD_STATUSES = frozenset({"won", "signed"})
+_CALL_BOOKED_LEAD_STATUSES = frozenset(
+    {"call_booked", "call_scheduled", "call scheduled", "call booked"}
+)
+
+_SPAM_OR_HOSTILE_MARKERS = (
+    "stop spamming",
+    "stop messaging",
+    "don't message",
+    "dont message",
+    "do not message",
+    "do not contact",
+    "leave me alone",
+    "remove me",
+    "take me off",
+    "fuck off",
+    "reported as spam",
+    "отстань",
+    "не пишите",
+    "в спам",
+    "спам",
+)
+_SPAM_WORD_RE = re.compile(r"\b(?:spam|spamming|scam|scammer|block(?:ed|ing)?)\b", re.IGNORECASE)
+
+_TRANSIENT_SEND_ERROR_RE = re.compile(
+    r"(?:timeout|таймаут|floodwait|flood_wait|cooldown|rate.?limit|temporar|network|disconnect|lease)",
+    re.IGNORECASE,
+)
+_JUNK_SEND_ERROR_RE = re.compile(
+    r"(?:no user has|can't write|cant write|blocked_non_private|channel|broadcast|megagroup|"
+    r"invalid|not found|deleted|bot|scam|fake|junk|hygiene|username_invalid|peer_id_invalid)",
+    re.IGNORECASE,
+)
+
+
+def _try_ensure_funnel_columns(conn: sqlite3.Connection) -> None:
+    try:
+        ensure_funnel_columns(conn)
+    except sqlite3.OperationalError:
+        pass
+
+
+def _is_negative_or_spam_reply(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    if _is_negative_reply(low):
+        return True
+    if any(m in low for m in _SPAM_OR_HOSTILE_MARKERS):
+        return True
+    return bool(_SPAM_WORD_RE.search(low))
+
+
+def _normalize_ab_variant(
+    explicit_variant_key: str | None,
+    extra: Mapping[str, Any] | None,
+    step1_text: str | None,
+) -> str | None:
+    raw = str(explicit_variant_key or (extra or {}).get("variant_key") or "").strip().lower()
+    if raw in ("a", "variant_a", "whale_mass", "vlad_softugc_v1", "sonnet5_vlad_v1"):
+        return "A"
+    if raw in ("b", "variant_b", "whale_egobreak", "dre_ghost", "dre_ghost_v1", "egobreak"):
+        return "B"
+    s1_low = str(step1_text or "").lower()
+    if "most founders at your scale tell me" in s1_low or "is that where you're hitting it" in s1_low:
+        return "B"
+    if "softugc" in s1_low and ("183.5m" in s1_low or "1 500+" in s1_low or "demo reels" in s1_low):
+        return "A"
+    return None
+
+
+def _two_proportion_z_test(x1: int, n1: int, x2: int, n2: int) -> tuple[float, float]:
+    """Two-proportion z-test (p2 - p1) using pure stdlib math.erfc (zero scipy dep)."""
+    if n1 <= 0 or n2 <= 0:
+        return 0.0, 1.0
+    c1 = max(0, min(int(x1), int(n1)))
+    c2 = max(0, min(int(x2), int(n2)))
+    p1 = c1 / n1
+    p2 = c2 / n2
+    pooled = (c1 + c2) / (n1 + n2)
+    variance = pooled * (1.0 - pooled) * ((1.0 / n1) + (1.0 / n2))
+    if variance <= 0.0:
+        return 0.0, 1.0
+    z_score = (p2 - p1) / math.sqrt(variance)
+    p_value = math.erfc(abs(z_score) / math.sqrt(2.0))
+    return z_score, min(1.0, max(0.0, p_value))
+
+
+def _load_dialog_and_booking_indexes(conn: sqlite3.Connection) -> dict[str, Any]:
+    dlg_cols = _table_columns(conn, "dialogs")
+    has_ai_intent = "ai_intent" in dlg_cols
+    has_read_outbox = "read_outbox_max_id" in dlg_cols
+
+    calendar_lead_ids: set[int] = set()
+    try:
+        for crow in conn.execute(
+            "SELECT DISTINCT lead_id FROM calendar_events WHERE lead_id IS NOT NULL AND COALESCE(status, 'scheduled') != 'cancelled'"
+        ).fetchall():
+            if crow["lead_id"] is not None:
+                calendar_lead_ids.add(int(crow["lead_id"]))
+    except sqlite3.OperationalError:
+        pass
+
+    call_booked_lead_ids: set[int] = set()
+    try:
+        for erow in conn.execute(
+            "SELECT DISTINCT lead_id FROM lead_events WHERE lead_id IS NOT NULL AND event_type = 'call_booked'"
+        ).fetchall():
+            if erow["lead_id"] is not None:
+                call_booked_lead_ids.add(int(erow["lead_id"]))
+    except sqlite3.OperationalError:
+        pass
+
+    dialogs_by_id: dict[int, dict] = {}
+    dialogs_by_lead_id: dict[int, list[dict]] = {}
+    dialogs_by_peer_id: dict[int, list[dict]] = {}
+    dialogs_by_uname: dict[str, list[dict]] = {}
+    dialogs_by_phone: dict[str, list[dict]] = {}
+
+    if dlg_cols:
+        ai_col_sql = "ai_intent" if has_ai_intent else "NULL AS ai_intent"
+        read_col_sql = "COALESCE(read_outbox_max_id, 0) AS read_outbox_max_id" if has_read_outbox else "0 AS read_outbox_max_id"
+        for drow in conn.execute(
+            f"""
+            SELECT id, account_id, peer_id, username, phone, lead_id,
+                   last_from_peer, last_message_at, last_message_preview,
+                   {read_col_sql}, {ai_col_sql}
+            FROM dialogs
+            WHERE peer_type = 'user'
+            ORDER BY last_message_at DESC, id DESC
+            """
+        ).fetchall():
+            dd = as_dict(drow)
+            did = _safe_int(dd.get("id"))
+            if did <= 0:
+                continue
+            dialogs_by_id[did] = dd
+            lead_val = _safe_int(dd.get("lead_id"))
+            if lead_val > 0:
+                dialogs_by_lead_id.setdefault(lead_val, []).append(dd)
+            peer_val = _safe_int(dd.get("peer_id"))
+            if peer_val > 0:
+                dialogs_by_peer_id.setdefault(peer_val, []).append(dd)
+            un = _clean_username(dd.get("username")).lower()
+            if un:
+                dialogs_by_uname.setdefault(un, []).append(dd)
+            ph_str = str(dd.get("phone") or "").strip()
+            if ph_str:
+                dialogs_by_phone.setdefault(ph_str, []).append(dd)
+            ph15 = _norm_phone_15(dd.get("phone"))
+            if ph15 and ph15 != ph_str:
+                dialogs_by_phone.setdefault(ph15, []).append(dd)
+
+    msg_stats_by_dlg: dict[int, dict] = {}
+    if dialogs_by_id:
+        for mrow in conn.execute(
+            """
+            SELECT dialog_id, direction, telegram_message_id, text, sent_at
+            FROM messages
+            ORDER BY REPLACE(COALESCE(sent_at, ''), ' ', 'T') ASC, id ASC
+            """
+        ).fetchall():
+            did = _safe_int(mrow["dialog_id"])
+            if did <= 0 or did not in dialogs_by_id:
+                continue
+            st = msg_stats_by_dlg.get(did)
+            if st is None:
+                st = {
+                    "first_out_at": None,
+                    "last_out_at": None,
+                    "last_out_msg_id": 0,
+                    "last_out_text": None,
+                    "last_in_at": None,
+                    "last_in_text": None,
+                    "last_in_after_out_text": None,
+                    "has_in": False,
+                    "has_in_after_out": False,
+                }
+                msg_stats_by_dlg[did] = st
+            direction = mrow["direction"]
+            sent_at = _norm_ts(mrow["sent_at"])
+            txt = str(mrow["text"] or "").strip()
+            tg_mid = _safe_int(mrow["telegram_message_id"])
+            if direction == "out":
+                if st["first_out_at"] is None or (sent_at and sent_at < st["first_out_at"]):
+                    st["first_out_at"] = sent_at
+                st["last_out_at"] = sent_at
+                if tg_mid > st["last_out_msg_id"]:
+                    st["last_out_msg_id"] = tg_mid
+                if txt:
+                    st["last_out_text"] = txt
+            elif direction == "in":
+                st["has_in"] = True
+                if sent_at and (not st["last_in_at"] or sent_at >= st["last_in_at"]):
+                    st["last_in_at"] = sent_at
+                if txt:
+                    st["last_in_text"] = txt
+                if st["first_out_at"] is not None and sent_at and sent_at >= st["first_out_at"]:
+                    st["has_in_after_out"] = True
+                    if txt:
+                        st["last_in_after_out_text"] = txt
+
+    return {
+        "dialogs_by_id": dialogs_by_id,
+        "dialogs_by_lead_id": dialogs_by_lead_id,
+        "dialogs_by_peer_id": dialogs_by_peer_id,
+        "dialogs_by_uname": dialogs_by_uname,
+        "dialogs_by_phone": dialogs_by_phone,
+        "msg_stats_by_dlg": msg_stats_by_dlg,
+        "calendar_lead_ids": calendar_lead_ids,
+        "call_booked_lead_ids": call_booked_lead_ids,
+    }
+
+
+def _evaluate_recipient_outcome(
+    rd: Mapping[str, Any],
+    *,
+    camp_account_id: int | None,
+    indexes: Mapping[str, Any],
+) -> dict[str, Any]:
+    extra = _parse_extra(rd.get("extra_json"))
+    username = _clean_username(rd.get("username"))
+    pref_acc = rd.get("sent_account_id") or rd.get("assigned_account_id") or camp_account_id
+
+    dialogs_by_id = indexes["dialogs_by_id"]
+    candidate_dlgs: list[dict] = []
+    seen_dids: set[int] = set()
+
+    def _add_dlgs(items: list[dict] | None) -> None:
+        if not items:
+            return
+        for item in items:
+            did = int(item["id"])
+            if did not in seen_dids:
+                seen_dids.add(did)
+                candidate_dlgs.append(item)
+
+    if rd.get("lead_dialog_id") and int(rd["lead_dialog_id"]) in dialogs_by_id:
+        _add_dlgs([dialogs_by_id[int(rd["lead_dialog_id"])]])
+    if rd.get("lead_id") is not None:
+        _add_dlgs(indexes["dialogs_by_lead_id"].get(int(rd["lead_id"])))
+    if rd.get("telegram_user_id") is not None:
+        tid_int = int(rd["telegram_user_id"])
+        if tid_int > 0 and not (900000 <= tid_int <= 999999):
+            _add_dlgs(indexes["dialogs_by_peer_id"].get(tid_int))
+    if username:
+        _add_dlgs(indexes["dialogs_by_uname"].get(username.lower()))
+    if rd.get("phone"):
+        _add_dlgs(indexes["dialogs_by_phone"].get(str(rd["phone"]).strip()))
+        r_ph15 = _norm_phone_15(rd.get("phone"))
+        if r_ph15:
+            _add_dlgs(indexes["dialogs_by_phone"].get(r_ph15))
+
+    if pref_acc is not None and len(candidate_dlgs) > 1:
+        pref_int = _safe_int(pref_acc)
+        candidate_dlgs.sort(key=lambda d: 0 if _safe_int(d.get("account_id")) == pref_int else 1)
+
+    current_step = _safe_int(rd.get("current_step"))
+    rec_status = str(rd.get("status") or "pending").strip().lower()
+    last_sent_at = rd.get("last_sent_at")
+    ref_sent_norm = _norm_ts(last_sent_at)
+    err_txt = str(rd.get("error_text") or "").strip()
+    is_hygiene_v11 = err_txt in _HYGIENE_V11_ERRORS
+
+    has_sent_meta = is_recipient_contacted_outreach(rec_status, current_step, last_sent_at, err_txt)
+    is_contacted_completed_or_failed = has_sent_meta and rec_status in ("completed", "failed")
+
+    dialog_read_confirmed = False
+    has_msg_reply = False
+    last_inbound_text = ""
+    last_out_text_from_dlg = ""
+    ai_intent = ""
+    msg_stats_by_dlg = indexes["msg_stats_by_dlg"]
+
+    if not is_hygiene_v11:
+        for dlg in candidate_dlgs:
+            did = _safe_int(dlg.get("id"))
+            if did <= 0:
+                continue
+            dlg_intent = str(dlg.get("ai_intent") or "").strip().lower()
+            if dlg_intent and not ai_intent:
+                ai_intent = dlg_intent
+            r_max = _safe_int(dlg.get("read_outbox_max_id"))
+            mst = msg_stats_by_dlg.get(did)
+            dlg_last_at_norm = _norm_ts(dlg.get("last_message_at"))
+            if mst:
+                if mst["last_out_text"] and not last_out_text_from_dlg:
+                    last_out_text_from_dlg = mst["last_out_text"]
+                last_out_mid = _safe_int(mst["last_out_msg_id"])
+                if r_max > 0 and last_out_mid > 0 and r_max >= last_out_mid:
+                    dialog_read_confirmed = True
+                if mst["has_in_after_out"]:
+                    has_msg_reply = True
+                    if mst["last_in_after_out_text"] and not last_inbound_text:
+                        last_inbound_text = mst["last_in_after_out_text"]
+                elif has_sent_meta and mst["has_in"]:
+                    last_in_at = str(mst.get("last_in_at") or "")
+                    if is_contacted_completed_or_failed or (
+                        mst["first_out_at"] is None
+                        and ((not ref_sent_norm) or (last_in_at and last_in_at >= ref_sent_norm))
+                    ):
+                        has_msg_reply = True
+                        if mst["last_in_text"] and not last_inbound_text:
+                            last_inbound_text = mst["last_in_text"]
+            if int(dlg.get("last_from_peer") or 0) == 1 and (
+                is_contacted_completed_or_failed
+                or (
+                    has_sent_meta
+                    and (
+                        not ref_sent_norm
+                        or not dlg_last_at_norm
+                        or dlg_last_at_norm >= ref_sent_norm
+                    )
+                )
+            ):
+                has_msg_reply = True
+                prev_txt = str(dlg.get("last_message_preview") or "").strip()
+                if prev_txt and not last_inbound_text:
+                    last_inbound_text = prev_txt
+
+    if not ai_intent:
+        ai_intent = str(extra.get("ai_intent") or "").strip().lower()
+    if not last_inbound_text:
+        last_inbound_text = _first_nonempty(extra.get("all_in_texts"), extra.get("first_in_text"))
+
+    is_sent = False if is_hygiene_v11 else (has_sent_meta or bool(last_out_text_from_dlg))
+    has_reply = (not is_hygiene_v11) and (
+        rec_status == "replied"
+        or has_msg_reply
+        or (is_sent and ai_intent in (_POSITIVE_AI_INTENTS | _NEGATIVE_AI_INTENTS))
+    )
+
+    lead_stage_low = str(rd.get("lead_status") or "").strip().lower()
+    lead_id_val = int(rd["lead_id"]) if rd.get("lead_id") is not None else None
+    is_won = lead_stage_low in _WON_LEAD_STATUSES
+    has_call_booked = (
+        lead_stage_low in _CALL_BOOKED_LEAD_STATUSES
+        or (lead_id_val is not None and lead_id_val in indexes["calendar_lead_ids"])
+        or (lead_id_val is not None and lead_id_val in indexes["call_booked_lead_ids"])
+    )
+
+    is_negative = (ai_intent in _NEGATIVE_AI_INTENTS) or _is_negative_or_spam_reply(last_inbound_text)
+    if is_negative and not (is_won or has_call_booked):
+        is_positive = False
+    else:
+        is_positive = (
+            is_won
+            or has_call_booked
+            or (lead_stage_low in _POSITIVE_LEAD_STAGES)
+            or (ai_intent in _POSITIVE_AI_INTENTS)
+            or (has_reply and _has_positive_reply_signal(last_inbound_text))
+        )
+
+    read_at_val = rd.get("read_at")
+    is_read = bool(is_sent) and (
+        bool(read_at_val)
+        or has_reply
+        or is_positive
+        or dialog_read_confirmed
+        or (extra.get("last_out_read") is True)
+    )
+
+    eff_acc_id = _safe_int(pref_acc) or None
+    is_bot_target = bool(username) and len(username) >= 5 and username.lower().endswith("bot")
+    is_junk_failed = (
+        rec_status == "failed"
+        and not is_sent
+        and bool(err_txt)
+        and not _TRANSIENT_SEND_ERROR_RE.search(err_txt)
+        and (bool(_JUNK_SEND_ERROR_RE.search(err_txt)) or is_bot_target)
+    )
+    is_junk_row = (
+        is_hygiene_v11
+        or is_junk_failed
+        or (is_bot_target and not is_positive)
+        or (extra.get("is_junk") is True)
+        or (ai_intent == "noise")
+        or (has_reply and _is_negative_or_spam_reply(last_inbound_text) and not is_positive)
+    )
+
+    return {
+        "extra": extra,
+        "username": username,
+        "account_id": eff_acc_id,
+        "lead_id": lead_id_val,
+        "is_hygiene_v11": is_hygiene_v11,
+        "is_sent": is_sent,
+        "is_read": is_read,
+        "has_reply": has_reply,
+        "is_negative": is_negative,
+        "is_positive": is_positive,
+        "has_call_booked": has_call_booked,
+        "is_won": is_won,
+        "is_junk": is_junk_row,
+        "ai_intent": ai_intent,
+        "last_inbound_text": last_inbound_text,
+        "last_out_text": last_out_text_from_dlg,
+    }
+
+
+def compute_stratified_ab_report(
+    conn: sqlite3.Connection,
+    campaign_id: int | None = None,
+    *,
+    min_read_per_variant: int = 100,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Compute stratified Variant A vs Variant B A/B stats with pure-stdlib z-test & balance check."""
+    _try_ensure_funnel_columns(conn)
+    indexes = _load_dialog_and_booking_indexes(conn)
+
+    all_camp_rows = conn.execute(
+        "SELECT id, name, account_id, leadgen_sources_json FROM campaigns ORDER BY id DESC"
+    ).fetchall()
+    camp_by_id: dict[int, dict] = {}
+    selected_cids: list[int] = []
+    for row in all_camp_rows:
+        cd = as_dict(row)
+        cid = int(cd["id"])
+        camp_by_id[cid] = cd
+        if campaign_id is not None:
+            if cid == int(campaign_id):
+                selected_cids.append(cid)
+        elif not is_vacancy_campaign_meta(cd.get("name"), cd.get("leadgen_sources_json")):
+            selected_cids.append(cid)
+
+    rec_rows = []
+    if selected_cids:
+        ph = ",".join("?" for _ in selected_cids)
+        rec_rows = conn.execute(
+            f"""
+            SELECT cr.*,
+                   l.status AS lead_status,
+                   l.dialog_id AS lead_dialog_id
+            FROM campaign_recipients cr
+            LEFT JOIN leads l ON l.id = cr.lead_id
+            WHERE cr.campaign_id IN ({ph})
+            ORDER BY cr.id ASC
+            """,
+            selected_cids,
+        ).fetchall()
+
+    variant_labels = {
+        "A": "Variant A (SoftUGC Pitch)",
+        "B": "Variant B (@Dre_Ghost_ Ego Break)",
+    }
+    stats: dict[str, dict[str, int]] = {
+        "A": {"sent": 0, "read": 0, "raw_replies": 0, "positive_replies": 0},
+        "B": {"sent": 0, "read": 0, "raw_replies": 0, "positive_replies": 0},
+    }
+    per_acc: dict[int, dict[str, int]] = {}
+    unassigned_count = 0
+
+    for row in rec_rows:
+        rd = as_dict(row)
+        cid = int(rd["campaign_id"])
+        camp_acc = camp_by_id.get(cid, {}).get("account_id")
+        outcome = _evaluate_recipient_outcome(rd, camp_account_id=camp_acc, indexes=indexes)
+        if outcome["is_hygiene_v11"] or not outcome["is_sent"]:
+            continue
+
+        step1_eff = _first_nonempty(rd.get("step1_text"), outcome["last_out_text"])
+        vkey = _normalize_ab_variant(rd.get("variant_key"), outcome["extra"], step1_eff)
+        if vkey not in ("A", "B"):
+            unassigned_count += 1
+            continue
+
+        bucket = stats[vkey]
+        bucket["sent"] += 1
+        if outcome["is_read"]:
+            bucket["read"] += 1
+        if outcome["has_reply"]:
+            bucket["raw_replies"] += 1
+        if outcome["is_positive"]:
+            bucket["positive_replies"] += 1
+
+        acc_key = int(outcome["account_id"] or 0)
+        ab = per_acc.get(acc_key)
+        if ab is None:
+            ab = {
+                "sent_A": 0,
+                "sent_B": 0,
+                "read_A": 0,
+                "read_B": 0,
+                "positive_A": 0,
+                "positive_B": 0,
+            }
+            per_acc[acc_key] = ab
+        ab[f"sent_{vkey}"] += 1
+        if outcome["is_read"]:
+            ab[f"read_{vkey}"] += 1
+        if outcome["is_positive"]:
+            ab[f"positive_{vkey}"] += 1
+
+    variants_out: dict[str, dict[str, Any]] = {}
+    for vk in ("A", "B"):
+        s = stats[vk]
+        variants_out[vk] = {
+            "variant_key": vk,
+            "label": variant_labels[vk],
+            "sent": s["sent"],
+            "read": s["read"],
+            "raw_replies": s["raw_replies"],
+            "positive_replies": s["positive_replies"],
+            "read_rate_pct": _pct(s["read"], s["sent"]),
+            "raw_reply_rate_pct": _pct(s["raw_replies"], s["sent"]),
+            "positive_reply_rate_pct": _pct(s["positive_replies"], s["sent"]),
+            "read_to_positive_pct": _pct(s["positive_replies"], s["read"]),
+        }
+
+    read_a = stats["A"]["read"]
+    read_b = stats["B"]["read"]
+    pos_a = stats["A"]["positive_replies"]
+    pos_b = stats["B"]["positive_replies"]
+    z_score, p_value = _two_proportion_z_test(pos_a, read_a, pos_b, read_b)
+    p_a = (pos_a / read_a) if read_a > 0 else 0.0
+    p_b = (pos_b / read_b) if read_b > 0 else 0.0
+
+    min_req = max(1, int(min_read_per_variant))
+    if read_a < min_req or read_b < min_req:
+        winner_status = "insufficient_sample"
+        is_significant = False
+    elif p_value < alpha:
+        winner_status = "winner_B" if p_b > p_a else "winner_A"
+        is_significant = True
+    else:
+        winner_status = "no_sig_diff"
+        is_significant = False
+
+    per_account_rows: list[dict[str, Any]] = []
+    imbalanced_ids: list[int] = []
+    max_imbalance_pct = 0.0
+    for acc_id in sorted(per_acc.keys()):
+        ab = per_acc[acc_id]
+        total_acc = ab["sent_A"] + ab["sent_B"]
+        imbalance_pct = round((abs(ab["sent_A"] - ab["sent_B"]) / total_acc) * 100.0, 1) if total_acc > 0 else 0.0
+        if imbalance_pct > max_imbalance_pct:
+            max_imbalance_pct = imbalance_pct
+        is_acc_balanced = (total_acc < 4) or (abs(ab["sent_A"] - ab["sent_B"]) <= max(2, int(round(0.20 * total_acc))))
+        if not is_acc_balanced and acc_id > 0:
+            imbalanced_ids.append(acc_id)
+        per_account_rows.append(
+            {
+                "account_id": acc_id if acc_id > 0 else None,
+                "sent_A": ab["sent_A"],
+                "sent_B": ab["sent_B"],
+                "read_A": ab["read_A"],
+                "read_B": ab["read_B"],
+                "positive_A": ab["positive_A"],
+                "positive_B": ab["positive_B"],
+                "share_A_pct": _pct(ab["sent_A"], total_acc),
+                "share_B_pct": _pct(ab["sent_B"], total_acc),
+                "imbalance_pct": imbalance_pct,
+                "is_balanced": is_acc_balanced,
+            }
+        )
+
+    overall_balanced = all(row["is_balanced"] for row in per_account_rows) if per_account_rows else True
+
+    return {
+        "campaign_id": campaign_id,
+        "min_read_per_variant": min_req,
+        "alpha": alpha,
+        "variants": variants_out,
+        "z_score": round(z_score, 4),
+        "p_value": round(p_value, 6),
+        "is_significant": is_significant,
+        "winner_status": winner_status,
+        "abs_diff_pp": round((p_b - p_a) * 100.0, 2),
+        "unassigned_count": unassigned_count,
+        "stratification": {
+            "is_balanced": overall_balanced,
+            "max_imbalance_pct": max_imbalance_pct,
+            "accounts_checked": len(per_account_rows),
+            "imbalanced_account_ids": imbalanced_ids,
+            "per_account": per_account_rows,
+        },
+    }
+
+
+def _unwrap_response_value(raw: Any) -> str:
+    if isinstance(raw, Mapping):
+        return str(raw.get("value") or raw.get("label") or "").strip()
+    if isinstance(raw, list):
+        for item in raw:
+            val = _unwrap_response_value(item)
+            if val:
+                return val
+        return ""
+    return str(raw or "").strip()
+
+
+def _parse_lead_id_candidate(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = _unwrap_response_value(raw)
+    if not text:
+        return None
+    m = re.fullmatch(r"(?:lead[_\-:]?)?(\d+)", text.strip(), re.I)
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
+
+
+def _extract_calcom_identifiers(payload: Mapping[str, Any]) -> dict[str, Any]:
+    nested = payload.get("payload")
+    data: Mapping[str, Any] = nested if isinstance(nested, Mapping) else payload
+    meta = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
+    responses = data.get("responses") if isinstance(data.get("responses"), Mapping) else {}
+    utm = data.get("utm") if isinstance(data.get("utm"), Mapping) else {}
+    tracking = data.get("tracking") if isinstance(data.get("tracking"), Mapping) else {}
+
+    lead_id: int | None = None
+    for cand in (
+        data.get("lead_id"),
+        payload.get("lead_id"),
+        data.get("utm_lead_id"),
+        payload.get("utm_lead_id"),
+        meta.get("lead_id"),
+        meta.get("utm_lead_id"),
+        meta.get("utm_content"),
+        responses.get("lead_id"),
+        utm.get("lead_id"),
+        utm.get("utm_lead_id"),
+        utm.get("utm_content"),
+        tracking.get("lead_id"),
+        data.get("utm_content"),
+    ):
+        parsed_lid = _parse_lead_id_candidate(cand)
+        if parsed_lid is not None:
+            lead_id = parsed_lid
+            break
+
+    if lead_id is None:
+        for url_cand in (data.get("bookingUrl"), data.get("url"), meta.get("referrer"), meta.get("booking_url")):
+            url_str = str(url_cand or "").strip()
+            if not url_str or "?" not in url_str:
+                continue
+            qs = parse_qs(urlparse(url_str).query)
+            for qk in ("lead_id", "utm_lead_id", "utm_content"):
+                if qk in qs and qs[qk]:
+                    parsed_lid = _parse_lead_id_candidate(qs[qk][0])
+                    if parsed_lid is not None:
+                        lead_id = parsed_lid
+                        break
+            if lead_id is not None:
+                break
+
+    emails: list[str] = []
+    seen_emails: set[str] = set()
+
+    def _add_email(val: Any) -> None:
+        s = _unwrap_response_value(val).strip().lower()
+        if s and "@" in s and s not in seen_emails:
+            seen_emails.add(s)
+            emails.append(s)
+
+    _add_email(data.get("email"))
+    _add_email(payload.get("email"))
+    if isinstance(data.get("attendee"), Mapping):
+        _add_email(data["attendee"].get("email"))
+    attendees = data.get("attendees")
+    if isinstance(attendees, list):
+        for att in attendees:
+            if isinstance(att, Mapping):
+                _add_email(att.get("email"))
+    _add_email(responses.get("email"))
+    _add_email(meta.get("email"))
+
+    usernames: list[str] = []
+    seen_unames: set[str] = set()
+
+    def _add_username(val: Any) -> None:
+        raw_u = _unwrap_response_value(val)
+        clean_u = _clean_username(raw_u).lower()
+        if clean_u and clean_u not in seen_unames:
+            seen_unames.add(clean_u)
+            usernames.append(clean_u)
+
+    for cand in (
+        data.get("username"),
+        data.get("telegram_username"),
+        data.get("tg_username"),
+        payload.get("username"),
+        payload.get("telegram_username"),
+        meta.get("username"),
+        meta.get("telegram"),
+        meta.get("tg_username"),
+        meta.get("tg"),
+        responses.get("username"),
+        responses.get("telegram"),
+        responses.get("telegram_handle"),
+        responses.get("tg"),
+    ):
+        _add_username(cand)
+
+    booking_uid = str(
+        data.get("uid") or data.get("bookingUid") or data.get("bookingId") or data.get("id") or ""
+    ).strip()
+    trigger_event = str(payload.get("triggerEvent") or data.get("triggerEvent") or "BOOKING_CREATED").strip().upper()
+    event_title = str(data.get("title") or data.get("eventTitle") or "Cal.com call booked").strip()
+    start_time = str(data.get("startTime") or data.get("start_at") or "").strip()
+    end_time = str(data.get("endTime") or data.get("end_at") or "").strip()
+    meet_link = str(
+        data.get("videoCallUrl")
+        or (meta.get("videoCallUrl") if isinstance(meta, Mapping) else "")
+        or data.get("meet_link")
+        or ""
+    ).strip()
+
+    return {
+        "lead_id": lead_id,
+        "emails": emails,
+        "usernames": usernames,
+        "booking_uid": booking_uid,
+        "trigger_event": trigger_event,
+        "event_title": event_title,
+        "start_time": start_time,
+        "end_time": end_time,
+        "meet_link": meet_link,
+    }
+
+
+def record_calcom_booking(
+    conn: sqlite3.Connection,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Match a Cal.com booking webhook to a lead (lead_id/email/username), set call_booked (never downgrading won), and log lead_events."""
+    if not isinstance(payload, Mapping):
+        return {
+            "ok": False,
+            "matched": False,
+            "lead_id": None,
+            "matched_by": None,
+            "status": None,
+            "status_updated": False,
+            "event_logged": False,
+            "reason": "invalid_payload",
+        }
+
+    info = _extract_calcom_identifiers(payload)
+    lead_row = None
+    matched_by: str | None = None
+
+    if info["lead_id"] is not None:
+        lead_row = conn.execute(
+            "SELECT id, status, name, company, username, email, lead_source FROM leads WHERE id = ?",
+            (int(info["lead_id"]),),
+        ).fetchone()
+        if lead_row is not None:
+            matched_by = "lead_id"
+
+    if lead_row is None:
+        for email in info["emails"]:
+            lead_row = conn.execute(
+                "SELECT id, status, name, company, username, email, lead_source FROM leads WHERE lower(trim(COALESCE(email, ''))) = ? ORDER BY id DESC LIMIT 1",
+                (email,),
+            ).fetchone()
+            if lead_row is not None:
+                matched_by = "email"
+                break
+
+    if lead_row is None:
+        for uname in info["usernames"]:
+            lead_row = conn.execute(
+                "SELECT id, status, name, company, username, email, lead_source FROM leads WHERE lower(ltrim(trim(COALESCE(username, '')), '@')) = ? ORDER BY id DESC LIMIT 1",
+                (uname,),
+            ).fetchone()
+            if lead_row is not None:
+                matched_by = "username"
+                break
+
+    if lead_row is None and info["usernames"]:
+        for uname in info["usernames"]:
+            rec_row = conn.execute(
+                "SELECT lead_id FROM campaign_recipients WHERE lead_id IS NOT NULL AND lower(ltrim(trim(COALESCE(username, '')), '@')) = ? ORDER BY id DESC LIMIT 1",
+                (uname,),
+            ).fetchone()
+            if rec_row is not None and rec_row["lead_id"] is not None:
+                lead_row = conn.execute(
+                    "SELECT id, status, name, company, username, email, lead_source FROM leads WHERE id = ?",
+                    (int(rec_row["lead_id"]),),
+                ).fetchone()
+                if lead_row is not None:
+                    matched_by = "username"
+                    break
+
+    if lead_row is None:
+        return {
+            "ok": False,
+            "matched": False,
+            "lead_id": None,
+            "matched_by": None,
+            "status": None,
+            "status_updated": False,
+            "event_logged": False,
+            "booking_uid": info["booking_uid"],
+            "reason": "lead_not_found",
+        }
+
+    lead_dict = as_dict(lead_row)
+    lid = int(lead_dict["id"])
+    cur_status = str(lead_dict.get("status") or "new").strip().lower()
+    now = utc_now()
+
+    is_cancelled = "CANCEL" in info["trigger_event"]
+    if is_cancelled:
+        new_status = cur_status
+        status_updated = False
+        event_type = "call_cancelled"
+    elif cur_status in _WON_LEAD_STATUSES:
+        new_status = cur_status
+        status_updated = False
+        event_type = "call_booked"
+    else:
+        new_status = "call_booked"
+        status_updated = cur_status != "call_booked"
+        event_type = "call_booked"
+        if status_updated:
+            conn.execute(
+                "UPDATE leads SET status = ?, updated_at = ? WHERE id = ?",
+                (new_status, now, lid),
+            )
+
+    from app.events import ensure_events_table
+
+    ensure_events_table(conn)
+
+    is_duplicate = False
+    event_id: int | None = None
+    booking_uid = info["booking_uid"]
+    if booking_uid:
+        existing_events = conn.execute(
+            "SELECT id, meta_json FROM lead_events WHERE lead_id = ? AND event_type = ? ORDER BY id DESC LIMIT 20",
+            (lid, event_type),
+        ).fetchall()
+        for ev in existing_events:
+            ev_meta = _parse_extra(ev["meta_json"])
+            if str(ev_meta.get("booking_uid") or "").strip() == booking_uid:
+                is_duplicate = True
+                event_id = int(ev["id"])
+                break
+
+    event_logged = False
+    if not is_duplicate:
+        event_meta = {
+            "source": "calcom",
+            "trigger_event": info["trigger_event"],
+            "booking_uid": booking_uid,
+            "start_time": info["start_time"],
+            "end_time": info["end_time"],
+            "meet_link": info["meet_link"],
+            "attendee_email": info["emails"][0] if info["emails"] else "",
+            "matched_by": matched_by,
+            "previous_status": cur_status,
+            "new_status": new_status,
+        }
+        cur = conn.execute(
+            """
+            INSERT INTO lead_events (lead_id, event_type, title, meta_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                lid,
+                event_type,
+                info["event_title"] or "Cal.com call booked",
+                json.dumps(event_meta, ensure_ascii=False),
+                now,
+            ),
+        )
+        event_id = int(cur.lastrowid)
+        event_logged = True
+
+    if not is_cancelled and info["start_time"]:
+        try:
+            cal_cols = _table_columns(conn, "calendar_events")
+            if cal_cols:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO calendar_events (
+                        title, event_type, start_at, end_at, all_day, lead_id,
+                        meet_link, status, source, external_id, created_at, updated_at
+                    ) VALUES (?, 'call', ?, ?, 0, ?, ?, 'scheduled', 'calcom', ?, ?, ?)
+                    """,
+                    (
+                        info["event_title"] or "Cal.com call",
+                        _norm_ts(info["start_time"]),
+                        _norm_ts(info["end_time"]) if info["end_time"] else None,
+                        lid,
+                        info["meet_link"] or None,
+                        booking_uid or f"calcom:{lid}:{_norm_ts(info['start_time'])}",
+                        now,
+                        now,
+                    ),
+                )
+        except sqlite3.OperationalError:
+            pass
+
+    conn.commit()
+    return {
+        "ok": True,
+        "matched": True,
+        "lead_id": lid,
+        "matched_by": matched_by,
+        "previous_status": cur_status,
+        "status": new_status,
+        "status_updated": status_updated,
+        "event_type": event_type,
+        "event_logged": event_logged,
+        "event_id": event_id,
+        "booking_uid": booking_uid,
+        "duplicate": is_duplicate,
+    }
+
+
+def _extract_won_revenue_usd(
+    lead_amount: Any,
+    lead_monthly_value: Any,
+    extra: Mapping[str, Any] | None = None,
+) -> float:
+    for cand in (
+        lead_amount,
+        lead_monthly_value,
+        (extra or {}).get("won_revenue_usd"),
+        (extra or {}).get("deal_value_usd"),
+        (extra or {}).get("revenue_usd"),
+    ):
+        if cand is None or isinstance(cand, bool):
+            continue
+        try:
+            val = float(cand)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            continue
+    return 0.0
+
+
+def _recommend_source_weight(
+    *,
+    total_candidates: int,
+    contacted: int,
+    positive_replies: int,
+    calls_booked: int,
+    won_count: int,
+    won_revenue_usd: float,
+    rp100_usd: float,
+    junk_rate_pct: float,
+    median_positive_rp100: float,
+    positive_rp100_source_count: int,
+) -> tuple[float, str]:
+    pos_rate = (positive_replies / contacted * 100.0) if contacted > 0 else 0.0
+
+    # 1. Quarantine (0.25x): 0 positive / 0 calls / 0 won with high junk rate
+    if (
+        positive_replies == 0
+        and calls_booked == 0
+        and won_count == 0
+        and (
+            junk_rate_pct >= 30.0
+            or (contacted >= 20 and junk_rate_pct >= 20.0)
+            or (total_candidates >= 10 and junk_rate_pct >= 40.0)
+        )
+    ):
+        return 0.25, "quarantine"
+
+    # 2. Deprioritize (0.5x): zero traction after meaningful volume
+    if positive_replies == 0 and calls_booked == 0 and won_count == 0 and contacted >= 25:
+        return 0.5, "deprioritize"
+
+    # 3. High-RP100 top boost (2.0x)
+    if (
+        won_revenue_usd > 0.0
+        and contacted >= 5
+        and junk_rate_pct < 30.0
+        and (
+            rp100_usd >= 5000.0
+            or (
+                positive_rp100_source_count >= 2
+                and median_positive_rp100 > 0.0
+                and rp100_usd >= 1.5 * median_positive_rp100
+                and rp100_usd >= 1000.0
+            )
+        )
+    ):
+        return 2.0, "boost_high"
+
+    # 4. Solid positive RP100 or proven call velocity boost (1.5x)
+    if (
+        (won_revenue_usd > 0.0 and rp100_usd > 0.0 and junk_rate_pct < 35.0)
+        or (calls_booked >= 2 and pos_rate >= 8.0 and junk_rate_pct < 25.0)
+    ):
+        return 1.5, "boost"
+
+    return 1.0, "hold"
+
+
+def compute_rp100_and_source_weights(
+    conn: sqlite3.Connection,
+    *,
+    days: int = 30,
+) -> dict[str, Any]:
+    """Compute per-lead_source closed-loop funnel, RP100 (won_revenue_usd * 100 / contacted), junk rate & quota weights."""
+    _try_ensure_funnel_columns(conn)
+    indexes = _load_dialog_and_booking_indexes(conn)
+
+    safe_days = max(1, min(int(days or 30), 3650))
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=safe_days)
+    cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    cutoff_date = cutoff_dt.strftime("%Y-%m-%d")
+
+    lead_cols = _table_columns(conn, "leads")
+    has_amount = "amount" in lead_cols
+    has_monthly_value = "monthly_value" in lead_cols
+    amount_sql = "COALESCE(l.amount, 0) AS lead_amount" if has_amount else "0 AS lead_amount"
+    mval_sql = "COALESCE(l.monthly_value, 0) AS lead_monthly_value" if has_monthly_value else "0 AS lead_monthly_value"
+
+    all_camp_rows = conn.execute(
+        "SELECT id, name, account_id, leadgen_sources_json FROM campaigns"
+    ).fetchall()
+    camp_by_id: dict[int, dict] = {}
+    b2b_cids: list[int] = []
+    for row in all_camp_rows:
+        cd = as_dict(row)
+        cid = int(cd["id"])
+        camp_by_id[cid] = cd
+        if not is_vacancy_campaign_meta(cd.get("name"), cd.get("leadgen_sources_json")):
+            b2b_cids.append(cid)
+
+    rec_rows = []
+    if b2b_cids:
+        ph = ",".join("?" for _ in b2b_cids)
+        rec_rows = conn.execute(
+            f"""
+            SELECT cr.*,
+                   l.status AS lead_status,
+                   l.lead_source AS lead_source_col,
+                   l.dialog_id AS lead_dialog_id,
+                   {amount_sql},
+                   {mval_sql}
+            FROM campaign_recipients cr
+            LEFT JOIN leads l ON l.id = cr.lead_id
+            WHERE cr.campaign_id IN ({ph})
+            ORDER BY cr.id ASC
+            """,
+            b2b_cids,
+        ).fetchall()
+
+    source_buckets: dict[str, dict[str, Any]] = {}
+
+    def _bucket(src_name: str) -> dict[str, Any]:
+        b = source_buckets.get(src_name)
+        if b is None:
+            b = {
+                "lead_source": src_name,
+                "total_candidates": 0,
+                "contacted": 0,
+                "read": 0,
+                "positive_replies": 0,
+                "calls_booked": 0,
+                "won_count": 0,
+                "won_revenue_usd": 0.0,
+                "junk_count": 0,
+                "_booked_keys": set(),
+                "_won_keys": set(),
+            }
+            source_buckets[src_name] = b
+        return b
+
+    seen_lead_ids: set[int] = set()
+    for row in rec_rows:
+        rd = as_dict(row)
+        ref_ts = _norm_ts(rd.get("last_sent_at") or rd.get("updated_at") or rd.get("created_at"))
+        added_d = str(rd.get("added_date") or "")[:10]
+        if ref_ts and ref_ts < cutoff_iso:
+            if not (added_d and added_d >= cutoff_date):
+                continue
+        elif not ref_ts and added_d and added_d < cutoff_date:
+            continue
+
+        cid = int(rd["campaign_id"])
+        camp_acc = camp_by_id.get(cid, {}).get("account_id")
+        outcome = _evaluate_recipient_outcome(rd, camp_account_id=camp_acc, indexes=indexes)
+        if outcome["is_hygiene_v11"]:
+            continue
+
+        extra = outcome["extra"]
+        src_name = _first_nonempty(
+            rd.get("lead_source_col"),
+            extra.get("lead_source"),
+            extra.get("source"),
+            extra.get("Источник"),
+        ) or "unknown"
+        b = _bucket(src_name)
+        b["total_candidates"] += 1
+
+        lid = outcome["lead_id"]
+        dedup_key = f"lead:{lid}" if lid is not None else f"rec:{int(rd['id'])}"
+        if lid is not None:
+            seen_lead_ids.add(lid)
+
+        if outcome["is_sent"]:
+            b["contacted"] += 1
+        if outcome["is_read"]:
+            b["read"] += 1
+        if outcome["is_positive"]:
+            b["positive_replies"] += 1
+        if outcome["is_junk"]:
+            b["junk_count"] += 1
+        if outcome["has_call_booked"] and dedup_key not in b["_booked_keys"]:
+            b["_booked_keys"].add(dedup_key)
+            b["calls_booked"] += 1
+        if outcome["is_won"] and dedup_key not in b["_won_keys"]:
+            b["_won_keys"].add(dedup_key)
+            b["won_count"] += 1
+            b["won_revenue_usd"] += _extract_won_revenue_usd(
+                rd.get("lead_amount"),
+                rd.get("lead_monthly_value"),
+                extra,
+            )
+
+    # Also attribute standalone won/booked leads with explicit lead_source not already in campaign_recipients
+    standalone_amount_sql = "COALESCE(amount, 0) AS lead_amount" if has_amount else "0 AS lead_amount"
+    standalone_mval_sql = "COALESCE(monthly_value, 0) AS lead_monthly_value" if has_monthly_value else "0 AS lead_monthly_value"
+    for lrow in conn.execute(
+        f"""
+        SELECT id, status, lead_source, updated_at, created_at,
+               {standalone_amount_sql}, {standalone_mval_sql}
+        FROM leads
+        WHERE lead_source IS NOT NULL AND trim(lead_source) != ''
+        """
+    ).fetchall():
+        ld = as_dict(lrow)
+        lid = int(ld["id"])
+        if lid in seen_lead_ids:
+            continue
+        ts_val = _norm_ts(ld.get("updated_at") or ld.get("created_at"))
+        if ts_val and ts_val < cutoff_iso:
+            continue
+        st_low = str(ld.get("status") or "").strip().lower()
+        is_won = st_low in _WON_LEAD_STATUSES
+        has_booked = (
+            st_low in _CALL_BOOKED_LEAD_STATUSES
+            or lid in indexes["calendar_lead_ids"]
+            or lid in indexes["call_booked_lead_ids"]
+        )
+        if not (is_won or has_booked):
+            continue
+        src_name = str(ld["lead_source"]).strip()
+        b = _bucket(src_name)
+        key = f"lead:{lid}"
+        if has_booked and key not in b["_booked_keys"]:
+            b["_booked_keys"].add(key)
+            b["calls_booked"] += 1
+        if is_won and key not in b["_won_keys"]:
+            b["_won_keys"].add(key)
+            b["won_count"] += 1
+            b["won_revenue_usd"] += _extract_won_revenue_usd(
+                ld.get("lead_amount"),
+                ld.get("lead_monthly_value"),
+            )
+
+    # Compute RP100 values first so relative median can inform boost tiers
+    rp100_by_source: dict[str, float] = {}
+    positive_rp100_vals: list[float] = []
+    for src_name, b in source_buckets.items():
+        contacted = int(b["contacted"])
+        won_rev = round(float(b["won_revenue_usd"]), 2)
+        rp100 = round((won_rev * 100.0) / contacted, 2) if contacted > 0 else 0.0
+        rp100_by_source[src_name] = rp100
+        if won_rev > 0.0 and rp100 > 0.0:
+            positive_rp100_vals.append(rp100)
+
+    positive_rp100_vals.sort()
+    if positive_rp100_vals:
+        mid = len(positive_rp100_vals) // 2
+        if len(positive_rp100_vals) % 2 == 1:
+            median_pos_rp100 = positive_rp100_vals[mid]
+        else:
+            median_pos_rp100 = (positive_rp100_vals[mid - 1] + positive_rp100_vals[mid]) / 2.0
+    else:
+        median_pos_rp100 = 0.0
+
+    sources_out: list[dict[str, Any]] = []
+    weights_out: dict[str, float] = {}
+    tot_candidates = 0
+    tot_contacted = 0
+    tot_read = 0
+    tot_pos = 0
+    tot_booked = 0
+    tot_won = 0
+    tot_rev = 0.0
+    tot_junk = 0
+
+    for src_name, b in source_buckets.items():
+        total_cand = int(b["total_candidates"])
+        contacted = int(b["contacted"])
+        read_n = int(b["read"])
+        pos_n = int(b["positive_replies"])
+        booked_n = int(b["calls_booked"])
+        won_n = int(b["won_count"])
+        won_rev = round(float(b["won_revenue_usd"]), 2)
+        junk_n = int(b["junk_count"])
+        rp100 = rp100_by_source[src_name]
+        junk_denom = max(total_cand, contacted)
+        junk_rate = _pct(junk_n, junk_denom)
+
+        weight, rec_label = _recommend_source_weight(
+            total_candidates=total_cand,
+            contacted=contacted,
+            positive_replies=pos_n,
+            calls_booked=booked_n,
+            won_count=won_n,
+            won_revenue_usd=won_rev,
+            rp100_usd=rp100,
+            junk_rate_pct=junk_rate,
+            median_positive_rp100=median_pos_rp100,
+            positive_rp100_source_count=len(positive_rp100_vals),
+        )
+        weights_out[src_name] = weight
+        sources_out.append(
+            {
+                "lead_source": src_name,
+                "total_candidates": total_cand,
+                "contacted": contacted,
+                "read": read_n,
+                "read_rate_pct": _pct(read_n, contacted),
+                "positive_replies": pos_n,
+                "positive_reply_rate_pct": _pct(pos_n, contacted),
+                "calls_booked": booked_n,
+                "won_count": won_n,
+                "won_revenue_usd": won_rev,
+                "rp100_usd": rp100,
+                "junk_count": junk_n,
+                "junk_rate_pct": junk_rate,
+                "recommended_quota_weight": weight,
+                "recommendation": rec_label,
+            }
+        )
+
+        tot_candidates += total_cand
+        tot_contacted += contacted
+        tot_read += read_n
+        tot_pos += pos_n
+        tot_booked += booked_n
+        tot_won += won_n
+        tot_rev += won_rev
+        tot_junk += junk_n
+
+    sources_out.sort(
+        key=lambda x: (
+            -x["rp100_usd"],
+            -x["calls_booked"],
+            -x["positive_replies"],
+            -x["contacted"],
+            x["lead_source"],
+        )
+    )
+    tot_rev_rounded = round(tot_rev, 2)
+    tot_rp100 = round((tot_rev_rounded * 100.0) / tot_contacted, 2) if tot_contacted > 0 else 0.0
+
+    return {
+        "days": safe_days,
+        "totals": {
+            "total_candidates": tot_candidates,
+            "contacted": tot_contacted,
+            "read": tot_read,
+            "read_rate_pct": _pct(tot_read, tot_contacted),
+            "positive_replies": tot_pos,
+            "positive_reply_rate_pct": _pct(tot_pos, tot_contacted),
+            "calls_booked": tot_booked,
+            "won_count": tot_won,
+            "won_revenue_usd": tot_rev_rounded,
+            "rp100_usd": tot_rp100,
+            "junk_count": tot_junk,
+            "junk_rate_pct": _pct(tot_junk, max(tot_candidates, tot_contacted)),
+        },
+        "sources": sources_out,
+        "weights": weights_out,
+    }
+
+
+def get_source_roi_weights(
+    conn: sqlite3.Connection,
+    *,
+    days: int = 30,
+) -> dict[str, float]:
+    """Return {lead_source: recommended_quota_weight} map for leadgen quota reallocation."""
+    return dict(compute_rp100_and_source_weights(conn, days=days)["weights"])
