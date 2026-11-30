@@ -100,6 +100,305 @@ _ANTI_NEEDY_RE = re.compile(
 )
 _CLOSED_LEAD_STATUSES = STOP_LEAD_STATUSES
 _CLOSED_AIRTABLE_STATUSES = STOP_AIRTABLE_STATUSES
+X_SIDECAR_SESSION_ALERTS_KV_KEY = "wave_c_x_sidecar_session_alerts"
+MAX_X_SIDECAR_SESSION_ALERTS = 100
+_RE_BEARER_SECRET = re.compile(r"(?i)\bBearer\s+[^\s,\"';)}\]]+")
+_RE_URL_CREDS_SECRET = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^:/\s@]+:[^@/\s]+@")
+
+
+def _redact_x_error_text(
+    text: Any,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+    proxy_url: str | None = None,
+) -> str:
+    """Strip Bearer tokens, URL credentials, and configured secrets from error text."""
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    literal_secrets: list[str] = []
+    for raw in extra_secrets:
+        tok = str(raw or "").strip()
+        if len(tok) >= 6:
+            literal_secrets.append(tok)
+    for env_key in (
+        "X_SIDECAR_TOKEN",
+        "CRMTG_REPORT_TOKEN",
+        "X_NOVNC_PASSWORD",
+        "NODEMAVEN_PROXY_PASSWORD",
+    ):
+        val = str(os.environ.get(env_key) or "").strip()
+        if len(val) >= 6:
+            literal_secrets.append(val)
+    if proxy_url:
+        try:
+            parsed_proxy = urllib.parse.urlparse(str(proxy_url))
+        except ValueError:
+            parsed_proxy = None
+        if parsed_proxy is not None and parsed_proxy.password:
+            raw_pwd = parsed_proxy.password
+            unquoted_pwd = urllib.parse.unquote(raw_pwd)
+            for cand_pwd in (raw_pwd, unquoted_pwd):
+                if len(cand_pwd) >= 6:
+                    literal_secrets.append(cand_pwd)
+    for secret in literal_secrets:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = _RE_BEARER_SECRET.sub("Bearer [redacted]", cleaned)
+    cleaned = _RE_URL_CREDS_SECRET.sub(r"\1[redacted]@", cleaned)
+    return cleaned
+
+
+def _extract_sidecar_error_info(
+    parsed_err: Mapping[str, Any],
+    *,
+    fallback_text: str = "",
+) -> tuple[str, str]:
+    """Extract (error_kind, detail_text) from flat or FastAPI nested {'detail': {...}} error payloads."""
+    raw_detail = parsed_err.get("detail")
+    if isinstance(raw_detail, Mapping):
+        err_kind = str(
+            raw_detail.get("error_kind")
+            or raw_detail.get("session_status")
+            or raw_detail.get("status")
+            or parsed_err.get("error_kind")
+            or parsed_err.get("session_status")
+            or parsed_err.get("status")
+            or ""
+        ).strip().lower()
+        detail_val = (
+            raw_detail.get("detail")
+            or raw_detail.get("error")
+            or raw_detail.get("message")
+            or raw_detail
+        )
+    else:
+        err_kind = str(
+            parsed_err.get("error_kind")
+            or parsed_err.get("session_status")
+            or parsed_err.get("status")
+            or ""
+        ).strip().lower()
+        detail_val = (
+            raw_detail
+            or parsed_err.get("error")
+            or parsed_err.get("message")
+            or fallback_text
+        )
+    return err_kind, str(detail_val or fallback_text)
+
+
+def _verified_existing_lead_id(
+    conn: sqlite3.Connection | None,
+    lead_id: int | None,
+) -> int | None:
+    """Return lead_id only if the row exists in `leads` (prevents FK IntegrityError under PRAGMA foreign_keys=ON)."""
+    if conn is None or lead_id is None:
+        return None
+    if not _table_exists(conn, "leads"):
+        return None
+    row = conn.execute(
+        "SELECT 1 FROM leads WHERE id = ? LIMIT 1",
+        (int(lead_id),),
+    ).fetchone()
+    return int(lead_id) if row is not None else None
+
+
+def _has_lead_event_for_external_id(
+    conn: sqlite3.Connection,
+    lead_id: int,
+    event_type: str,
+    external_id: str | None,
+) -> bool:
+    if not external_id or not _table_exists(conn, "lead_events"):
+        return False
+    rows = conn.execute(
+        """
+        SELECT meta_json FROM lead_events
+        WHERE lead_id = ? AND event_type = ?
+        ORDER BY id DESC LIMIT 25
+        """,
+        (int(lead_id), event_type),
+    ).fetchall()
+    for row in rows:
+        raw_meta = row["meta_json"] if isinstance(row, sqlite3.Row) else row[0]
+        if not raw_meta:
+            continue
+        try:
+            meta = json.loads(raw_meta)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(meta, Mapping) and str(meta.get("external_id") or "").strip() == external_id:
+            return True
+    return False
+
+
+def _record_sent_x_dm_dispatch(
+    conn: sqlite3.Connection,
+    *,
+    account_id: str,
+    lead_id: int | None,
+    x_handle: str,
+    dm_text: str,
+    external_id: str | None,
+    sent_date: str,
+    now: str,
+) -> tuple[bool, int, int | None]:
+    """Insert a `status='sent'` dispatch or deduplicate by `external_id` (backfilling NULL `lead_id`).
+
+    Returns `(deduped, dispatch_id, effective_lead_id)`.
+    """
+    safe_lead_id = _verified_existing_lead_id(conn, lead_id)
+    if external_id:
+        existing = conn.execute(
+            """
+            SELECT id, lead_id FROM x_dm_dispatches
+            WHERE external_id = ? AND status = 'sent'
+            ORDER BY id ASC LIMIT 1
+            """,
+            (external_id,),
+        ).fetchone()
+        if existing is not None:
+            existing_id = int(existing["id"])
+            existing_lead_id = existing["lead_id"]
+            if existing_lead_id is None and safe_lead_id is not None:
+                conn.execute(
+                    """
+                    UPDATE x_dm_dispatches
+                    SET lead_id = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (safe_lead_id, now, existing_id),
+                )
+                effective_lead_id: int | None = safe_lead_id
+            else:
+                effective_lead_id = (
+                    int(existing_lead_id) if existing_lead_id is not None else safe_lead_id
+                )
+            return True, existing_id, effective_lead_id
+
+    cur = conn.execute(
+        """
+        INSERT INTO x_dm_dispatches (
+            account_id, lead_id, x_handle, dm_text, status, external_id, sent_date, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?)
+        """,
+        (account_id, safe_lead_id, x_handle, dm_text, external_id, sent_date, now, now),
+    )
+    return False, int(cur.lastrowid), safe_lead_id
+
+
+def _has_active_x_dm_reply_stop(
+    conn: sqlite3.Connection,
+    *,
+    lead_id: int | None,
+    x_handle: str,
+) -> bool:
+    """Check whether an active X DM reply dispatch or `x_dm_replied` global stop already exists."""
+    norm_h = x_handle.strip().lstrip("@").lower() if x_handle else ""
+    if _table_exists(conn, "x_dm_dispatches"):
+        if lead_id is not None:
+            row = conn.execute(
+                """
+                SELECT 1 FROM x_dm_dispatches
+                WHERE status = 'replied' AND lead_id = ?
+                LIMIT 1
+                """,
+                (int(lead_id),),
+            ).fetchone()
+            if row is not None:
+                return True
+        elif norm_h:
+            row = conn.execute(
+                """
+                SELECT 1 FROM x_dm_dispatches
+                WHERE status = 'replied' AND lower(x_handle) = ?
+                LIMIT 1
+                """,
+                (norm_h,),
+            ).fetchone()
+            if row is not None:
+                return True
+
+    if _table_exists(conn, "global_channel_stops"):
+        if lead_id is not None:
+            row = conn.execute(
+                """
+                SELECT 1 FROM global_channel_stops
+                WHERE reason = 'x_dm_replied' AND lead_id = ?
+                LIMIT 1
+                """,
+                (int(lead_id),),
+            ).fetchone()
+            if row is not None:
+                return True
+        elif norm_h:
+            row = conn.execute(
+                """
+                SELECT 1 FROM global_channel_stops
+                WHERE reason = 'x_dm_replied' AND lower(COALESCE(x_handle, '')) = ?
+                LIMIT 1
+                """,
+                (norm_h,),
+            ).fetchone()
+            if row is not None:
+                return True
+    return False
+
+
+def _append_x_sidecar_session_alert(
+    conn: sqlite3.Connection,
+    *,
+    event: str,
+    account_id: str,
+    x_handle: str | None,
+    lead_id: int | None,
+    detail: str | None,
+    now: str,
+) -> None:
+    """Persist durable session_expired / challenge_blocked alerts into `kv_settings` (last 100 entries)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS kv_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    row = conn.execute(
+        "SELECT value FROM kv_settings WHERE key = ? LIMIT 1",
+        (X_SIDECAR_SESSION_ALERTS_KV_KEY,),
+    ).fetchone()
+    alerts: list[dict[str, Any]] = []
+    if row is not None:
+        raw_val = row["value"] if isinstance(row, sqlite3.Row) else row[0]
+        try:
+            parsed = json.loads(raw_val or "[]")
+            if isinstance(parsed, list):
+                alerts = [item for item in parsed if isinstance(item, dict)]
+        except (TypeError, ValueError):
+            alerts = []
+    alerts.append(
+        {
+            "event": event,
+            "account_id": account_id,
+            "x_handle": x_handle or None,
+            "lead_id": lead_id,
+            "detail": detail or event,
+            "created_at": now,
+        }
+    )
+    trimmed = alerts[-MAX_X_SIDECAR_SESSION_ALERTS:]
+    conn.execute(
+        """
+        INSERT INTO kv_settings (key, value, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at
+        """,
+        (X_SIDECAR_SESSION_ALERTS_KV_KEY, json.dumps(trimmed, ensure_ascii=False), now),
+    )
 
 
 class XDMDriverError(RuntimeError):
@@ -152,6 +451,9 @@ def ensure_x_dm_tables(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_x_dm_lead ON x_dm_dispatches(lead_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_x_dm_external_id ON x_dm_dispatches(external_id, status)"
     )
 
 
@@ -752,9 +1054,18 @@ def send_x_dm_via_maritime_sidecar(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
+    raw_lead_id = candidate.get("lead_id")
+    lead_id: int | None = None
+    if raw_lead_id is not None and str(raw_lead_id).strip() != "":
+        try:
+            lead_id = int(raw_lead_id)
+        except (TypeError, ValueError):
+            lead_id = None
+
     payload: dict[str, Any] = {
         "account_id": account_id,
         "x_handle": handle,
+        "lead_id": lead_id,
         "dm_text": dm_text,
         "proxy_url": proxy_url,
         "x_blue": bool(account.get("x_blue", True)),
@@ -764,9 +1075,21 @@ def send_x_dm_via_maritime_sidecar(
         },
     }
     endpoint = f"{resolved_url}/v1/dm/send"
+    extra_secrets = (token,) if token else ()
 
     if http_post_fn is not None:
-        resp = http_post_fn(endpoint, payload, headers, float(timeout_sec))
+        try:
+            resp = http_post_fn(endpoint, payload, headers, float(timeout_sec))
+        except XDMSessionExpiredError as exc:
+            safe_exc = _redact_x_error_text(
+                str(exc), extra_secrets=extra_secrets, proxy_url=proxy_url
+            )[:300]
+            raise XDMSessionExpiredError(safe_exc) from exc
+        except Exception as exc:
+            safe_exc = _redact_x_error_text(
+                str(exc), extra_secrets=extra_secrets, proxy_url=proxy_url
+            )[:300]
+            raise XDMDriverError(f"Maritime x-sidecar transport error: {safe_exc}") from exc
     else:
         req = urllib.request.Request(
             endpoint,
@@ -791,27 +1114,42 @@ def send_x_dm_via_maritime_sidecar(
                     parsed_err = cand_err
             except ValueError:
                 parsed_err = {}
-            err_kind = str(parsed_err.get("error_kind") or parsed_err.get("status") or "").lower()
-            detail = str(parsed_err.get("detail") or parsed_err.get("error") or err_body or exc)[:300]
+            err_kind, raw_detail_text = _extract_sidecar_error_info(
+                parsed_err, fallback_text=err_body or str(exc)
+            )
+            detail = _redact_x_error_text(
+                raw_detail_text, extra_secrets=extra_secrets, proxy_url=proxy_url
+            )[:300]
             if exc.code == 409 or err_kind in ("session_expired", "challenge_blocked"):
                 raise XDMSessionExpiredError(
                     f"Maritime x-sidecar session expired/challenged for {account_id}: {detail}"
                 ) from exc
             raise XDMDriverError(f"Maritime x-sidecar HTTP {exc.code}: {detail}") from exc
         except Exception as exc:
-            raise XDMDriverError(f"Maritime x-sidecar transport error: {exc}") from exc
+            safe_exc = _redact_x_error_text(
+                str(exc), extra_secrets=extra_secrets, proxy_url=proxy_url
+            )[:300]
+            raise XDMDriverError(f"Maritime x-sidecar transport error: {safe_exc}") from exc
 
     if not isinstance(resp, Mapping):
         raise XDMDriverError("Maritime x-sidecar returned non-object response")
-    err_kind = str(resp.get("error_kind") or resp.get("session_status") or "").lower()
+    err_kind, resp_detail_raw = _extract_sidecar_error_info(resp)
     if err_kind in ("session_expired", "challenge_blocked"):
+        safe_detail = _redact_x_error_text(
+            resp_detail_raw or "re-login via noVNC",
+            extra_secrets=extra_secrets,
+            proxy_url=proxy_url,
+        )[:300]
         raise XDMSessionExpiredError(
-            f"Maritime x-sidecar {err_kind} for {account_id}: {resp.get('detail') or resp.get('error') or 're-login via noVNC'}"
+            f"Maritime x-sidecar {err_kind} for {account_id}: {safe_detail}"
         )
     if resp.get("ok") is not True or resp.get("delivered") is not True:
-        raise XDMDriverError(
-            str(resp.get("error") or resp.get("detail") or "Maritime x-sidecar delivery unconfirmed")
-        )
+        safe_err = _redact_x_error_text(
+            resp_detail_raw or "Maritime x-sidecar delivery unconfirmed",
+            extra_secrets=extra_secrets,
+            proxy_url=proxy_url,
+        )[:300]
+        raise XDMDriverError(safe_err)
     return {
         "ok": True,
         "delivered": True,
@@ -923,12 +1261,15 @@ def record_x_dm_sidecar_report(
     except (TypeError, ValueError):
         lead_id = None
 
+    if lead_id is not None:
+        lead_id = _verified_existing_lead_id(conn, lead_id)
+
     if event == "replied" and lead_id is None and handle:
-        lead_id = _resolve_lead_id_for_x_handle(conn, handle)
+        lead_id = _verified_existing_lead_id(conn, _resolve_lead_id_for_x_handle(conn, handle))
 
     dm_text = str(payload.get("dm_text") or payload.get("snippet") or "").strip()
     ext_id = str(payload.get("message_id") or payload.get("external_id") or "").strip() or None
-    err_detail = str(payload.get("error") or payload.get("detail") or "").strip()
+    err_detail = _redact_x_error_text(str(payload.get("error") or payload.get("detail") or "").strip())
 
     db_status = (
         "sent"
@@ -942,6 +1283,72 @@ def record_x_dm_sidecar_report(
         if event in ("session_expired", "challenge_blocked")
         else (err_detail[:500] if err_detail else None)
     )
+
+    if event == "replied":
+        norm_h = handle.strip().lstrip("@").lower() if handle else ""
+        if _has_active_x_dm_reply_stop(conn, lead_id=lead_id, x_handle=handle):
+            return {
+                "ok": True,
+                "deduped": True,
+                "event": event,
+                "account_id": account_id,
+                "x_handle": handle or None,
+                "lead_id": lead_id,
+                "global_stop": {
+                    "ok": True,
+                    "deduped": True,
+                    "lead_id": lead_id,
+                    "x_handle": norm_h or None,
+                    "reason": "x_dm_replied",
+                    "source_channel": "x_dm",
+                },
+            }
+
+    if event == "sent":
+        sent_deduped, _disp_id, lead_id = _record_sent_x_dm_dispatch(
+            conn,
+            account_id=account_id,
+            lead_id=lead_id,
+            x_handle=handle,
+            dm_text=dm_text,
+            external_id=ext_id,
+            sent_date=today,
+            now=now,
+        )
+        if lead_id is not None and not _has_lead_event_for_external_id(
+            conn, lead_id, "x_dm_sent", ext_id
+        ):
+            record_lead_event(
+                conn,
+                lead_id,
+                "x_dm_sent",
+                f"Maritime x-sidecar [sent] @{handle or account_id}",
+                {
+                    "account_id": account_id,
+                    "x_handle": handle or None,
+                    "external_id": ext_id,
+                    "event": event,
+                    "error": err_text,
+                    "channel": "x_dm",
+                    "transport": "maritime_x_sidecar",
+                    "pre_warm_liked": bool(payload.get("pre_warm_liked", False)),
+                },
+                created_at=now,
+                commit=False,
+            )
+        conn.commit()
+        sent_res: dict[str, Any] = {
+            "ok": True,
+            "event": event,
+            "account_id": account_id,
+            "x_handle": handle or None,
+            "lead_id": lead_id,
+            "global_stop": None,
+        }
+        if sent_deduped:
+            sent_res["deduped"] = True
+        return sent_res
+
     if handle:
         conn.execute(
             """
@@ -953,6 +1360,7 @@ def record_x_dm_sidecar_report(
         )
 
     global_stop_res: dict[str, Any] | None = None
+    alert_persisted = False
     if event == "replied":
         norm_h = handle.strip().lstrip("@").lower() if handle else ""
         if lead_id is not None:
@@ -1016,32 +1424,42 @@ def record_x_dm_sidecar_report(
                 "stopped_x_rows": stopped_x_rows,
                 "stopped_channels": ["x_dm"] if stopped_x_rows > 0 else [],
             }
-    elif lead_id is not None:
-        ev_type = (
-            "x_dm_sent"
-            if event == "sent"
-            else "x_dm_session_expired"
-            if event in ("session_expired", "challenge_blocked")
-            else "x_dm_failed"
-        )
-        record_lead_event(
-            conn,
-            lead_id,
-            ev_type,
-            f"Maritime x-sidecar [{event}] @{handle or account_id}",
-            {
-                "account_id": account_id,
-                "x_handle": handle or None,
-                "external_id": ext_id,
-                "event": event,
-                "error": err_text,
-                "pre_warm_liked": bool(payload.get("pre_warm_liked", False)),
-            },
-            created_at=now,
-            commit=False,
-        )
+    else:
+        if event in ("session_expired", "challenge_blocked"):
+            _append_x_sidecar_session_alert(
+                conn,
+                event=event,
+                account_id=account_id,
+                x_handle=handle or None,
+                lead_id=lead_id,
+                detail=err_text,
+                now=now,
+            )
+            alert_persisted = True
+        if lead_id is not None:
+            ev_type = (
+                "x_dm_session_expired"
+                if event in ("session_expired", "challenge_blocked")
+                else "x_dm_failed"
+            )
+            record_lead_event(
+                conn,
+                lead_id,
+                ev_type,
+                f"Maritime x-sidecar [{event}] @{handle or account_id}",
+                {
+                    "account_id": account_id,
+                    "x_handle": handle or None,
+                    "external_id": ext_id,
+                    "event": event,
+                    "error": err_text,
+                    "pre_warm_liked": bool(payload.get("pre_warm_liked", False)),
+                },
+                created_at=now,
+                commit=False,
+            )
     conn.commit()
-    return {
+    res_payload: dict[str, Any] = {
         "ok": True,
         "event": event,
         "account_id": account_id,
@@ -1049,6 +1467,9 @@ def record_x_dm_sidecar_report(
         "lead_id": lead_id,
         "global_stop": global_stop_res,
     }
+    if alert_persisted:
+        res_payload["alert_persisted"] = True
+    return res_payload
 
 
 def _count_account_sent_today(
@@ -1365,27 +1786,22 @@ def run_x_dm_wave(
                 result["per_account_counts"].get(item["account_id"], 0) + 1
             )
             if conn is not None:
-                conn.execute(
-                    """
-                    INSERT INTO x_dm_dispatches (
-                        account_id, lead_id, x_handle, dm_text, status, external_id, sent_date, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?)
-                    """,
-                    (
-                        item["account_id"],
-                        item["lead_id"],
-                        item["x_handle"],
-                        item["dm_text"],
-                        ext_id,
-                        today,
-                        now,
-                        now,
-                    ),
+                _sent_deduped, _disp_id, effective_lead_id = _record_sent_x_dm_dispatch(
+                    conn,
+                    account_id=item["account_id"],
+                    lead_id=item["lead_id"],
+                    x_handle=item["x_handle"],
+                    dm_text=item["dm_text"],
+                    external_id=ext_id,
+                    sent_date=today,
+                    now=now,
                 )
-                if item["lead_id"] is not None:
+                if effective_lead_id is not None and not _has_lead_event_for_external_id(
+                    conn, effective_lead_id, "x_dm_sent", ext_id
+                ):
                     record_lead_event(
                         conn,
-                        item["lead_id"],
+                        effective_lead_id,
                         "x_dm_sent",
                         f"Отправлен X DM @{item['x_handle']} с аккаунта {item['account_id']}",
                         {
@@ -1404,9 +1820,11 @@ def run_x_dm_wave(
             if item["account_id"] not in result["session_expired_accounts"]:
                 result["session_expired_accounts"].append(item["account_id"])
             result["failed"] += 1
-            err_msg = f"@{item['x_handle']} ({item['account_id']}): {exc}"
+            safe_exc = _redact_x_error_text(str(exc), proxy_url=item.get("proxy_url"))
+            err_msg = f"@{item['x_handle']} ({item['account_id']}): {safe_exc}"
             result["errors"].append(err_msg)
             if conn is not None:
+                safe_lead_id = _verified_existing_lead_id(conn, item["lead_id"])
                 conn.execute(
                     """
                     INSERT INTO x_dm_dispatches (
@@ -1415,10 +1833,10 @@ def run_x_dm_wave(
                     """,
                     (
                         item["account_id"],
-                        item["lead_id"],
+                        safe_lead_id,
                         item["x_handle"],
                         item["dm_text"],
-                        f"session_expired: {exc}"[:500],
+                        f"session_expired: {safe_exc}"[:500],
                         today,
                         now,
                         now,
@@ -1427,9 +1845,11 @@ def run_x_dm_wave(
                 conn.commit()
         except Exception as exc:
             result["failed"] += 1
-            err_msg = f"@{item['x_handle']} ({item['account_id']}): {exc}"
+            safe_exc = _redact_x_error_text(str(exc), proxy_url=item.get("proxy_url"))
+            err_msg = f"@{item['x_handle']} ({item['account_id']}): {safe_exc}"
             result["errors"].append(err_msg)
             if conn is not None:
+                safe_lead_id = _verified_existing_lead_id(conn, item["lead_id"])
                 conn.execute(
                     """
                     INSERT INTO x_dm_dispatches (
@@ -1438,10 +1858,10 @@ def run_x_dm_wave(
                     """,
                     (
                         item["account_id"],
-                        item["lead_id"],
+                        safe_lead_id,
                         item["x_handle"],
                         item["dm_text"],
-                        str(exc)[:500],
+                        safe_exc[:500],
                         today,
                         now,
                         now,

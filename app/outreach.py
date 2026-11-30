@@ -557,6 +557,36 @@ def is_cold_email_enabled() -> bool:
     )
 
 
+def _is_wa_cold_phone_eligible(phone: str | None) -> bool:
+    """Return True iff `phone` is non-empty and NOT a cold-blocked US/NANPA (+1) number."""
+    raw = str(phone or "").strip()
+    if not raw:
+        return False
+    try:
+        from app.whatsapp_gateway import is_us_cold_wa_blocked
+
+        us_blocked, reason = is_us_cold_wa_blocked(raw)
+        return (not us_blocked) and (reason != "empty_phone")
+    except ImportError:
+        digits = re.sub(r"\D", "", raw)
+        while True:
+            if digits.startswith("011") and len(digits) >= 13:
+                digits = digits[3:]
+                continue
+            if digits.startswith("00") and len(digits) >= 12:
+                digits = digits[2:]
+                continue
+            break
+        if not digits:
+            return False
+        compact = re.sub(r"[\s\-().]+", "", raw)
+        has_plus_one = compact.startswith(("+1", "+001", "+0111"))
+        is_nanpa = (len(digits) == 11 and digits.startswith("1")) or (
+            has_plus_one and len(digits) >= 10 and digits.startswith("1")
+        )
+        return not is_nanpa
+
+
 def _enqueue_paid_stars_multichannel_fallback(
     conn,
     rec: Mapping[str, Any],
@@ -609,11 +639,12 @@ def _enqueue_paid_stars_multichannel_fallback(
     fallback_channels: list[str] = []
     warmbly_result: dict[str, Any] | None = None
     # Priority 1: live messenger channels (WhatsApp non-US -> X DM Maritime sidecar queue)
-    if phone:
+    wa_phone_eligible = _is_wa_cold_phone_eligible(phone)
+    if wa_phone_eligible:
         fallback_channels.append("whatsapp")
     if x_handle:
         fallback_channels.append("x_dm")
-    # Priority 2: email-only leads -> bridge enrichment for X/WA/personal TG + email_backlog
+    # Priority 2: email-only (or US-blocked +1 phone + email) leads -> bridge enrichment + email_backlog
     # Cold Email (Warmbly) is invoked ONLY when CRMTG_COLD_EMAIL_ENABLED=1.
     if email:
         if is_cold_email_enabled():
@@ -641,7 +672,7 @@ def _enqueue_paid_stars_multichannel_fallback(
             except Exception as exc:
                 logger.warning("Warmbly fallback enqueue failed for lead_id=%s: %s", lead_id, exc)
         else:
-            if not phone and not x_handle:
+            if not wa_phone_eligible and not x_handle:
                 fallback_channels.append("messenger_bridge_enrichment")
             fallback_channels.append("email_backlog")
             warmbly_result = {
