@@ -220,15 +220,56 @@ function normalizeAbReport(data: AbRp100AnalyticsResponse | null): {
   };
 }
 
+type AbRp100AnalyticsCompat = AbRp100AnalyticsResponse & {
+  weights?: Record<string, number>;
+  rp100?: (NonNullable<AbRp100AnalyticsResponse["rp100"]> & {
+    weights?: Record<string, number>;
+    source_weights?: Record<string, number>;
+  }) | null;
+  source_weights?: Record<string, number> | Rp100SourceRow[];
+};
+
+function extractRp100WeightMap(data: AbRp100AnalyticsCompat): Record<string, number> {
+  const out: Record<string, number> = {};
+  const candidates: unknown[] = [
+    data.source_weights,
+    data.rp100?.source_weights,
+    data.rp100?.weights,
+    data.weights,
+  ];
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== "object") continue;
+    if (Array.isArray(cand)) {
+      for (const item of cand) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Rp100SourceRow;
+        const key = String(row.lead_source || row.source || "").trim();
+        if (key && row.recommended_quota_weight != null && Number.isFinite(Number(row.recommended_quota_weight))) {
+          out[key] = Number(row.recommended_quota_weight);
+        }
+      }
+    } else {
+      for (const [k, v] of Object.entries(cand as Record<string, unknown>)) {
+        if (v != null && typeof v !== "object" && Number.isFinite(Number(v))) {
+          out[k] = Number(v);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function normalizeRp100Rows(data: AbRp100AnalyticsResponse | null): Rp100SourceRow[] {
   if (!data) return [];
+  const compat = data as AbRp100AnalyticsCompat;
   const raw =
-    data.rp100?.sources ??
-    data.rp100?.rows ??
-    data.source_roi?.sources ??
-    data.source_roi?.rows ??
-    data.sources;
-  const weights = data.source_weights || {};
+    compat.rp100?.sources ??
+    compat.rp100?.rows ??
+    compat.source_roi?.sources ??
+    compat.source_roi?.rows ??
+    compat.sources ??
+    (Array.isArray(compat.source_weights) ? compat.source_weights : undefined);
+  const weights = extractRp100WeightMap(compat);
   const list: Rp100SourceRow[] = [];
   if (Array.isArray(raw)) {
     for (const row of raw) {
@@ -238,17 +279,27 @@ function normalizeRp100Rows(data: AbRp100AnalyticsResponse | null): Rp100SourceR
         ...row,
         lead_source: srcName,
         recommended_quota_weight:
-          row.recommended_quota_weight ?? (weights[srcName] != null ? Number(weights[srcName]) : undefined),
+          row.recommended_quota_weight != null && Number.isFinite(Number(row.recommended_quota_weight))
+            ? Number(row.recommended_quota_weight)
+            : weights[srcName] != null
+              ? Number(weights[srcName])
+              : undefined,
       });
     }
   } else if (raw && typeof raw === "object") {
     for (const [k, row] of Object.entries(raw)) {
       if (!row || typeof row !== "object") continue;
+      const srcName = String(row.lead_source || row.source || k);
+      const fallbackWeight = weights[srcName] ?? weights[k];
       list.push({
         ...row,
-        lead_source: String(row.lead_source || row.source || k),
+        lead_source: srcName,
         recommended_quota_weight:
-          row.recommended_quota_weight ?? (weights[k] != null ? Number(weights[k]) : undefined),
+          row.recommended_quota_weight != null && Number.isFinite(Number(row.recommended_quota_weight))
+            ? Number(row.recommended_quota_weight)
+            : fallbackWeight != null
+              ? Number(fallbackWeight)
+              : undefined,
       });
     }
   }
@@ -1501,12 +1552,19 @@ export function OutreachV7() {
                               : null;
                         const spamHits = Number(row.spambot_hits ?? 0) + Number(row.peer_flood_hits ?? 0);
                         const cooldown = row.cooldown_until ? formatSentStamp(row.cooldown_until) : "";
-                        const healthStr = String(row.health || row.health_status || row.status || "ok").toLowerCase();
-                        const isDeadOrWarn =
+                        const healthStr = String(row.health || row.health_status || row.status || "ok").trim().toLowerCase();
+                        const isHealthyStatus =
+                          healthStr === "active" ||
+                          healthStr === "ok" ||
+                          healthStr === "healthy" ||
+                          healthStr === "connected";
+                        const isDangerStatus =
                           healthStr === "frozen" ||
                           healthStr === "unauthorized" ||
                           healthStr === "banned" ||
-                          healthStr === "dead" ||
+                          healthStr === "dead";
+                        const isDeadOrWarn =
+                          isDangerStatus ||
                           healthStr === "cooldown" ||
                           Boolean(row.unread_drop_flagged);
                         const busyThis = failoverBusyId === accId;
@@ -1521,12 +1579,10 @@ export function OutreachV7() {
                                 {row.phone && displayAcc !== row.phone ? (
                                   <span className="v7-matrix-sub">{row.phone}</span>
                                 ) : null}
-                                {healthStr && healthStr !== "ok" && healthStr !== "healthy" && healthStr !== "connected" ? (
+                                {healthStr ? (
                                   <span
                                     className={`status-chip-sm ${
-                                      healthStr === "frozen" || healthStr === "unauthorized" || healthStr === "banned"
-                                        ? "danger"
-                                        : "warn"
+                                      isHealthyStatus ? "ok" : isDangerStatus ? "danger" : "warn"
                                     }`}
                                   >
                                     {healthStr}

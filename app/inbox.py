@@ -14,6 +14,7 @@ import sqlite3
 import struct
 import subprocess
 import time
+from urllib.parse import unquote
 import wave
 import weakref
 
@@ -75,6 +76,115 @@ from app.tg_interactions import (
 
 logger = logging.getLogger(__name__)
 _PERSONAL_HYGIENE_ERRORS = PERSONAL_HYGIENE_ERRORS
+_AUTO_STT_MEDIA_TYPES = ("voice", "video_note", "audio")
+_MAX_AUTO_STT_MEDIA_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def _resolve_safe_inbox_media_file(raw_ref: str | os.PathLike | None) -> Path | None:
+    """Safely resolve a local media_url or media_path inside INBOX_MEDIA_DIR."""
+    if raw_ref is None:
+        return None
+    raw = str(raw_ref).strip()
+    if not raw:
+        return None
+    if "?" in raw:
+        raw = raw.split("?", 1)[0]
+    if "#" in raw:
+        raw = raw.split("#", 1)[0]
+    raw = unquote(raw).strip()
+    if not raw or "\x00" in raw or "://" in raw:
+        return None
+
+    try:
+        media_root = Path(INBOX_MEDIA_DIR).resolve()
+    except OSError:
+        return None
+
+    candidates: list[Path] = []
+    if raw.startswith("/media/inbox/"):
+        rel = raw[len("/media/inbox/"):].lstrip("/")
+        if rel:
+            candidates.append(media_root / rel)
+    else:
+        p = Path(raw)
+        if p.is_absolute():
+            candidates.append(p)
+        else:
+            norm_raw = raw.replace("\\", "/").lstrip("./")
+            if norm_raw.startswith("data/inbox_media/"):
+                rel = norm_raw[len("data/inbox_media/"):].lstrip("/")
+                if rel:
+                    candidates.append(media_root / rel)
+            candidates.append(media_root / p)
+            candidates.append(p)
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved == media_root:
+            continue
+        try:
+            if not resolved.is_relative_to(media_root):
+                continue
+        except ValueError:
+            continue
+        if not resolved.is_file():
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            continue
+        if 0 < size <= _MAX_AUTO_STT_MEDIA_BYTES:
+            return resolved
+    return None
+
+
+def _resolve_inbound_stt_media(
+    message: dict,
+    fields: dict,
+    *,
+    dialog_id: int,
+    tg_mid: int | None,
+) -> tuple[bytes | None, str]:
+    """Return (audio_bytes, filename) from media_bytes or safe local inbox_media file."""
+    mtype = str(fields.get("media_type") or "").strip().lower()
+    default_name = (
+        "video_note.mp4"
+        if mtype == "video_note"
+        else ("audio.mp3" if mtype == "audio" else "voice.ogg")
+    )
+    explicit_name = str(fields.get("media_filename") or "").strip()
+
+    raw_bytes = message.get("media_bytes")
+    if isinstance(raw_bytes, (bytes, bytearray, memoryview)) and len(raw_bytes) > 0:
+        data = bytes(raw_bytes)
+        if len(data) <= _MAX_AUTO_STT_MEDIA_BYTES:
+            return data, (explicit_name or default_name)
+
+    local_file: Path | None = None
+    for ref in (fields.get("media_url"), message.get("media_url"), message.get("media_path")):
+        local_file = _resolve_safe_inbox_media_file(ref)
+        if local_file is not None:
+            break
+
+    if local_file is None and tg_mid is not None:
+        for ext in (".ogg", ".mp4", ".wav", ".mp3", ".webm", ".m4a"):
+            cand = _resolve_safe_inbox_media_file(f"dlg{int(dialog_id)}_msg{int(tg_mid)}{ext}")
+            if cand is not None:
+                local_file = cand
+                break
+
+    if local_file is not None:
+        try:
+            data = local_file.read_bytes()
+            if 0 < len(data) <= _MAX_AUTO_STT_MEDIA_BYTES:
+                return data, (explicit_name or local_file.name or default_name)
+        except OSError as exc:
+            logger.debug("Failed reading inbound media file %s for auto-STT: %s", local_file, exc)
+
+    return None, (explicit_name or default_name)
 
 
 def _ensure_v7_message_columns(conn) -> None:
@@ -2048,17 +2158,36 @@ def apply_incoming(conn, account_id: int, message: dict, opener=None) -> dict:
                                     commit=False,
                                 )
                             elif (
-                                str(fields.get("media_type") or "").strip().lower() in ("voice", "video_note")
-                                and message.get("media_bytes")
+                                str(fields.get("media_type") or "").strip().lower() in _AUTO_STT_MEDIA_TYPES
                                 and mid is not None
                             ):
-                                maybe_auto_transcribe_message(
-                                    conn,
-                                    int(row["id"]),
-                                    int(mid),
-                                    bytes(message["media_bytes"]),
-                                    filename=str(fields.get("media_filename") or "voice.ogg"),
+                                stt_bytes, stt_filename = _resolve_inbound_stt_media(
+                                    message,
+                                    fields,
+                                    dialog_id=int(row["id"]),
+                                    tg_mid=int(mid),
                                 )
+                                if stt_bytes:
+                                    msg_db_row = conn.execute(
+                                        """
+                                        SELECT id FROM messages
+                                        WHERE dialog_id = ? AND telegram_message_id = ?
+                                        LIMIT 1
+                                        """,
+                                        (int(row["id"]), int(mid)),
+                                    ).fetchone()
+                                    target_msg_id = (
+                                        int(msg_db_row["id"])
+                                        if msg_db_row is not None
+                                        else int(mid)
+                                    )
+                                    maybe_auto_transcribe_message(
+                                        conn,
+                                        int(row["id"]),
+                                        target_msg_id,
+                                        stt_bytes,
+                                        filename=stt_filename,
+                                    )
                 except Exception as exc:
                     logger.debug("Wave C AI intent triage skipped in apply_incoming: %s", exc)
 
