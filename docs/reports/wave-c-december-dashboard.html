@@ -1,0 +1,1175 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SoftUGC CRM — Декабрьский запуск (3 канала + Maritime x-sidecar)</title>
+  <link rel="icon" href="data:," />
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0b0e14;
+      --content: #10151f;
+      --card: #121722;
+      --border: #242c3d;
+      --card-border: #242c3d;
+      --foreground: #e8edf7;
+      --muted-foreground: #94a3b8;
+      --code-foreground: #93c5fd;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #ef4444;
+      --chart-1: #3b82f6;
+      --chart-2: #22c55e;
+      --chart-3: #f59e0b;
+      --chart-4: #a855f7;
+    }
+    html.light {
+      --background: #f5f7fb;
+      --content: #ffffff;
+      --card: #ffffff;
+      --border: #dde3ee;
+      --card-border: #dde3ee;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --code-foreground: #1d4ed8;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #2563eb;
+      --chart-2: #16a34a;
+      --chart-3: #d97706;
+      --chart-4: #9333ea;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--background);
+      color: var(--foreground);
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .node-card {
+      transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .node-card:hover {
+      transform: translateY(-1px);
+      border-color: var(--primary);
+    }
+    .node-card.active-node {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 30%, transparent);
+    }
+    .node-card.node-disabled {
+      border-style: dashed;
+      opacity: 0.84;
+    }
+    .bar-col { transition: opacity 120ms ease; }
+    .bar-col:hover { opacity: 0.88; }
+    .pill-ok {
+      background: color-mix(in srgb, var(--success) 16%, transparent);
+      color: var(--success);
+      border: 1px solid color-mix(in srgb, var(--success) 38%, transparent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .pill-warn {
+      background: color-mix(in srgb, var(--warning) 16%, transparent);
+      color: var(--warning);
+      border: 1px solid color-mix(in srgb, var(--warning) 38%, transparent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .pill-err {
+      background: color-mix(in srgb, var(--error) 16%, transparent);
+      color: var(--error);
+      border: 1px solid color-mix(in srgb, var(--error) 38%, transparent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .pill-info {
+      background: color-mix(in srgb, var(--primary) 16%, transparent);
+      color: var(--primary);
+      border: 1px solid color-mix(in srgb, var(--primary) 38%, transparent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .pill-muted {
+      background: color-mix(in srgb, var(--muted-foreground) 14%, transparent);
+      color: var(--muted-foreground);
+      border: 1px solid color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .soft-box {
+      background: color-mix(in srgb, var(--foreground) 4%, transparent);
+    }
+  </style>
+</head>
+<body class="antialiased m-0 p-0">
+  <div class="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+
+    <!-- HEADER -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 flex flex-col gap-4">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="pill-info text-xs font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap">SoftUGC · Wave C · Декабрь (3 канала)</span>
+            <span class="pill-ok text-xs font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap">Maritime x-sidecar · +995 GE · Gate AA+AB</span>
+            <span class="pill-muted text-xs font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap">Cold Email выкл. до февраля ($0)</span>
+            <span class="pill-warn text-xs font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap">Припарковано в PR #11 · прод ждёт аппрува</span>
+          </div>
+          <h1 class="text-xl sm:text-2xl font-bold tracking-tight text-[var(--foreground)]">
+            Лидогенерация и CRM SoftUGC: прод сейчас vs декабрьский план (3 канала)
+          </h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] max-w-3xl">
+            Живые цифры прод-БД <code class="font-mono text-xs text-[var(--code-foreground)]">softugc-v2</code> (30 ноя 2026) и зафиксированная конфигурация запуска на декабрь: <strong>Telegram 10 Premium</strong> (8 US/UK/EU/TR + <code class="font-mono text-xs text-[var(--code-foreground)]">+90</code> + <code class="font-mono text-xs text-[var(--code-foreground)]">+995</code> GE), <strong>WhatsApp non-US (2 SIM)</strong> и <strong>X Blue DM через Maritime <code class="font-mono text-xs text-[var(--code-foreground)]">x-sidecar</code> (3 акка)</strong>. Cold Email (<code class="font-mono text-xs text-[var(--code-foreground)]">Warmbly</code>) выключен до февраля (<code class="font-mono text-xs text-[var(--code-foreground)]">$0</code>).
+          </p>
+        </div>
+        <div class="flex flex-col items-end text-right shrink-0 gap-1">
+          <button id="theme-toggle" class="px-2.5 py-1 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer whitespace-nowrap">
+            Светлая тема
+          </button>
+          <span class="text-xs text-[var(--muted-foreground)] mt-1">Декабрь · Старт-тест (3 канала)</span>
+          <span class="text-lg font-bold text-[var(--foreground)] tabular-nums">~192 лидов/д · ~246 касаний/д</span>
+          <span class="text-xs font-medium" style="color: var(--success)">~$110–200 разово · ~$225–355/мес · $0 почта</span>
+        </div>
+      </div>
+
+      <!-- NAVIGATION TABS -->
+      <nav class="flex flex-wrap gap-2 pt-2 border-t border-[var(--border)]" role="tablist">
+        <button class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer" role="tab" aria-selected="true" data-tab="now">
+          1. Как сейчас на проде (живые цифры)
+        </button>
+        <button class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer" role="tab" aria-selected="false" data-tab="pipeline">
+          2. Декабрьский конвейер (3 канала + x-sidecar)
+        </button>
+        <button class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer" role="tab" aria-selected="false" data-tab="diff">
+          3. Было → Стало (Wave C + Декабрь)
+        </button>
+        <button class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer" role="tab" aria-selected="false" data-tab="calc">
+          4. Калькулятор и бюджет (Старт-тест)
+        </button>
+      </nav>
+    </header>
+
+    <!-- TAB 1: CURRENT PROD STATE (EXACT LIVE NUMBERS FROM softugc-v2) -->
+    <section id="tab-now" class="space-y-5">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-[var(--muted-foreground)]">Сбор лидов / день</span>
+            <span class="pill-warn text-xs px-2 py-0.5 rounded-full whitespace-nowrap">просадка 3д</span>
+          </div>
+          <div class="text-2xl font-bold tabular-nums">45.6 <span class="text-xs font-normal text-[var(--muted-foreground)]">ср. 7д</span></div>
+          <div class="text-xs text-[var(--muted-foreground)]">Последние 3 дня: <strong class="text-[var(--foreground)]">7 / 15 / 38</strong> (ср. 20/день). Всего в БД: <strong class="text-[var(--foreground)]">709</strong>.</div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-[var(--muted-foreground)]">Отправки / день (7д)</span>
+            <span class="pill-err text-xs px-2 py-0.5 rounded-full whitespace-nowrap">pending = 0</span>
+          </div>
+          <div class="text-2xl font-bold tabular-nums">28.1 <span class="text-xs font-normal text-[var(--muted-foreground)]">сообщ./день</span></div>
+          <div class="text-xs text-[var(--muted-foreground)]">Сегодня: <strong class="text-[var(--foreground)]">48</strong>. Очереди <code class="font-mono text-xs">C#22 Whales</code> и <code class="font-mono text-xs">C#21 OFM</code> пустые.</div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-[var(--muted-foreground)]">Пул TG-аккаунтов</span>
+            <span class="pill-err text-xs px-2 py-0.5 rounded-full whitespace-nowrap">33% упало</span>
+          </div>
+          <div class="text-2xl font-bold tabular-nums">6 / 9 <span class="text-xs font-normal text-[var(--muted-foreground)]">живы</span></div>
+          <div class="text-xs text-[var(--muted-foreground)]">4 из 6 живых — <strong style="color: var(--error)">+7 CIS</strong> (5.5% отклик vs 22.7% у +90 TR). 3 мертвы.</div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-[var(--muted-foreground)]">Простаивает в БД</span>
+            <span class="pill-warn text-xs px-2 py-0.5 rounded-full whitespace-nowrap">0 касаний</span>
+          </div>
+          <div class="text-2xl font-bold tabular-nums">726+ <span class="text-xs font-normal text-[var(--muted-foreground)]">контактов</span></div>
+          <div class="text-xs text-[var(--muted-foreground)]"><strong class="text-[var(--foreground)]">319</strong> Email · <strong class="text-[var(--foreground)]">175</strong> Phone · <strong class="text-[var(--foreground)]">232+</strong> X/Social · <strong class="text-[var(--foreground)]">346</strong> голосовых без STT.</div>
+        </div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-bold text-[var(--foreground)]">Динамика на проде за 15 дней (16–30 ноя 2026)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Наведи на любой столбец — покажет точное число собранных лидов, отправок и расход на обогащение. Таймер <code class="font-mono text-xs">crmtg-leadgen.timer</code> ходит раз в 3 часа.</p>
+          </div>
+          <div class="flex items-center gap-1.5" id="chart-mode-btns">
+            <button data-mode="both" class="chart-mode-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer">Лиды + Отправки</button>
+            <button data-mode="leads" class="chart-mode-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer">Только лиды</button>
+            <button data-mode="sent" class="chart-mode-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer">Только отправки</button>
+          </div>
+        </div>
+
+        <div id="daily-tooltip" class="soft-box border border-[var(--border)] rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+          <span class="text-[var(--muted-foreground)]">Наведи курсор на любой день на графике:</span>
+          <span class="font-mono tabular-nums text-[var(--foreground)]">30 ноя: 38 лидов собрано · 48 отправок · $0.35 обогащение</span>
+        </div>
+
+        <div id="daily-chart" class="w-full overflow-x-auto pb-1"></div>
+
+        <div class="flex flex-wrap items-center gap-4 text-xs text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)]">
+          <span class="flex items-center gap-1.5"><span class="inline-block w-3 h-3 rounded-sm" style="background: var(--chart-1)"></span>Собрано лидов в БД</span>
+          <span class="flex items-center gap-1.5"><span class="inline-block w-3 h-3 rounded-sm" style="background: var(--chart-2)"></span>Отправлено сообщений (TG)</span>
+          <span class="ml-auto font-mono text-[var(--foreground)]">Траты на обогащение (7д): $0.05 – $1.73/день (лимит почти не используется)</span>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-bold">Откуда приходят лиды сейчас (за 7 дней)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Критическая зависимость от 1 источника: 60%+ даёт <code class="font-mono text-xs">meta_ads</code>.</p>
+            </div>
+            <span class="pill-warn text-xs px-2 py-0.5 rounded-full whitespace-nowrap">1 жила тянет всё</span>
+          </div>
+          <div id="sources-bars" class="space-y-2 pt-1"></div>
+          <div class="soft-box border border-[var(--border)] rounded-lg p-3 text-xs text-[var(--muted-foreground)] space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">Главные утечки текущего пайплайна → как закрываем в декабре:</div>
+            <div>• <strong>Незадействованные каналы:</strong> 175 телефонов и 232+ X-профилей идут в WA non-US (2 SIM) и X Blue (<code class="font-mono text-xs">x-sidecar</code>); 319 email-only уходят в дожим на X/WA/TG + <code class="font-mono text-xs">email_backlog</code> до февраля.</div>
+            <div>• <strong>Грязный таргет в TG:</strong> раньше пролетали каналы/группы (83 ошибки <code class="font-mono text-xs">You can't write in this chat</code>) и угаданные фейк-хендлы → жёсткий Private-DM-Only Gate.</div>
+            <div>• <strong>Узкий поиск ЛПР:</strong> тратится ~$0.35/день вместо стартового бюджета <code class="font-mono text-xs">$5–10/день</code> (база <code class="font-mono text-xs">$8/д</code>) на точечный ICP-поиск.</div>
+          </div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-bold">Текущий пул TG-аккаунтов на проде (9 шт.)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Почему просел reply rate и почему упали 3 аккаунта.</p>
+            </div>
+            <span class="pill-err text-xs px-2 py-0.5 rounded-full whitespace-nowrap">3 мертвы · 4 на +7</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+                  <th class="py-1.5 pr-2 font-medium">Аккаунт</th>
+                  <th class="py-1.5 pr-2 font-medium">SIM</th>
+                  <th class="py-1.5 pr-2 font-medium">Статус</th>
+                  <th class="py-1.5 pr-2 font-medium">Сегодня</th>
+                  <th class="py-1.5 font-medium">Диагноз</th>
+                </tr>
+              </thead>
+              <tbody id="prod-accounts-tbody" class="divide-y divide-[var(--border)]"></tbody>
+            </table>
+          </div>
+          <div class="soft-box border border-[var(--border)] rounded-lg p-3 text-xs text-[var(--muted-foreground)]">
+            <strong class="text-[var(--foreground)]">Факт из форензики прода:</strong> турецкий номер <code class="font-mono text-xs">+90 (#39)</code> на EN-китах дал <strong style="color: var(--success)">22.7%</strong> read/reply, а <code class="font-mono text-xs">+7</code> — всего <strong style="color: var(--error)">5.5%</strong>. В декабре <code class="font-mono text-xs">+7 CIS</code> заблокированы для EN/GCC; <code class="font-mono text-xs">+90 TR</code> и <code class="font-mono text-xs">+995 GE</code> разрешены и дополняются 8 US/UK/EU/TR TG Premium (итого <strong class="text-[var(--foreground)]">10 Premium</strong>).
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: INTERACTIVE PIPELINE DIAGRAM (DECEMBER 3-CHANNEL + MARITIME X-SIDECAR) -->
+    <section id="tab-pipeline" class="hidden space-y-5">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-bold">Декабрьский конвейер: 3 активных канала + Maritime x-sidecar (без Cold Email)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Кликни на любой блок — снизу откроется подробный разбор: что было сломано, как работает в декабрьской конфигурации и какой модуль отвечает.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="pill-ok text-xs font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap">3 канала: TG · WA · X Blue</span>
+            <span class="pill-muted text-xs font-semibold px-2.5 py-0.5 rounded-full whitespace-nowrap">Email OFF до фев ($0)</span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-3 items-stretch">
+          <!-- STAGE 1 -->
+          <div class="soft-box border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-bold uppercase tracking-wider" style="color: var(--chart-1)">Этап 1 · Сбор (10+ жил)</span>
+              <span class="text-xs font-mono text-[var(--muted-foreground)] whitespace-nowrap">~192+/д</span>
+            </div>
+            <button class="node-card active-node w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="dex">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">DEXScreener Boosts</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">$0</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Токены с платной рекламой → прямой TG/X</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="rootdata">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">RootData / DefiLlama</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">$0</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Свежие раунды $500k+ за 7–30 дней</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="apollo">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">treg Apollo ICP Vein</span>
+                <span class="pill-info text-xs px-1.5 py-0.5 rounded whitespace-nowrap">$5–10/д</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Декабрь база $8/д ($150–250/м) · кап $25/д</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="meta_fg">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Meta Fatigue + Follower</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">$0</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Креативы &gt;21д + отд. таймер X-графа</div>
+            </button>
+          </div>
+
+          <!-- STAGE 2 -->
+          <div class="soft-box border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-bold uppercase tracking-wider" style="color: var(--chart-2)">Этап 2 · Обогащение &amp; Фильтр</span>
+              <span class="text-xs font-mono text-[var(--muted-foreground)] whitespace-nowrap">0 мусора</span>
+            </div>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="waterfall">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Waterfall + WAHA Bridge</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">Docker $0</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">TG → WA non-US → X → <code class="font-mono">email_backlog</code></div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="private_dm">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Private-DM-Only Gate</span>
+                <span class="pill-err text-xs px-1.5 py-0.5 rounded whitespace-nowrap">Hard Lock</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">0 каналов/групп/ботов и 0 угаданных хендлов</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="stars_route">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Pre-Flight Stars Router</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">$0 Stars</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">premium_only → Premium · stars → WA / X / backlog</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="canary">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Rule 5 Canary = 5</span>
+                <span class="pill-warn text-xs px-1.5 py-0.5 rounded whitespace-nowrap">Safety</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Сначала превью 5 реальных лидов → потом старт</div>
+            </button>
+          </div>
+
+          <!-- STAGE 3 -->
+          <div class="soft-box border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-bold uppercase tracking-wider" style="color: var(--chart-3)">Этап 3 · 3 активных канала</span>
+              <span class="text-xs font-mono text-[var(--muted-foreground)] whitespace-nowrap">Global Stop</span>
+            </div>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="tg_pool">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Telegram · 10 Premium</span>
+                <span class="pill-info text-xs px-1.5 py-0.5 rounded whitespace-nowrap">~170/д</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">8 US/UK/EU/TR + +90 + +995 GE · A vs @Dre_Ghost_</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="wa_non_us">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">WhatsApp non-US · 2 SIM</span>
+                <span class="pill-info text-xs px-1.5 py-0.5 rounded whitespace-nowrap">~40/д</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Блок +1/001/011 · Error 463 стоп · WAHA $0</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="x_sidecar">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">X Blue · Maritime x-sidecar</span>
+                <span class="pill-info text-xs px-1.5 py-0.5 rounded whitespace-nowrap">3 акк · ~36/д</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Headed Xvfb + noVNC · pre-warm like + @Dre_Ghost_</div>
+            </button>
+            <button class="node-card node-disabled w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="warmbly_off">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold text-[var(--muted-foreground)]">Cold Email (Warmbly)</span>
+                <span class="pill-muted text-xs px-1.5 py-0.5 rounded whitespace-nowrap">Выкл. до фев · $0</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">email-only → дожим X/WA/TG + <code class="font-mono">email_backlog</code></div>
+            </button>
+          </div>
+
+          <!-- STAGE 4 -->
+          <div class="soft-box border border-[var(--border)] rounded-xl p-3 space-y-2.5 flex flex-col">
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-xs font-bold uppercase tracking-wider" style="color: var(--chart-4)">Этап 4 · Inbox &amp; RP100</span>
+              <span class="text-xs font-mono text-[var(--muted-foreground)] whitespace-nowrap">Сеттер → Созвон</span>
+            </div>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="triage_sla">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">AI Triage + 5/15m SLA</span>
+                <span class="pill-err text-xs px-1.5 py-0.5 rounded whitespace-nowrap">Hot Push</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Горячие вверх · 15м → пуш в TG · авто-DNC</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="stt">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">Groq Whisper Авто-STT</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">$2–5/мес</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Расшифровка 346+ голосовых и кружков ($0.04/ч)</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="copilot">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">AI Co-Pilot + Ghosting</span>
+                <span class="pill-info text-xs px-1.5 py-0.5 rounded whitespace-nowrap">@Dre_Ghost_</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Черновик в 1 клик · Send+48h · Rescue 48–72ч</div>
+            </button>
+            <button class="node-card w-full text-left bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 cursor-pointer" data-node="rp100">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-semibold">RP100 &amp; Авто-квоты</span>
+                <span class="pill-ok text-xs px-1.5 py-0.5 rounded whitespace-nowrap">Closed Loop</span>
+              </div>
+              <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Cal.com → выручка/100 → авто-вес 3 каналов</div>
+            </button>
+          </div>
+        </div>
+
+        <!-- VIP OVERLAY NODE (TROJAN DEMO) -->
+        <button class="node-card w-full text-left soft-box border border-[var(--border)] rounded-xl px-4 py-2.5 cursor-pointer flex flex-wrap items-center justify-between gap-2" data-node="trojan">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="pill-warn font-semibold px-2 py-0.5 rounded-full whitespace-nowrap">VIP-слой · ICP ≥ 88</span>
+            <span class="font-bold text-[var(--foreground)]">«Троянский конь» — 10s AI UGC Demo Queue</span>
+            <span class="text-[var(--muted-foreground)]">5–15 кастомных 10-сек сэмплов/день топ-10% китам с пакетным превью-аппрувом в CRM (основной флоу сеттера сохранён 1-в-1).</span>
+          </div>
+          <span class="text-xs font-mono text-[var(--code-foreground)] whitespace-nowrap">Нажми для разбора →</span>
+        </button>
+
+        <div id="node-inspector" class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4 space-y-2.5"></div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div class="space-y-0.5">
+          <div class="font-bold text-[var(--foreground)]">Как система сама себя улучшает каждую неделю (RP100 Loop + Global Reply-Stop)</div>
+          <div class="text-[var(--muted-foreground)]">
+            <span class="text-[var(--foreground)] font-medium">Источник</span> → <span class="text-[var(--foreground)] font-medium">TG / WA / X Blue</span> → <span class="text-[var(--foreground)] font-medium">Ответ / Reply Poller</span> → <span class="text-[var(--foreground)] font-medium">Global Stop всех каналов</span> → <span class="text-[var(--foreground)] font-medium">Созвон (Cal.com)</span> → <span class="text-[var(--foreground)] font-medium">RP100</span> → <span style="color: var(--success)" class="font-semibold">авто-рост квот лучшим жилам</span>.
+          </div>
+        </div>
+        <span class="pill-info px-2.5 py-1 rounded-lg font-mono whitespace-nowrap">CRMTG_COLD_EMAIL_ENABLED=0 до февраля</span>
+      </div>
+    </section>
+
+    <!-- TAB 3: BEFORE vs AFTER TABLE -->
+    <section id="tab-diff" class="hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-bold">Полная сводка: Было на проде → Зафиксировано на декабрь (PR #11)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Закрыто независимым верификатором + security-аудитом + статическими гейтами <code class="font-mono text-xs">Gate AA</code> и <code class="font-mono text-xs">Gate AB</code>.</p>
+          </div>
+          <div class="flex flex-wrap gap-1.5" id="diff-filters">
+            <button data-cat="all" id="diff-count-all" class="diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer">Все</button>
+            <button data-cat="leadgen" class="diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">Лидген</button>
+            <button data-cat="tg" class="diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">Антибан TG</button>
+            <button data-cat="multi" class="diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">3 канала &amp; Sidecar</button>
+            <button data-cat="inbox" class="diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">AI Inbox</button>
+            <button data-cat="sec" class="diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">Безопасность</button>
+          </div>
+        </div>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs border-collapse">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+                <th class="py-2 pr-3 font-medium w-32">Контур</th>
+                <th class="py-2 pr-3 font-medium">Было на проде (боль)</th>
+                <th class="py-2 pr-3 font-medium">Сделано в Wave C · Декабрь (PR #11)</th>
+                <th class="py-2 font-medium w-48">Модуль</th>
+              </tr>
+            </thead>
+            <tbody id="diff-tbody" class="divide-y divide-[var(--border)]"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: INTERACTIVE VOLUME CALCULATOR & ITEMIZED DECEMBER BUDGET -->
+    <section id="tab-calc" class="hidden space-y-5">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-5 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-bold">Калькулятор мощности и бюджет декабрьского старта</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">По умолчанию открыт зафиксированный пресет <strong>«Декабрь: Старт-тест (без почты)»</strong> — двигай ползунки или переключи сценарий.</p>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button id="preset-now" class="preset-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">Сейчас на проде</button>
+            <button id="preset-dec" class="preset-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer">Декабрь: Старт-тест (без почты)</button>
+            <button id="preset-dec-max" class="preset-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">Декабрь: Масштаб 3 канала</button>
+            <button id="preset-feb" class="preset-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer">Февраль+: 4 канала (+Warmbly)</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <!-- LEFT COLUMN: SLIDERS + FREE VEINS + ITEMIZED BUDGET -->
+          <div class="space-y-4">
+            <div class="soft-box border border-[var(--border)] rounded-xl p-4 space-y-3.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-bold text-[var(--foreground)]">Параметры сбора и каналов</span>
+                <span id="calc-mode-pill" class="pill-ok text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap">3 канала · Email OFF</span>
+              </div>
+
+              <label class="block space-y-1">
+                <div class="flex justify-between text-xs gap-2">
+                  <span class="text-[var(--muted-foreground)]">Бюджет <code class="font-mono">treg</code> (Apollo + обогащение, база $5–10/д)</span>
+                  <span id="val-treg" class="font-mono font-bold tabular-nums whitespace-nowrap">$8 / день</span>
+                </div>
+                <input id="in-treg" type="range" min="0" max="30" step="1" value="8" class="w-full accent-[var(--primary)]" />
+              </label>
+
+              <label class="block space-y-1">
+                <div class="flex justify-between text-xs gap-2">
+                  <span class="text-[var(--muted-foreground)]">TG Premium: 8 US/UK/EU/TR + +90 + +995 GE (15–20/д)</span>
+                  <span id="val-tg" class="font-mono font-bold tabular-nums whitespace-nowrap">10 акк.</span>
+                </div>
+                <input id="in-tg" type="range" min="1" max="25" step="1" value="10" class="w-full accent-[var(--primary)]" />
+              </label>
+
+              <label class="block space-y-1">
+                <div class="flex justify-between text-xs gap-2">
+                  <span class="text-[var(--muted-foreground)]">WhatsApp non-US SIM, блок +1 (20/SIM/д)</span>
+                  <span id="val-wa" class="font-mono font-bold tabular-nums whitespace-nowrap">2 SIM</span>
+                </div>
+                <input id="in-wa" type="range" min="0" max="6" step="1" value="2" class="w-full accent-[var(--primary)]" />
+              </label>
+
+              <label class="block space-y-1">
+                <div class="flex justify-between text-xs gap-2">
+                  <span class="text-[var(--muted-foreground)]">X Blue DM · Maritime <code class="font-mono">x-sidecar</code> (12 DM/акк/д)</span>
+                  <span id="val-x" class="font-mono font-bold tabular-nums whitespace-nowrap">3 акк.</span>
+                </div>
+                <input id="in-x" type="range" min="0" max="6" step="1" value="3" class="w-full accent-[var(--primary)]" />
+              </label>
+
+              <label class="block space-y-1 pt-2 border-t border-[var(--border)]">
+                <div class="flex justify-between text-xs gap-2">
+                  <span class="text-[var(--muted-foreground)]">Cold Email в Warmbly <span class="font-medium">(выключен до февраля, $0)</span></span>
+                  <span id="val-email" class="font-mono font-bold tabular-nums whitespace-nowrap">0 ящ. (OFF)</span>
+                </div>
+                <input id="in-email" type="range" min="0" max="30" step="1" value="0" class="w-full accent-[var(--primary)]" />
+              </label>
+            </div>
+
+            <!-- ITEMIZED START-TEST BUDGET BOX -->
+            <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-bold text-[var(--foreground)]">Построчный бюджет: Старт-тест (Декабрь, без почты)</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="pill-warn text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap">~$110–200 разово</span>
+                  <span class="pill-ok text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap">~$225–355/мес</span>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div class="soft-box border border-[var(--border)] rounded-lg p-3 space-y-1.5">
+                  <div class="font-semibold text-[var(--foreground)] flex items-center justify-between">
+                    <span>Разовый запуск</span>
+                    <span class="font-mono" style="color: var(--warning)">~$110–200</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>8 TG не-VoIP (US/UK/EU/TR)</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">~$40–80</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>2 WA non-US SIM</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">~$20–40</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>3 aged X акка под X Blue</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">~$50–80</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)]">
+                    <span>+90 TR и +995 GE + домены почты</span>
+                    <span class="font-mono whitespace-nowrap" style="color: var(--success)">$0</span>
+                  </div>
+                </div>
+
+                <div class="soft-box border border-[var(--border)] rounded-lg p-3 space-y-1.5">
+                  <div class="font-semibold text-[var(--foreground)] flex items-center justify-between">
+                    <span>Ежемесячно</span>
+                    <span class="font-mono" style="color: var(--success)">~$225–355/м</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>10 TG Premium ($4 × 10)</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">$40/м</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>3 X Blue ($8 × 3) · 2 WA SIM</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">$24 + $10/м</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>treg ($5–10/д, база $8/д)</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">$150–250/м</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)]">
+                    <span>Groq STT + NodeMaven прокси</span>
+                    <span class="font-mono text-[var(--foreground)] whitespace-nowrap">$2–5 + $0–20</span>
+                  </div>
+                  <div class="flex justify-between gap-2 text-[var(--muted-foreground)] pt-1 border-t border-[var(--border)]">
+                    <span>VPS / WAHA / x-sidecar / Email</span>
+                    <span class="font-mono whitespace-nowrap" style="color: var(--success)">$0/м</span>
+                  </div>
+                </div>
+              </div>
+
+              <div id="out-live-cost" class="soft-box border border-[var(--border)] rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[var(--muted-foreground)]">Оценка расхода по текущим ползункам:</span>
+                <span class="font-mono font-bold text-[var(--foreground)] tabular-nums">—</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: METRICS + CHANNEL BAR + DAY 1 CHECKLIST -->
+          <div class="space-y-3">
+            <div class="grid grid-cols-2 gap-3">
+              <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4">
+                <div class="text-xs text-[var(--muted-foreground)]">Новых лидов / день</div>
+                <div id="out-leads-day" class="text-2xl font-bold tabular-nums mt-1">—</div>
+                <div id="out-leads-split" class="text-xs text-[var(--muted-foreground)] mt-1">—</div>
+              </div>
+              <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4">
+                <div class="text-xs text-[var(--muted-foreground)]">Новых касаний / день</div>
+                <div id="out-touch-day" class="text-2xl font-bold tabular-nums mt-1">—</div>
+                <div id="out-touch-split" class="text-xs text-[var(--muted-foreground)] mt-1">—</div>
+              </div>
+              <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4">
+                <div class="text-xs text-[var(--muted-foreground)]">Позитивных ответов / день</div>
+                <div id="out-pos-day" class="text-2xl font-bold tabular-nums mt-1" style="color: var(--success)">—</div>
+                <div class="text-xs text-[var(--muted-foreground)] mt-1">В AI Master Inbox сеттера</div>
+              </div>
+              <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4">
+                <div class="text-xs text-[var(--muted-foreground)]">Созвонов / месяц (22 раб. дн.)</div>
+                <div id="out-calls-mo" class="text-2xl font-bold tabular-nums mt-1" style="color: var(--primary)">—</div>
+                <div id="out-rev-mo" class="text-xs text-[var(--muted-foreground)] mt-1">—</div>
+              </div>
+            </div>
+
+            <div class="bg-[var(--background)] border border-[var(--border)] rounded-xl p-4 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="font-semibold">Распределение касаний по каналам</span>
+                <span id="out-saas" class="pill-ok px-2 py-0.5 rounded-full font-mono whitespace-nowrap">$0/мес фикс-SaaS</span>
+              </div>
+              <div id="channel-bar" class="w-full h-4 rounded-md overflow-hidden flex border border-[var(--border)]"></div>
+              <div id="channel-legend" class="flex flex-wrap gap-3 text-xs text-[var(--muted-foreground)]"></div>
+            </div>
+
+            <div class="soft-box border border-[var(--border)] rounded-xl p-3.5 text-xs text-[var(--muted-foreground)] space-y-1">
+              <div class="font-semibold text-[var(--foreground)]">Базовые $0-жилы (работают автоматически каждый день):</div>
+              <div>• DEXScreener Boosts: ~40 лидов/д · RootData/DefiLlama: ~25 лидов/д</div>
+              <div>• Meta Fatigue (&gt;21д) + OFM + TikTok + AppStores + Follower-Graph: ~75 лидов/д</div>
+              <div>• Итого <strong class="text-[var(--foreground)]">~140 свежих лидов/день за $0</strong> + ~6.5 ICP-лидов на каждый $1 в <code class="font-mono">treg</code>.</div>
+            </div>
+
+            <div class="soft-box border border-[var(--border)] rounded-xl p-4 space-y-1.5 text-xs">
+              <div class="font-bold text-[var(--foreground)]">Чеклист Дня 1 (после команды «выкатывай»):</div>
+              <div class="text-[var(--muted-foreground)]">1. Мерж PR #11 в <code class="font-mono">main</code> и деплой на <code class="font-mono">softugc-v2</code> (<code class="font-mono">CRMTG_COLD_EMAIL_ENABLED=0</code> — почта выключена).</div>
+              <div class="text-[var(--muted-foreground)]">2. Добавить в <code class="font-mono">.env</code>: <code class="font-mono">GROQ_API_KEY</code>, <code class="font-mono">CALCOM_WEBHOOK_SECRET</code>, <code class="font-mono">X_SIDECAR_URL</code>, <code class="font-mono">X_SIDECAR_TOKEN</code>.</div>
+              <div class="text-[var(--muted-foreground)]">3. На <code class="font-mono">softugc-v2</code> поднять <code class="font-mono">WAHA Core</code> + <code class="font-mono">crmtg-follower-graph.timer</code>; на <strong class="text-[var(--foreground)]">Maritime VM</strong> поднять <code class="font-mono">deploy/x-sidecar/</code> и залогинить 3 X Blue через SSH-туннель <code class="font-mono">127.0.0.1:6080</code> (noVNC) с прокси NodeMaven 1:1.</div>
+              <div class="text-[var(--muted-foreground)]">4. Прогнать <strong class="text-[var(--foreground)]">Rule 5 Canary = 5</strong> и подключить 8 US/UK/EU/TR TG Premium (к <code class="font-mono">+90</code> и <code class="font-mono">+995</code> GE) + 2 WA non-US SIM.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const themeBtn = document.getElementById('theme-toggle');
+    themeBtn.addEventListener('click', () => {
+      const isLight = document.documentElement.classList.toggle('light');
+      themeBtn.textContent = isLight ? 'Тёмная тема' : 'Светлая тема';
+    });
+
+    const DAILY_DATA = [
+      { d: "16 ноя", leads: 7,   sent: 78, spend: null },
+      { d: "17 ноя", leads: 20,  sent: 47, spend: null },
+      { d: "18 ноя", leads: 97,  sent: 12, spend: null },
+      { d: "19 ноя", leads: 62,  sent: 6,  spend: null },
+      { d: "20 ноя", leads: 4,   sent: 14, spend: null },
+      { d: "21 ноя", leads: 6,   sent: 22, spend: null },
+      { d: "22 ноя", leads: 24,  sent: 4,  spend: null },
+      { d: "23 ноя", leads: 122, sent: 8,  spend: 0.94 },
+      { d: "24 ноя", leads: 93,  sent: 30, spend: 1.20 },
+      { d: "25 ноя", leads: 76,  sent: 16, spend: 1.73 },
+      { d: "26 ноя", leads: 46,  sent: 30, spend: 0.14 },
+      { d: "27 ноя", leads: 44,  sent: 44, spend: 1.01 },
+      { d: "28 ноя", leads: 7,   sent: 16, spend: 0.05 },
+      { d: "29 ноя", leads: 15,  sent: 13, spend: 0.33 },
+      { d: "30 ноя", leads: 38,  sent: 48, spend: 0.35 }
+    ];
+
+    const SOURCES_7D = [
+      { name: "meta_ads", count: 266 },
+      { name: "ofm_tg", count: 57 },
+      { name: "tiktok_shop", count: 28 },
+      { name: "app_stores", count: 25 },
+      { name: "tma_apps", count: 17 },
+      { name: "yc", count: 12 },
+      { name: "treg_x / tg_groups / spy / прочие (9 жил)", count: 36 }
+    ];
+
+    const PROD_ACCOUNTS = [
+      { user: "@tim_cros (#39)", phone: "+90 TR", health: "active", sent: "7/20", note: "Лучший: 22.7% read/reply на EN (остаётся в декабре)" },
+      { user: "@vladwilhelm (#27)", phone: "+7 CIS", health: "active", sent: "9/20", note: "Низкий trust на EN (5.5%) — бан на EN/GCC" },
+      { user: "@subscale (#30)", phone: "+7 CIS", health: "active", sent: "9/20", note: "Низкий trust на EN (5.5%) — бан на EN/GCC" },
+      { user: "@realbyme_m (#40)", phone: "+7 CIS", health: "active", sent: "8/20", note: "Низкий trust на EN (5.5%) — бан на EN/GCC" },
+      { user: "@make1tlo (#43)", phone: "+7 CIS", health: "active", sent: "7/20", note: "Низкий trust на EN (5.5%) — бан на EN/GCC" },
+      { user: "@saabath (#33)", phone: "+998 UZ", health: "active", sent: "8/20", note: "Активен" },
+      { user: "@tim_korznikov (#32)", phone: "+381 RS", health: "frozen", sent: "1/20", note: "@SpamBot лимит" },
+      { user: "@saburowe (#34)", phone: "+7 CIS", health: "unauthorized", sent: "8/20", note: "Сессия с 2 IP — вылетел" },
+      { user: "@HeatherLopez478 (#35)", phone: "+1 US", health: "frozen", sent: "0/20", note: "Заморожен из-за ImportContacts" }
+    ];
+
+    const NODE_DETAILS = {
+      dex: {
+        title: "DEXScreener Boosts & Paid Ads ($0 API)",
+        badge: "+30–60 китов/день · $0",
+        file: "leadgen/dexscreener_leads.py",
+        before: "Не собирали вообще. Теряли самые горячие Web3/crypto проекты, которые прямо сейчас тратят деньги на бусты и рекламу.",
+        after: "Раз в цикл опрашивает публичный DEXScreener API (60 req/min), отсекает рагпулы по минимальной ликвидности ($25k+) и объёму ($15k+/24ч), забирает прямые t.me/ и X-ссылки проекта."
+      },
+      rootdata: {
+        title: "RootData / DefiLlama / CoinGecko Funded ($0)",
+        badge: "+20–40 проектов/день · $0",
+        file: "leadgen/rootdata_leads.py",
+        before: "Не было автоматического сбора свежепрофинансированных Web3/AI-проектов.",
+        after: "Ловит компании, поднявшие раунд от $500k за последние 7–30 дней, с готовым триггером «только подняли раунд → нужен маркетинг/UGC»."
+      },
+      apollo: {
+        title: "treg Apollo ICP Vein (Старт-тест $5–10/д · кап $25/д)",
+        badge: "+50–150 ЛПР/день · $0 фикс-SaaS",
+        file: "leadgen/treg_apollo_vein.py",
+        before: "Почти не использовали treg (тратили $0.35/день). Не было системного выхода на D2C (Shopify Plus / Klaviyo), Consumer AI и GCC-бренды.",
+        after: "В декабре работает на стартовом бюджете $5–10/день (база $8/д → ~$150–250/мес, жёсткий кап $25/д): находит ЛПР (Founder / CEO / CMO / Head of Growth) и обогащает контакты под 3 активных мессенджер-канала."
+      },
+      meta_fg: {
+        title: "Meta Ad Fatigue (>21д) + изолированный Follower-Graph",
+        badge: "+40–80 лидов/день · готовый хук",
+        file: "leadgen/meta_ad_leads.py + leadgen/follower_graph_leads.py",
+        before: "meta_ads собирал без расчёта усталости креатива, а follower_graph падал по таймауту 300s и тормозил основной 3-часовой цикл.",
+        after: "Считает возраст активной видеорекламы (>21 дня → creative_fatigue_days идёт в оффер). Follower-Graph вынесен в отдельный systemd-таймер (crmtg-follower-graph.timer) с фильтром операторов 1k–100k и боли в постах."
+      },
+      waterfall: {
+        title: "Contact Waterfall + WAHA Core + Messenger Bridge",
+        badge: "Приоритет TG → WA → X · $0 WA-чек",
+        file: "leadgen/contact_waterfall.py + leadgen/waha_client.py + deploy/waha/",
+        before: "Лиды без Telegram зависали в базе (319 email, 175 телефонов, 232+ X-профилей не получали касаний).",
+        after: "При CRMTG_COLD_EMAIL_ENABLED=0 (декабрь) строит маршрут строго по 3 активным каналам: telegram_dm → whatsapp_non_us (бесплатный чек через WAHA Core Docker) → x_dm_sidecar. Email-only лиды помечаются needs_messenger_bridge=True на дожим X/WA/TG и складываются в email_backlog до февраля."
+      },
+      private_dm: {
+        title: "Hard Private-DM-Only Gate",
+        badge: "Убирает 83 ошибки и фейки",
+        file: "app/tg_outreach_guards.py + app/leadgen_settings.py",
+        before: "В кампании попадали публичные каналы/чаты (83 ошибки 'You can't write in this chat') и угаданные фейк-хендлы ('No user has...').",
+        after: "Жёсткая проверка: принимаются только живые личные аккаунты с подтверждёнными тегами (*_verified / *_confirmed или live MTProto). Каналы, группы, боты и догадки режутся на входе."
+      },
+      stars_route: {
+        title: "Pre-Flight getRequirementsToContact ($0 на Paid Stars)",
+        badge: "$0 трат на Stars · 0 слитых китов",
+        file: "app/telegram_gateway.py + app/outreach.py",
+        before: "Если у кита стояла защита Stars или Premium-only, отправка падала с ошибкой и лид терялся.",
+        after: "До отправки проверяет требование: premium_only → идёт строго с TG Premium аккаунта; paid_stars → НЕ платит Stars ($0) и в декабре переводит лида в WA non-US / X Blue (x-sidecar) / messenger_bridge_enrichment + email_backlog (0 вызовов Warmbly пока Cold Email выключен)."
+      },
+      canary: {
+        title: "Sacred Rules & Rule 5 Canary = 5",
+        badge: "Защита бренда SoftUGC",
+        file: "app/outreach.py + scripts/verify.sh (Gate AA + AB)",
+        before: "Риск выкатить непроверенный шаблон или задеть отработанную базу.",
+        after: "0 упоминаний устаревшего бренда (только SoftUGC), Step 1 строго до follow-up, только свежие лиды (current_step == 0), обязательное превью 5 реальных получателей перед запуском любой новой жилы/кампании."
+      },
+      tg_pool: {
+        title: "Telegram · 10 Premium (8 US/UK/EU/TR + +90 TR + +995 GE)",
+        badge: "~170 касаний/д · цель 20%+ read/reply",
+        file: "app/tg_outreach_guards.py + app/outreach.py + OutreachV7.tsx",
+        before: "4 из 6 живых акков были на +7 CIS (5.5% отклик), #35 умер от ImportContacts, #34 от 2 IP, 41 цепочка оборвалась при смерти аккаунта.",
+        after: "В декабре работает пул из 10 TG Premium: 8 новых не-VoIP (US/UK/EU/TR) + действующий +90 TR (#39) + +995 GE (добавлен в non-CIS allowlist и UI-матрицу). Бан +7 в EN/GCC, запрет ImportContacts, 14д A2A warmup, 72ч Unread-Drop, атомарный failover и Stratified A/B (Variant A vs Variant B @Dre_Ghost_)."
+      },
+      wa_non_us: {
+        title: "WhatsApp non-US · 2 SIM (жёсткий блок +1 US)",
+        badge: "~40 касаний/д · WAHA Core $0",
+        file: "app/whatsapp_gateway.py + leadgen/waha_client.py + deploy/waha/",
+        before: "175 телефонов в базе не получали ни одного касания, при этом американский трафик (+1) нёс высокий риск банов и жалоб.",
+        after: "2 прогретые не-US SIM (~20 уник./SIM/д) работают по UK/EU/GCC/LATAM номерам после бесплатной проверки наличия WA через Docker WAHA Core. Жёсткий блок +1 / 001 / 011, fail-closed 24ч CSW, DB-персистентный cooldown на Error 463."
+      },
+      x_sidecar: {
+        title: "X Blue DM через Maritime x-sidecar (3 акка · headed Xvfb + noVNC)",
+        badge: "~36 DM/д · Global Reply-Stop",
+        file: "deploy/x-sidecar/ + app/x_dm_worker.py + app/main.py",
+        before: "232+ X-профилей простаивали; локальный headless Playwright на crmtg быстро ловил детект и не умел ловить входящие ответы.",
+        after: "Отдельный Docker-сервис на Maritime VM (USER softugc, headed Chromium под Xvfb + noVNC строго на 127.0.0.1:6080, API 127.0.0.1:8821). 3 X Blue акка с прокси NodeMaven 1:1 делают pre-warm лайк последнего поста + @Dre_Ghost_ DM, AdaptiveRateLimiter и soft-restart (>1.5 GiB / 03:30 UTC), 0 обходов CAPTCHA (fail-closed 409). reply_poller.py шлёт события в POST /api/x-dm/report и включает Global Reply-Stop."
+      },
+      warmbly_off: {
+        title: "Cold Email (Warmbly) — Выключен до февраля ($0)",
+        badge: "OFF по умолчанию · $0 в декабре",
+        file: "app/outreach.py + leadgen/contact_waterfall.py + vps_autonomous_replenish.py",
+        before: "Запуск почты требовал бы покупки доменов, 15–30 ящиков и 14–21 дня прогрева прямо в декабре.",
+        after: "Осознанно выключен до февраля (CRMTG_COLD_EMAIL_ENABLED=0 по умолчанию, проверено Gate AB): $0 на домены/почту и 0 задержки старта. Все email-only лиды идут в дожим через messenger_bridge (поиск X/WA/TG), а остаток копится в email_backlog и включится в феврале одним флагом."
+      },
+      trojan: {
+        title: "«Троянский конь» — 10s AI UGC Demo Queue (VIP-слой)",
+        badge: "Топ-10% китов (ICP ≥ 88) · 5–15/день",
+        file: "leadgen/trojan_demo_queue.py",
+        before: "Китам с высоким чеком слали такой же текст, как всем.",
+        after: "Отбирает топ-10% китов в пакетную очередь превью-аппрува в CRM: 3 минуты проверки глазами → отправка кастомного 10-секундного демо. Основной флоу сеттера по демо-рилсам сохранён 1-в-1."
+      },
+      triage_sla: {
+        title: "AI Intent Triage + 5м / 15м SLA Пуши",
+        badge: "0 пропущенных горячих ответов",
+        file: "app/ai_inbox.py + app/inbox.py + app/digest.py",
+        before: "Горячие лиды тонули в общем списке среди отказов и OOO, ответ мог висеть часами.",
+        after: "Каждый входящий классифицируется (hot_positive, pricing_question, demo_request, objection, later_ooo, not_interested). Горячие пинятся наверх; not_interested → авто-DNC; 5м → жёлтый бейдж, 15м → пуш в TG-бот."
+      },
+      stt: {
+        title: "Авто-транскрипция голосовых и кружков (Groq Whisper)",
+        badge: "346+ голосовых · $2–5/мес",
+        file: "app/ai_inbox.py + app/telegram_gateway.py + ThreadPane.tsx",
+        before: "В базе накопилось 346 входящих voice/video_note и 0 из них было расшифровано.",
+        after: "Фоново кэширует аудио и расшифровывает через Groq whisper-large-v3-turbo (~$0.04/час, $2–5/мес). Текст показывается прямо под плеером, индексируется и передаётся в AI Triage и Co-Pilot."
+      },
+      copilot: {
+        title: "Grounded AI Co-Pilot (@Dre_Ghost_) + Ghosting Rescue",
+        badge: "Быстрые ответы сеттера · 0 needy-фраз",
+        file: "app/ai_inbox.py + AiCopilotBar.tsx + DialogListPane.tsx",
+        before: "Зависшие тёплые диалоги (90 talking / 217 waiting) терялись без напоминаний.",
+        after: "Вкладка 'Ghosting Rescue (48–72ч)', кнопка 'Отправить и напомнить через 48ч' (авто-отмена при ответе), 1-клик черновики Co-Pilot с опорой на кейсы SoftUGC и запретом needy-штампов. Отправляет строго человек."
+      },
+      rp100: {
+        title: "Сквозная атрибуция RP100 & Авто-перевесовка квот",
+        badge: "Деньги → авто-управление 3 каналами",
+        file: "app/funnel_analytics.py + leadgen/vps_autonomous_replenish.py + OutreachV7.tsx",
+        before: "Не было видно, какая жила и какой текст реально приносят созвоны и деньги.",
+        after: "Cal.com вебхук + аналитика считают выручку на 100 контактов (RP100) и p-value по A/B. Оркестратор отчитывается по active_channels (telegram, whatsapp_non_us, x_sidecar) и email_backlog_count, режет пустые жилы и масштабирует прибыльные."
+      }
+    };
+
+    const DIFF_ROWS = [
+      { cat: "leadgen", label: "Лидген", before: "1 жила (meta_ads) даёт 60%+, последние 3 дня просадка до 20 лидов/день", after: "4 новые жилы: DEXScreener ($0), RootData/DefiLlama ($0), treg Apollo (декабрь $5–10/д, база $8/д, кап $25/д), Meta Fatigue >21д", mod: "dexscreener / rootdata / treg_apollo" },
+      { cat: "leadgen", label: "Лидген", before: "follower_graph вис по 300s таймауту внутри основного цикла", after: "Вынесен в отдельный async systemd-таймер + фильтр реальных операторов 1k–100k и боли в постах", mod: "follower_graph_leads.py + .timer" },
+      { cat: "leadgen", label: "Лидген", before: "Траты на обогащение ~$0.35/д, не было учёта очереди X-sidecar и email-бэклога", after: "Телеметрия active_channels (3 канала), email_backlog_count, x_sidecar_candidates_count и авто-веса квот по RP100", mod: "vps_autonomous_replenish.py" },
+      { cat: "tg", label: "Антибан TG", before: "83 ошибки 'You can't write in this chat' из-за каналов/групп + фейк-хендлы", after: "Жёсткий Private-DM-Only Gate: только подтверждённые личные аккаунты (*_verified/*_confirmed)", mod: "tg_outreach_guards.py + leadgen_settings.py" },
+      { cat: "tg", label: "Антибан TG", before: "4 из 6 живых акков на +7 CIS в EN-кампаниях (5.5% отклик vs 22.7% у +90)", after: "Декабрьский пул = 10 TG Premium (8 US/UK/EU/TR + +90 TR + +995 GE); +7 CIS запрещён на EN/GCC; GE пилюля в UI-матрице", mod: "tg_outreach_guards.py + OutreachV7.tsx" },
+      { cat: "tg", label: "Антибан TG", before: "#35 заморожен от ImportContactsRequest, #34 слетел от 2 IP, 6 китов упали по таймауту, 41 цепочка оборвана", after: "Запрет ImportContacts на боевых акках, lease-lock, 3x retry, 14д A2A warmup, 72ч Unread-Drop, атомарный failover pending", mod: "telegram_gateway.py + accounts.py + outreach.py" },
+      { cat: "tg", label: "Антибан TG", before: "Paid Stars киты отваливались ошибкой или требовали оплаты", after: "Pre-flight getRequirementsToContact: $0 Stars → авто-перевод в WA non-US / X Blue / messenger_bridge + email_backlog (0 Warmbly)", mod: "telegram_gateway.py + outreach.py" },
+      { cat: "tg", label: "Антибан TG", before: "Один прямой шаблон питча на всех, без теста подхода", after: "Stratified A/B внутри каждого аккаунта: Variant A vs Variant B @Dre_Ghost_ Ego Break (Step 1–3)", mod: "outreach_copy.py + funnel_analytics.py" },
+      { cat: "multi", label: "X · Sidecar", before: "232+ X-профилей простаивали; локальный headless Playwright легко ловил детект", after: "Maritime x-sidecar: 3 X Blue акка, headed Chromium (Xvfb + noVNC 127.0.0.1:6080), pre-warm like + @Dre_Ghost_, AdaptiveRateLimiter, reply_poller → Global Stop", mod: "deploy/x-sidecar/ + x_dm_worker.py" },
+      { cat: "multi", label: "WA non-US", before: "175 телефонов в базе не обрабатывались", after: "2 non-US SIM (~40/д) + бесплатный чек WAHA Core Docker ($0), жёсткий блок +1/001/011 US, fail-closed 24ч CSW и DB-стоп Error 463", mod: "whatsapp_gateway.py + waha_client.py" },
+      { cat: "multi", label: "Cold Email", before: "319 email-лидов лежали без маршрута; запуск почты требовал доменов и прогрева в декабре", after: "Warmbly выключен до февраля (CRMTG_COLD_EMAIL_ENABLED=0, $0): email-only идут в дожим на X/WA/TG (messenger_bridge) + email_backlog", mod: "contact_waterfall.py + outreach.py" },
+      { cat: "multi", label: "VIP Демо", before: "Топ-киты получали стандартный шаблон без видео-хука", after: "«Троянский конь»: очередь 5–15 кастомных 10s AI UGC демо/день для ICP ≥ 88 с ручным превью-аппрувом в CRM", mod: "leadgen/trojan_demo_queue.py" },
+      { cat: "inbox", label: "AI Inbox", before: "346 голосовых/кружков — 0 расшифровано", after: "Авто-STT Groq Whisper ($2–5/мес) с кэшем аудио прямо в треде + передача в AI-триаж и поиск", mod: "ai_inbox.py + telegram_gateway.py" },
+      { cat: "inbox", label: "AI Inbox", before: "Горячие ответы терялись, нет SLA, застрявшие диалоги остывали", after: "AI Intent Triage, 5/15м SLA пуш в TG-бот, Ghosting Rescue (48–72ч), Send+48h Snooze, Co-Pilot (@Dre_Ghost_)", mod: "ai_inbox.py + AiCopilotBar.tsx + DialogListPane.tsx" },
+      { cat: "sec", label: "Безопасность", before: "Нужны fail-closed вебхуки, RBAC, защита от SSRF, SQLite-локов и изоляция sidecar", after: "HMAC/Bearer (503/401), RBAC, SSRF http/https, WAL BEGIN IMMEDIATE, USER softugc + loopback порты в x-sidecar, 0 CAPTCHA-обходов", mod: "security.py + main.py + deploy/x-sidecar/" },
+      { cat: "sec", label: "Безопасность", before: "Нет авто-проверки декабрьских инвариантов (x-sidecar, +995 GE, Email OFF)", after: "Gate AA + Gate AB в scripts/verify.sh (non-root x-sidecar, headed=False, локальный Playwright выкл., Cold Email OFF, +995 GE)", mod: "scripts/verify.sh + test_wave_c_gate_x_sidecar.py" }
+    ];
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll('.tab-btn').forEach(b => b.setAttribute('aria-selected', b === btn ? 'true' : 'false'));
+        ['now', 'pipeline', 'diff', 'calc'].forEach(id => {
+          document.getElementById('tab-' + id).classList.toggle('hidden', id !== target);
+        });
+      });
+    });
+
+    let chartMode = 'both';
+    function renderDailyChart() {
+      const container = document.getElementById('daily-chart');
+      const maxVal = Math.max(...DAILY_DATA.map(x => Math.max(chartMode !== 'sent' ? x.leads : 0, chartMode !== 'leads' ? x.sent : 0, 10)));
+      const h = 170;
+      const html = `
+        <div class="min-w-[620px] grid gap-1.5 items-end pt-4" style="grid-template-columns: repeat(${DAILY_DATA.length}, minmax(0, 1fr));">
+          ${DAILY_DATA.map((item, idx) => {
+            const lh = Math.max(4, Math.round((item.leads / maxVal) * h));
+            const sh = Math.max(4, Math.round((item.sent / maxVal) * h));
+            return `
+              <div class="bar-col flex flex-col items-center gap-1 cursor-pointer" data-idx="${idx}">
+                <div class="w-full flex items-end justify-center gap-1" style="height:${h + 18}px">
+                  ${chartMode !== 'sent' ? `
+                    <div class="flex flex-col items-center justify-end flex-1 max-w-[18px]">
+                      <span class="text-[11px] font-mono tabular-nums text-[var(--muted-foreground)] mb-0.5">${item.leads}</span>
+                      <div class="w-full rounded-t" style="height:${lh}px; background: var(--chart-1)"></div>
+                    </div>
+                  ` : ''}
+                  ${chartMode !== 'leads' ? `
+                    <div class="flex flex-col items-center justify-end flex-1 max-w-[18px]">
+                      <span class="text-[11px] font-mono tabular-nums text-[var(--muted-foreground)] mb-0.5">${item.sent}</span>
+                      <div class="w-full rounded-t" style="height:${sh}px; background: var(--chart-2)"></div>
+                    </div>
+                  ` : ''}
+                </div>
+                <span class="text-[11px] text-[var(--muted-foreground)] whitespace-nowrap">${item.d.replace(' ноя', '')}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+      container.innerHTML = html;
+      container.querySelectorAll('.bar-col').forEach(el => {
+        el.addEventListener('mouseenter', () => {
+          const item = DAILY_DATA[Number(el.dataset.idx)];
+          const spendStr = item.spend !== null ? ` · обогащение $${item.spend.toFixed(2)}` : '';
+          document.getElementById('daily-tooltip').innerHTML = `
+            <span class="font-semibold text-[var(--foreground)]">${item.d} 2026</span>
+            <span class="font-mono tabular-nums text-[var(--foreground)]">Собрано лидов: <strong>${item.leads}</strong> · Отправлено TG: <strong>${item.sent}</strong>${spendStr}</span>
+          `;
+        });
+      });
+    }
+
+    document.querySelectorAll('.chart-mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        chartMode = btn.dataset.mode;
+        document.querySelectorAll('.chart-mode-btn').forEach(b => {
+          const active = b === btn;
+          b.className = active
+            ? 'chart-mode-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer'
+            : 'chart-mode-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] text-[var(--foreground)] bg-[var(--background)] cursor-pointer';
+        });
+        renderDailyChart();
+      });
+    });
+
+    function renderSources() {
+      const total = SOURCES_7D.reduce((a, b) => a + b.count, 0);
+      document.getElementById('sources-bars').innerHTML = SOURCES_7D.map((s, i) => {
+        const pct = Math.round((s.count / total) * 100);
+        const col = i === 0 ? 'var(--chart-1)' : i === 1 ? 'var(--chart-2)' : 'var(--chart-3)';
+        return `
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs gap-2">
+              <span class="font-mono font-medium text-[var(--foreground)]">${s.name}</span>
+              <span class="font-mono tabular-nums text-[var(--muted-foreground)] whitespace-nowrap"><strong class="text-[var(--foreground)]">${s.count}</strong> (${pct}%)</span>
+            </div>
+            <div class="w-full h-2 rounded-full soft-box overflow-hidden">
+              <div class="h-full rounded-full" style="width:${Math.max(pct, 2)}%; background:${col}"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderAccounts() {
+      document.getElementById('prod-accounts-tbody').innerHTML = PROD_ACCOUNTS.map(a => {
+        const pill = a.health === 'active'
+          ? '<span class="pill-ok px-1.5 py-0.5 rounded font-medium whitespace-nowrap">active</span>'
+          : `<span class="pill-err px-1.5 py-0.5 rounded font-medium whitespace-nowrap">${a.health}</span>`;
+        const geoClass = a.phone.includes('+7') ? 'pill-warn' : a.phone.includes('+90') ? 'pill-ok' : 'pill-info';
+        return `
+          <tr>
+            <td class="py-1.5 pr-2 font-mono text-[var(--foreground)] whitespace-nowrap">${a.user}</td>
+            <td class="py-1.5 pr-2 whitespace-nowrap"><span class="${geoClass} px-1.5 py-0.5 rounded font-mono whitespace-nowrap">${a.phone}</span></td>
+            <td class="py-1.5 pr-2 whitespace-nowrap">${pill}</td>
+            <td class="py-1.5 pr-2 font-mono tabular-nums whitespace-nowrap">${a.sent}</td>
+            <td class="py-1.5 text-[var(--muted-foreground)]">${a.note}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderInspector(key) {
+      const d = NODE_DETAILS[key];
+      if (!d) return;
+      const badgeClass = key === 'warmbly_off' ? 'pill-muted' : 'pill-info';
+      document.getElementById('node-inspector').innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-sm font-bold text-[var(--foreground)]">${d.title}</span>
+            <span class="${badgeClass} text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap">${d.badge}</span>
+          </div>
+          <code class="text-xs font-mono text-[var(--muted-foreground)]">${d.file}</code>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs pt-1">
+          <div class="soft-box border border-[var(--border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold" style="color: var(--error)">Как было раньше</div>
+            <div class="text-[var(--muted-foreground)] leading-relaxed">${d.before}</div>
+          </div>
+          <div class="soft-box border border-[var(--border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold" style="color: var(--success)">Как работает в декабре (Wave C)</div>
+            <div class="text-[var(--foreground)] leading-relaxed">${d.after}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    document.querySelectorAll('.node-card').forEach(card => {
+      card.addEventListener('click', () => {
+        document.querySelectorAll('.node-card').forEach(c => c.classList.remove('active-node'));
+        card.classList.add('active-node');
+        renderInspector(card.dataset.node);
+      });
+    });
+
+    function renderDiff(cat) {
+      document.getElementById('diff-count-all').textContent = `Все (${DIFF_ROWS.length})`;
+      const rows = cat === 'all' ? DIFF_ROWS : DIFF_ROWS.filter(r => r.cat === cat);
+      document.getElementById('diff-tbody').innerHTML = rows.map(r => {
+        const pillCls = r.label === 'Cold Email' ? 'pill-muted' : 'pill-info';
+        return `
+          <tr class="align-top">
+            <td class="py-2.5 pr-3 whitespace-nowrap"><span class="${pillCls} px-2 py-0.5 rounded font-semibold whitespace-nowrap">${r.label}</span></td>
+            <td class="py-2.5 pr-3 text-[var(--muted-foreground)]">${r.before}</td>
+            <td class="py-2.5 pr-3 text-[var(--foreground)] font-medium">${r.after}</td>
+            <td class="py-2.5 font-mono text-[var(--muted-foreground)]">${r.mod}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    document.querySelectorAll('.diff-filter-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.diff-filter-btn').forEach(b => {
+          const active = b === btn;
+          b.className = active
+            ? 'diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer'
+            : 'diff-filter-btn px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer';
+        });
+        renderDiff(btn.dataset.cat);
+      });
+    });
+
+    const PRESETS = {
+      'preset-now':     { treg: 0,  tg: 6,  email: 0,  wa: 0, x: 0 },
+      'preset-dec':     { treg: 8,  tg: 10, email: 0,  wa: 2, x: 3 },
+      'preset-dec-max': { treg: 15, tg: 15, email: 0,  wa: 4, x: 5 },
+      'preset-feb':     { treg: 20, tg: 15, email: 20, wa: 3, x: 4 }
+    };
+
+    const elTreg = document.getElementById('in-treg');
+    const elTg = document.getElementById('in-tg');
+    const elEmail = document.getElementById('in-email');
+    const elWa = document.getElementById('in-wa');
+    const elX = document.getElementById('in-x');
+
+    function syncPresetButtons(activeId) {
+      Object.keys(PRESETS).forEach(id => {
+        const el = document.getElementById(id);
+        const on = id === activeId;
+        el.className = on
+          ? 'preset-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer'
+          : 'preset-btn px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)] cursor-pointer';
+      });
+    }
+
+    function detectMatchingPreset(treg, tg, email, wa, x) {
+      for (const [id, p] of Object.entries(PRESETS)) {
+        if (p.treg === treg && p.tg === tg && p.email === email && p.wa === wa && p.x === x) {
+          return id;
+        }
+      }
+      return null;
+    }
+
+    function recalc() {
+      const tregUsd = Number(elTreg.value);
+      const tgAccs = Number(elTg.value);
+      const emailBoxes = Number(elEmail.value);
+      const waSims = Number(elWa.value);
+      const xAccs = Number(elX.value);
+
+      syncPresetButtons(detectMatchingPreset(tregUsd, tgAccs, emailBoxes, waSims, xAccs));
+
+      document.getElementById('val-treg').textContent = `$${tregUsd} / день`;
+      document.getElementById('val-tg').textContent = `${tgAccs} акк.`;
+      document.getElementById('val-email').textContent = emailBoxes === 0 ? '0 ящ. (OFF)' : `${emailBoxes} ящ.`;
+      document.getElementById('val-wa').textContent = `${waSims} SIM`;
+      document.getElementById('val-x').textContent = `${xAccs} акк.`;
+
+      const isNowPreset = (tregUsd === 0 && tgAccs === 6 && emailBoxes === 0 && waSims === 0 && xAccs === 0);
+      const freeLeads = isNowPreset ? 38 : 140;
+      const tregLeads = Math.round(tregUsd * 6.5);
+      const totalLeads = freeLeads + tregLeads;
+
+      const tgTouch = isNowPreset ? 48 : tgAccs * 17;
+      const emailTouch = emailBoxes * 18;
+      const waTouch = waSims * 20;
+      const xTouch = xAccs * 12;
+      const totalTouch = tgTouch + emailTouch + waTouch + xTouch;
+
+      const tgRate = isNowPreset ? 0.025 : 0.048;
+      const posDay = tgTouch * tgRate + emailTouch * 0.014 + waTouch * 0.055 + xTouch * 0.032;
+      const callsMonth = Math.round(posDay * 22 * 0.14);
+      const revLow = Math.round(callsMonth * 0.25 * 3000);
+      const revHigh = Math.round(callsMonth * 0.30 * 4000);
+
+      const activeChannelCount = [tgTouch, waTouch, xTouch, emailTouch].filter(v => v > 0).length;
+      const modePill = document.getElementById('calc-mode-pill');
+      if (emailBoxes === 0) {
+        modePill.className = 'pill-ok text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap';
+        modePill.textContent = `${activeChannelCount} кан. · Email OFF ($0)`;
+      } else {
+        modePill.className = 'pill-info text-xs font-semibold px-2 py-0.5 rounded-full whitespace-nowrap';
+        modePill.textContent = `${activeChannelCount} кан. · Февраль+ (+Warmbly)`;
+      }
+
+      const monthlyTreg = tregUsd * 25;
+      const monthlyInfra = tgAccs * 4 + xAccs * 8 + waSims * 5 + (isNowPreset ? 0 : 4);
+      const monthlyProxy = xAccs > 0 ? Math.min(xAccs * 6, 30) : 0;
+      const monthlyEmail = emailBoxes > 0 ? emailBoxes * 4 : 0;
+      const estLow = monthlyTreg + monthlyInfra + monthlyEmail;
+      const estHigh = estLow + monthlyProxy + (isNowPreset ? 0 : 3);
+      const isDecDefault = (tregUsd === 8 && tgAccs === 10 && emailBoxes === 0 && waSims === 2 && xAccs === 3);
+
+      document.getElementById('out-live-cost').innerHTML = isDecDefault
+        ? `<span class="text-[var(--muted-foreground)]">Активный пресет «Старт-тест (Декабрь)»:</span>
+           <span class="font-mono font-bold text-[var(--foreground)] tabular-nums">~$110–200 разово · ~$225–355/мес · $0 почта</span>`
+        : `<span class="text-[var(--muted-foreground)]">Оценка расхода по ползункам (без разовой закупки):</span>
+           <span class="font-mono font-bold text-[var(--foreground)] tabular-nums">~$${estLow}–$${estHigh}/мес ${emailBoxes === 0 ? '· $0 почта' : '· вкл. ящики'}</span>`;
+
+      document.getElementById('out-leads-day').textContent = `${totalLeads} / д`;
+      document.getElementById('out-leads-split').textContent = `$0-жилы: ${freeLeads} · treg ICP: ${tregLeads}`;
+      document.getElementById('out-touch-day').textContent = `${totalTouch} / д`;
+      document.getElementById('out-touch-split').textContent = `TG ${tgTouch} · WA ${waTouch} · X ${xTouch} · Email ${emailTouch}`;
+      document.getElementById('out-pos-day').textContent = `~${posDay.toFixed(1)} / д`;
+      document.getElementById('out-calls-mo').textContent = `~${callsMonth} / мес`;
+      document.getElementById('out-rev-mo').textContent = callsMonth > 0
+        ? `Потенциал: ~$${(revLow / 1000).toFixed(0)}k–$${(revHigh / 1000).toFixed(0)}k/мес`
+        : `Очередь на минимуме`;
+
+      const channels = [
+        { name: "Telegram", val: tgTouch, color: "var(--chart-1)", note: "" },
+        { name: "WhatsApp non-US", val: waTouch, color: "var(--chart-3)", note: "" },
+        { name: "X Blue (x-sidecar)", val: xTouch, color: "var(--chart-4)", note: "" },
+        { name: "Cold Email (Warmbly)", val: emailTouch, color: "var(--chart-2)", note: emailTouch === 0 ? " (выкл. до фев)" : "" }
+      ];
+      const barSum = Math.max(totalTouch, 1);
+      document.getElementById('channel-bar').innerHTML = channels.filter(c => c.val > 0).map(c =>
+        `<div style="width:${(c.val / barSum) * 100}%; background:${c.color}" title="${c.name}: ${c.val}/д"></div>`
+      ).join('');
+      document.getElementById('channel-legend').innerHTML = channels.map(c =>
+        `<span class="flex items-center gap-1.5"><span class="inline-block w-2.5 h-2.5 rounded-sm" style="background:${c.val > 0 ? c.color : 'var(--border)'}"></span>${c.name}: <strong class="font-mono text-[var(--foreground)]">${c.val}/д</strong><span class="text-[var(--muted-foreground)]">${c.note}</span></span>`
+      ).join('');
+    }
+
+    function setPreset(id) {
+      const p = PRESETS[id];
+      if (!p) return;
+      elTreg.value = p.treg;
+      elTg.value = p.tg;
+      elEmail.value = p.email;
+      elWa.value = p.wa;
+      elX.value = p.x;
+      recalc();
+    }
+
+    [elTreg, elTg, elEmail, elWa, elX].forEach(i => i.addEventListener('input', recalc));
+    Object.keys(PRESETS).forEach(id => {
+      document.getElementById(id).addEventListener('click', () => setPreset(id));
+    });
+
+    renderDailyChart();
+    renderSources();
+    renderAccounts();
+    renderInspector('dex');
+    renderDiff('all');
+    setPreset('preset-dec');
+  </script>
+</body>
+</html>
