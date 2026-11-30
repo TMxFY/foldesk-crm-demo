@@ -521,6 +521,96 @@ def test_poll_account_replies_validates_account_id_and_report_url() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("title", "body_text"),
+    [
+        ("Rate limit exceeded / X", "Please wait a few moments"),
+        ("Messages / X", "Too many requests — try again later"),
+        ("X", "Something went wrong. Try reloading."),
+    ],
+)
+def test_poll_account_replies_raises_rate_limited_on_rate_limit_page(
+    title: str,
+    body_text: str,
+) -> None:
+    page = _FakePage(
+        final_url="https://x.com/messages",
+        title=title,
+        body_text=body_text,
+        raw_threads=[{"x_handle": "@should_not_scrape", "snippet": "Hi", "unread": True}],
+    )
+    pool = _FakePool(page)
+    callback_called = False
+
+    async def spy_post(*args: Any, **kwargs: Any) -> None:
+        nonlocal callback_called
+        callback_called = True
+
+    with pytest.raises(browser_mod.RateLimitedError):
+        asyncio.run(
+            poller_mod.poll_account_replies(
+                pool,
+                "x_blue_rl",
+                report_url="https://crm.softugc.com/api/x-dm/report",
+                api_token="tok_123",
+                http_post_fn=spy_post,
+            )
+        )
+
+    assert "x_blue_rl" not in pool._statuses
+    assert page.evaluate_calls == 0
+    assert callback_called is False
+
+
+@pytest.mark.parametrize(
+    "blocked_report_url",
+    [
+        "http://169.254.169.254/latest/meta-data",
+        "http://169.254.10.20/api/x-dm/report",
+        "http://[fe80::1]/api/x-dm/report",
+        "http://[::ffff:169.254.169.254]/api/x-dm/report",
+        "http://0.0.0.0:18084/api/x-dm/report",
+        "http://[::]:18084/api/x-dm/report",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ],
+)
+def test_poll_account_replies_blocks_ssrf_metadata_and_unspecified_report_urls(
+    blocked_report_url: str,
+) -> None:
+    page = _FakePage(
+        raw_threads=[{"x_handle": "@lead_1", "snippet": "Interested", "unread": True}]
+    )
+    pool = _FakePool(page)
+
+    with pytest.raises(ValueError, match="report_url"):
+        asyncio.run(
+            poller_mod.poll_account_replies(
+                pool,
+                "x_blue_1",
+                report_url=blocked_report_url,
+                api_token="tok_secret",
+            )
+        )
+    assert pool.ensured_accounts == []
+
+
+def test_poll_account_replies_forwards_proxy_url_and_strips_account_id() -> None:
+    page = _FakePage(raw_threads=[])
+    pool = _FakePool(page)
+    proxy = "http://nm_u:nm_pw@gate.nodemaven.com:8080"
+
+    res = asyncio.run(
+        poller_mod.poll_account_replies(
+            pool,
+            "  x_blue_proxy  ",
+            proxy_url=proxy,
+        )
+    )
+    assert res["ok"] is True
+    assert res["account_id"] == "x_blue_proxy"
+    assert pool.ensured_accounts == [("x_blue_proxy", proxy)]
+
+
 def test_reply_poller_source_has_zero_captcha_bypass_or_headless_override() -> None:
     src = (SIDECAR_APP_DIR / "reply_poller.py").read_text(encoding="utf-8").lower()
     for forbidden in ("2captcha", "anticaptcha", "capsolver", "playwright_stealth", "headless=true"):

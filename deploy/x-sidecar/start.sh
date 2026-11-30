@@ -10,16 +10,27 @@ X_SIDECAR_HOST="${X_SIDECAR_HOST:-0.0.0.0}"
 X_SIDECAR_PORT="${X_SIDECAR_PORT:-8821}"
 
 PIDS=()
+UVICORN_PID=""
 
 cleanup() {
-    for pid in "${PIDS[@]:-}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
-        fi
-    done
+    trap - EXIT TERM INT
     rm -f /tmp/.novnc.passwd 2>/dev/null || true
+    if [ "${#PIDS[@]}" -gt 0 ]; then
+        for pid in "${PIDS[@]}"; do
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill -TERM "$pid" 2>/dev/null || true
+            fi
+        done
+        for pid in "${PIDS[@]}"; do
+            if [ -n "$pid" ]; then
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+    fi
 }
-trap cleanup EXIT TERM INT
+trap cleanup EXIT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
 
 rm -f "/tmp/.X${DISPLAY_NUM}-lock" "$X_SOCKET" 2>/dev/null || true
 
@@ -43,7 +54,10 @@ PIDS+=("$!")
 
 X11VNC_ARGS=(-display "$DISPLAY" -forever -shared -listen 127.0.0.1 -rfbport 5900)
 if [ -n "${X_NOVNC_PASSWORD:-}" ]; then
-    x11vnc -storepasswd "${X_NOVNC_PASSWORD}" /tmp/.novnc.passwd >/dev/null 2>&1
+    (
+        umask 077
+        x11vnc -storepasswd "${X_NOVNC_PASSWORD}" /tmp/.novnc.passwd >/dev/null 2>&1
+    )
     chmod 0600 /tmp/.novnc.passwd
     X11VNC_ARGS+=(-rfbauth /tmp/.novnc.passwd)
 else
@@ -56,10 +70,16 @@ PIDS+=("$!")
 websockify --web=/usr/share/novnc "${NOVNC_BIND_HOST}:6080" 127.0.0.1:5900 >/tmp/novnc.log 2>&1 &
 PIDS+=("$!")
 
-exec uvicorn app.main:create_app \
+uvicorn app.main:create_app \
     --factory \
     --host "$X_SIDECAR_HOST" \
     --port "$X_SIDECAR_PORT" \
     --workers 1 \
     --proxy-headers \
-    --forwarded-allow-ips "*"
+    --forwarded-allow-ips "127.0.0.1" &
+UVICORN_PID="$!"
+PIDS+=("$UVICORN_PID")
+
+EXIT_CODE=0
+wait "$UVICORN_PID" || EXIT_CODE=$?
+exit "$EXIT_CODE"

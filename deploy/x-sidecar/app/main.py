@@ -27,9 +27,15 @@ try:
         MaritimeXBrowserPool,
         RateLimitedError,
         SessionExpiredError,
+        extract_proxy_secrets,
+        parse_proxy_settings,
         post_crmtg_report,
         read_process_tree_rss_bytes,
         redact_secrets,
+        resolve_account_profile_dir,
+        resolve_allowed_report_url,
+        validate_account_id,
+        validate_report_url,
     )
 except ImportError:
     from app.browser import (  # type: ignore[no-redef]
@@ -40,9 +46,15 @@ except ImportError:
         MaritimeXBrowserPool,
         RateLimitedError,
         SessionExpiredError,
+        extract_proxy_secrets,
+        parse_proxy_settings,
         post_crmtg_report,
         read_process_tree_rss_bytes,
         redact_secrets,
+        resolve_account_profile_dir,
+        resolve_allowed_report_url,
+        validate_account_id,
+        validate_report_url,
     )
 
 try:
@@ -88,6 +100,7 @@ class PollRepliesIn(BaseModel):
     account_id: str = Field(..., min_length=1, max_length=64)
     known_handles: list[str] | None = None
     report_url: str | None = None
+    proxy_url: str | None = None
     timeout_ms: int = Field(default=25000, ge=1000, le=120000)
 
 
@@ -196,11 +209,36 @@ def create_app(
             or ""
         ).strip()
 
+    def _validate_request_account_id(raw_account_id: str) -> str:
+        clean_id = validate_account_id(raw_account_id)
+        profiles_root = getattr(browser_pool, "profiles_root", None)
+        if isinstance(profiles_root, Path):
+            resolve_account_profile_dir(profiles_root, clean_id)
+        return clean_id
+
+    def _redact(
+        value: Any,
+        *,
+        proxy_url: str | None = None,
+        extra_secrets: tuple[str, ...] = (),
+    ) -> str:
+        secrets = (*extract_proxy_secrets(proxy_url), *extra_secrets)
+        return redact_secrets(str(value), extra_secrets=secrets)
+
     async def _emit_report(payload: dict[str, Any]) -> bool:
         target_url = _resolve_report_url()
         if not target_url:
             return False
         token = _resolve_report_token()
+        try:
+            target_url = validate_report_url(target_url)
+        except ValueError as exc:
+            logger.warning(
+                "Skipping crmtg report dispatch: %s url=%s",
+                redact_secrets(str(exc), extra_secrets=(token,)),
+                redact_secrets(target_url, extra_secrets=(token,)),
+            )
+            return False
         try:
             return bool(await callback_sender(target_url, token, payload))
         except Exception as exc:
@@ -256,15 +294,26 @@ def create_app(
 
     @app.post("/v1/accounts/{account_id}/open-login", dependencies=[Depends(_require_bearer_token)])
     async def open_login(account_id: str, body: OpenLoginIn | None = None) -> dict[str, Any]:
+        raw_proxy = body.proxy_url if body else None
         try:
+            clean_account_id = _validate_request_account_id(account_id)
+            parse_proxy_settings(raw_proxy)
             return await browser_pool.open_login_for_novnc(
-                account_id,
-                proxy_url=body.proxy_url if body else None,
+                clean_account_id,
+                proxy_url=raw_proxy,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=400, detail=_redact(exc, proxy_url=raw_proxy)
+            ) from exc
         except BrowserUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
+            raise HTTPException(
+                status_code=503, detail=_redact(exc, proxy_url=raw_proxy)
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=_redact(exc, proxy_url=raw_proxy)
+            ) from exc
 
     @app.post("/v1/dm/send", dependencies=[Depends(_require_bearer_token)])
     async def send_dm(body: SendDMIn) -> dict[str, Any]:
@@ -273,17 +322,24 @@ def create_app(
                 status_code=400,
                 detail="Sacred Rule 1 violation: legacy brand forbidden in X DM",
             )
+        try:
+            clean_account_id = _validate_request_account_id(body.account_id)
+            parse_proxy_settings(body.proxy_url)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=_redact(exc, proxy_url=body.proxy_url)
+            ) from exc
         clean_handle = body.x_handle.strip().lstrip("@")
         try:
-            async with limiter.slot(body.account_id):
+            async with limiter.slot(clean_account_id):
                 res = await browser_pool.send_dm(
-                    account_id=body.account_id,
+                    account_id=clean_account_id,
                     x_handle=body.x_handle,
                     dm_text=body.dm_text,
                     proxy_url=body.proxy_url,
                     like_latest_post=bool(body.pre_warm.enabled and body.pre_warm.like_latest_post),
                 )
-            await limiter.on_success(body.account_id)
+            await limiter.on_success(clean_account_id)
             resolved_handle = str(res.get("x_handle") or clean_handle)
             message_id = str(
                 res.get("message_id")
@@ -293,7 +349,7 @@ def create_app(
             await _emit_report(
                 {
                     "event": "sent",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "x_handle": resolved_handle,
                     "lead_id": body.lead_id,
                     "dm_text": body.dm_text,
@@ -303,11 +359,11 @@ def create_app(
             )
             return res
         except ChallengeBlockedError as exc:
-            safe_detail = redact_secrets(str(exc))
+            safe_detail = _redact(exc, proxy_url=body.proxy_url)
             await _emit_report(
                 {
                     "event": "challenge_blocked",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "x_handle": clean_handle,
                     "lead_id": body.lead_id,
                     "detail": safe_detail,
@@ -322,11 +378,11 @@ def create_app(
                 },
             ) from exc
         except SessionExpiredError as exc:
-            safe_detail = redact_secrets(str(exc))
+            safe_detail = _redact(exc, proxy_url=body.proxy_url)
             await _emit_report(
                 {
                     "event": "session_expired",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "x_handle": clean_handle,
                     "lead_id": body.lead_id,
                     "detail": safe_detail,
@@ -342,30 +398,34 @@ def create_app(
             ) from exc
         except RateLimitedError as exc:
             delay = await limiter.on_rate_limited(
-                body.account_id, retry_after_sec=exc.retry_after_sec
+                clean_account_id, retry_after_sec=exc.retry_after_sec
             )
             raise HTTPException(
                 status_code=429,
                 detail={
                     "error_kind": "rate_limited",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "retry_after_sec": round(delay, 3),
-                    "detail": redact_secrets(str(exc)),
+                    "detail": _redact(exc, proxy_url=body.proxy_url),
                 },
             ) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+            raise HTTPException(
+                status_code=400, detail=_redact(exc, proxy_url=body.proxy_url)
+            ) from exc
         except BrowserUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
+            raise HTTPException(
+                status_code=503, detail=_redact(exc, proxy_url=body.proxy_url)
+            ) from exc
         except Exception as exc:
-            safe_detail = redact_secrets(str(exc))
+            safe_detail = _redact(exc, proxy_url=body.proxy_url)
             if is_rate_limit_signal(safe_detail):
-                delay = await limiter.on_rate_limited(body.account_id)
+                delay = await limiter.on_rate_limited(clean_account_id)
                 raise HTTPException(
                     status_code=429,
                     detail={
                         "error_kind": "rate_limited",
-                        "account_id": body.account_id,
+                        "account_id": clean_account_id,
                         "retry_after_sec": round(delay, 3),
                         "detail": safe_detail,
                     },
@@ -380,7 +440,16 @@ def create_app(
                 status_code=501,
                 detail="app.reply_poller.poll_account_replies is not installed yet",
             )
-        effective_report_url = (body.report_url or "").strip() or _resolve_report_url() or None
+        try:
+            clean_account_id = _validate_request_account_id(body.account_id)
+            parse_proxy_settings(body.proxy_url)
+            effective_report_url = resolve_allowed_report_url(
+                body.report_url, _resolve_report_url()
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=_redact(exc, proxy_url=body.proxy_url)
+            ) from exc
         effective_token = _resolve_report_token() or None
         handles_set = (
             {h.strip().lstrip("@").lower() for h in body.known_handles if h and h.strip()}
@@ -388,23 +457,24 @@ def create_app(
             else None
         )
         try:
-            async with limiter.slot(body.account_id):
+            async with limiter.slot(clean_account_id):
                 res = await poll_fn(
                     browser_pool,
-                    body.account_id,
+                    clean_account_id,
                     known_handles=handles_set,
                     report_url=effective_report_url,
                     api_token=effective_token,
                     timeout_ms=body.timeout_ms,
+                    proxy_url=body.proxy_url,
                 )
-            await limiter.on_success(body.account_id)
+            await limiter.on_success(clean_account_id)
             return res
         except ChallengeBlockedError as exc:
-            safe_detail = redact_secrets(str(exc))
+            safe_detail = _redact(exc, proxy_url=body.proxy_url)
             await _emit_report(
                 {
                     "event": "challenge_blocked",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "detail": safe_detail,
                 }
             )
@@ -417,11 +487,11 @@ def create_app(
                 },
             ) from exc
         except SessionExpiredError as exc:
-            safe_detail = redact_secrets(str(exc))
+            safe_detail = _redact(exc, proxy_url=body.proxy_url)
             await _emit_report(
                 {
                     "event": "session_expired",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "detail": safe_detail,
                 }
             )
@@ -435,30 +505,34 @@ def create_app(
             ) from exc
         except RateLimitedError as exc:
             delay = await limiter.on_rate_limited(
-                body.account_id, retry_after_sec=exc.retry_after_sec
+                clean_account_id, retry_after_sec=exc.retry_after_sec
             )
             raise HTTPException(
                 status_code=429,
                 detail={
                     "error_kind": "rate_limited",
-                    "account_id": body.account_id,
+                    "account_id": clean_account_id,
                     "retry_after_sec": round(delay, 3),
-                    "detail": redact_secrets(str(exc)),
+                    "detail": _redact(exc, proxy_url=body.proxy_url),
                 },
             ) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+            raise HTTPException(
+                status_code=400, detail=_redact(exc, proxy_url=body.proxy_url)
+            ) from exc
         except BrowserUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
+            raise HTTPException(
+                status_code=503, detail=_redact(exc, proxy_url=body.proxy_url)
+            ) from exc
         except Exception as exc:
-            safe_detail = redact_secrets(str(exc))
+            safe_detail = _redact(exc, proxy_url=body.proxy_url)
             if is_rate_limit_signal(safe_detail):
-                delay = await limiter.on_rate_limited(body.account_id)
+                delay = await limiter.on_rate_limited(clean_account_id)
                 raise HTTPException(
                     status_code=429,
                     detail={
                         "error_kind": "rate_limited",
-                        "account_id": body.account_id,
+                        "account_id": clean_account_id,
                         "retry_after_sec": round(delay, 3),
                         "detail": safe_detail,
                     },
@@ -467,6 +541,14 @@ def create_app(
 
     @app.post("/v1/browser/restart", dependencies=[Depends(_require_bearer_token)])
     async def restart_browser(body: RestartIn | None = None) -> dict[str, Any]:
-        return await browser_pool.restart_account(body.account_id if body else None)
+        clean_account_id: str | None = None
+        try:
+            if body is not None and body.account_id is not None:
+                clean_account_id = _validate_request_account_id(body.account_id)
+            return await browser_pool.restart_account(clean_account_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=_redact(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_redact(exc)) from exc
 
     return app

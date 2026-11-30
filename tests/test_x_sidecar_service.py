@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 from types import ModuleType
 from typing import Any
@@ -212,6 +213,16 @@ def test_parse_proxy_settings_valid_formats():
     }
     assert "nm_pass" not in http_cfg["server"]
 
+    # Percent-encoded username/password must be unquoted for Playwright auth
+    encoded_cfg = _BROWSER_MOD.parse_proxy_settings(
+        "http://user%40org:p%40ss%3A123%2Fabc@gate.nodemaven.com:8080"
+    )
+    assert encoded_cfg == {
+        "server": "http://gate.nodemaven.com:8080",
+        "username": "user@org",
+        "password": "p@ss:123/abc",
+    }
+
     https_cfg = _BROWSER_MOD.parse_proxy_settings("https://u1:p1@proxy.example.com:8443")
     assert https_cfg == {
         "server": "https://proxy.example.com:8443",
@@ -219,15 +230,18 @@ def test_parse_proxy_settings_valid_formats():
         "password": "p1",
     }
 
-    socks_cfg = _BROWSER_MOD.parse_proxy_settings("socks5://suser:spass@198.51.100.10:1080")
+    socks_cfg = _BROWSER_MOD.parse_proxy_settings("socks5://suser:spass@93.184.216.34:1080")
     assert socks_cfg == {
-        "server": "socks5://198.51.100.10:1080",
+        "server": "socks5://93.184.216.34:1080",
         "username": "suser",
         "password": "spass",
     }
 
-    socks5h_no_auth = _BROWSER_MOD.parse_proxy_settings("socks5h://198.51.100.11:1080")
-    assert socks5h_no_auth == {"server": "socks5h://198.51.100.11:1080"}
+    socks5h_no_auth = _BROWSER_MOD.parse_proxy_settings("socks5h://45.33.32.156:1080")
+    assert socks5h_no_auth == {"server": "socks5h://45.33.32.156:1080"}
+
+    ipv6_pub = _BROWSER_MOD.parse_proxy_settings("socks5://[2606:4700:4700::1111]:1080")
+    assert ipv6_pub == {"server": "socks5://[2606:4700:4700::1111]:1080"}
 
     four_part = _BROWSER_MOD.parse_proxy_settings("gate.nodemaven.com:8080:sticky_u:sticky_p")
     assert four_part == {
@@ -250,11 +264,114 @@ def test_parse_proxy_settings_valid_formats():
         "socks5://:1080",
         "http://user:pass@",
         "://missing-scheme-host",
+        "http://gate.nodemaven.com:99999",
+        "http://gate.nodemaven.com:0",
     ],
 )
 def test_parse_proxy_settings_rejects_bad_scheme_or_missing_host(bad_proxy: str):
     with pytest.raises(ValueError):
         _BROWSER_MOD.parse_proxy_settings(bad_proxy)
+
+
+@pytest.mark.parametrize(
+    "ssrf_proxy",
+    [
+        "http://127.0.0.1:6080",
+        "http://u:p@127.0.0.1:8821",
+        "socks5://127.1:1080",
+        "http://0177.0.0.1:8080",
+        "http://2130706433:8080",
+        "http://[::1]:8080",
+        "http://[::ffff:127.0.0.1]:8080",
+        "http://169.254.169.254:80",
+        "http://[::ffff:169.254.169.254]:80",
+        "http://[fe80::1]:8080",
+        "http://10.0.0.1:8080",
+        "http://172.16.0.5:8080",
+        "http://192.168.1.1:8080",
+        "http://100.64.0.1:8080",
+        "http://[fc00::1]:8080",
+        "http://[fd12::1]:8080",
+        "http://0.0.0.0:8080",
+        "http://[::]:8080",
+        "http://224.0.0.1:8080",
+        "http://localhost:8080",
+        "http://sub.localhost:8080",
+        "http://mybox.local:8080",
+        "http://metadata.google.internal:80",
+        "http://host.docker.internal:8080",
+        "http://x-sidecar:8821",
+        "127.0.0.1:6080:u:p",
+        "169.254.169.254:80:u:p",
+        "localhost:8821:u:p",
+        "10.0.0.1:8080:u:p",
+    ],
+)
+def test_parse_proxy_settings_blocks_ssrf_internal_loopback_private_and_local_hosts(
+    ssrf_proxy: str,
+):
+    with pytest.raises(ValueError):
+        _BROWSER_MOD.parse_proxy_settings(ssrf_proxy)
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://169.254.169.254/latest/meta-data",
+        "http://169.254.10.20/api/x-dm/report",
+        "http://[fe80::1]/api/x-dm/report",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://0.0.0.0:18084/api/x-dm/report",
+        "http://[::]:18084/api/x-dm/report",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "https://user:pass@crm.softugc.com/api/x-dm/report",
+    ],
+)
+def test_post_crmtg_report_blocks_link_local_metadata_and_unspecified_ips(blocked_url: str):
+    calls: list[str] = []
+
+    class _SpyClient:
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            calls.append(url)
+            return type("_Resp", (), {"status_code": 200, "text": "ok"})()
+
+    ok = asyncio.run(
+        _BROWSER_MOD.post_crmtg_report(
+            blocked_url,
+            "secret_tok_999",
+            {"event": "sent", "account_id": "x_blue_1"},
+            client=_SpyClient(),
+        )
+    )
+    assert ok is False
+    assert calls == []
+
+
+def test_post_crmtg_report_allows_configured_public_and_loopback_urls():
+    calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+
+    class _SpyClient:
+        async def post(self, url: str, *, json: dict[str, Any], headers: dict[str, str]) -> Any:
+            calls.append((url, json, headers))
+            return type("_Resp", (), {"status_code": 200, "text": "ok"})()
+
+    for allowed_url in (
+        "https://crm.softugc.com/api/x-dm/report",
+        "http://127.0.0.1:18084/api/x-dm/report",
+    ):
+        ok = asyncio.run(
+            _BROWSER_MOD.post_crmtg_report(
+                allowed_url,
+                "secret_tok_999",
+                {"event": "sent", "account_id": "x_blue_1", "lead_id": 42},
+                client=_SpyClient(),
+            )
+        )
+        assert ok is True
+    assert [c[0] for c in calls] == [
+        "https://crm.softugc.com/api/x-dm/report",
+        "http://127.0.0.1:18084/api/x-dm/report",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -780,6 +897,358 @@ def test_fastapi_dm_send_clean_200_and_error_mappings(
         assert r_restart.json() == {"ok": True, "restarted": ["x_blue_1"]}
 
 
+def test_browser_pool_recreates_context_on_proxy_change_and_unifies_stripped_locks(
+    tmp_path: Path,
+):
+    launch_calls: list[dict[str, Any]] = []
+    created_contexts: list[_FakeContext] = []
+
+    class _FakeChromium:
+        async def launch_persistent_context(self, **kwargs: Any) -> _FakeContext:
+            launch_calls.append(dict(kwargs))
+            ctx = _FakeContext(_FakePage(final_url="https://x.com/home"))
+            created_contexts.append(ctx)
+            return ctx
+
+    class _FakePlaywright:
+        chromium = _FakeChromium()
+
+        async def stop(self) -> None:
+            return None
+
+    async def _run() -> None:
+        pool = _BROWSER_MOD.MaritimeXBrowserPool(profiles_root=tmp_path)
+        pool._playwright = _FakePlaywright()
+
+        # 1) Unproxied launch (e.g. from poll-replies without proxy_url)
+        ctx1 = await pool._ensure_context("x_blue_1", proxy_url=None)
+        profile_dir = tmp_path / "x_blue_1"
+        marker = profile_dir / "session_cookie_marker.txt"
+        marker.write_text("persist-me", encoding="utf-8")
+        assert len(launch_calls) == 1
+        assert "proxy" not in launch_calls[0]
+
+        # 2) Whitespace-padded account_id shares the exact same lock & context (no lock split)
+        assert pool._lock_for("x_blue_1") is pool._lock_for("  x_blue_1  ")
+        ctx1_again = await pool._ensure_context("  x_blue_1  ", proxy_url=None)
+        assert ctx1_again is ctx1
+        assert len(launch_calls) == 1
+        assert list(pool._contexts.keys()) == ["x_blue_1"]
+
+        # 3) Subsequent call with proxy_url closes unproxied context & launches proxied one
+        ctx2 = await pool._ensure_context(
+            "x_blue_1",
+            proxy_url="http://nm_u:p%40ss_1@gate.nodemaven.com:8080",
+        )
+        assert ctx1.closed is True
+        assert ctx2 is not ctx1
+        assert len(launch_calls) == 2
+        assert launch_calls[1]["proxy"] == {
+            "server": "http://gate.nodemaven.com:8080",
+            "username": "nm_u",
+            "password": "p@ss_1",
+        }
+        assert marker.read_text(encoding="utf-8") == "persist-me"
+
+        # 4) Same proxy_url reuses ctx2 without recreating
+        ctx2_again = await pool._ensure_context(
+            "x_blue_1",
+            proxy_url="http://nm_u:p%40ss_1@gate.nodemaven.com:8080",
+        )
+        assert ctx2_again is ctx2
+        assert len(launch_calls) == 2
+
+        # 5) Proxy rotation recreates context with new proxy_cfg
+        ctx3 = await pool._ensure_context(
+            "x_blue_1",
+            proxy_url="https://u2:pw2@proxy.example.com:8443",
+        )
+        assert ctx2.closed is True
+        assert ctx3 is not ctx2
+        assert len(launch_calls) == 3
+        assert launch_calls[2]["proxy"] == {
+            "server": "https://proxy.example.com:8443",
+            "username": "u2",
+            "password": "pw2",
+        }
+
+        # 6) Invalid/SSRF proxy fails fast WITHOUT closing healthy ctx3
+        with pytest.raises(ValueError):
+            await pool._ensure_context("x_blue_1", proxy_url="http://127.0.0.1:6080")
+        assert ctx3.closed is False
+        assert pool._contexts["x_blue_1"] is ctx3
+
+        # 7) Invalid account_id never pollutes _locks; unknown valid ID in restart_account does not grow _locks
+        with pytest.raises(ValueError):
+            pool._lock_for("../escape")
+        with pytest.raises(ValueError):
+            await pool.restart_account("../escape")
+        assert list(pool._locks.keys()) == ["x_blue_1"]
+
+        res_unknown = await pool.restart_account("never_started_99")
+        assert res_unknown["restarted"] == []
+        assert list(pool._locks.keys()) == ["x_blue_1"]
+
+        res_known = await pool.restart_account("  x_blue_1  ")
+        assert res_known["restarted"] == ["x_blue_1"]
+        assert ctx3.closed is True
+        assert "x_blue_1" not in pool._contexts
+        assert "x_blue_1" not in pool._context_proxies
+        assert marker.read_text(encoding="utf-8") == "persist-me"
+
+    asyncio.run(_run())
+
+
+def test_fastapi_poll_replies_pins_report_url_origin_forwards_proxy_and_handles_429(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secret_tok = "prod_sidecar_token_123456"
+    monkeypatch.setenv("X_SIDECAR_TOKEN", secret_tok)
+    pool = _FakePool(tmp_path / "profiles")
+
+    poller_calls: list[dict[str, Any]] = []
+    poller_behavior: dict[str, Any] = {"mode": "ok"}
+
+    async def fake_poll_account_replies(
+        p: Any,
+        account_id: str,
+        *,
+        known_handles: set[str] | None = None,
+        report_url: str | None = None,
+        api_token: str | None = None,
+        timeout_ms: int = 25000,
+        proxy_url: str | None = None,
+    ) -> dict[str, Any]:
+        poller_calls.append(
+            {
+                "account_id": account_id,
+                "known_handles": known_handles,
+                "report_url": report_url,
+                "api_token": api_token,
+                "timeout_ms": timeout_ms,
+                "proxy_url": proxy_url,
+            }
+        )
+        mode = poller_behavior["mode"]
+        if mode == "rate_limit":
+            raise _BROWSER_MOD.RateLimitedError("Rate limit exceeded on /messages")
+        if mode == "leak_err":
+            raise RuntimeError(
+                f"Poll crashed with pw=my_poll_proxy_secret_88 token={secret_tok}"
+            )
+        return {"ok": True, "account_id": account_id, "replies": [], "replies_found": 0}
+
+    monkeypatch.setattr(_MAIN_MOD, "_load_reply_poller", lambda: fake_poll_account_replies)
+    headers = {"Authorization": f"Bearer {secret_tok}"}
+
+    # Case A: CRMTG_REPORT_URL unset -> any request report_url override returns 400 (never exfiltrates token)
+    monkeypatch.delenv("CRMTG_REPORT_URL", raising=False)
+    app_no_cfg = _MAIN_MOD.create_app(pool=pool)
+    with TestClient(app_no_cfg) as client:
+        r_exfil = client.post(
+            "/v1/dm/poll-replies",
+            json={"account_id": "x_blue_1", "report_url": "https://attacker.example/steal"},
+            headers=headers,
+        )
+        assert r_exfil.status_code == 400
+        assert poller_calls == []
+
+    # Case B: CRMTG_REPORT_URL configured -> cross-origin / metadata / scheme-downgrade / port-mismatch rejected
+    app_cfg = _MAIN_MOD.create_app(
+        pool=pool,
+        report_url="https://crm.softugc.com/api/x-dm/report",
+    )
+    with TestClient(app_cfg) as client:
+        for bad_report in (
+            "https://attacker.example/api/x-dm/report",
+            "http://169.254.169.254/latest/meta-data",
+            "http://crm.softugc.com/api/x-dm/report",
+            "https://crm.softugc.com:8443/api/x-dm/report",
+            "https://user:pass@crm.softugc.com/api/x-dm/report",
+        ):
+            r_bad = client.post(
+                "/v1/dm/poll-replies",
+                json={"account_id": "x_blue_1", "report_url": bad_report},
+                headers=headers,
+            )
+            assert r_bad.status_code == 400, f"Expected 400 for {bad_report}, got {r_bad.status_code}"
+        assert poller_calls == []
+
+        # SSRF proxy_url is also blocked with 400 before poller runs
+        r_bad_proxy = client.post(
+            "/v1/dm/poll-replies",
+            json={"account_id": "x_blue_1", "proxy_url": "http://169.254.169.254:80"},
+            headers=headers,
+        )
+        assert r_bad_proxy.status_code == 400
+        assert poller_calls == []
+
+        # Exact origin match + valid proxy_url -> 200 and forwards proxy_url + stripped account_id
+        r_ok = client.post(
+            "/v1/dm/poll-replies",
+            json={
+                "account_id": "  x_blue_1  ",
+                "report_url": "https://crm.softugc.com:443/api/x-dm/report",
+                "proxy_url": "http://nm_u:my_poll_proxy_secret_88@gate.nodemaven.com:8080",
+            },
+            headers=headers,
+        )
+        assert r_ok.status_code == 200
+        assert len(poller_calls) == 1
+        assert poller_calls[0]["account_id"] == "x_blue_1"
+        assert poller_calls[0]["proxy_url"] == "http://nm_u:my_poll_proxy_secret_88@gate.nodemaven.com:8080"
+        assert poller_calls[0]["report_url"] == "https://crm.softugc.com:443/api/x-dm/report"
+
+        # RateLimitedError from reply_poller -> HTTP 429 and updates limiter backoff
+        poller_behavior["mode"] = "rate_limit"
+        r_429 = client.post(
+            "/v1/dm/poll-replies",
+            json={
+                "account_id": "x_blue_1",
+                "proxy_url": "http://nm_u:my_poll_proxy_secret_88@gate.nodemaven.com:8080",
+            },
+            headers=headers,
+        )
+        assert r_429.status_code == 429
+        assert r_429.json()["detail"]["error_kind"] == "rate_limited"
+        assert app_cfg.state.rate_limiter.snapshot("x_blue_1").consecutive_429 == 1
+
+        # Proxy password & token redacted on poll-replies 502 error
+        poller_behavior["mode"] = "leak_err"
+        app_cfg.state.rate_limiter._accounts["x_blue_1"].cooldown_until = 0.0
+        r_502 = client.post(
+            "/v1/dm/poll-replies",
+            json={
+                "account_id": "x_blue_1",
+                "proxy_url": "http://nm_u:my_poll_proxy_secret_88@gate.nodemaven.com:8080",
+            },
+            headers=headers,
+        )
+        assert r_502.status_code == 502
+        assert "my_poll_proxy_secret_88" not in r_502.json()["detail"]
+        assert secret_tok not in r_502.json()["detail"]
+
+
+def test_fastapi_validates_account_id_before_limiter_open_login_redaction_and_lead_id_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    secret_tok = "prod_sidecar_token_123456"
+    monkeypatch.setenv("X_SIDECAR_TOKEN", secret_tok)
+    pool = _FakePool(tmp_path / "profiles")
+    emitted_reports: list[tuple[str | None, str | None, dict[str, Any]]] = []
+
+    async def capture_report(
+        url: str | None, token: str | None, payload: dict[str, Any]
+    ) -> bool:
+        emitted_reports.append((url, token, dict(payload)))
+        return True
+
+    app = _MAIN_MOD.create_app(
+        pool=pool,
+        report_url="https://crm.softugc.com/api/x-dm/report",
+        report_fn=capture_report,
+    )
+    headers = {"Authorization": f"Bearer {secret_tok}"}
+
+    with TestClient(app) as client:
+        # 1) Invalid account_id rejected BEFORE limiter.slot / restart_account -> zero /health pollution
+        for bad_id in ("../escape", "bad id", "acct.dot", "   "):
+            r_send = client.post(
+                "/v1/dm/send",
+                json={"account_id": bad_id, "x_handle": "founder_one", "dm_text": "SoftUGC ping"},
+                headers=headers,
+            )
+            assert r_send.status_code == 400
+            r_rst = client.post(
+                "/v1/browser/restart",
+                json={"account_id": bad_id},
+                headers=headers,
+            )
+            assert r_rst.status_code == 400
+        assert client.get("/health").json()["account_rate_limits"] == {}
+        assert pool.send_calls == []
+        assert pool.restart_calls == []
+
+        # 2) open_login redacts secrets on ValueError (400) AND unexpected Exception (502)
+        pool.next_open_login_error = ValueError(
+            f"Bad proxy config password=login_secret_pw_99 token={secret_tok}"
+        )
+        r_login_400 = client.post(
+            "/v1/accounts/x_blue_1/open-login",
+            json={"proxy_url": "http://u:login_secret_pw_99@gate.nodemaven.com:8080"},
+            headers=headers,
+        )
+        assert r_login_400.status_code == 400
+        assert "login_secret_pw_99" not in r_login_400.json()["detail"]
+        assert secret_tok not in r_login_400.json()["detail"]
+
+        pool.next_open_login_error = RuntimeError(
+            f"Xvfb crash with login_secret_pw_99 and Bearer {secret_tok}"
+        )
+        r_login_502 = client.post(
+            "/v1/accounts/x_blue_1/open-login",
+            json={"proxy_url": "http://u:login_secret_pw_99@gate.nodemaven.com:8080"},
+            headers=headers,
+        )
+        assert r_login_502.status_code == 502
+        assert "login_secret_pw_99" not in r_login_502.json()["detail"]
+        assert secret_tok not in r_login_502.json()["detail"]
+        pool.next_open_login_error = None
+
+        # 3) send_dm redacts standalone request proxy password in extra_secrets
+        pool.next_send_error = RuntimeError("Proxy auth failed for dm_proxy_pw_77")
+        r_send_502 = client.post(
+            "/v1/dm/send",
+            json={
+                "account_id": "x_blue_1",
+                "x_handle": "founder_one",
+                "dm_text": "SoftUGC ping",
+                "proxy_url": "http://u:dm_proxy_pw_77@gate.nodemaven.com:8080",
+            },
+            headers=headers,
+        )
+        assert r_send_502.status_code == 502
+        assert "dm_proxy_pw_77" not in r_send_502.json()["detail"]
+        pool.next_send_error = None
+
+        # 4) send_dm strips account_id and forwards optional lead_id in CRMTG_REPORT_URL callback
+        r_ok = client.post(
+            "/v1/dm/send",
+            json={
+                "account_id": "  x_blue_1  ",
+                "x_handle": "@founder_one",
+                "dm_text": "SoftUGC quick hello",
+                "lead_id": 42,
+            },
+            headers=headers,
+        )
+        assert r_ok.status_code == 200
+        assert pool.send_calls[-1]["account_id"] == "x_blue_1"
+        assert len(emitted_reports) == 1
+        rep_url, rep_tok, rep_payload = emitted_reports[0]
+        assert rep_url == "https://crm.softugc.com/api/x-dm/report"
+        assert rep_tok == secret_tok
+        assert rep_payload["event"] == "sent"
+        assert rep_payload["account_id"] == "x_blue_1"
+        assert rep_payload["lead_id"] == 42
+
+        # Also verify lead_id is included on challenge_blocked callback
+        pool.next_send_error = _BROWSER_MOD.ChallengeBlockedError("Turnstile")
+        r_chal = client.post(
+            "/v1/dm/send",
+            json={
+                "account_id": "x_blue_1",
+                "x_handle": "@founder_two",
+                "dm_text": "SoftUGC quick hello",
+                "lead_id": 99,
+            },
+            headers=headers,
+        )
+        assert r_chal.status_code == 409
+        assert emitted_reports[-1][2]["event"] == "challenge_blocked"
+        assert emitted_reports[-1][2]["lead_id"] == 99
+
+
 # ---------------------------------------------------------------------------
 # 7. Static Container Security Checks (Dockerfile, docker-compose.yml, start.sh)
 # ---------------------------------------------------------------------------
@@ -830,9 +1299,12 @@ def test_x_sidecar_docker_compose_loopback_ports_and_isolation():
     for entry in port_entries:
         assert entry.startswith("127.0.0.1:"), f"Non-loopback port mapping forbidden: {entry}"
 
-    # Fail-closed required token & isolated persistent profiles (zero crm.db coupling)
+    # Fail-closed required token, init reaper, named volume (no root-owned host bind mount), zero crm.db coupling
     assert "${X_SIDECAR_TOKEN:?" in raw
-    assert "./profiles:/app/.browser-profiles" in raw
+    assert re.search(r"^\s*init:\s*true\b", raw, flags=re.MULTILINE), "docker-compose.yml must set init: true"
+    assert "x_sidecar_profiles:/app/.browser-profiles" in raw
+    assert "./profiles:/app/.browser-profiles" not in raw
+    assert re.search(r"^volumes:\s*\n\s+x_sidecar_profiles:\s*$", raw, flags=re.MULTILINE)
     assert "crm.db" not in raw
     assert "/opt/crmtg" not in raw
 
@@ -846,6 +1318,15 @@ def test_x_sidecar_start_sh_executable_and_loopback_xvfb_vnc():
     assert bool(mode & stat.S_IXUSR), "deploy/x-sidecar/start.sh must have owner executable bit set"
     assert os.access(start_sh, os.X_OK), "deploy/x-sidecar/start.sh must be executable"
 
+    # Valid bash syntax
+    syntax = subprocess.run(
+        ["bash", "-n", str(start_sh)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
     raw = start_sh.read_text(encoding="utf-8")
     assert raw.startswith("#!/usr/bin/env bash")
     assert "set -euo pipefail" in raw
@@ -853,14 +1334,23 @@ def test_x_sidecar_start_sh_executable_and_loopback_xvfb_vnc():
     # Xvfb with -nolisten tcp (no network X11 listener)
     assert re.search(r"Xvfb\b.*-nolisten\s+tcp", raw), "Xvfb must run with -nolisten tcp"
 
-    # x11vnc strictly bound to loopback 127.0.0.1
+    # x11vnc strictly bound to loopback 127.0.0.1, umask 077 before writing password file
     assert re.search(r"X11VNC_ARGS=.*-listen\s+127\.0\.0\.1", raw) or re.search(
         r"x11vnc\b.*-listen\s+127\.0\.0\.1", raw
     ), "x11vnc must bind strictly to -listen 127.0.0.1"
-    assert "x11vnc -storepasswd" in raw
+    umask_idx = raw.find("umask 077")
+    storepw_idx = raw.find("x11vnc -storepasswd")
+    assert umask_idx != -1 and storepw_idx != -1 and umask_idx < storepw_idx
     assert "chmod 0600 /tmp/.novnc.passwd" in raw
     assert "websockify --web=/usr/share/novnc" in raw
     assert "127.0.0.1:5900" in raw
     assert 'NOVNC_BIND_HOST="${NOVNC_BIND_HOST:-127.0.0.1}"' in raw
-    assert "exec uvicorn app.main:create_app" in raw
+
+    # uvicorn tracked as child + wait (never exec, so trap cleanup removes /tmp/.novnc.passwd)
+    assert "exec uvicorn" not in raw
+    assert "uvicorn app.main:create_app" in raw
+    assert 'wait "$UVICORN_PID"' in raw
+    assert "rm -f /tmp/.novnc.passwd" in raw
+    assert '--forwarded-allow-ips "127.0.0.1"' in raw
+    assert '--forwarded-allow-ips "*"' not in raw
     assert "--workers 1" in raw

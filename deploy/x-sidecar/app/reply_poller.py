@@ -8,7 +8,6 @@ import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 
@@ -17,10 +16,15 @@ try:
         ChallengeBlockedError,
         DEFAULT_X_BASE_URL,
         MaritimeXBrowserPool,
+        RateLimitedError,
         SessionExpiredError,
+        extract_proxy_secrets,
         is_challenge_page,
         is_login_or_challenge_url,
+        is_rate_limit_page,
         redact_secrets,
+        validate_account_id,
+        validate_report_url,
         validate_x_handle,
     )
 except ImportError:  # pragma: no cover - fallback when loaded outside package context
@@ -28,17 +32,21 @@ except ImportError:  # pragma: no cover - fallback when loaded outside package c
         ChallengeBlockedError,
         DEFAULT_X_BASE_URL,
         MaritimeXBrowserPool,
+        RateLimitedError,
         SessionExpiredError,
+        extract_proxy_secrets,
         is_challenge_page,
         is_login_or_challenge_url,
+        is_rate_limit_page,
         redact_secrets,
+        validate_account_id,
+        validate_report_url,
         validate_x_handle,
     )
 
 MAX_SNIPPET_CHARS = 280
 DEFAULT_POLL_TIMEOUT_MS = 25000
 
-_SAFE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SELF_SNIPPET_PREFIX_RE = re.compile(
     r"^(?:(?:you|вы)\s*:|you\s+sent\b|вы\s+отправили\b)",
     re.IGNORECASE,
@@ -158,18 +166,11 @@ _EXTRACT_DM_THREADS_JS = r"""
 
 
 def _validate_account_id(account_id: str) -> str:
-    clean = str(account_id or "").strip()
-    if not _SAFE_ACCOUNT_ID_RE.fullmatch(clean):
-        raise ValueError("account_id must match ^[A-Za-z0-9_-]{1,64}$")
-    return clean
+    return validate_account_id(account_id)
 
 
 def _validate_report_url(report_url: str) -> str:
-    cleaned = str(report_url or "").strip()
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("report_url must be a valid http:// or https:// URL")
-    return cleaned
+    return validate_report_url(report_url)
 
 
 def _normalize_handle_set(raw_handles: Iterable[str] | None) -> set[str] | None:
@@ -325,6 +326,7 @@ async def _post_reply_reports(
     api_token: str,
     http_post_fn: Callable[..., Any] | None,
     timeout_sec: float,
+    extra_redaction_secrets: Sequence[str] = (),
 ) -> tuple[list[str], list[dict[str, str]]]:
     reported: list[str] = []
     report_errors: list[dict[str, str]] = []
@@ -338,7 +340,9 @@ async def _post_reply_reports(
     if api_token:
         headers["Authorization"] = f"Bearer {api_token}"
 
-    extra_secrets = (api_token,) if api_token else ()
+    extra_secrets = tuple(
+        s for s in (api_token, *extra_redaction_secrets) if s
+    )
 
     if http_post_fn is not None:
         for reply in replies:
@@ -361,7 +365,7 @@ async def _post_reply_reports(
                 )
         return reported, report_errors
 
-    async with httpx.AsyncClient(timeout=timeout_sec) as client:
+    async with httpx.AsyncClient(timeout=timeout_sec, follow_redirects=False) as client:
         for reply in replies:
             handle = str(reply["x_handle"])
             payload = {
@@ -391,6 +395,17 @@ def _set_pool_status(pool: Any, account_id: str, status: str) -> None:
         statuses[account_id] = status
 
 
+def _accepts_proxy_url_kwarg(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "proxy_url":
+            return True
+    return False
+
+
 async def _acquire_account_context(pool: Any, account_id: str, proxy_url: str | None) -> Any:
     ensure_fn = (
         getattr(pool, "_ensure_context", None)
@@ -399,7 +414,7 @@ async def _acquire_account_context(pool: Any, account_id: str, proxy_url: str | 
     )
     if not callable(ensure_fn):
         raise TypeError("pool must expose _ensure_context(account_id)")
-    if proxy_url is not None:
+    if proxy_url is not None or _accepts_proxy_url_kwarg(ensure_fn):
         return await ensure_fn(account_id, proxy_url=proxy_url)
     return await ensure_fn(account_id)
 
@@ -418,9 +433,10 @@ async def poll_account_replies(
 ) -> dict[str, Any]:
     """Poll headed Chromium `https://x.com/messages` for inbound DM replies and report to crmtg.
 
-    Fail-closed on session loss or security challenges (zero CAPTCHA bypass):
+    Fail-closed on session loss, rate limits, or security challenges (zero CAPTCHA bypass):
     - Raises `ChallengeBlockedError` on Arkose/Cloudflare/X identity challenge pages.
     - Raises `SessionExpiredError` on `/login`, `/i/flow/login`, `/account/access` redirects.
+    - Raises `RateLimitedError` on X rate-limit interstitials.
     """
     clean_account_id = _validate_account_id(account_id)
     eff_timeout_ms = max(1000, int(timeout_ms))
@@ -473,6 +489,10 @@ async def poll_account_replies(
             raise SessionExpiredError(
                 f"Account {clean_account_id} redirected to login ({cur_url}); re-login manually via noVNC"
             )
+        if is_rate_limit_page(title, body_snip):
+            raise RateLimitedError(
+                f"Account {clean_account_id} hit X rate limit while polling /messages"
+            )
 
         if hasattr(page, "locator"):
             with contextlib.suppress(Exception):
@@ -503,6 +523,7 @@ async def poll_account_replies(
             api_token=resolved_token,
             http_post_fn=http_post_fn,
             timeout_sec=max(5.0, eff_timeout_ms / 1000.0),
+            extra_redaction_secrets=extract_proxy_secrets(proxy_url),
         )
 
     return {
