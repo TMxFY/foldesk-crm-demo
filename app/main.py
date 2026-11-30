@@ -2218,6 +2218,21 @@ async def ensure_private_inbox(app, account_id: int) -> None:
             )
         except (LookupError, ValueError):
             return
+        except Exception:
+            _runtime_logger.exception(
+                "ensure_private_inbox dialog sync failed for account_id=%s", account_id
+            )
+            try:
+                with locked_conn(app.state.conn):
+                    if getattr(app.state.conn, "in_transaction", False):
+                        app.state.conn.rollback()
+            except Exception as rb_exc:
+                _runtime_logger.warning(
+                    "ensure_private_inbox rollback failed for account_id=%s: %s",
+                    account_id,
+                    rb_exc,
+                )
+            return
         synced.add(account_id)
 
 
@@ -2447,7 +2462,14 @@ async def start_connected_watches(app) -> None:
         provider = str(row["provider"] or "telegram").strip().lower()
         if provider != "whatsapp" and _resolve_app_gateway(app, "telegram") is None:
             continue
-        await start_account_watch(app, row["id"])
+        try:
+            await start_account_watch(app, row["id"])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _runtime_logger.exception(
+                "start_account_watch failed for account_id=%s during boot", row["id"]
+            )
 
 
 async def stop_inbox_watches(app) -> None:
@@ -2922,8 +2944,18 @@ async def _tg_lease_heartbeat_loop(app: FastAPI) -> None:
                 )
                 if reacquired:
                     app.state.tg_lease_ready = True
-                    await start_connected_watches(app)
-                    await start_autopilot_loop(app)
+                    try:
+                        await start_autopilot_loop(app)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _runtime_logger.exception("start_autopilot_loop failed after lease reacquire")
+                    try:
+                        await start_connected_watches(app)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _runtime_logger.exception("start_connected_watches failed after lease reacquire")
                 continue
             await asyncio.to_thread(
                 write_tg_runtime_lease, released=False, conn=None
@@ -2987,8 +3019,18 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         app.state.tg_lease_heartbeat_task = asyncio.create_task(
             _tg_lease_heartbeat_loop(app)
         )
-        await start_connected_watches(app)
-        await start_autopilot_loop(app)
+        try:
+            await start_autopilot_loop(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _runtime_logger.exception("start_autopilot_loop failed during TG runtime boot")
+        try:
+            await start_connected_watches(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _runtime_logger.exception("start_connected_watches failed during TG runtime boot")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

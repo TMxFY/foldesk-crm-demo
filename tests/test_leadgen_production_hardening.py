@@ -591,3 +591,86 @@ def test_ssot_analytics_payload_budget_and_dangling_lead_dialog_heal(tmp_path: P
         assert audit_after["ok"] is True, f"audit still failing: {audit_after['issues']}"
     finally:
         conn.close()
+
+
+def test_start_connected_watches_isolates_sync_errors_so_all_accounts_and_autopilot_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One account failing initial dialog sync must never abort remaining watches or autopilot startup."""
+    import asyncio
+    from types import SimpleNamespace
+    import app.main as main_mod
+
+    db_path = tmp_path / "boot_resilience.db"
+    conn = connect(db_path)
+    init_db(conn)
+    try:
+        conn.execute(
+            "INSERT INTO accounts (telegram_name, phone, telegram_username, provider, session_path, status, health, created_at, updated_at) VALUES (?, ?, ?, 'telegram', ?, 'connected', 'active', '2026-11-30T10:00:00', '2026-11-30T10:00:00')",
+            ("Acc1", "+10000000001", "acc1_test", str(tmp_path / "1.session")),
+        )
+        conn.execute(
+            "INSERT INTO accounts (telegram_name, phone, telegram_username, provider, session_path, status, health, created_at, updated_at) VALUES (?, ?, ?, 'telegram', ?, 'connected', 'active', '2026-11-30T10:00:00', '2026-11-30T10:00:00')",
+            ("Acc2", "+10000000002", "acc2_test", str(tmp_path / "2.session")),
+        )
+        conn.commit()
+        a1, a2 = [
+            int(r[0]) for r in conn.execute("SELECT id FROM accounts ORDER BY id ASC").fetchall()
+        ]
+
+        watched: list[str] = []
+
+        class _StubGateway:
+            def __init__(self) -> None:
+                self._events: dict[str, asyncio.Event] = {}
+
+            def listening_event(self, sp: str) -> asyncio.Event:
+                return self._events.setdefault(sp, asyncio.Event())
+
+            async def load_inbox(self, sp: str, limit: int = 30) -> list[dict]:
+                return [{"telegram_user_id": 999, "username": "peer_x", "name": "Peer X"}]
+
+            async def watch_private(self, sp: str, on_message, **kwargs) -> None:
+                watched.append(sp)
+                self.listening_event(sp).set()
+                await asyncio.sleep(30)
+
+        gw = _StubGateway()
+        sync_calls: list[int] = []
+
+        async def _flaky_sync(app, c, account_id: int, people, **kwargs):
+            sync_calls.append(account_id)
+            if account_id == a1:
+                raise sqlite3.OperationalError("simulated transient sync failure on account 1")
+            return 0
+
+        monkeypatch.setattr(main_mod, "_sync_and_publish_dialogs", _flaky_sync)
+        monkeypatch.setattr(main_mod, "is_ephemeral_runtime", lambda: True)
+
+        async def _run() -> None:
+            fake_app = SimpleNamespace(
+                state=SimpleNamespace(
+                    conn=conn,
+                    gateway=gw,
+                    wa_gateway=None,
+                    inbox_synced=set(),
+                    inbox_sync_lock=asyncio.Lock(),
+                    inbox_tasks={},
+                    inbox_hub=SimpleNamespace(publish=lambda *a, **kw: None, publish_event=lambda *a, **kw: None),
+                    watch_retry_delay=0.1,
+                    autopilot_task=None,
+                    autopilot_interval=30.0,
+                )
+            )
+            await main_mod.start_connected_watches(fake_app)
+            assert a1 in fake_app.state.inbox_tasks and not fake_app.state.inbox_tasks[a1].done()
+            assert a2 in fake_app.state.inbox_tasks and not fake_app.state.inbox_tasks[a2].done()
+            assert len(watched) == 2
+            assert a2 in fake_app.state.inbox_synced
+            assert a1 not in fake_app.state.inbox_synced
+            await main_mod.stop_inbox_watches(fake_app)
+
+        asyncio.run(_run())
+        assert sync_calls == [a1, a2]
+    finally:
+        conn.close()
