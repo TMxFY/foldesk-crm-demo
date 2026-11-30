@@ -1759,13 +1759,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     sigterm_hit = False
     try:
         if args.db:
-            conn = sqlite3.connect(args.db, timeout=30.0)
-            conn.row_factory = sqlite3.Row
             try:
+                from app.db import connect as _crm_connect
+
+                conn = _crm_connect(args.db)
+            except ImportError:
+                conn = sqlite3.connect(args.db, timeout=30.0)
+                conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout = 30000")
                 conn.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.OperationalError:
-                pass
         leads, new_state, stats = collect_follower_leads(
             state=state,
             market_profile=args.market_profile,

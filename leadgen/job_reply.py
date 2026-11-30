@@ -231,8 +231,9 @@ def load_campaign_copy_overrides(
         if not db_file.exists():
             return {}
         try:
-            opened_conn = sqlite3.connect(str(db_file))
+            opened_conn = sqlite3.connect(str(db_file), timeout=30.0)
             opened_conn.row_factory = sqlite3.Row
+            opened_conn.execute("PRAGMA busy_timeout = 30000")
             conn = opened_conn
         except sqlite3.Error:
             return {}

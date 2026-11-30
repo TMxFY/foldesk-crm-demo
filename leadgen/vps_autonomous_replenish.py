@@ -2955,7 +2955,14 @@ def run_wave2_vacancies_pipeline(
         )
         stats["tg_jobs_ran"] = True
         is_real_sub = (runner is None or runner is subprocess.run) if is_real_subprocess is None else bool(is_real_subprocess)
-        sub_env["BUDGET_PAID_ALLOWED"] = "1" if is_provider_paid_allowed(budget_state, "treg") else "0"
+        vac_enrich_cfg = cfg.get("enrichment") if isinstance(cfg.get("enrichment"), Mapping) else {}
+        raw_vac_low_bal = vac_enrich_cfg.get("low_balance_stop_usd")
+        vac_low_bal_stop = DEFAULT_LOW_BALANCE_STOP_USD if raw_vac_low_bal is None else float(raw_vac_low_bal)
+        sub_env["BUDGET_PAID_ALLOWED"] = (
+            "1"
+            if is_provider_paid_allowed(budget_state, "treg", low_balance_stop_usd=vac_low_bal_stop)
+            else "0"
+        )
         if has_llm_key and (
             (mon_out.is_file() and mon_out.stat().st_size > 0)
             or not is_real_sub
@@ -4745,7 +4752,7 @@ def _run_autonomous_replenish_locked(
                     and "tg_catalog_discovery" not in quarantined
                     and _is_catalog_refresh_due(state_dir, max_age_hours=24.0)
                 ):
-                    cat_paid_allowed = budget_state is None or is_provider_paid_allowed(budget_state, "treg")
+                    cat_paid_allowed = budget_state is None or treg_paid_allowed
                     if catalog_discovery_fn is not None:
                         with stage_lock:
                             stages_run.append("tg_catalog_discovery")

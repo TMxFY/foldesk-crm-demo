@@ -674,3 +674,51 @@ def test_start_connected_watches_isolates_sync_errors_so_all_accounts_and_autopi
         assert sync_calls == [a1, a2]
     finally:
         conn.close()
+
+
+def test_budget_guard_record_enrichment_spend_recovers_from_wal_busy_snapshot(tmp_path: Path) -> None:
+    """Raw sqlite3 connections holding a stale WAL read snapshot must recover cleanly in record_enrichment_spend."""
+    from leadgen.budget_guard import (
+        ensure_enrichment_ledger_table,
+        get_daily_enrichment_spend,
+        record_enrichment_spend,
+    )
+
+    db_path = tmp_path / "wal_budget.db"
+    init_conn = connect(db_path)
+    init_db(init_conn)
+    ensure_enrichment_ledger_table(init_conn)
+    init_conn.close()
+
+    # Raw sqlite3.Connection (no ThreadSafeCursor wrapper) simulating external CLI subprocess
+    raw_a = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    raw_b = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        raw_a.execute("PRAGMA journal_mode = WAL")
+        raw_a.execute("PRAGMA busy_timeout = 5000")
+        raw_b.execute("PRAGMA busy_timeout = 5000")
+
+        # Put raw_a into an open WAL read snapshot BEFORE raw_b commits a write -> triggers SQLITE_BUSY_SNAPSHOT (517)
+        raw_a.execute("BEGIN DEFERRED")
+        raw_a.execute("SELECT COUNT(*) FROM enrichment_ledger").fetchone()
+
+        raw_b.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES (?, ?, ?)",
+            ("concurrent_writer_marker", "1", "2026-11-30T12:19:04"),
+        )
+        raw_b.commit()
+
+        # Must recover from SQLITE_BUSY_SNAPSHOT instead of crashing follower_graph with `database is locked`
+        record_enrichment_spend(
+            raw_a,
+            provider="treg",
+            endpoint="treg.instagram.user.profile",
+            lead_key="ig:test_handle",
+            cost_usd=0.0025,
+            hit=True,
+            day="2026-11-30",
+        )
+        assert get_daily_enrichment_spend(raw_b, day="2026-11-30", provider="treg") == pytest.approx(0.0025)
+    finally:
+        raw_a.close()
+        raw_b.close()
