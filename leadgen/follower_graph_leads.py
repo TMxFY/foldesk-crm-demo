@@ -79,7 +79,12 @@ except Exception:  # Optional in local test/runtime envs
 
 SEEN_DAYS = 90
 DEFAULT_STATE_PATH = Path("data/leadgen_state/follower_graph_state.json")
+DEFAULT_OUTPUT_PATH = Path("data/leadgen_state/follower_graph_latest.jsonl")
 DEFAULT_JEV_CACHE_PATH = Path("data/leadgen_state/follower_jev_cache.json")
+
+OPERATOR_DEFAULT_MIN_FOLLOWERS = 1_000
+OPERATOR_DEFAULT_MAX_FOLLOWERS = 100_000
+OPERATOR_DEFAULT_MAX_LAST_POST_DAYS = 30
 
 EP_X_FOLLOWERS = "tikhub.x.twitter-web-fetch-user-followers"
 EP_X_PROFILE = "treg.x.user.profile"
@@ -175,6 +180,126 @@ _GCC_HINT_RE = re.compile(
 _PAID_ADS_SIGNAL_RE = re.compile(
     r"\b(?:meta ads|tiktok ads|snapchat ads|google ads|performance marketing|roas|app store|google play|salla\.sa|zid\.sa)\b",
     re.I,
+)
+
+# @Dre_Ghost_ Operator + Live Operational Pain Patterns
+_OPERATOR_EXEC_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ceo", re.compile(r"\b(?:ceo|chief\s+executive(?:\s+officer)?)\b|الرئيس التنفيذي", re.I)),
+    ("co_founder", re.compile(r"\bco[\s\-]?founder\b|الشريك المؤسس", re.I)),
+    ("founder", re.compile(r"(?<!co[\s\-])\bfounder\b|مؤسس", re.I)),
+    ("owner", re.compile(r"\b(?:owner|proprietor)\b|مالك", re.I)),
+    ("principal", re.compile(r"\b(?:principal|managing\s+partner)\b", re.I)),
+    (
+        "cmo",
+        re.compile(
+            r"\b(?:cmo|chief\s+marketing(?:\s+officer)?|head\s+of\s+growth|vp\s+(?:of\s+)?(?:growth|marketing))\b",
+            re.I,
+        ),
+    ),
+    (
+        "revenue_mention",
+        re.compile(
+            r"(?:(?:\$|€|£)\s?\d+(?:[.,]\d+)?\s?[kmb]\+?(?:\s*(?:arr|mrr|rev|revenue|gmv|sales|run[\s\-]?rate|/mo|/yr|yr|mo|per\s+month|per\s+year))?\b|"
+            r"\b\d+(?:[.,]\d+)?\s?[kmb]\+?\s*(?:arr|mrr|gmv|revenue)\b|"
+            r"\b(?:7|8|9)[\s\-]?fig(?:ure)?s?\b|\bmulti[\s\-]?million(?:\s+dollar)?\b)",
+            re.I,
+        ),
+    ),
+)
+
+_OPERATOR_REJECT_AGENCY_RE = re.compile(
+    r"\b(?:smma|ugc\s+agenc\w*|marketing\s+agenc\w*|growth\s+agenc\w*|ad\s+agenc\w*|"
+    r"media\s+buying\s+agenc\w*|creative\s+agenc\w*|branding\s+agenc\w*|seo\s+agenc\w*|"
+    r"lead\s*gen\s+agenc\w*|cold\s+email\s+agenc\w*|content\s+agenc\w*|pr\s+agenc\w*|"
+    r"digital\s+agenc\w*|agenc(?:y|ies)\s+owner|consultanc\w*|"
+    r"we\s+help\s+(?:brands|founders|ecom|e-?commerce|d2c|businesses|coaches|agencies)\s+(?:scale|grow|get|book|hit)|"
+    r"helping\s+(?:brands|founders|ecom|e-?commerce|d2c|businesses|coaches|agencies)\s+(?:scale|grow|hit|generate|book)|"
+    r"booked\s+\d+\+?\s+calls|dm\s+['\"]?[a-z0-9]+['\"]?\s+for\s+(?:info|details|audit|strategy|free)|"
+    r"freelance\s+(?:editor|marketer|copywriter|creator|media\s+buyer)|"
+    r"ugc\s+creator\s+for\s+hire|clipper\s+for\s+hire)\b",
+    re.I,
+)
+
+_OPERATOR_REJECT_COACH_RE = re.compile(
+    r"\b(?:(?:business|life|mindset|sales|fitness|dating|executive|high[\s\-]?ticket|career|ecom|trading|wealth|growth|crypto|manifestation|online)\s+coach\w*|"
+    r"1[\s\-]?on[\s\-]?1\s+coaching|coaching\s+program|coach\s+for\s+(?:founders|entrepreneurs|coaches|men|women|agency\s+owners)|"
+    r"mentoring\s+(?:agency|ecom|traders|beginners)|dropshipping\s+(?:mentor|coach|guru)|"
+    r"dm\s+['\"]?[a-z0-9]+['\"]?\s+for\s+coaching)\b",
+    re.I,
+)
+
+_OPERATOR_REJECT_SCAM_BOT_RE = re.compile(
+    r"\b(?:(?:auto\s+|crypto\s+|forex\s+|telegram\s+|ai\s+)?trading\s+bots?|"
+    r"(?:forex|crypto|vip|free|daily)\s+signals?|signal\s+group|"
+    r"guaranteed\s+(?:profit|profits|returns?|roi)|100x\s+gems?|pump\s+(?:&|and)\s+dump|pump\s+group|"
+    r"binary\s+options|copy\s+my\s+trades|airdrop\s+hunter|giveaway\s+bot|"
+    r"flip\s+\$?\d+\s+to\s+\$?\d+|dm\s+for\s+promo|paid\s+shill|alpha\s+caller|"
+    r"sniper\s+bot|mev\s+bot)\b",
+    re.I,
+)
+
+_OPERATOR_PAIN_PATTERNS: tuple[tuple[str, int, re.Pattern[str]], ...] = (
+    (
+        "hiring_creators_ugc",
+        10,
+        re.compile(
+            r"\b(?:hiring|looking\s+for|need(?:ing)?|recruiting|searching\s+for|seeking|anyone\s+know\s+(?:a\s+)?good)\b"
+            r".{0,55}\b(?:ugc|creators?|clippers?|short[\s\-]?form|video\s+editors?|reels?\s+editors?|tiktok\s+(?:creators?|editors?)|content\s+creators?)\b|"
+            r"\b(?:ugc\s+creators?|clippers?|short[\s\-]?form\s+editors?)\b.{0,35}\b(?:wanted|needed|dm\s+me|apply|hiring)\b|"
+            r"نبحث عن صانعي محتوى|صناع محتوى",
+            re.I,
+        ),
+    ),
+    (
+        "ad_fatigue",
+        10,
+        re.compile(
+            r"\b(?:ad\s+fatigue|creative\s+fatigue|"
+            r"creatives?\s+(?:are\s+)?(?:fatiguing|dying|burning\s+out|burn\s+out|stale)|"
+            r"ads?\s+(?:are\s+)?(?:dying|fatiguing|burning\s+out|going\s+stale)|"
+            r"winning\s+(?:ad|creative)s?\s+(?:died|stopped|burned)|"
+            r"need\s+(?:fresh|more|new)\s+(?:creatives?|hooks?|ad\s+angles?|variations?))\b",
+            re.I,
+        ),
+    ),
+    (
+        "rising_cac_cpm",
+        9,
+        re.compile(
+            r"\b(?:rising|high|higher|spiking|crazy|brutal|insane|expensive|climbing|skyrocketing|increasing)\s+"
+            r"(?:meta\s+|tiktok\s+|paid\s+|fb\s+)?(?:cac|cpms?|cpas?|cpis?|ad\s+costs?|acquisition\s+costs?)\b|"
+            r"\b(?:killing|wrecking|destroying|hurting|crushing|pushing(?:\s+up)?|driving(?:\s+up)?|inflating)\s+"
+            r"(?:our\s+|the\s+|my\s+)?(?:meta\s+|tiktok\s+|paid\s+|fb\s+|facebook\s+)?(?:cac|cpms?|cpas?|cpis?|roas|ad\s+costs?|acquisition\s+costs?)\b|"
+            r"\b(?:cac|cpms?|cpas?|cpis?)\b.{0,35}\b(?:up|spiking|rising|killing|brutal|insane|doubled|high|crazy|hurting|climbing|through\s+the\s+roof)\b|"
+            r"\broas\b.{0,30}\b(?:down|dropping|tanking|crashed|bleeding|terrible|struggling)\b|"
+            r"\bpaid\s+(?:ads?|acquisition|social|ua)\b.{0,35}\b(?:expensive|brutal|tough|harder|not\s+scaling|bleeding)\b|"
+            r"تكلفة الإعلانات|إعلانات غالية",
+            re.I,
+        ),
+    ),
+    (
+        "creative_bottleneck",
+        8,
+        re.compile(
+            r"\b(?:creative\s+bottleneck|content\s+bottleneck|"
+            r"bottleneck\s+(?:is\s+)?(?:creative|content|video|distribution)|"
+            r"can'?t\s+(?:ship|produce|test|make)\s+enough\s+(?:creatives?|videos?|reels?|hooks?|content)|"
+            r"creators?\s+(?:keep\s+)?(?:flaking|ghosting|too\s+slow|unreliable)|"
+            r"creative\s+(?:testing|velocity|volume|production)\s+(?:is\s+)?(?:slow|hard|bottleneck|struggle))\b",
+            re.I,
+        ),
+    ),
+    (
+        "scaling_content",
+        7,
+        re.compile(
+            r"\b(?:scaling|scale|cracking|building|figuring\s+out)\b"
+            r".{0,40}\b(?:short[\s\-]?form|ugc|organic\s+(?:content|distribution|traffic|growth)|tiktok|reels?|content\s+(?:engine|machine|volume|output)|clipping)\b|"
+            r"\b(?:need\s+to\s+post|trying\s+to\s+post|shipping)\s+(?:more\s+)?(?:daily\s+)?(?:reels?|tiktoks?|short[\s\-]?form|videos?)\b|"
+            r"محتوى قصير",
+            re.I,
+        ),
+    ),
 )
 
 _FIT_CRITERIA = [
@@ -937,6 +1062,278 @@ def _pick_pain_quote(posts: Sequence[str], bio: str) -> str:
     return " ".join(str(bio or "").split()[:20])
 
 
+def _parse_any_timestamp_utc(raw: Any) -> datetime | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=timezone.utc)
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts > 1e11:
+            ts /= 1000.0
+        if 946_684_800.0 <= ts <= 4_102_444_800.0:
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        try:
+            ts = float(text)
+        except ValueError:
+            return None
+        if ts > 1e11:
+            ts /= 1000.0
+        if 946_684_800.0 <= ts <= 4_102_444_800.0:
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
+    iso_cand = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", text)
+    if iso_cand.endswith(("Z", "z")):
+        iso_cand = iso_cand[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(iso_cand)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed is not None:
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _parse_followers_int(profile: Mapping[str, Any]) -> int:
+    for key in ("followers_count", "followers", "follower_count"):
+        raw = profile.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)):
+            return max(0, int(raw))
+        txt = str(raw).strip().replace(",", "")
+        if not txt:
+            continue
+        m_suffix = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km])", txt, re.I)
+        if m_suffix:
+            mult = 1_000 if m_suffix.group(2).lower() == "k" else 1_000_000
+            return max(0, int(round(float(m_suffix.group(1)) * mult)))
+        try:
+            return max(0, int(float(txt)))
+        except ValueError:
+            continue
+    return 0
+
+
+def score_operator_follower_pain(
+    profile: Mapping[str, Any],
+    recent_posts: Sequence[Any] | None = None,
+    *,
+    now_utc: datetime | None = None,
+    min_followers: int = OPERATOR_DEFAULT_MIN_FOLLOWERS,
+    max_followers: int = OPERATOR_DEFAULT_MAX_FOLLOWERS,
+    max_last_post_days: int = OPERATOR_DEFAULT_MAX_LAST_POST_DAYS,
+) -> dict[str, Any]:
+    """Evaluate a follower profile against @Dre_Ghost_ operator + live pain-post targeting rules.
+
+    Enforces:
+    - Activity within last `max_last_post_days` (default 30 days)
+    - Follower sweet spot `min_followers <= followers <= max_followers` (default 1,000..100,000)
+    - Bio executive / operator signals (CEO, founder, co-founder, owner, principal, CMO, revenue)
+      while rejecting agencies, coaches, and scam trading bots
+    - Live operational pain signals in `recent_posts` (hiring creators/clippers/UGC, ad fatigue,
+      rising CAC/CPM, creative bottlenecks, scaling content) -> `pain_signal_snippet` + `pain_score_bonus`.
+    """
+    prof: Mapping[str, Any] = profile if isinstance(profile, Mapping) else {}
+    if now_utc is None:
+        ref_dt = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        ref_dt = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        ref_dt = now_utc.astimezone(timezone.utc)
+    ref_ts = ref_dt.timestamp()
+
+    min_f = max(0, int(min_followers))
+    max_f = max(min_f, int(max_followers))
+    max_days = max(1, int(max_last_post_days))
+
+    followers = _parse_followers_int(prof)
+    in_sweet_spot = min_f <= followers <= max_f
+
+    reject_reasons: list[str] = []
+    if bool(prof.get("is_private")):
+        reject_reasons.append("private_account")
+    if followers < min_f:
+        reject_reasons.append("followers_below_min")
+    elif followers > max_f:
+        reject_reasons.append("followers_above_max")
+
+    # Normalize recent_posts (supports list[str] or list[dict] with text + timestamp)
+    original_posts: list[str] = []
+    all_posts: list[str] = []
+    newest_post_ts: float | None = None
+    newest_orig_ts: float | None = None
+    retweet_count = 0
+
+    if recent_posts is not None:
+        for item in recent_posts:
+            if isinstance(item, str):
+                cleaned = re.sub(r"\s+", " ", item).strip()
+                if not cleaned:
+                    continue
+                all_posts.append(cleaned)
+                if cleaned.startswith("RT @"):
+                    retweet_count += 1
+                else:
+                    original_posts.append(cleaned)
+            elif isinstance(item, Mapping):
+                cleaned = re.sub(
+                    r"\s+",
+                    " ",
+                    str(item.get("text") or item.get("full_text") or item.get("caption") or ""),
+                ).strip()
+                ts = _parse_post_timestamp(item)
+                if ts is None:
+                    for dt_k in ("created_at", "createdAt", "date", "timestamp"):
+                        parsed_dt = _parse_any_timestamp_utc(item.get(dt_k))
+                        if parsed_dt is not None:
+                            ts = parsed_dt.timestamp()
+                            break
+                if ts is not None and (newest_post_ts is None or ts > newest_post_ts):
+                    newest_post_ts = ts
+                if not cleaned:
+                    continue
+                all_posts.append(cleaned)
+                is_rt = bool(item.get("isRetweet")) or cleaned.startswith("RT @")
+                if is_rt:
+                    retweet_count += 1
+                else:
+                    original_posts.append(cleaned)
+                    if ts is not None and (newest_orig_ts is None or ts > newest_orig_ts):
+                        newest_orig_ts = ts
+
+    all_retweets = bool(prof.get("all_retweets")) or (len(all_posts) > 0 and retweet_count == len(all_posts))
+
+    # Determine last_post_days from profile explicit age, profile timestamp, or post timestamps
+    last_post_days: float | None = None
+    for age_key in ("last_post_days", "original_age_days"):
+        raw_age = prof.get(age_key)
+        if raw_age is not None and not isinstance(raw_age, bool):
+            try:
+                last_post_days = round(max(0.0, float(raw_age)), 2)
+                break
+            except (TypeError, ValueError):
+                pass
+    if last_post_days is None:
+        for ts_key in (
+            "last_post_at",
+            "last_post_utc",
+            "last_post_date",
+            "last_post_timestamp",
+            "newest_original_utc",
+            "newest_any_utc",
+        ):
+            parsed_dt = _parse_any_timestamp_utc(prof.get(ts_key))
+            if parsed_dt is not None:
+                last_post_days = round(max(0.0, (ref_ts - parsed_dt.timestamp()) / 86400.0), 2)
+                break
+    if last_post_days is None:
+        chosen_ts = newest_orig_ts if newest_orig_ts is not None else newest_post_ts
+        if chosen_ts is not None:
+            last_post_days = round(max(0.0, (ref_ts - chosen_ts) / 86400.0), 2)
+
+    if all_retweets:
+        is_active_30d = False
+        reject_reasons.append("retweets_only")
+    elif last_post_days is not None:
+        is_active_30d = last_post_days <= float(max_days)
+        if not is_active_30d:
+            reject_reasons.append("inactive_over_30d")
+    elif recent_posts is not None and not original_posts:
+        is_active_30d = False
+        reject_reasons.append("no_recent_posts")
+    else:
+        is_active_30d = True
+
+    # Bio executive signal & agency/coach/scam-bot rejections
+    bio_parts = [
+        str(prof.get("name") or prof.get("full_name") or "").strip(),
+        str(prof.get("headline") or prof.get("title") or "").strip(),
+        str(prof.get("bio") or prof.get("description") or prof.get("biography") or "").strip(),
+        str(prof.get("badge") or "").strip(),
+        str(prof.get("business_category") or "").strip(),
+    ]
+    bio_blob = " ".join(p for p in bio_parts if p).strip()
+
+    if _OPERATOR_REJECT_SCAM_BOT_RE.search(bio_blob):
+        reject_reasons.append("scam_trading_bot_rejected")
+    if _OPERATOR_REJECT_COACH_RE.search(bio_blob):
+        reject_reasons.append("coach_rejected")
+    if _OPERATOR_REJECT_AGENCY_RE.search(bio_blob) or is_supply_side(bio_blob):
+        reject_reasons.append("agency_rejected")
+    if _NOISE_BIO_RE.search(bio_blob):
+        reject_reasons.append("noise_bio")
+
+    exec_signals: list[str] = []
+    for sig_name, sig_re in _OPERATOR_EXEC_SIGNAL_PATTERNS:
+        if sig_re.search(bio_blob):
+            exec_signals.append(sig_name)
+    has_exec_signal = bool(exec_signals)
+    if not has_exec_signal:
+        reject_reasons.append("missing_exec_signal")
+
+    # Operational pain signals from recent original posts
+    pain_signals: list[str] = []
+    matched_weights: dict[str, int] = {}
+    best_snippet = ""
+    best_post_score = -1
+
+    for post_txt in original_posts:
+        post_weight = 0
+        for p_key, p_weight, p_re in _OPERATOR_PAIN_PATTERNS:
+            if p_re.search(post_txt):
+                post_weight += p_weight
+                if p_key not in matched_weights:
+                    matched_weights[p_key] = p_weight
+                    pain_signals.append(p_key)
+        if post_weight > best_post_score and post_weight > 0:
+            best_post_score = post_weight
+            best_snippet = post_txt[:180].rstrip()
+
+    pain_score_bonus = min(25, sum(matched_weights.values()))
+    qualified = len(reject_reasons) == 0
+
+    if qualified:
+        exec_bonus = min(15, 5 * len(exec_signals))
+        operator_score = min(100, 60 + exec_bonus + pain_score_bonus)
+    else:
+        operator_score = 0
+
+    return {
+        "qualified": qualified,
+        "passed": qualified,
+        "reject_reasons": reject_reasons,
+        "followers_count": followers,
+        "in_follower_sweet_spot": in_sweet_spot,
+        "last_post_days": last_post_days,
+        "is_active_30d": is_active_30d,
+        "has_exec_signal": has_exec_signal,
+        "exec_signals": exec_signals,
+        "pain_signals": pain_signals,
+        "pain_signal_snippet": best_snippet,
+        "pain_score_bonus": pain_score_bonus,
+        "operator_score": operator_score,
+    }
+
+
 def _load_state(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1002,8 +1399,10 @@ def collect_follower_leads(
     ofm_share_pct: int = 20,
     max_followers_per_seed: int = 400,
     max_followers_per_seed_total: int = 2500,
+    min_followers_lead: int = 0,
     max_followers_lead: int = 150_000,
     max_post_age_days: int = 90,
+    operator_pain_filter: bool = False,
     max_degree: int = 2,
     fit_threshold: float = 1.5,
     cpl_stop_usd: float = 0.50,
@@ -1063,6 +1462,7 @@ def collect_follower_leads(
         "filtered_empty_or_seen": 0,
         "dropped_mega_account": 0,
         "dropped_inactive": 0,
+        "dropped_operator_filter": 0,
         "profiles_fetched": 0,
         "jev_evaluated": 0,
         "jev_direct_hits": 0,
@@ -1378,6 +1778,29 @@ def collect_follower_leads(
                             stats["dropped_mega_account"] += 1
                             continue
 
+                        eff_op_min_f = min_followers_lead if min_followers_lead > 0 else OPERATOR_DEFAULT_MIN_FOLLOWERS
+                        eff_op_max_f = (
+                            min(max_followers_lead, OPERATOR_DEFAULT_MAX_FOLLOWERS)
+                            if max_followers_lead > 0
+                            else OPERATOR_DEFAULT_MAX_FOLLOWERS
+                        )
+                        eff_op_max_days = (
+                            min(max_post_age_days, OPERATOR_DEFAULT_MAX_LAST_POST_DAYS)
+                            if max_post_age_days > 0
+                            else OPERATOR_DEFAULT_MAX_LAST_POST_DAYS
+                        )
+                        if operator_pain_filter and not is_ofm:
+                            pre_op = score_operator_follower_pain(
+                                profile,
+                                None,
+                                min_followers=eff_op_min_f,
+                                max_followers=eff_op_max_f,
+                                max_last_post_days=eff_op_max_days,
+                            )
+                            if not pre_op["qualified"]:
+                                stats["dropped_operator_filter"] += 1
+                                continue
+
                         judgment = _judge_jev(
                             profile,
                             product_ctx=product_ctx,
@@ -1512,12 +1935,30 @@ def collect_follower_leads(
                         if not is_ofm and biz_type == "agency_service":
                             continue
 
+                        op_profile_eval = dict(profile)
+                        if posts_meta.get("original_age_days") is not None:
+                            op_profile_eval["last_post_days"] = posts_meta["original_age_days"]
+                        if posts_meta.get("all_retweets"):
+                            op_profile_eval["all_retweets"] = True
+                        operator_pain = score_operator_follower_pain(
+                            op_profile_eval,
+                            posts if posts else None,
+                            min_followers=eff_op_min_f if operator_pain_filter else OPERATOR_DEFAULT_MIN_FOLLOWERS,
+                            max_followers=eff_op_max_f if operator_pain_filter else OPERATOR_DEFAULT_MAX_FOLLOWERS,
+                            max_last_post_days=eff_op_max_days if operator_pain_filter else OPERATOR_DEFAULT_MAX_LAST_POST_DAYS,
+                        )
+                        if operator_pain_filter and not is_ofm and not operator_pain["qualified"]:
+                            stats["dropped_operator_filter"] += 1
+                            continue
+
                         cc = infer_country_code(profile, contacts)
                         lang_blob = f"{profile.get('name') or ''} {profile.get('bio') or ''} {' '.join(posts)}"
                         language_hint = "ar" if _ARABIC_CHAR_RE.search(lang_blob) else "en"
                         gcc_tone = "growth" if biz_type == "crypto_infobiz" else "brand"
                         offer_model = "fix_retainer" if biz_type in {"clinic_healthtech", "d2c_physical"} else "revshare_cpa"
-                        pain_quote = _pick_pain_quote(posts, str(profile.get("bio") or ""))
+                        pain_signal_snippet = str(operator_pain.get("pain_signal_snippet") or "").strip()
+                        pain_score_bonus = int(operator_pain.get("pain_score_bonus") or 0)
+                        pain_quote = pain_signal_snippet or _pick_pain_quote(posts, str(profile.get("bio") or ""))
                         dom_stem = (contacts["company_domain"].split(".")[0] if contacts["company_domain"] else "")
                         proj_name = str(
                             company_info.get("name")
@@ -1526,7 +1967,7 @@ def collect_follower_leads(
                             or profile.get("name")
                             or profile["handle"]
                         ).strip()[:80]
-                        icp_score = min(98, max(75, int(round(60 + final_fit * 19))))
+                        icp_score = min(99, max(75, int(round(60 + final_fit * 19)) + (pain_score_bonus // 2)))
 
                         links: list[str] = []
                         social_profile_url = (
@@ -1563,6 +2004,17 @@ def collect_follower_leads(
                             "bio": profile.get("bio") or "",
                             "what_they_do": str(company_info.get("description") or profile.get("bio") or "")[:180],
                             "pain_quote": pain_quote,
+                            "pain_signal_snippet": pain_signal_snippet,
+                            "pain_score_bonus": pain_score_bonus,
+                            "operator_pain_signals": list(operator_pain.get("pain_signals") or []),
+                            "operator_pain_qualified": bool(operator_pain.get("qualified")),
+                            "extra": {
+                                "pain_signal_snippet": pain_signal_snippet,
+                                "pain_score_bonus": pain_score_bonus,
+                                "pain_signals": list(operator_pain.get("pain_signals") or []),
+                                "operator_qualified": bool(operator_pain.get("qualified")),
+                                "last_post_days": operator_pain.get("last_post_days"),
+                            },
                             "links": links,
                             "source": "follower_graph_ofm" if is_ofm else "follower_graph",
                             "follower_platform": plat,
@@ -1693,7 +2145,7 @@ def _write_atomic_text(path: Path, text: str) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Follower Graph Discovery (treg × Jev)")
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT_PATH))
     parser.add_argument("--state", default=str(DEFAULT_STATE_PATH))
     parser.add_argument("--summary-out", default="")
     parser.add_argument("--db", default="")
@@ -1706,8 +2158,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--ofm-share-pct", type=int, default=20)
     parser.add_argument("--max-followers-per-seed", type=int, default=400)
     parser.add_argument("--max-followers-per-seed-total", type=int, default=2500)
+    parser.add_argument("--min-followers-lead", type=int, default=0)
     parser.add_argument("--max-followers-lead", type=int, default=150_000)
     parser.add_argument("--max-post-age-days", type=int, default=90)
+    parser.add_argument("--operator-pain-filter", action="store_true")
     parser.add_argument("--max-degree", type=int, default=2)
     parser.add_argument("--fit-threshold", type=float, default=1.5)
     parser.add_argument("--cpl-stop-usd", type=float, default=0.50)
@@ -1753,6 +2207,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         pass
 
     conn: sqlite3.Connection | None = None
+    db_cfg: Mapping[str, Any] | None = None
     leads: list[dict[str, Any]] = []
     new_state: dict[str, Any] = state
     stats: dict[str, Any] = {}
@@ -1768,6 +2223,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout = 30000")
                 conn.execute("PRAGMA journal_mode = WAL")
+            try:
+                from app.leadgen_settings import load_leadgen_config
+
+                db_cfg = load_leadgen_config(conn)
+            except Exception:
+                db_cfg = None
         leads, new_state, stats = collect_follower_leads(
             state=state,
             market_profile=args.market_profile,
@@ -1780,8 +2241,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             ofm_share_pct=args.ofm_share_pct,
             max_followers_per_seed=args.max_followers_per_seed,
             max_followers_per_seed_total=args.max_followers_per_seed_total,
+            min_followers_lead=args.min_followers_lead,
             max_followers_lead=args.max_followers_lead,
             max_post_age_days=args.max_post_age_days,
+            operator_pain_filter=args.operator_pain_filter,
             max_degree=args.max_degree,
             fit_threshold=args.fit_threshold,
             cpl_stop_usd=args.cpl_stop_usd,
@@ -1789,6 +2252,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_seed_runtime_sec=args.max_seed_runtime_sec,
             checkpoint_fn=_persist_checkpoint,
             conn=conn,
+            cfg=db_cfg,
             dry_run=args.dry_run,
         )
     except _SigtermStop:
