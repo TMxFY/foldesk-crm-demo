@@ -295,6 +295,39 @@ def fetch_live_balances(
     return treg_bal, monid_bal
 
 
+_SQLITE_LOCK_ERROR_CODES = {5, 6, 261, 517}
+
+
+def _is_transient_sqlite_lock(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None and int(code) in _SQLITE_LOCK_ERROR_CODES:
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _run_sqlite_write_with_retry(
+    conn: sqlite3.Connection,
+    fn: Callable[[], Any],
+    *,
+    max_attempts: int = 6,
+) -> Any:
+    """Execute a SQLite write/DDL callback under `locked_conn` with WAL BUSY_SNAPSHOT recovery."""
+    for attempt in range(max_attempts):
+        try:
+            with locked_conn(conn):
+                return fn()
+        except sqlite3.OperationalError as exc:
+            if attempt >= max_attempts - 1 or not _is_transient_sqlite_lock(exc):
+                raise
+            try:
+                with locked_conn(conn):
+                    conn.rollback()
+            except sqlite3.Error as rb_exc:
+                logger.debug("budget_guard sqlite rollback after lock failed: %s", rb_exc)
+            time.sleep(min(1.0, 0.05 * (2**attempt)))
+
+
 def _ensure_kv_settings_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -308,10 +341,24 @@ def _ensure_kv_settings_table(conn: sqlite3.Connection) -> None:
 
 
 def ensure_enrichment_ledger_table(conn: sqlite3.Connection | None) -> None:
-    """Idempotently create `enrichment_ledger` and its `(day, provider)` index."""
+    """Idempotently create `enrichment_ledger` and its `(day, provider)` index.
+
+    Uses a read-only `sqlite_master` fast-path so steady-state budget checks and
+    per-request ledger writes never take redundant schema write locks under WAL.
+    """
     if conn is None:
         return
     with locked_conn(conn):
+        existing = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('enrichment_ledger', 'kv_settings')"
+            ).fetchall()
+        }
+    if "enrichment_ledger" in existing and "kv_settings" in existing:
+        return
+
+    def _create_tables() -> None:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS enrichment_ledger (
@@ -334,6 +381,8 @@ def ensure_enrichment_ledger_table(conn: sqlite3.Connection | None) -> None:
         )
         _ensure_kv_settings_table(conn)
         conn.commit()
+
+    _run_sqlite_write_with_retry(conn, _create_tables)
 
 
 def get_daily_enrichment_spend(
@@ -362,15 +411,16 @@ def get_daily_enrichment_spend(
 
 
 def _kv_get(conn: sqlite3.Connection, key: str) -> str | None:
+    ensure_enrichment_ledger_table(conn)
     with locked_conn(conn):
-        _ensure_kv_settings_table(conn)
         row = conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
     return str(row[0]) if row and row[0] is not None else None
 
 
 def _kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
-    with locked_conn(conn):
-        _ensure_kv_settings_table(conn)
+    ensure_enrichment_ledger_table(conn)
+
+    def _write() -> None:
         conn.execute(
             """
             INSERT INTO kv_settings (key, value, updated_at)
@@ -381,12 +431,17 @@ def _kv_set(conn: sqlite3.Connection, key: str, value: str) -> None:
         )
         conn.commit()
 
+    _run_sqlite_write_with_retry(conn, _write)
+
 
 def _kv_delete(conn: sqlite3.Connection, key: str) -> None:
-    with locked_conn(conn):
-        _ensure_kv_settings_table(conn)
+    ensure_enrichment_ledger_table(conn)
+
+    def _delete() -> None:
         conn.execute("DELETE FROM kv_settings WHERE key = ?", (key,))
         conn.commit()
+
+    _run_sqlite_write_with_retry(conn, _delete)
 
 
 def _balance_stop_kv_key(day: str) -> str:
@@ -478,7 +533,8 @@ def record_enrichment_spend(
     hit_flag = 1 if hit else 0
 
     ensure_enrichment_ledger_table(conn)
-    with locked_conn(conn):
+
+    def _insert_spend() -> None:
         conn.execute(
             """
             INSERT INTO enrichment_ledger (day, provider, endpoint, lead_key, cost_usd, hit, created_at)
@@ -487,6 +543,8 @@ def record_enrichment_spend(
             (eff_day, clean_provider, clean_endpoint, clean_lead_key, parsed_cost, hit_flag, utc_now()),
         )
         conn.commit()
+
+    _run_sqlite_write_with_retry(conn, _insert_spend)
 
 
 def _coerce_balance_fn_result(

@@ -2771,13 +2771,12 @@ async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if isinstance(exc, sqlite3.OperationalError):
-                try:
-                    with locked_conn(app.state.conn):
-                        if getattr(app.state.conn, "in_transaction", False):
-                            app.state.conn.rollback()
-                except Exception:
-                    pass
+            try:
+                with locked_conn(app.state.conn):
+                    if getattr(app.state.conn, "in_transaction", False):
+                        app.state.conn.rollback()
+            except Exception as rb_exc:
+                _runtime_logger.warning("autopilot_loop rollback after error failed: %s", rb_exc)
             app.state.autopilot_error_count = (
                 int(getattr(app.state, "autopilot_error_count", 0) or 0) + 1
             )
