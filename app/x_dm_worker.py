@@ -10,6 +10,8 @@ Sacred invariants:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -19,7 +21,9 @@ import re
 import sqlite3
 import time
 from typing import Any, Callable, Mapping
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from app.db import utc_now
 from app.events import ensure_events_table, record_lead_event
@@ -27,6 +31,7 @@ from app.warmbly_bridge import (
     STOP_AIRTABLE_STATUSES,
     STOP_EVENT_TYPES,
     STOP_LEAD_STATUSES,
+    global_stop_all_channels_for_lead,
     has_creatoros_brand,
     is_lead_globally_stopped,
 )
@@ -98,6 +103,10 @@ _CLOSED_AIRTABLE_STATUSES = STOP_AIRTABLE_STATUSES
 
 class XDMDriverError(RuntimeError):
     """Raised when live X DM delivery cannot proceed safely (fail-closed)."""
+
+
+class XDMSessionExpiredError(XDMDriverError):
+    """Raised when Maritime x-sidecar reports session_expired or challenge_blocked (0 CAPTCHA bypass)."""
 
 
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -689,6 +698,251 @@ def send_x_dm_via_playwright(
             browser.close()
 
 
+def _resolve_x_sidecar_base_url(base_url: str | None = None) -> str:
+    raw = str(
+        base_url
+        if base_url is not None
+        else (os.environ.get("X_SIDECAR_URL") or os.environ.get("MARITIME_X_SIDECAR_URL") or "")
+    ).strip()
+    cleaned = raw.rstrip("/")
+    if not cleaned:
+        raise XDMDriverError(
+            "X_SIDECAR_URL is not configured (deploy/x-sidecar on Maritime VM required for live X DM)"
+        )
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise XDMDriverError("X_SIDECAR_URL must be a valid http:// or https:// URL")
+    return cleaned
+
+
+def send_x_dm_via_maritime_sidecar(
+    account: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    dm_text: str,
+    *,
+    base_url: str | None = None,
+    api_token: str | None = None,
+    pre_warm: bool = True,
+    http_post_fn: Callable[[str, dict[str, Any], dict[str, str], float], dict[str, Any]] | None = None,
+    timeout_sec: float = 45.0,
+) -> dict[str, Any]:
+    """Dispatch an X DM through the headed Maritime x-sidecar (deploy/x-sidecar, Xvfb + noVNC)."""
+    resolved_url = _resolve_x_sidecar_base_url(base_url)
+    proxy_url = validate_x_proxy_url(account.get("proxy_url"))
+    handle = _extract_x_handle_from_row(candidate)
+    if not handle:
+        raise XDMDriverError("Invalid target X handle")
+    if has_creatoros_brand(dm_text):
+        raise XDMDriverError("Sacred Rule 1 violation: legacy brand blocked before send")
+
+    account_id = str(
+        account.get("id") or account.get("account_id") or account.get("handle") or ""
+    ).strip()
+    if not account_id:
+        raise XDMDriverError("Missing account_id for Maritime x-sidecar dispatch")
+
+    token = str(
+        api_token if api_token is not None else (os.environ.get("X_SIDECAR_TOKEN") or "")
+    ).strip()
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    payload: dict[str, Any] = {
+        "account_id": account_id,
+        "x_handle": handle,
+        "dm_text": dm_text,
+        "proxy_url": proxy_url,
+        "x_blue": bool(account.get("x_blue", True)),
+        "pre_warm": {
+            "enabled": bool(pre_warm),
+            "like_latest_post": bool(pre_warm),
+        },
+    }
+    endpoint = f"{resolved_url}/v1/dm/send"
+
+    if http_post_fn is not None:
+        resp = http_post_fn(endpoint, payload, headers, float(timeout_sec))
+    else:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout_sec)) as fh:
+                raw_text = fh.read().decode("utf-8", errors="replace")
+                resp = json.loads(raw_text) if raw_text.strip() else {}
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = ""
+            parsed_err: dict[str, Any] = {}
+            try:
+                cand_err = json.loads(err_body) if err_body.strip() else {}
+                if isinstance(cand_err, dict):
+                    parsed_err = cand_err
+            except ValueError:
+                parsed_err = {}
+            err_kind = str(parsed_err.get("error_kind") or parsed_err.get("status") or "").lower()
+            detail = str(parsed_err.get("detail") or parsed_err.get("error") or err_body or exc)[:300]
+            if exc.code == 409 or err_kind in ("session_expired", "challenge_blocked"):
+                raise XDMSessionExpiredError(
+                    f"Maritime x-sidecar session expired/challenged for {account_id}: {detail}"
+                ) from exc
+            raise XDMDriverError(f"Maritime x-sidecar HTTP {exc.code}: {detail}") from exc
+        except Exception as exc:
+            raise XDMDriverError(f"Maritime x-sidecar transport error: {exc}") from exc
+
+    if not isinstance(resp, Mapping):
+        raise XDMDriverError("Maritime x-sidecar returned non-object response")
+    err_kind = str(resp.get("error_kind") or resp.get("session_status") or "").lower()
+    if err_kind in ("session_expired", "challenge_blocked"):
+        raise XDMSessionExpiredError(
+            f"Maritime x-sidecar {err_kind} for {account_id}: {resp.get('detail') or resp.get('error') or 're-login via noVNC'}"
+        )
+    if resp.get("ok") is not True or resp.get("delivered") is not True:
+        raise XDMDriverError(
+            str(resp.get("error") or resp.get("detail") or "Maritime x-sidecar delivery unconfirmed")
+        )
+    return {
+        "ok": True,
+        "delivered": True,
+        "x_handle": handle,
+        "message_id": str(resp.get("message_id") or f"xsidecar:{handle}:{int(time.time() * 1000)}"),
+        "pre_warm_liked": bool(resp.get("pre_warm_liked", False)),
+        "transport": "maritime_x_sidecar",
+    }
+
+
+def verify_x_sidecar_report_auth(
+    raw_body: bytes,
+    *,
+    authorization: str | None = None,
+    signature: str | None = None,
+    expected_token: str | None = None,
+) -> tuple[bool, int, str]:
+    """Fail-closed auth check for POST /api/x-dm/report (Bearer X_SIDECAR_TOKEN or HMAC-SHA256)."""
+    secret = str(
+        expected_token if expected_token is not None else (os.environ.get("X_SIDECAR_TOKEN") or "")
+    ).strip()
+    if not secret:
+        return False, 503, "X_SIDECAR_TOKEN is not configured"
+    auth = str(authorization or "").strip()
+    if auth.lower().startswith("bearer "):
+        candidate = auth[7:].strip()
+        if candidate and hmac.compare_digest(candidate, secret):
+            return True, 200, "bearer_ok"
+    sig_raw = str(signature or "").strip()
+    if sig_raw:
+        sig_hex = sig_raw[7:].strip() if sig_raw.lower().startswith("sha256=") else sig_raw
+        expected_hex = hmac.new(secret.encode("utf-8"), raw_body or b"", hashlib.sha256).hexdigest()
+        if sig_hex and hmac.compare_digest(sig_hex.lower(), expected_hex.lower()):
+            return True, 200, "hmac_ok"
+    return False, 401, "Invalid X-Sidecar authentication"
+
+
+def record_x_dm_sidecar_report(
+    conn: sqlite3.Connection,
+    payload: Mapping[str, Any],
+    *,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """Persist an outcome reported back by the external Maritime x-sidecar (sent/replied/failed/session_expired)."""
+    ensure_x_dm_tables(conn)
+    now = now_iso or utc_now()
+    today = _today_utc()
+    event = str(payload.get("event") or payload.get("status") or "").strip().lower()
+    if event not in ("sent", "replied", "failed", "session_expired", "challenge_blocked"):
+        raise ValueError(f"Unsupported x-sidecar event: {event!r}")
+
+    account_id = str(payload.get("account_id") or "").strip() or "x_sidecar"
+    handle = extract_valid_x_handle(payload.get("x_handle") or "", allow_bare=True)
+    if not handle and event not in ("session_expired", "challenge_blocked"):
+        raise ValueError("Valid x_handle is required for x-sidecar report")
+
+    lead_id_raw = payload.get("lead_id")
+    try:
+        lead_id = int(lead_id_raw) if lead_id_raw is not None and str(lead_id_raw).strip() != "" else None
+    except (TypeError, ValueError):
+        lead_id = None
+
+    dm_text = str(payload.get("dm_text") or "").strip()
+    ext_id = str(payload.get("message_id") or payload.get("external_id") or "").strip() or None
+    err_detail = str(payload.get("error") or payload.get("detail") or "").strip()
+
+    db_status = (
+        "sent"
+        if event == "sent"
+        else "replied"
+        if event == "replied"
+        else "failed"
+    )
+    err_text = (
+        f"{event}: {err_detail}"[:500]
+        if event in ("session_expired", "challenge_blocked")
+        else (err_detail[:500] if err_detail else None)
+    )
+    if handle:
+        conn.execute(
+            """
+            INSERT INTO x_dm_dispatches (
+                account_id, lead_id, x_handle, dm_text, status, external_id, error_text, sent_date, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (account_id, lead_id, handle, dm_text, db_status, ext_id, err_text, today, now, now),
+        )
+
+    global_stop_res: dict[str, Any] | None = None
+    if event == "replied":
+        global_stop_res = global_stop_all_channels_for_lead(
+            conn,
+            lead_id=lead_id,
+            x_handle=handle or None,
+            reason="x_dm_replied",
+            source_channel="x_dm",
+        )
+    elif lead_id is not None:
+        ev_type = (
+            "x_dm_sent"
+            if event == "sent"
+            else "x_dm_session_expired"
+            if event in ("session_expired", "challenge_blocked")
+            else "x_dm_failed"
+        )
+        record_lead_event(
+            conn,
+            lead_id,
+            ev_type,
+            f"Maritime x-sidecar [{event}] @{handle or account_id}",
+            {
+                "account_id": account_id,
+                "x_handle": handle or None,
+                "external_id": ext_id,
+                "event": event,
+                "error": err_text,
+                "pre_warm_liked": bool(payload.get("pre_warm_liked", False)),
+            },
+            created_at=now,
+            commit=False,
+        )
+    conn.commit()
+    return {
+        "ok": True,
+        "event": event,
+        "account_id": account_id,
+        "x_handle": handle or None,
+        "lead_id": lead_id,
+        "global_stop": global_stop_res,
+    }
+
+
 def _count_account_sent_today(
     conn: sqlite3.Connection | None,
     account_key: str,
@@ -935,10 +1189,32 @@ def run_x_dm_wave(
     if dry_run:
         return result
 
-    driver = send_fn if send_fn is not None else send_x_dm_via_playwright
+    def _disabled_local_driver(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise XDMDriverError(
+            "Local headless Playwright for X DM is disabled by default; "
+            "configure X_SIDECAR_URL (deploy/x-sidecar on Maritime VM) "
+            "or set CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT=1"
+        )
+
+    if send_fn is not None:
+        driver = send_fn
+    elif (os.environ.get("X_SIDECAR_URL") or os.environ.get("MARITIME_X_SIDECAR_URL") or "").strip():
+        driver = send_x_dm_via_maritime_sidecar
+    elif os.environ.get("CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT", "").strip() == "1":
+        driver = send_x_dm_via_playwright
+    else:
+        driver = _disabled_local_driver
+
     no_jitter_env = os.environ.get("CRMTG_FORCE_NO_JITTER") == "1"
+    expired_accounts: set[str] = set()
+    result["session_expired_accounts"] = []
+    result["skipped_session_expired"] = 0
 
     for item in plan:
+        if item["account_id"] in expired_accounts:
+            result["skipped_session_expired"] += 1
+            continue
+
         if item["jitter_sec"] > 0:
             if sleep_fn is not None:
                 sleep_fn(item["jitter_sec"])
@@ -1009,10 +1285,37 @@ def run_x_dm_wave(
                             "x_handle": item["x_handle"],
                             "external_id": ext_id,
                             "channel": "x_dm",
+                            "transport": resp.get("transport") if isinstance(resp, Mapping) else "playwright",
                         },
                         created_at=now,
                         commit=False,
                     )
+                conn.commit()
+        except XDMSessionExpiredError as exc:
+            expired_accounts.add(item["account_id"])
+            if item["account_id"] not in result["session_expired_accounts"]:
+                result["session_expired_accounts"].append(item["account_id"])
+            result["failed"] += 1
+            err_msg = f"@{item['x_handle']} ({item['account_id']}): {exc}"
+            result["errors"].append(err_msg)
+            if conn is not None:
+                conn.execute(
+                    """
+                    INSERT INTO x_dm_dispatches (
+                        account_id, lead_id, x_handle, dm_text, status, error_text, sent_date, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?)
+                    """,
+                    (
+                        item["account_id"],
+                        item["lead_id"],
+                        item["x_handle"],
+                        item["dm_text"],
+                        f"session_expired: {exc}"[:500],
+                        today,
+                        now,
+                        now,
+                    ),
+                )
                 conn.commit()
         except Exception as exc:
             result["failed"] += 1

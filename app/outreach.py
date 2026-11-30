@@ -547,6 +547,16 @@ def _extract_recipient_tg_target_meta(rec: Mapping[str, Any]) -> dict[str, Any]:
     return meta
 
 
+def is_cold_email_enabled() -> bool:
+    """Cold Email (Warmbly) is disabled by default until explicitly enabled via CRMTG_COLD_EMAIL_ENABLED=1."""
+    return os.environ.get("CRMTG_COLD_EMAIL_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _enqueue_paid_stars_multichannel_fallback(
     conn,
     rec: Mapping[str, Any],
@@ -554,7 +564,7 @@ def _enqueue_paid_stars_multichannel_fallback(
     stars_amount: int = 0,
     now_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Enqueue a TG Paid-Stars-blocked lead into Warmbly / WhatsApp / X fallback ($0 Stars spend)."""
+    """Enqueue a TG Paid-Stars-blocked lead into WA / X-sidecar / bridge fallback ($0 Stars, Cold Email off by default)."""
     ts = now_iso or utc_now()
     lead_id = safe_int(rec.get("lead_id"))
     email = ""
@@ -598,34 +608,47 @@ def _enqueue_paid_stars_multichannel_fallback(
 
     fallback_channels: list[str] = []
     warmbly_result: dict[str, Any] | None = None
-    if email:
-        fallback_channels.append("warmbly_email")
-        try:
-            from app.warmbly_bridge import enqueue_leads_to_warmbly
-
-            warmbly_result = enqueue_leads_to_warmbly(
-                conn,
-                [
-                    {
-                        "lead_id": lead_id,
-                        "name": rec.get("name"),
-                        "company": rec.get("company"),
-                        "email": email,
-                        "website": rec.get("website"),
-                        "reason": TG_PAID_STARS_REROUTED_ERROR,
-                    }
-                ],
-                campaign_id="tg_paid_stars_fallback",
-                dry_run=True,
-            )
-        except ImportError:
-            warmbly_result = {"queued": True, "dry_run": True, "deferred": True}
-        except Exception as exc:
-            logger.warning("Warmbly fallback enqueue failed for lead_id=%s: %s", lead_id, exc)
+    # Priority 1: live messenger channels (WhatsApp non-US -> X DM Maritime sidecar queue)
     if phone:
         fallback_channels.append("whatsapp")
     if x_handle:
         fallback_channels.append("x_dm")
+    # Priority 2: email-only leads -> bridge enrichment for X/WA/personal TG + email_backlog
+    # Cold Email (Warmbly) is invoked ONLY when CRMTG_COLD_EMAIL_ENABLED=1.
+    if email:
+        if is_cold_email_enabled():
+            fallback_channels.append("warmbly_email")
+            try:
+                from app.warmbly_bridge import enqueue_leads_to_warmbly
+
+                warmbly_result = enqueue_leads_to_warmbly(
+                    conn,
+                    [
+                        {
+                            "lead_id": lead_id,
+                            "name": rec.get("name"),
+                            "company": rec.get("company"),
+                            "email": email,
+                            "website": rec.get("website"),
+                            "reason": TG_PAID_STARS_REROUTED_ERROR,
+                        }
+                    ],
+                    campaign_id="tg_paid_stars_fallback",
+                    dry_run=True,
+                )
+            except ImportError:
+                warmbly_result = {"queued": True, "dry_run": True, "deferred": True}
+            except Exception as exc:
+                logger.warning("Warmbly fallback enqueue failed for lead_id=%s: %s", lead_id, exc)
+        else:
+            if not phone and not x_handle:
+                fallback_channels.append("messenger_bridge_enrichment")
+            fallback_channels.append("email_backlog")
+            warmbly_result = {
+                "skipped": True,
+                "reason": "cold_email_disabled",
+                "backlog": "email_backlog",
+            }
     if not fallback_channels:
         fallback_channels.append("multichannel_research")
 

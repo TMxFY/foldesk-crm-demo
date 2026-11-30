@@ -1,0 +1,35 @@
+# Maritime X Outreach Sidecar (Headed Xvfb Chromium + per-account persistent profiles + loopback noVNC)
+# Modeled directly after SOFTUGC deploy/magos-sidecar/ (zero headless VPS Playwright, zero CAPTCHA bypass).
+#
+# Run on Maritime VM:
+#   X_SIDECAR_TOKEN=<secret> X_NOVNC_PASSWORD=<pw> docker compose up -d --build
+# One-time manual login into X Blue accounts via SSH tunnel:
+#   ssh -N -L 6080:127.0.0.1:6080 <maritime-host>
+#   Open http://127.0.0.1:6080/vnc.html
+
+services:
+  x-sidecar:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: softugc-x-sidecar
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "127.0.0.1:8821:8821"
+      - "127.0.0.1:6080:6080"
+    environment:
+      - X_SIDECAR_TOKEN=${X_SIDECAR_TOKEN:?Set X_SIDECAR_TOKEN before starting x-sidecar}
+      - X_NOVNC_PASSWORD=${X_NOVNC_PASSWORD:-}
+      - NOVNC_BIND_HOST=0.0.0.0
+      - X_BASE_URL=https://x.com
+      - X_BROWSER_PROFILES_DIR=/app/.browser-profiles
+      - CRMTG_REPORT_URL=${CRMTG_REPORT_URL:-}
+    volumes:
+      - ./profiles:/app/.browser-profiles
+    networks:
+      - x_sidecar_net
+
+networks:
+  x_sidecar_net:
+    driver: bridge

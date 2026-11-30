@@ -93,6 +93,8 @@ _SIM_GEO_PREFIXES: tuple[tuple[str, str], ...] = (
     ("888", "FRAGMENT"),
     # Uzbekistan
     ("998", "UZ"),
+    # Georgia (non-CIS, allowed for EN / GCC campaigns)
+    ("995", "GE"),
     # CIS (+375 Belarus, +7 Russia/Kazakhstan)
     ("375", "CIS"),
     # MENA / GCC

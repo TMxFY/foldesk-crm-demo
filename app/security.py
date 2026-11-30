@@ -92,6 +92,7 @@ _HMAC_WEBHOOK_PATHS = frozenset(
     {
         "/api/webhooks/calcom",
         "/api/webhooks/warmbly",
+        "/api/x-dm/report",
     }
 )
 
@@ -108,6 +109,7 @@ _PUBLIC_EXACT_PATHS = {
     "/mcp/sse",
     "/api/webhooks/calcom",
     "/api/webhooks/warmbly",
+    "/api/x-dm/report",
 }
 
 _MUTATION_METHODS = {"POST", "PUT", "PATCH", "DELETE"}

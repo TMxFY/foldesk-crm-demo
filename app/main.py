@@ -3477,6 +3477,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     _PUBLIC_EXACT_PATHS.add("/sw-inbox.js")
     _PUBLIC_EXACT_PATHS.add("/api/webhooks/calcom")
     _PUBLIC_EXACT_PATHS.add("/api/webhooks/warmbly")
+    _PUBLIC_EXACT_PATHS.add("/api/x-dm/report")
     register_security_middleware(app)
 
     def _resolve_db_file_path(conn_obj) -> str | None:
@@ -7038,6 +7039,42 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             "count": len(previews or []),
             "previews": previews or [],
         }
+
+    @app.post("/api/x-dm/report")
+    async def x_dm_sidecar_report_post(request: Request):
+        raw_body = await request.body()
+        try:
+            x_dm_mod = importlib.import_module("app.x_dm_worker")
+        except ImportError:
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "record_x_dm_sidecar_report"
+            )
+        verify_fn = getattr(x_dm_mod, "verify_x_sidecar_report_auth", None)
+        record_fn = getattr(x_dm_mod, "record_x_dm_sidecar_report", None)
+        if not callable(verify_fn) or not callable(record_fn):
+            return _wave_c_module_unavailable(
+                "app.x_dm_worker", "record_x_dm_sidecar_report"
+            )
+        authed, auth_code, auth_detail = verify_fn(
+            raw_body,
+            authorization=request.headers.get("authorization"),
+            signature=(
+                request.headers.get("x-sidecar-signature")
+                or request.headers.get("x-sidecar-signature-256")
+            ),
+        )
+        if not authed:
+            raise HTTPException(status_code=auth_code, detail=auth_detail)
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        try:
+            return _call(record_fn, request.app.state.conn, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/trojan/preview-queue")
     def trojan_preview_queue_get(

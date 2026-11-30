@@ -391,14 +391,20 @@ def test_preflight_contact_requirements_zero_stars_reroute_and_premium_routing(
         res = asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=10))
         assert res["sent"] == 2
 
-        # 1. Paid Stars lead NEVER sent on Telegram -> rerouted to multichannel ($0 Stars!)
+        # 1. Paid Stars lead NEVER sent on Telegram -> rerouted to messenger/backlog ($0 Stars, Cold Email off by default!)
         stars_row = as_dict(conn.execute("SELECT * FROM campaign_recipients WHERE id = ?", (r_stars,)).fetchone())
         assert stars_row["status"] == "failed"
         assert stars_row["error_text"] == TG_PAID_STARS_REROUTED_ERROR
         assert not any("paid_stars_whale" in str(m.get("peer_id")) for m in gw.sent)
-        assert len(warmbly_calls) == 1
-        assert warmbly_calls[0]["dry_run"] is True
-        assert warmbly_calls[0]["leads"][0]["email"] == "founder@starsbrand.io"
+        assert len(warmbly_calls) == 0
+        q_raw = conn.execute(
+            "SELECT value FROM kv_settings WHERE key = 'wave_c_paid_stars_reroute_queue'"
+        ).fetchone()
+        assert q_raw is not None
+        q_items = json.loads(q_raw[0])
+        assert q_items[-1]["email"] == "founder@starsbrand.io"
+        assert "messenger_bridge_enrichment" in q_items[-1]["fallback_channels"]
+        assert "email_backlog" in q_items[-1]["fallback_channels"]
         ev = conn.execute(
             "SELECT * FROM lead_events WHERE lead_id = ? AND event_type = ?",
             (lead_stars, TG_PAID_STARS_REROUTED_ERROR),
