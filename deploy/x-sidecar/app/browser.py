@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import re
 import resource
+import socket
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 logger = logging.getLogger("softugc.x_sidecar.browser")
 
@@ -94,11 +96,32 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return cleaned
 
 
-def resolve_account_profile_dir(profiles_root: Path, account_id: str) -> Path:
-    """Validate account_id and return a strictly contained per-account profile directory."""
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "instance-data",
+    }
+)
+_REPORT_BLOCKED_IPV4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+)
+_REPORT_BLOCKED_IPV6_NETS = (ipaddress.IPv6Network("fe80::/10"),)
+
+
+def validate_account_id(account_id: str) -> str:
+    """Strip and validate account_id against strict allowlist regex."""
     clean = str(account_id or "").strip()
     if not _SAFE_ACCOUNT_ID_RE.fullmatch(clean):
         raise ValueError("account_id must match ^[A-Za-z0-9_-]{1,64}$")
+    return clean
+
+
+def resolve_account_profile_dir(profiles_root: Path, account_id: str) -> Path:
+    """Validate account_id and return a strictly contained per-account profile directory."""
+    clean = validate_account_id(account_id)
     root_resolved = profiles_root.resolve()
     target = (root_resolved / clean).resolve()
     if not target.is_relative_to(root_resolved) or target == root_resolved:
@@ -131,6 +154,174 @@ def is_rate_limit_page(title: str, body_snippet: str = "") -> bool:
     return any(tok in combined for tok in _RATE_LIMIT_PAGE_TOKENS)
 
 
+def _parse_ip_literal(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    candidate = str(host or "").strip().split("%", 1)[0]
+    if not candidate:
+        return None
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(candidate)
+    except ValueError:
+        try:
+            packed = socket.inet_aton(candidate)
+            ip = ipaddress.IPv4Address(packed)
+        except OSError:
+            return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_blocked_report_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_report_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_blocked_report_ip(ip.sixtofour):
+            return True
+        if any(ip in net for net in _REPORT_BLOCKED_IPV6_NETS):
+            return True
+    else:
+        if any(ip in net for net in _REPORT_BLOCKED_IPV4_NETS):
+            return True
+    return bool(ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def _is_blocked_proxy_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_blocked_proxy_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_blocked_proxy_ip(ip.sixtofour):
+            return True
+    return bool(
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_private
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+        or not ip.is_global
+    )
+
+
+def validate_report_url(report_url: str) -> str:
+    """Validate callback report URL and block link-local, metadata, and unspecified IPs."""
+    cleaned = str(report_url or "").strip()
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("report_url must be a valid http:// or https:// URL")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("report_url has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("report_url has an invalid port")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("report_url must not contain embedded credentials")
+    host_bare = parsed.hostname.lower().rstrip(".")
+    if (
+        not host_bare
+        or host_bare in _BLOCKED_METADATA_HOSTS
+        or host_bare.endswith(".metadata.google.internal")
+    ):
+        raise ValueError("report_url host is blocked (metadata address)")
+    ip = _parse_ip_literal(host_bare)
+    if ip is not None and _is_blocked_report_ip(ip):
+        raise ValueError(
+            "report_url IP is blocked (link-local, metadata, or unspecified address)"
+        )
+    return cleaned
+
+
+def url_origin(url: str) -> tuple[str, str, int]:
+    """Return normalized (scheme, hostname, effective_port) origin tuple for a validated report_url."""
+    cleaned = validate_report_url(url)
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def resolve_allowed_report_url(
+    requested_url: str | None,
+    configured_url: str | None,
+) -> str | None:
+    """Pin report_url to configured CRMTG_REPORT_URL origin so Bearer token is never exfiltrated."""
+    req = str(requested_url or "").strip()
+    cfg = str(configured_url or "").strip()
+    if not req:
+        if not cfg:
+            return None
+        return validate_report_url(cfg)
+    if not cfg:
+        raise ValueError("report_url override rejected: CRMTG_REPORT_URL is not configured")
+    validated_cfg = validate_report_url(cfg)
+    validated_req = validate_report_url(req)
+    if url_origin(validated_req) != url_origin(validated_cfg):
+        raise ValueError("report_url origin must match configured CRMTG_REPORT_URL")
+    return validated_req
+
+
+def _validate_proxy_host(hostname: str) -> str:
+    host = str(hostname or "").strip().lower()
+    if not host or any(ch.isspace() or ord(ch) < 32 for ch in host):
+        raise ValueError("proxy_url must include a valid host")
+    host_bare = host.rstrip(".")
+    if (
+        not host_bare
+        or host_bare == "localhost"
+        or host_bare.endswith(".localhost")
+        or host_bare.endswith(".local")
+        or host_bare.endswith(".localdomain")
+        or host_bare.endswith(".internal")
+        or host_bare in _BLOCKED_METADATA_HOSTS
+    ):
+        raise ValueError("proxy_url host is forbidden (localhost/local/internal)")
+    ip = _parse_ip_literal(host_bare)
+    if ip is not None:
+        if _is_blocked_proxy_ip(ip):
+            raise ValueError(
+                "proxy_url IP is forbidden (loopback/link-local/private/multicast/unspecified)"
+            )
+        return str(ip)
+    if "." not in host_bare:
+        raise ValueError("proxy_url host must be a public FQDN or public IP")
+    return host
+
+
+def extract_proxy_secrets(raw_proxy: str | None) -> tuple[str, ...]:
+    """Safely extract proxy password tokens (encoded and decoded) for secret redaction."""
+    raw = str(raw_proxy or "").strip()
+    if not raw:
+        return ()
+    secrets: list[str] = []
+    if "://" not in raw:
+        parts = raw.split(":")
+        if len(parts) == 4 and parts[1].isdigit():
+            if len(parts[3].strip()) >= 3:
+                secrets.append(parts[3].strip())
+            return tuple(secrets)
+        candidate = f"http://{raw}"
+    else:
+        candidate = raw
+    try:
+        parsed = urlparse(candidate)
+        if parsed.password:
+            for val in (parsed.password, unquote(parsed.password)):
+                tok = val.strip()
+                if len(tok) >= 3 and tok not in secrets:
+                    secrets.append(tok)
+    except Exception:
+        pass
+    return tuple(secrets)
+
+
 def parse_proxy_settings(raw_proxy: str | None) -> dict[str, str] | None:
     """Parse optional 1:1 sticky proxy URL (e.g. NodeMaven) into Playwright proxy kwargs."""
     raw = (raw_proxy or "").strip()
@@ -139,25 +330,39 @@ def parse_proxy_settings(raw_proxy: str | None) -> dict[str, str] | None:
     if "://" not in raw:
         parts = raw.split(":")
         if len(parts) == 4 and parts[1].isdigit():
-            host, port, p_user, p_pass = parts
-            return {
-                "server": f"http://{host}:{port}",
-                "username": p_user,
-                "password": p_pass,
-            }
+            host, port_str, p_user, p_pass = parts
+            clean_host = _validate_proxy_host(host)
+            port_int = int(port_str)
+            if not (1 <= port_int <= 65535):
+                raise ValueError("proxy_url port out of range")
+            host_netloc = f"[{clean_host}]" if ":" in clean_host else clean_host
+            cfg_4: dict[str, str] = {"server": f"http://{host_netloc}:{port_int}"}
+            if p_user:
+                cfg_4["username"] = p_user
+            if p_pass:
+                cfg_4["password"] = p_pass
+            return cfg_4
         raw = f"http://{raw}"
     parsed = urlparse(raw)
-    if not parsed.hostname:
-        raise ValueError("proxy_url must include a valid host")
-    scheme = parsed.scheme.lower()
+    scheme = (parsed.scheme or "").lower()
     if scheme not in {"http", "https", "socks5", "socks5h"}:
         raise ValueError(f"Unsupported proxy scheme: {scheme}")
-    netloc = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+    if not parsed.hostname:
+        raise ValueError("proxy_url must include a valid host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("proxy_url has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("proxy_url port out of range")
+    clean_host = _validate_proxy_host(parsed.hostname)
+    host_netloc = f"[{clean_host}]" if ":" in clean_host else clean_host
+    netloc = f"{host_netloc}:{port}" if port is not None else host_netloc
     cfg: dict[str, str] = {"server": urlunparse((scheme, netloc, "", "", "", ""))}
     if parsed.username:
-        cfg["username"] = parsed.username
+        cfg["username"] = unquote(parsed.username)
     if parsed.password:
-        cfg["password"] = parsed.password
+        cfg["password"] = unquote(parsed.password)
     return cfg
 
 
@@ -273,10 +478,12 @@ async def post_crmtg_report(
         return False
 
     tok = str(api_token or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    try:
+        url = validate_report_url(url)
+    except ValueError as exc:
         logger.warning(
-            "Skipping crmtg report callback: invalid URL %s",
+            "Skipping crmtg report callback: %s url=%s",
+            redact_secrets(str(exc), extra_secrets=(tok,)),
             redact_secrets(url, extra_secrets=(tok,)),
         )
         return False
@@ -295,7 +502,9 @@ async def post_crmtg_report(
         else:
             import httpx
 
-            async with httpx.AsyncClient(timeout=float(timeout_sec)) as http_client:
+            async with httpx.AsyncClient(
+                timeout=float(timeout_sec), follow_redirects=False
+            ) as http_client:
                 resp = await http_client.post(url, json=body, headers=headers)
         status_code = int(getattr(resp, "status_code", 0) or 0)
         if 200 <= status_code < 300:
@@ -339,6 +548,7 @@ class MaritimeXBrowserPool:
 
         self._playwright: Any = None
         self._contexts: dict[str, Any] = {}
+        self._context_proxies: dict[str, dict[str, str] | None] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._statuses: dict[str, str] = {}
         self._last_restart_date: date | None = None
@@ -355,10 +565,11 @@ class MaritimeXBrowserPool:
         return self._last_restart_reason
 
     def _lock_for(self, account_id: str) -> asyncio.Lock:
-        lock = self._locks.get(account_id)
+        clean_id = validate_account_id(account_id)
+        lock = self._locks.get(clean_id)
         if lock is None:
             lock = asyncio.Lock()
-            self._locks[account_id] = lock
+            self._locks[clean_id] = lock
         return lock
 
     def account_statuses(self) -> dict[str, str]:
@@ -374,29 +585,49 @@ class MaritimeXBrowserPool:
         return self._playwright
 
     async def _ensure_context(self, account_id: str, proxy_url: str | None = None) -> Any:
-        ctx = self._contexts.get(account_id)
-        if ctx is not None:
-            return ctx
-        profile_dir = resolve_account_profile_dir(self.profiles_root, account_id)
-        profile_dir.mkdir(parents=True, exist_ok=True)
+        clean_id = validate_account_id(account_id)
+        profile_dir = resolve_account_profile_dir(self.profiles_root, clean_id)
         proxy_cfg = parse_proxy_settings(proxy_url)
+
+        ctx = self._contexts.get(clean_id)
+        if ctx is not None:
+            cached_proxy = self._context_proxies.get(clean_id)
+            if cached_proxy == proxy_cfg:
+                return ctx
+            logger.info(
+                "Proxy configuration changed for account=%s; recreating Chromium context",
+                clean_id,
+            )
+            self._contexts.pop(clean_id, None)
+            self._context_proxies.pop(clean_id, None)
+            with contextlib.suppress(Exception):
+                await ctx.close()
+
+        profile_dir.mkdir(parents=True, exist_ok=True)
         pw = await self._ensure_playwright()
-        kwargs = build_launch_options(profile_dir, proxy=proxy_cfg)
+        kwargs = build_launch_options(
+            profile_dir,
+            proxy=dict(proxy_cfg) if proxy_cfg is not None else None,
+        )
         ctx = await pw.chromium.launch_persistent_context(**kwargs)
-        self._contexts[account_id] = ctx
-        self._statuses.setdefault(account_id, "unknown")
+        self._contexts[clean_id] = ctx
+        self._context_proxies[clean_id] = dict(proxy_cfg) if proxy_cfg is not None else None
+        self._statuses.setdefault(clean_id, "unknown")
         return ctx
 
     async def open_login_for_novnc(self, account_id: str, proxy_url: str | None = None) -> dict[str, Any]:
         """Open X login flow inside headed Xvfb Chromium so the owner signs in manually via noVNC."""
-        async with self._lock_for(account_id):
-            ctx = await self._ensure_context(account_id, proxy_url=proxy_url)
+        clean_id = validate_account_id(account_id)
+        resolve_account_profile_dir(self.profiles_root, clean_id)
+        parse_proxy_settings(proxy_url)
+        async with self._lock_for(clean_id):
+            ctx = await self._ensure_context(clean_id, proxy_url=proxy_url)
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             await page.goto(f"{self.base_url}/i/flow/login", wait_until="domcontentloaded")
-            self._statuses[account_id] = "awaiting_novnc_login"
+            self._statuses[clean_id] = "awaiting_novnc_login"
             return {
                 "ok": True,
-                "account_id": account_id,
+                "account_id": clean_id,
                 "status": "awaiting_novnc_login",
                 "novnc_hint": "ssh -N -L 6080:127.0.0.1:6080 <maritime-host> -> http://127.0.0.1:6080/vnc.html",
             }
@@ -412,9 +643,12 @@ class MaritimeXBrowserPool:
         timeout_ms: int = 30000,
     ) -> dict[str, Any]:
         """Execute pre-warm (optional like) + DM send inside the live headed X profile. Zero CAPTCHA bypass."""
+        clean_id = validate_account_id(account_id)
+        resolve_account_profile_dir(self.profiles_root, clean_id)
         handle = validate_x_handle(x_handle)
-        async with self._lock_for(account_id):
-            ctx = await self._ensure_context(account_id, proxy_url=proxy_url)
+        parse_proxy_settings(proxy_url)
+        async with self._lock_for(clean_id):
+            ctx = await self._ensure_context(clean_id, proxy_url=proxy_url)
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             page.set_default_timeout(timeout_ms)
 
@@ -430,18 +664,18 @@ class MaritimeXBrowserPool:
                 body_snip = (await page.locator("body").inner_text(timeout=3000))[:600]
 
             if is_login_or_challenge_url(cur_url):
-                self._statuses[account_id] = "session_expired"
+                self._statuses[clean_id] = "session_expired"
                 raise SessionExpiredError(
-                    f"Account {account_id} redirected to login ({cur_url}); re-login manually via noVNC"
+                    f"Account {clean_id} redirected to login ({cur_url}); re-login manually via noVNC"
                 )
             if is_challenge_page(title, body_snip):
-                self._statuses[account_id] = "challenge_blocked"
+                self._statuses[clean_id] = "challenge_blocked"
                 raise ChallengeBlockedError(
-                    f"Account {account_id} hit X/Cloudflare challenge; solve manually via noVNC (0 bypass)"
+                    f"Account {clean_id} hit X/Cloudflare challenge; solve manually via noVNC (0 bypass)"
                 )
             if is_rate_limit_page(title, body_snip):
                 raise RateLimitedError(
-                    f"Account {account_id} hit X rate limit on @{handle}"
+                    f"Account {clean_id} hit X rate limit on @{handle}"
                 )
 
             pre_warm_liked = False
@@ -477,14 +711,14 @@ class MaritimeXBrowserPool:
                     alert_snip = (await alert.inner_text(timeout=1500))[:400]
             if alert_snip and is_rate_limit_page("", alert_snip):
                 raise RateLimitedError(
-                    f"Account {account_id} hit X DM rate limit toast: {alert_snip}"
+                    f"Account {clean_id} hit X DM rate limit toast: {alert_snip}"
                 )
 
-            self._statuses[account_id] = "authenticated"
+            self._statuses[clean_id] = "authenticated"
             return {
                 "ok": True,
                 "delivered": True,
-                "account_id": account_id,
+                "account_id": clean_id,
                 "x_handle": handle,
                 "pre_warm_liked": pre_warm_liked,
                 "session_status": "authenticated",
@@ -497,13 +731,19 @@ class MaritimeXBrowserPool:
         reason: str = "manual",
     ) -> dict[str, Any]:
         """Soft restart one or all Chromium contexts while preserving .browser-profiles on disk."""
-        targets = [account_id] if account_id else list(self._contexts.keys())
+        if account_id is not None:
+            clean_id = validate_account_id(account_id)
+            resolve_account_profile_dir(self.profiles_root, clean_id)
+            targets = [clean_id]
+        else:
+            targets = list(self._contexts.keys())
         restarted: list[str] = []
         for acc in targets:
-            if not acc:
+            if not acc or (acc not in self._contexts and acc not in self._locks):
                 continue
             async with self._lock_for(acc):
                 ctx = self._contexts.pop(acc, None)
+                self._context_proxies.pop(acc, None)
                 if ctx is not None:
                     with contextlib.suppress(Exception):
                         await ctx.close()
