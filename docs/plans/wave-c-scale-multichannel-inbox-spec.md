@@ -144,3 +144,34 @@
   - Playwright проверка новых UI-компонентов + визуальная инспекция скриншота.
   - Cross-Family diff-ревью (`mozg-ask` / холодный ревьюер) + закрытие всех `P0/P1`.
   - Парковка в PR + Proof Pack (`git diff origin/main --stat`, Canary=5 Rule 5 превью, zero push to `main` без прямого приказа).
+
+---
+
+## 5. Декабрьская конфигурация запуска (Locked A1–A4 + Maritime x-sidecar)
+
+Зафиксировано решениями владельца `A1–A4` (`2026-11-30`) поверх PR #11 как боевой стартовый контур на декабрь — **3 активных мессенджера (`Telegram + WhatsApp non-US + X Blue через Maritime x-sidecar`) при полном отключении Cold Email (`$0`) до февраля**.
+
+### Зафиксированные решения (`A1–A4`)
+- **`A1` — Пакет «Старт-тест» (Декабрь, без Cold Email):**
+  - Разово на старте: **`~$110–200`** (`8` новых TG не-VoIP + `2` WA non-US SIM + `3` X aged).
+  - Ежемесячно: **`~$225–355/мес`** (`10` TG Premium `$40`, `3` X Blue `$24`, `2` WA SIM `$10`, `treg` `$150–250` при капе `$5–10/д`, Groq Whisper `$2–5`, NodeMaven `$0–20`; VPS `softugc-v2` / Maritime VM / `crmtg` / LLM / R2 / `WAHA Core` / `x-sidecar` = `$0`; Cold Email / `Warmbly` = `$0` до февраля).
+  - Подробная смета и Day 1 runbook: `docs/plans/december-launch-budget-and-runbook.md`.
+- **`A2` — Гео-микс Telegram-пула (`10` TG Premium, `0` `+7` в EN/GCC):**
+  - `4` US/UK + `4` EU/TR (отлёга `3–6+` мес, строго не-VoIP) + действующий `+90` (`TR`) + бесплатный `+995` партнёра (`GE`).
+  - В `app/tg_outreach_guards.py` префикс `("995", "GE")` классифицируется как non-CIS и разрешён для `Whales EN` и `GCC`; `+7` и `+375` остаются `CIS` и заблокированы для EN/GCC. В `OutreachV7.tsx` Account-Pool Health Matrix `GE` отображается зелёным non-CIS бейджем наравне с `TR`/`EU`/`US`.
+- **`A3` — X / Twitter DM на Maritime `x-sidecar` (`3` X Blue акка):**
+  - `3` aged-аккаунта (`2018–2022`, email + 2FA) с подпиской **X Blue / Verified** (`3 × $8/мес`) + pre-warm (просмотр профиля + лайк свежего поста) + `@Dre_Ghost_` Ego Break opener (`<= 15` DM/акк/день, `<= 50` DM/день, Poisson jitter).
+  - Локальный headless Playwright в `app/x_dm_worker.py` **отключён по умолчанию** (fail-closed; включается только явным `CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT=1`).
+  - Вся браузерная работа вынесена в отдельный stateless-контейнер `deploy/x-sidecar/` на **Maritime VM** по канону `SOFTUGC/deploy/magos-sidecar/`: `Xvfb` + headed Chromium (`headless=False`, `--disable-blink-features=AutomationControlled`), персистентные `.browser-profiles/{account_id}`, 1:1 sticky `NodeMaven` прокси, одноразовый ручной логин через loopback `noVNC` (`127.0.0.1:6080`), **0 обходов CAPTCHA/Arkose/Cloudflare** (`HTTP 409 session_expired` / `challenge_blocked` стопает только один аккаунт без падения волны). Инструкция: `deploy/x-sidecar/README.md`.
+- **`A4` — Отключение Cold Email (`Warmbly`) до февраля (`$0`) и 3-канальная маршрутизация:**
+  - `CRMTG_COLD_EMAIL_ENABLED` по умолчанию `0` (`is_cold_email_enabled() == False` в `app/outreach.py`, `leadgen/contact_waterfall.py`, `leadgen/vps_autonomous_replenish.py`); Docker-стек `deploy/warmbly/` не запускается.
+  - Приоритет маршрутизации в `contact_waterfall.py` и фоллбэка при `TG Paid Stars` (`$0` Stars):
+    1. `telegram_dm` (подтверждённая личка `Private-DM-Only`),
+    2. `whatsapp_non_us` (non-US номер, проверен через `$0` `WAHA Core`, жёсткий блок `+1` США, `Error 463` стоп, Reply-to-Send `<35%` breaker),
+    3. `x_dm_sidecar` (валидный X handle → очередь Maritime `x-sidecar`),
+    4. Если у лида остался только email — `messenger_bridge_enrichment` (дожим на поиск X/WA/личного TG) + `email_backlog` (0 вызовов Warmbly). В феврале Cold Email включается флагом `CRMTG_COLD_EMAIL_ENABLED=1` без переписывания кода.
+
+### Дополнительные контракты и гейты декабрьской сборки
+- **Maritime `x-sidecar` (`deploy/x-sidecar/`):** `GET /healthz`, `GET /health`, `POST /v1/accounts/{account_id}/open-login`, `POST /v1/dm/send`, `POST /v1/dm/poll-replies` (входящий поллинг `x.com/messages` → авто-триггер `Global Reply-Stop`), `POST /v1/browser/restart`, `AdaptiveRateLimiter` + soft-restart (`03:30 UTC` / RSS `> 1.5 GiB`).
+- **`crmtg` адаптер (`app/x_dm_worker.py`, `app/main.py`):** `send_x_dm_via_maritime_sidecar`, `verify_x_sidecar_report_auth` (`Bearer` / `X-Sidecar-Signature: sha256=...`, fail-closed `503`/`401`), `record_x_dm_sidecar_report`, `POST /api/x-dm/report` (`sent` / `replied` / `failed` / `session_expired` / `challenge_blocked`).
+- **Статический Gate AB (`scripts/verify.sh`):** проверяет non-root `USER softugc`, loopback-бинды `127.0.0.1:8821` и `127.0.0.1:6080`, `headless=False`, отсутствие CAPTCHA-bypass библиотек, выключенный по умолчанию локальный X Playwright, гейт `CRMTG_COLD_EMAIL_ENABLED` и маппинг `("995", "GE")`.
