@@ -3025,6 +3025,320 @@ def _make_bridge_budget_guard(
     return _guard
 
 
+_X_ROUTE_RESERVED = _X_RESERVED | frozenset(
+    {
+        "status",
+        "notifications",
+        "messages",
+        "about",
+        "help",
+        "jobs",
+        "download",
+        "account",
+        "oauth",
+        "logout",
+    }
+)
+_X_ROUTE_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+_X_ROUTE_HOSTS = frozenset({"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com"})
+
+
+def is_cold_email_enabled() -> bool:
+    """Cold Email (Warmbly) is OFF by default until explicitly enabled via CRMTG_COLD_EMAIL_ENABLED=1."""
+    return str(os.environ.get("CRMTG_COLD_EMAIL_ENABLED", "") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _is_us_or_nanp_phone(raw: Any, *, default_country: str = "") -> bool:
+    """Return True if raw phone/WA URL/JID is a US/Canada NANP (+1) number, including 001/+001/0111 exit prefixes."""
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    if is_us_phone(text):
+        return True
+    if "@" in text and not text.lower().startswith(("http://", "https://")):
+        text = text.split("@", 1)[0].strip()
+    wa_u = _extract_whatsapp_url(text)
+    if wa_u:
+        if is_us_phone(wa_u):
+            return True
+        text = wa_u.rsplit("/", 1)[-1]
+    digits = re.sub(r"\D", "", text)
+    if not digits:
+        return False
+    stripped = digits
+    while stripped.startswith("00") and len(stripped) > 10:
+        stripped = stripped[2:]
+    if stripped.startswith("011") and len(stripped) > 10:
+        stripped = stripped[3:]
+    if stripped.startswith("1") and len(stripped) == 11:
+        return True
+    norm = _normalize_phone_e164(text, default_country=default_country)
+    if norm and is_us_phone(norm):
+        return True
+    return False
+
+
+def _normalize_valid_x_handle(raw: Any, *, allow_bare: bool = True) -> str:
+    """Extract and validate a clean X/Twitter handle (without '@'), rejecting reserved paths and invalid handles."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    low = text.lower()
+    if "://" in text or low.startswith(
+        ("x.com/", "www.x.com/", "twitter.com/", "www.twitter.com/", "mobile.twitter.com/", "mobile.x.com/")
+    ):
+        parsed = _safe_urlparse(text if "://" in text else f"https://{text}")
+        if parsed is None or _safe_hostname(parsed) not in _X_ROUTE_HOSTS:
+            return ""
+        parts = [seg for seg in (parsed.path or "").split("/") if seg]
+        if not parts:
+            return ""
+        cand = parts[0].strip().lstrip("@")
+        if cand and cand.lower() not in _X_ROUTE_RESERVED and _X_ROUTE_HANDLE_RE.fullmatch(cand):
+            return cand
+        return ""
+    if text.startswith("@"):
+        cand = text[1:].strip()
+        if cand and cand.lower() not in _X_ROUTE_RESERVED and _X_ROUTE_HANDLE_RE.fullmatch(cand):
+            return cand
+        return ""
+    if allow_bare:
+        cand = text.strip()
+        if cand and cand.lower() not in _X_ROUTE_RESERVED and _X_ROUTE_HANDLE_RE.fullmatch(cand):
+            return cand
+    return ""
+
+
+def _extract_valid_x_handle_from_row(row: Mapping[str, Any]) -> str:
+    """Resolve the best valid X handle from a lead row across explicit X fields and social contacts."""
+    for key in (
+        "x_handle",
+        "founder_x",
+        "twitter_handle",
+        "founder_twitter",
+        "x_url",
+        "twitter_url",
+        "twitter",
+    ):
+        handle = _normalize_valid_x_handle(row.get(key), allow_bare=True)
+        if handle:
+            return handle
+    prof_url = x_profile_url(dict(row)) if isinstance(row, Mapping) else ""
+    if prof_url:
+        handle = _normalize_valid_x_handle(prof_url, allow_bare=False)
+        if handle:
+            return handle
+    for key in ("manual_action_url", "social_url"):
+        handle = _normalize_valid_x_handle(row.get(key), allow_bare=False)
+        if handle:
+            return handle
+    return ""
+
+
+def _resolve_verified_personal_tg_handle(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Return (clean_tg_handle, reason) if row holds a verified personal Telegram DM handle, else ('', reason)."""
+    if row.get("tg_private_dm_verified") is False:
+        reason = str(row.get("tg_private_dm_reason") or "tg_private_dm_unverified").strip()
+        return "", reason
+
+    candidates: list[str] = []
+    seen_cands: set[str] = set()
+    for key in ("username", "telegram_username", "tg_username", "telegram_url"):
+        raw = str(row.get(key) or "").strip()
+        if raw and raw.casefold() not in seen_cands:
+            seen_cands.add(raw.casefold())
+            candidates.append(raw)
+    if not candidates:
+        return "", ""
+
+    verify_meta: dict[str, Any] = dict(row)
+    if row.get("tg_private_dm_verified") is True and "verified" not in verify_meta:
+        verify_meta["verified"] = True
+
+    first_reason = ""
+    for candidate in candidates:
+        ok, reason = is_strict_verified_personal_tg(candidate, verify_meta)
+        if ok:
+            clean = candidate
+            if any(host in clean.lower() for host in ("t.me/", "telegram.me/", "telegram.dog/")):
+                clean = clean.split("?", 1)[0].split("#", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+            clean = clean.strip().lstrip("@")
+            return clean, "ok"
+        if not first_reason:
+            first_reason = reason
+    return "", first_reason
+
+
+def _resolve_wa_confirmed_non_us_phone(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Return (e164_phone, reason) if row has a WA-confirmed non-US phone, else ('', reason)."""
+    if row.get("wa_skipped_us") is True:
+        return "", "us_phone_wa_blocked"
+
+    raw_dom = domain_of(str(row.get("project_url") or row.get("website") or "")) or str(
+        row.get("company_domain") or row.get("domain") or ""
+    )
+    row_cc = _infer_row_country_code(row, raw_dom)
+
+    wa_url = _extract_whatsapp_url(row.get("whatsapp") or "")
+    wa_jid = str(row.get("wa_jid") or "").strip()
+    raw_phone = str(row.get("phone") or "").strip()
+
+    jid_phone = ""
+    if wa_jid:
+        jid_digits = re.sub(r"\D", "", wa_jid.split("@", 1)[0])
+        if 7 <= len(jid_digits) <= 15:
+            jid_phone = f"+{jid_digits}"
+
+    wa_phone = ""
+    if wa_url:
+        wa_phone = _normalize_phone_e164(wa_url)
+    elif jid_phone:
+        wa_phone = jid_phone
+    elif raw_phone:
+        wa_phone = _normalize_phone_e164(raw_phone, default_country=row_cc)
+
+    if (
+        (wa_url and _is_us_or_nanp_phone(wa_url))
+        or (wa_jid and _is_us_or_nanp_phone(wa_jid))
+        or (not wa_url and not wa_jid and raw_phone and _is_us_or_nanp_phone(raw_phone, default_country=row_cc))
+        or (wa_phone and _is_us_or_nanp_phone(wa_phone, default_country=row_cc))
+    ):
+        return "", "us_phone_wa_blocked"
+
+    if row.get("wa_verified") is False or row.get("wa_exists") is False:
+        return "", "wa_not_confirmed"
+
+    wa_confirmed = bool(
+        row.get("wa_verified") is True
+        or row.get("wa_exists") is True
+        or bool(jid_phone)
+        or bool(wa_url)
+    )
+    if wa_confirmed and wa_phone:
+        return wa_phone, "ok"
+    if raw_phone:
+        return "", "wa_unverified_phone"
+    return "", ""
+
+
+def resolve_preferred_outreach_route(
+    row: Mapping[str, Any],
+    *,
+    cold_email_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve December 3-channel outreach route (Cold Email / Warmbly OFF by default until February).
+
+    Priority:
+      1. ``telegram_dm`` — verified personal Telegram DM handle.
+      2. ``whatsapp_non_us`` — WA-confirmed non-US phone (strictly excludes US/NANP ``+1``).
+      3. ``x_dm_sidecar`` — valid X/Twitter handle for Maritime X-Sidecar DM.
+      4. Email-only fallback:
+         - When Cold Email is OFF (default / ``CRMTG_COLD_EMAIL_ENABLED`` unset or falsy):
+           ``channel_route = "email_backlog"`` and ``needs_messenger_bridge = True`` (never routes to active Warmbly).
+         - When ``CRMTG_COLD_EMAIL_ENABLED=1`` (or ``cold_email_enabled=True``):
+           ``channel_route = "warmbly_email"`` and ``needs_messenger_bridge = False``.
+      5. No routable channel: ``channel_route = "none"``, ``needs_messenger_bridge = True``.
+    """
+    eff_cold_email = is_cold_email_enabled() if cold_email_enabled is None else bool(cold_email_enabled)
+    data: Mapping[str, Any] = row if isinstance(row, Mapping) else {}
+
+    tg_handle, tg_reason = _resolve_verified_personal_tg_handle(data)
+    wa_phone, wa_reason = _resolve_wa_confirmed_non_us_phone(data)
+    x_handle = _extract_valid_x_handle_from_row(data)
+
+    raw_dom = domain_of(str(data.get("project_url") or data.get("website") or "")) or str(
+        data.get("company_domain") or data.get("domain") or ""
+    )
+    email_status = str(data.get("email_verify_status") or "").strip().lower()
+    if email_status in _EMAIL_VERIFY_INVALID_STATUSES:
+        valid_email = ""
+    else:
+        valid_email = rank_and_pick_best_email(
+            [str(data.get("work_email") or "").strip(), str(data.get("email") or "").strip()],
+            domain=raw_dom,
+        )
+
+    active_channels: list[str] = []
+    if tg_handle:
+        active_channels.append("telegram_dm")
+    if wa_phone:
+        active_channels.append("whatsapp_non_us")
+    if x_handle:
+        active_channels.append("x_dm_sidecar")
+    if valid_email and eff_cold_email:
+        active_channels.append("warmbly_email")
+
+    if tg_handle:
+        return {
+            "channel_route": "telegram_dm",
+            "needs_messenger_bridge": False,
+            "email_backlog": False,
+            "cold_email_enabled": eff_cold_email,
+            "active_channels": active_channels,
+            "route_target": f"@{tg_handle}",
+            "route_reason": "verified_personal_tg",
+        }
+
+    if wa_phone:
+        return {
+            "channel_route": "whatsapp_non_us",
+            "needs_messenger_bridge": False,
+            "email_backlog": False,
+            "cold_email_enabled": eff_cold_email,
+            "active_channels": active_channels,
+            "route_target": wa_phone,
+            "route_reason": "wa_confirmed_non_us",
+        }
+
+    if x_handle:
+        return {
+            "channel_route": "x_dm_sidecar",
+            "needs_messenger_bridge": False,
+            "email_backlog": False,
+            "cold_email_enabled": eff_cold_email,
+            "active_channels": active_channels,
+            "route_target": f"@{x_handle}",
+            "route_reason": "valid_x_handle_sidecar",
+        }
+
+    if valid_email:
+        if eff_cold_email:
+            return {
+                "channel_route": "warmbly_email",
+                "needs_messenger_bridge": False,
+                "email_backlog": False,
+                "cold_email_enabled": True,
+                "active_channels": active_channels,
+                "route_target": valid_email,
+                "route_reason": "cold_email_enabled_warmbly",
+            }
+        return {
+            "channel_route": "email_backlog",
+            "needs_messenger_bridge": True,
+            "email_backlog": True,
+            "cold_email_enabled": False,
+            "active_channels": active_channels,
+            "route_target": valid_email,
+            "route_reason": "cold_email_disabled_email_backlog",
+        }
+
+    fallback_reason = wa_reason or tg_reason or "no_routable_contact"
+    return {
+        "channel_route": "none",
+        "needs_messenger_bridge": True,
+        "email_backlog": False,
+        "cold_email_enabled": eff_cold_email,
+        "active_channels": active_channels,
+        "route_target": "",
+        "route_reason": fallback_reason,
+    }
+
+
 def enrich_lead_contacts(
     row: dict[str, Any],
     *,
@@ -3042,6 +3356,7 @@ def enrich_lead_contacts(
     waha_check_fn: Callable[..., dict[str, Any]] | None = None,
     strict_private_tg: bool = False,
     mobile_enrich_min_icp: int | None = None,
+    cold_email_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Run multi-layer contact waterfall on a single lead row without mutating input."""
     out = dict(row)
@@ -3891,7 +4206,7 @@ def enrich_lead_contacts(
     # --- Layer 2 ($0 WAHA Core): verify WhatsApp existence for resolved non-US phones ---
     resolved_phone = _normalize_phone_e164(out.get("phone") or "", default_country=row_cc)
     if resolved_phone:
-        if is_us_phone(resolved_phone):
+        if is_us_phone(resolved_phone) or _is_us_or_nanp_phone(out.get("phone") or "", default_country=row_cc):
             # Strict US (+1) cold WhatsApp block — never verify/send cold WA to +1 numbers
             out["wa_skipped_us"] = True
             out["wa_verified"] = False
@@ -3975,6 +4290,7 @@ def enrich_lead_contacts(
         or _extract_whatsapp_url(out.get("whatsapp") or "")
         or str(out.get("phone") or "").strip()
         or x_profile_url(out)
+        or _extract_valid_x_handle_from_row(out)
         or str(out.get("founder_x") or "").strip()
         or linkedin_in_url(out.get("founder_linkedin") or "")
         or str(out.get("instagram_url") or "").strip()
@@ -3987,6 +4303,15 @@ def enrich_lead_contacts(
         out["contact_waterfall_tier"] = "tier1"
     else:
         out["contact_waterfall_tier"] = "none"
+
+    route_info = resolve_preferred_outreach_route(out, cold_email_enabled=cold_email_enabled)
+    out["channel_route"] = route_info["channel_route"]
+    out["needs_messenger_bridge"] = route_info["needs_messenger_bridge"]
+    out["email_backlog"] = route_info["email_backlog"]
+    out["active_channels"] = list(route_info["active_channels"])
+    out["route_target"] = route_info["route_target"]
+    out["route_reason"] = route_info["route_reason"]
+    out["outreach_route"] = route_info
 
     return out
 
