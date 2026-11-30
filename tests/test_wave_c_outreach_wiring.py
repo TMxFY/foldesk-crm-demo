@@ -403,7 +403,7 @@ def test_preflight_contact_requirements_zero_stars_reroute_and_premium_routing(
         assert q_raw is not None
         q_items = json.loads(q_raw[0])
         assert q_items[-1]["email"] == "founder@starsbrand.io"
-        assert "messenger_bridge_enrichment" in q_items[-1]["fallback_channels"]
+        assert "whatsapp" in q_items[-1]["fallback_channels"]
         assert "email_backlog" in q_items[-1]["fallback_channels"]
         ev = conn.execute(
             "SELECT * FROM lead_events WHERE lead_id = ? AND event_type = ?",

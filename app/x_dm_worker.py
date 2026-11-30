@@ -31,6 +31,7 @@ from app.warmbly_bridge import (
     STOP_AIRTABLE_STATUSES,
     STOP_EVENT_TYPES,
     STOP_LEAD_STATUSES,
+    ensure_warmbly_tables,
     global_stop_all_channels_for_lead,
     has_creatoros_brand,
     is_lead_globally_stopped,
@@ -848,6 +849,55 @@ def verify_x_sidecar_report_auth(
     return False, 401, "Invalid X-Sidecar authentication"
 
 
+def _resolve_lead_id_for_x_handle(
+    conn: sqlite3.Connection,
+    handle: str,
+) -> int | None:
+    """Resolve lead_id for an X handle via recent x_dm_dispatches, falling back to leads."""
+    h_low = str(handle or "").strip().lstrip("@").lower()
+    if not h_low:
+        return None
+    if _table_exists(conn, "x_dm_dispatches"):
+        drow = conn.execute(
+            """
+            SELECT lead_id FROM x_dm_dispatches
+            WHERE lower(x_handle) = ? AND lead_id IS NOT NULL
+            ORDER BY id DESC LIMIT 1
+            """,
+            (h_low,),
+        ).fetchone()
+        if drow is not None and drow[0] is not None:
+            return int(drow[0])
+    if _table_exists(conn, "leads"):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)")}
+        candidate_cols = [
+            c
+            for c in (
+                "x_handle",
+                "twitter_url",
+                "manual_action_url",
+                "url",
+                "secondary_contact_json",
+            )
+            if c in cols
+        ]
+        if candidate_cols:
+            like_val = f"%{h_low}%"
+            where_sql = " OR ".join(
+                f"lower(COALESCE({c}, '')) LIKE ?" for c in candidate_cols
+            )
+            rows = conn.execute(
+                f"SELECT id, {', '.join(candidate_cols)} FROM leads WHERE {where_sql} ORDER BY id DESC LIMIT 50",
+                [like_val] * len(candidate_cols),
+            ).fetchall()
+            for r in rows:
+                rd = {k: r[k] for k in r.keys()}
+                matched = _extract_x_handle_from_row(rd)
+                if matched and matched.lower() == h_low:
+                    return int(r["id"])
+    return None
+
+
 def record_x_dm_sidecar_report(
     conn: sqlite3.Connection,
     payload: Mapping[str, Any],
@@ -873,7 +923,10 @@ def record_x_dm_sidecar_report(
     except (TypeError, ValueError):
         lead_id = None
 
-    dm_text = str(payload.get("dm_text") or "").strip()
+    if event == "replied" and lead_id is None and handle:
+        lead_id = _resolve_lead_id_for_x_handle(conn, handle)
+
+    dm_text = str(payload.get("dm_text") or payload.get("snippet") or "").strip()
     ext_id = str(payload.get("message_id") or payload.get("external_id") or "").strip() or None
     err_detail = str(payload.get("error") or payload.get("detail") or "").strip()
 
@@ -901,13 +954,68 @@ def record_x_dm_sidecar_report(
 
     global_stop_res: dict[str, Any] | None = None
     if event == "replied":
-        global_stop_res = global_stop_all_channels_for_lead(
-            conn,
-            lead_id=lead_id,
-            x_handle=handle or None,
-            reason="x_dm_replied",
-            source_channel="x_dm",
-        )
+        norm_h = handle.strip().lstrip("@").lower() if handle else ""
+        if lead_id is not None:
+            global_stop_res = global_stop_all_channels_for_lead(
+                conn,
+                lead_id,
+                reason="x_dm_replied",
+                source_channel="x_dm",
+                extra_meta={"x_handle": handle or None, "account_id": account_id},
+            )
+            if norm_h:
+                # Ensure handle-level stop & queued dispatches are also covered even if leads row lacked x_handle URL
+                conn.execute(
+                    """
+                    UPDATE global_channel_stops
+                    SET x_handle = ?
+                    WHERE id = (
+                        SELECT MAX(id) FROM global_channel_stops
+                        WHERE lead_id = ? AND source_channel = 'x_dm' AND reason = 'x_dm_replied'
+                          AND (x_handle IS NULL OR x_handle = '')
+                    )
+                    """,
+                    (norm_h, lead_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE x_dm_dispatches
+                    SET status = 'stopped', error_text = ?, updated_at = ?
+                    WHERE lower(x_handle) = ? AND status IN ('pending', 'queued')
+                    """,
+                    ("global_stop:x_dm:x_dm_replied", now, norm_h),
+                )
+        else:
+            ensure_warmbly_tables(conn)
+            stopped_x_rows = 0
+            if norm_h:
+                cur_x = conn.execute(
+                    """
+                    UPDATE x_dm_dispatches
+                    SET status = 'stopped', error_text = ?, updated_at = ?
+                    WHERE lower(x_handle) = ? AND status IN ('pending', 'queued')
+                    """,
+                    ("global_stop:x_dm:x_dm_replied", now, norm_h),
+                )
+                stopped_x_rows = int(cur_x.rowcount or 0)
+                conn.execute(
+                    """
+                    INSERT INTO global_channel_stops (
+                        lead_id, email, username, phone, x_handle, source_channel, reason, created_at
+                    ) VALUES (NULL, NULL, NULL, NULL, ?, 'x_dm', 'x_dm_replied', ?)
+                    """,
+                    (norm_h, now),
+                )
+            global_stop_res = {
+                "ok": True,
+                "lead_id": None,
+                "lead_found": False,
+                "x_handle": norm_h or None,
+                "reason": "x_dm_replied",
+                "source_channel": "x_dm",
+                "stopped_x_rows": stopped_x_rows,
+                "stopped_channels": ["x_dm"] if stopped_x_rows > 0 else [],
+            }
     elif lead_id is not None:
         ev_type = (
             "x_dm_sent"
