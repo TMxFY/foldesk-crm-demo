@@ -57,6 +57,7 @@ from leadgen.budget_guard import (
     EnrichmentBudgetState,
     check_balances_and_alert,
     check_and_reserve_budget,
+    get_daily_enrichment_spend,
     is_provider_paid_allowed,
     record_enrichment_spend,
 )
@@ -239,6 +240,317 @@ def _lazy_import_treg_apollo_collector() -> Callable[..., Any] | None:
         return collect_treg_apollo_leads
     except ImportError:
         return None
+
+
+_CLOSED_BACKLOG_STATUSES = frozenset(
+    {
+        "replied",
+        "call_booked",
+        "call_scheduled",
+        "won",
+        "lost",
+        "dnc",
+        "unsubscribed",
+        "bounced",
+        "cancelled",
+        "canceled",
+        "do_not_contact",
+        "junk",
+    }
+)
+
+
+def is_cold_email_enabled() -> bool:
+    """Cold Email (Warmbly) is OFF by default; requires CRMTG_COLD_EMAIL_ENABLED truthy."""
+    return os.environ.get("CRMTG_COLD_EMAIL_ENABLED", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def get_active_outreach_channels(*, cold_email_enabled: bool | None = None) -> list[str]:
+    """Return active outreach channels for the December 3-channel launch (+ warmbly_email only when enabled)."""
+    enabled = is_cold_email_enabled() if cold_email_enabled is None else bool(cold_email_enabled)
+    channels = ["telegram", "whatsapp_non_us", "x_sidecar"]
+    if enabled:
+        channels.append("warmbly_email")
+    return channels
+
+
+def _table_exists_safe(conn: sqlite3.Connection | None, table_name: str) -> bool:
+    if conn is None:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _is_us_phone_for_wa(raw_phone: Any) -> bool:
+    phone = str(raw_phone or "").strip()
+    if not phone:
+        return False
+    try:
+        from app.whatsapp_gateway import is_us_cold_wa_blocked
+
+        blocked, _reason = is_us_cold_wa_blocked(phone)
+        return bool(blocked)
+    except Exception:
+        digits = re.sub(r"\D", "", phone)
+        return len(digits) == 11 and digits.startswith("1")
+
+
+def _has_valid_x_handle(row: Mapping[str, Any]) -> bool:
+    try:
+        from app.x_dm_worker import _extract_x_handle_from_row
+
+        return bool(_extract_x_handle_from_row(row))
+    except Exception:
+        return bool(x_profile_url(row))
+
+
+def _has_active_non_us_whatsapp(row: Mapping[str, Any]) -> bool:
+    if bool(row.get("wa_check_pending")):
+        return False
+    wa_val = whatsapp_url(row.get("whatsapp") or "")
+    if wa_val:
+        digits = re.sub(r"\D", "", wa_val)
+        return bool(digits) and not _is_us_phone_for_wa(f"+{digits}")
+    if str(row.get("provider") or "").strip().lower() == "whatsapp":
+        ph = normalize_e164(str(row.get("phone") or ""))
+        if ph and not _is_us_phone_for_wa(ph):
+            return True
+    return False
+
+
+def count_x_sidecar_candidates(
+    conn: sqlite3.Connection | None,
+    state_dir: Path | None = None,
+) -> int:
+    """Count ready Maritime X-sidecar candidates across `leads` (`social_manual`) and `direct_x_leads.jsonl`."""
+    resolved_dir = state_dir if state_dir is not None else _resolve_state_dir()
+    try:
+        from app.x_dm_worker import load_x_dm_candidates
+
+        cands = load_x_dm_candidates(conn, resolved_dir, limit=10000)
+        return len(cands)
+    except Exception as exc:
+        logger.debug("load_x_dm_candidates fallback in count_x_sidecar_candidates: %s", exc)
+
+    seen_x: set[str] = set()
+    dx_path = resolved_dir / "direct_x_leads.jsonl"
+    for row in _read_jsonl_dicts(dx_path):
+        if str(row.get("x_dm_sent_at") or "").strip():
+            continue
+        if bool(row.get("dnc")) or bool(row.get("do_not_contact")) or bool(row.get("unsubscribed")):
+            continue
+        st = str(row.get("status") or "").strip().lower()
+        at = str(row.get("airtable_status") or "").strip().lower()
+        if st in _CLOSED_BACKLOG_STATUSES or at in _CLOSED_BACKLOG_STATUSES:
+            continue
+        fx = x_profile_url(row)
+        if fx:
+            seen_x.add(fx.casefold())
+    return len(seen_x)
+
+
+def count_email_backlog(
+    conn: sqlite3.Connection | None,
+    state_dir: Path | None = None,
+) -> int:
+    """Count unique email-only backlog leads waiting while Cold Email (Warmbly) is off.
+
+    Deduplicates by lowercased email across `direct_x_leads.jsonl`, `email_backlog.jsonl`,
+    SQLite `leads`, and `kv_settings['wave_c_paid_stars_reroute_queue']`, excluding leads
+    already reachable on active 3-channel messengers (TG / non-US WA / X-sidecar),
+    closed/DNC leads, globally stopped emails, and already-dispatched Warmbly emails.
+    """
+    resolved_dir = state_dir if state_dir is not None else _resolve_state_dir()
+    excluded_emails: set[str] = set()
+
+    if conn is not None:
+        if _table_exists_safe(conn, "global_channel_stops"):
+            try:
+                for row in conn.execute(
+                    "SELECT lower(email) FROM global_channel_stops WHERE email IS NOT NULL AND trim(email) != ''"
+                ).fetchall():
+                    if row[0]:
+                        excluded_emails.add(str(row[0]).strip().casefold())
+            except sqlite3.Error:
+                pass
+        if _table_exists_safe(conn, "warmbly_dispatches"):
+            try:
+                for row in conn.execute(
+                    """
+                    SELECT lower(email) FROM warmbly_dispatches
+                    WHERE status IN ('enqueued', 'replied', 'bounced', 'unsubscribed', 'stopped')
+                      AND email IS NOT NULL AND trim(email) != ''
+                    """
+                ).fetchall():
+                    if row[0]:
+                        excluded_emails.add(str(row[0]).strip().casefold())
+            except sqlite3.Error:
+                pass
+
+    backlog_emails: set[str] = set()
+
+    def _is_row_closed(item: Mapping[str, Any]) -> bool:
+        if bool(item.get("dnc")) or bool(item.get("do_not_contact")) or bool(item.get("unsubscribed")):
+            return True
+        st = str(item.get("status") or "").strip().lower()
+        at = str(item.get("airtable_status") or "").strip().lower()
+        return st in _CLOSED_BACKLOG_STATUSES or at in _CLOSED_BACKLOG_STATUSES
+
+    def _has_active_3ch_messenger(item: Mapping[str, Any]) -> bool:
+        raw_tg = item.get("username") or item.get("telegram_username") or item.get("tg_username") or ""
+        if _is_real_personal_tg_handle(raw_tg) or _is_tg_phone_direct_row(item):
+            return True
+        if _has_active_non_us_whatsapp(item):
+            return True
+        if _has_valid_x_handle(item):
+            return True
+        return False
+
+    # 1. `direct_x_leads.jsonl` (email-only rows without TG, non-US WA, or X handle)
+    for row in _read_jsonl_dicts(resolved_dir / "direct_x_leads.jsonl"):
+        if _is_row_closed(row):
+            continue
+        em = email_of_text(row.get("work_email") or row.get("email") or "")
+        if not em:
+            continue
+        em_low = em.casefold()
+        if em_low in excluded_emails:
+            continue
+        if _has_active_3ch_messenger(row):
+            continue
+        backlog_emails.add(em_low)
+
+    # 2. Optional dedicated `email_backlog.jsonl`
+    for row in _read_jsonl_dicts(resolved_dir / "email_backlog.jsonl"):
+        if _is_row_closed(row):
+            continue
+        em = email_of_text(row.get("work_email") or row.get("email") or "")
+        if not em:
+            continue
+        em_low = em.casefold()
+        if em_low in excluded_emails:
+            continue
+        backlog_emails.add(em_low)
+
+    # 3. SQLite `leads` (email-only / mailto: leads without active 3-channel messenger)
+    if conn is not None and _table_exists_safe(conn, "leads"):
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+            sel_cols = [
+                c
+                for c in (
+                    "id",
+                    "email",
+                    "username",
+                    "telegram_user_id",
+                    "phone",
+                    "provider",
+                    "segment",
+                    "status",
+                    "airtable_status",
+                    "last_contacted",
+                    "manual_action_url",
+                    "url",
+                    "secondary_contact_json",
+                )
+                if c in cols
+            ]
+            if "email" in sel_cols:
+                q_rows = conn.execute(
+                    f"SELECT {', '.join(sel_cols)} FROM leads WHERE email IS NOT NULL AND trim(email) != ''"
+                ).fetchall()
+                for q_row in q_rows:
+                    item = {k: q_row[k] for k in q_row.keys()}
+                    if _is_row_closed(item):
+                        continue
+                    if str(item.get("last_contacted") or "").strip():
+                        continue
+                    em = email_of_text(item.get("email") or "")
+                    if not em:
+                        continue
+                    em_low = em.casefold()
+                    if em_low in excluded_emails:
+                        continue
+                    if _has_active_3ch_messenger(item):
+                        continue
+                    backlog_emails.add(em_low)
+        except sqlite3.Error as exc:
+            logger.debug("count_email_backlog leads scan failed: %s", exc)
+
+    # 4. TG Paid-Stars reroute queue entries explicitly routed to `email_backlog`
+    if conn is not None and _table_exists_safe(conn, "kv_settings"):
+        try:
+            kv_row = conn.execute(
+                "SELECT value FROM kv_settings WHERE key = 'wave_c_paid_stars_reroute_queue' LIMIT 1"
+            ).fetchone()
+            if kv_row and kv_row[0]:
+                q_items = json.loads(str(kv_row[0]))
+                if isinstance(q_items, list):
+                    for entry in q_items:
+                        if not isinstance(entry, Mapping):
+                            continue
+                        fb = entry.get("fallback_channels")
+                        if not isinstance(fb, list) or "email_backlog" not in fb:
+                            continue
+                        em = email_of_text(entry.get("email") or "")
+                        if not em:
+                            continue
+                        em_low = em.casefold()
+                        if em_low in excluded_emails:
+                            continue
+                        backlog_emails.add(em_low)
+        except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    return len(backlog_emails)
+
+
+def maybe_enqueue_warmbly_backlog(
+    conn: sqlite3.Connection | None,
+    leads: list[dict[str, Any]],
+    *,
+    campaign_id: str = "dec_email_backlog",
+    dry_run: bool = True,
+    enqueue_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Guard Warmbly enqueue behind CRMTG_COLD_EMAIL_ENABLED (never triggers live enqueue while Cold Email is OFF)."""
+    cold_email_on = is_cold_email_enabled()
+    if not cold_email_on:
+        return {
+            "skipped": True,
+            "reason": "cold_email_disabled",
+            "cold_email_enabled": False,
+            "enqueued": 0,
+            "backlog_count": len(leads or []),
+        }
+    if not leads:
+        return {
+            "skipped": True,
+            "reason": "empty_leads",
+            "cold_email_enabled": True,
+            "enqueued": 0,
+            "backlog_count": 0,
+        }
+    target_fn = enqueue_fn
+    if target_fn is None:
+        from app.warmbly_bridge import enqueue_leads_to_warmbly
+
+        target_fn = enqueue_leads_to_warmbly
+    res = target_fn(conn, list(leads), campaign_id=campaign_id, dry_run=bool(dry_run))
+    out = dict(res) if isinstance(res, Mapping) else {"result": res}
+    out["cold_email_enabled"] = True
+    return out
 
 
 def filter_private_dm_candidates(
@@ -981,6 +1293,14 @@ def split_tg_and_direct_x_leads(
                 if rb_draft.get("tg_link"):
                     row.setdefault("reverse_bridge_tg_link", rb_draft["tg_link"])
             row["route_channel"] = "x" if (fx and not em and not fli and not cform) else "direct"
+            if _has_valid_x_handle(row):
+                row.setdefault("channel_route", "x_dm_sidecar")
+            elif em:
+                if is_cold_email_enabled():
+                    row.setdefault("channel_route", "warmbly_email")
+                else:
+                    row.setdefault("channel_route", "email_backlog")
+                    row.setdefault("needs_messenger_bridge", True)
             d_keys = _direct_x_dedup_keys(row)
             if d_keys and any(k in existing_dx_keys for k in d_keys):
                 continue
@@ -5217,6 +5537,7 @@ def _run_autonomous_replenish_locked(
             sub_env["LEADGEN_STATE_DIR"] = str(state_dir)
             sub_env["LEADGEN_CONFIG_PATH"] = str(eff_cfg_path)
             sub_env["BUDGET_PAID_ALLOWED"] = "1" if treg_paid_allowed else "0"
+            sub_env["CRMTG_COLD_EMAIL_ENABLED"] = "1" if is_cold_email_enabled() else "0"
             if primary_ro_session is not None:
                 sub_env["TG_SESSION"] = str(primary_ro_session)
                 sub_env["TG_JOBS_SESSION"] = str(primary_ro_session)
@@ -7082,11 +7403,32 @@ def _run_autonomous_replenish_locked(
     run_timestamp = utc_now()
     zero_streak = 0
     static_repeats: list[dict[str, Any]] = []
+    cold_email_enabled = is_cold_email_enabled()
+    active_channels = get_active_outreach_channels(cold_email_enabled=cold_email_enabled)
+    email_backlog_count = count_email_backlog(conn, state_dir=st_dir)
+    x_sidecar_candidates_count = count_x_sidecar_candidates(conn, state_dir=st_dir)
+    treg_spent_today = 0.0
+    total_spent_today = 0.0
+    if budget_state is not None:
+        try:
+            total_spent_today = max(
+                float(budget_state.spent_usd),
+                float(get_daily_enrichment_spend(conn, day=budget_state.day)),
+            )
+            treg_spent_today = float(
+                get_daily_enrichment_spend(conn, day=budget_state.day, provider="treg")
+            )
+        except Exception:
+            total_spent_today = float(budget_state.spent_usd)
     budget_summary = (
         {
             "day": budget_state.day,
-            "spent_usd": budget_state.spent_usd,
+            "spent_usd": round(total_spent_today, 4),
+            "treg_spent_usd": round(treg_spent_today, 4),
             "daily_cap_usd": budget_state.daily_cap_usd,
+            "remaining_daily_cap_usd": round(
+                max(0.0, float(budget_state.daily_cap_usd) - float(total_spent_today)), 4
+            ),
             "treg_balance_usd": budget_state.treg_balance_usd,
             "monid_balance_usd": budget_state.monid_balance_usd,
             "paid_allowed": budget_state.paid_allowed,
@@ -7147,6 +7489,10 @@ def _run_autonomous_replenish_locked(
         "async_follower_graph_loaded": async_follower_graph_loaded,
         "private_dm_gate_rejected": private_dm_gate_rejected,
         "ro_sessions_count": len(ro_sessions),
+        "cold_email_enabled": cold_email_enabled,
+        "active_channels": active_channels,
+        "email_backlog_count": email_backlog_count,
+        "x_sidecar_candidates_count": x_sidecar_candidates_count,
     }
     daily_digest_res: dict[str, Any] | None = None
     should_emit_digest = (
@@ -7217,6 +7563,10 @@ def _run_autonomous_replenish_locked(
                         "async_follower_graph_loaded": async_follower_graph_loaded,
                         "private_dm_gate_rejected": private_dm_gate_rejected,
                         "ro_sessions_count": len(ro_sessions),
+                        "cold_email_enabled": cold_email_enabled,
+                        "active_channels": active_channels,
+                        "email_backlog_count": email_backlog_count,
+                        "x_sidecar_candidates_count": x_sidecar_candidates_count,
                         "daily_digest": daily_digest_res,
                     },
                     ensure_ascii=False,
