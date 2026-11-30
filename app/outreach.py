@@ -3,6 +3,7 @@ import asyncio
 import csv
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+import importlib
 import inspect
 import io
 import json
@@ -24,8 +25,10 @@ from app.accounts import (
     _is_spambot_restriction_error,
     _load as load_account,
     _public as public_account,
+    acquire_single_session_lease,
     increment_daily_sent,
     record_account_health_transition,
+    release_single_session_lease,
 )
 from app.db import (
     DEFAULT_DB,
@@ -61,9 +64,7 @@ from app.telegram_gateway import _normalize_phone_e164, parse_spambot_details
 
 def _import_tg_outreach_guards():
     try:
-        from app import tg_outreach_guards as mod
-
-        return mod
+        return importlib.import_module("app.tg_outreach_guards")
     except ImportError:
         return None
 
@@ -748,6 +749,20 @@ def assign_stratified_variant(
 
 
 def _is_ab_stratified_campaign(camp: Mapping[str, Any]) -> bool:
+    raw_custom = camp.get("custom_step_templates_json")
+    if raw_custom:
+        try:
+            parsed = json.loads(raw_custom) if isinstance(raw_custom, str) else raw_custom
+            if isinstance(parsed, Mapping):
+                if parsed.get("ab_test") is False or parsed.get("variant_b_enabled") is False:
+                    return False
+                if parsed.get("ab_test") or parsed.get("variant_b_enabled"):
+                    return True
+        except (TypeError, ValueError):
+            pass
+    lang = str(camp.get("language") or "en").strip().lower()
+    if lang and lang not in ("en",):
+        return False
     seg = str(camp.get("segment") or "").strip().lower()
     prof = str(camp.get("copy_profile") or "").strip().lower()
     name = str(camp.get("name") or "").strip().lower()
@@ -755,41 +770,109 @@ def _is_ab_stratified_campaign(camp: Mapping[str, Any]) -> bool:
         return True
     if "whales" in name:
         return True
-    raw_custom = camp.get("custom_step_templates_json")
-    if raw_custom:
-        try:
-            parsed = json.loads(raw_custom) if isinstance(raw_custom, str) else raw_custom
-            if isinstance(parsed, Mapping) and parsed.get("ab_test"):
-                return True
-        except (TypeError, ValueError):
-            return False
     return False
 
 
 def _should_render_egobreak_variant_b(
-    camp: Mapping[str, Any], step: Mapping[str, Any], rec: Mapping[str, Any]
+    camp: Mapping[str, Any],
+    step: Mapping[str, Any],
+    rec: Mapping[str, Any],
+    *,
+    step_idx: int = 0,
 ) -> bool:
-    if (rec.get("step1_text") or "").strip():
-        return False
-    prof = str(camp.get("copy_profile") or "").strip().lower()
-    ab_explicit = prof == "whale_ab"
-    if not ab_explicit and camp.get("custom_step_templates_json"):
-        try:
-            parsed = (
-                json.loads(camp["custom_step_templates_json"])
-                if isinstance(camp["custom_step_templates_json"], str)
-                else camp["custom_step_templates_json"]
-            )
-            if isinstance(parsed, Mapping) and (
-                parsed.get("ab_test") or parsed.get("variant_b_enabled")
-            ):
-                ab_explicit = True
-        except (TypeError, ValueError):
-            ab_explicit = False
-    if not ab_explicit:
-        return False
-    tmpl_low = str(step.get("template_text") or "").strip().lower()
-    return (not tmpl_low) or ("{step1_text}" in tmpl_low) or (tmpl_low in _DEFAULT_BOILERPLATE_TEMPLATES)
+    del step, rec
+    return step_idx in (0, 1, 2) and _is_ab_stratified_campaign(camp)
+
+
+def _build_variant_b_steps(
+    rec: Mapping[str, Any],
+    *,
+    provider: str = "telegram",
+) -> tuple[str, str, str] | None:
+    try:
+        from leadgen.outreach_copy import build_egobreak_whale_sequence
+
+        seq_b = build_egobreak_whale_sequence(rec, provider=provider)
+    except ImportError:
+        logger.debug("build_egobreak_whale_sequence unavailable; keeping Variant A copy")
+        return None
+    except Exception as ab_exc:
+        logger.debug("Variant B render skipped: %s", ab_exc)
+        return None
+    s1 = _sanitize_legacy_brand(str(getattr(seq_b, "step1_text", "") or "").strip())
+    s2 = _sanitize_legacy_brand(str(getattr(seq_b, "step2_text", "") or "").strip())
+    s3 = _sanitize_legacy_brand(str(getattr(seq_b, "step3_text", "") or "").strip())
+    if not s1 or _has_legacy_creatoros_brand(s1):
+        return None
+    if _has_legacy_creatoros_brand(s2):
+        s2 = ""
+    if _has_legacy_creatoros_brand(s3):
+        s3 = ""
+    return (s1, s2, s3)
+
+
+def _guard_plan_a2a_warmup_pairs(
+    conn,
+    *,
+    max_pairs: int = 5,
+    warmup_days: int = 14,
+    now_iso: str | None = None,
+) -> list[dict[str, Any]]:
+    mod = _import_tg_outreach_guards()
+    if mod is not None and callable(getattr(mod, "plan_a2a_warmup_pairs", None)):
+        res = mod.plan_a2a_warmup_pairs(
+            conn,
+            max_pairs=max_pairs,
+            warmup_days=warmup_days,
+            now_iso=now_iso,
+        )
+        return [dict(item) for item in (res or ()) if isinstance(item, Mapping)]
+    return []
+
+
+def _maybe_plan_a2a_warmup_tick(
+    conn,
+    *,
+    now_dt: datetime | None = None,
+    interval_minutes: int = 60,
+    max_pairs: int = 5,
+) -> list[dict[str, Any]]:
+    eff_now = now_dt if isinstance(now_dt, datetime) else datetime.now(timezone.utc)
+    if eff_now.tzinfo is None:
+        eff_now = eff_now.replace(tzinfo=timezone.utc)
+    else:
+        eff_now = eff_now.astimezone(timezone.utc)
+    last_raw = _get_kv(conn, "wave_c_a2a_warmup_last_plan", "")
+    if last_raw:
+        last_dt = _parse_iso_dt(last_raw)
+        if last_dt is not None:
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            if (eff_now - last_dt).total_seconds() < max(1, int(interval_minutes)) * 60:
+                return []
+    now_iso = eff_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        pairs = _guard_plan_a2a_warmup_pairs(conn, max_pairs=max_pairs, now_iso=now_iso)
+    except Exception as exc:
+        logger.debug("plan_a2a_warmup_pairs tick skipped: %s", exc)
+        return []
+    _set_kv(conn, "wave_c_a2a_warmup_last_plan", now_iso)
+    _set_kv(
+        conn,
+        "wave_c_a2a_warmup_last_pairs",
+        json.dumps(
+            {"planned_at": now_iso, "count": len(pairs), "pairs": pairs},
+            ensure_ascii=False,
+        ),
+    )
+    if pairs:
+        logger.info(
+            "Planned %d A2A warmup pair(s): %s",
+            len(pairs),
+            [(p.get("warmup_account_id"), p.get("partner_account_id")) for p in pairs],
+        )
+    conn.commit()
+    return pairs
 
 
 def _maybe_run_unread_drop_cooldown(
@@ -3507,9 +3590,35 @@ def _is_spambot_or_peerflood_error(exc: Exception) -> bool:
     return _is_spambot_restriction_error(raw)
 
 
+def _is_wa_463_or_cooldown_error(exc: Exception) -> bool:
+    try:
+        from app.whatsapp_gateway import is_wa_error_463
+
+        if is_wa_error_463(exc):
+            return True
+    except Exception as wa_chk_exc:
+        logger.debug("is_wa_error_463 import/check fallback: %s", wa_chk_exc)
+    blob = f"{exc.__class__.__name__} {exc or ''}".casefold()
+    return any(
+        marker in blob
+        for marker in (
+            "whatsappprotocol463error",
+            "wa error 463",
+            "error 463",
+            "timelock",
+            "time_lock",
+            "time-lock",
+            "аккаунт whatsapp на cooldown",
+            "wa_reply_ratio_breaker",
+        )
+    )
+
+
 def _classify_outreach_send_error(exc: Exception) -> tuple[str, str]:
     text = str(exc or "").strip()
     blob = f"{exc.__class__.__name__} {text}".casefold()
+    if _is_wa_463_or_cooldown_error(exc):
+        return ("account_dead", "frozen")
     if any(
         marker in blob
         for marker in (
@@ -6131,6 +6240,161 @@ def _extract_valid_secondary_contact(
     return None, None, None
 
 
+_GLOBAL_STOP_DNC_LEAD_STATUSES = frozenset(
+    {
+        "lost",
+        "won",
+        "dnc",
+        "unsubscribed",
+        "bounced",
+        "cancelled",
+        "do_not_contact",
+        "call_booked",
+        "call_scheduled",
+        "replied",
+    }
+)
+_GLOBAL_STOP_DNC_AIRTABLE_STATUSES = frozenset(
+    {"cancelled", "lost", "do not contact", "dnc"}
+)
+_GLOBAL_STOP_EVENT_TYPES = frozenset(
+    {"global_reply_stop", "email_unsubscribe", "email_bounce", "dnc", "call_booked"}
+)
+
+
+def _table_exists_outreach(conn, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _check_recipient_global_stop_or_dnc(
+    conn, rec: Mapping[str, Any]
+) -> tuple[bool, str]:
+    """Honor global_channel_stops, DNC/won/lost/call_booked statuses, and stop lead_events before any outreach step."""
+    if conn is None or not isinstance(rec, Mapping):
+        return False, ""
+
+    raw_lead_status = str(rec.get("lead_status") or "").strip().lower()
+    if raw_lead_status in _GLOBAL_STOP_DNC_LEAD_STATUSES:
+        return True, f"lead_status:{raw_lead_status}"
+    raw_at_status = str(rec.get("lead_airtable_status") or rec.get("airtable_status") or "").strip().lower()
+    if raw_at_status in _GLOBAL_STOP_DNC_AIRTABLE_STATUSES:
+        return True, f"airtable_status:{raw_at_status}"
+
+    lead_id = safe_int(rec.get("lead_id"))
+    clean_uname = clean_tg_username_lookup(rec.get("username")) if rec.get("username") else ""
+    raw_phone = str(rec.get("phone") or "").strip()
+    norm_phone_digits = re.sub(r"\D+", "", raw_phone)
+    norm_phone_digits = norm_phone_digits if len(norm_phone_digits) >= 7 else ""
+
+    extra_obj: dict[str, Any] = {}
+    raw_extra = rec.get("extra_json")
+    if isinstance(raw_extra, Mapping):
+        extra_obj = dict(raw_extra)
+    elif isinstance(raw_extra, str) and raw_extra.strip():
+        try:
+            parsed_extra = json.loads(raw_extra)
+            if isinstance(parsed_extra, dict):
+                extra_obj = parsed_extra
+        except ValueError as json_exc:
+            logger.debug("Invalid extra_json in global stop check: %s", json_exc)
+
+    raw_email = (
+        str(rec.get("lead_email") or rec.get("email") or extra_obj.get("email") or "")
+        .strip()
+        .lower()
+    )
+    if raw_email.startswith("mailto:"):
+        raw_email = raw_email[7:].strip()
+    raw_x = (
+        str(extra_obj.get("x_handle") or extra_obj.get("twitter_handle") or rec.get("x_handle") or "")
+        .strip()
+        .lstrip("@")
+        .lower()
+    )
+
+    if _table_exists_outreach(conn, "global_channel_stops"):
+        clauses: list[str] = []
+        params: list[Any] = []
+        if lead_id is not None:
+            clauses.append("lead_id = ?")
+            params.append(lead_id)
+        if raw_email:
+            clauses.append("lower(COALESCE(email, '')) = ?")
+            params.append(raw_email)
+        if clean_uname:
+            clauses.append("lower(trim(COALESCE(username, ''), '@')) = ?")
+            params.append(clean_uname)
+        if norm_phone_digits:
+            clauses.append(
+                "replace(replace(replace(replace(COALESCE(phone, ''), '+', ''), ' ', ''), '-', ''), '(', '') LIKE ?"
+            )
+            params.append(f"%{norm_phone_digits}")
+        if raw_x:
+            clauses.append("lower(trim(COALESCE(x_handle, ''), '@')) = ?")
+            params.append(raw_x)
+        if clauses:
+            srow = conn.execute(
+                f"SELECT source_channel, reason FROM global_channel_stops WHERE {' OR '.join(clauses)} ORDER BY id DESC LIMIT 1",
+                params,
+            ).fetchone()
+            if srow is not None:
+                return True, f"global_stop:{srow['source_channel']}:{srow['reason']}"
+
+    if lead_id is not None and _table_exists_outreach(conn, "lead_events"):
+        ph = ",".join("?" for _ in _GLOBAL_STOP_EVENT_TYPES)
+        ev = conn.execute(
+            f"SELECT event_type FROM lead_events WHERE lead_id = ? AND event_type IN ({ph}) ORDER BY id DESC LIMIT 1",
+            (lead_id, *sorted(_GLOBAL_STOP_EVENT_TYPES)),
+        ).fetchone()
+        if ev is not None:
+            return True, f"lead_event:{ev['event_type']}"
+
+    if _table_exists_outreach(conn, "leads"):
+        l_clauses: list[str] = []
+        l_params: list[Any] = []
+        if lead_id is not None:
+            l_clauses.append("id = ?")
+            l_params.append(lead_id)
+        if raw_email:
+            l_clauses.append("lower(COALESCE(email, '')) = ?")
+            l_params.append(raw_email)
+        if clean_uname:
+            l_clauses.append(f"{sql_norm_tg_username_expr('username')} = ?")
+            l_params.append(clean_uname)
+        if norm_phone_digits:
+            l_clauses.append(
+                "replace(replace(replace(COALESCE(phone, ''), '+', ''), ' ', ''), '-', '') = ?"
+            )
+            l_params.append(norm_phone_digits)
+        if l_clauses:
+            lcols = _table_columns_set(conn, "leads")
+            at_sel = ", airtable_status" if "airtable_status" in lcols else ", NULL AS airtable_status"
+            lrows = conn.execute(
+                f"SELECT id, status{at_sel} FROM leads WHERE {' OR '.join(l_clauses)} LIMIT 5",
+                l_params,
+            ).fetchall()
+            for lrow in lrows:
+                st = str(lrow["status"] or "").strip().lower()
+                if st in _GLOBAL_STOP_DNC_LEAD_STATUSES:
+                    return True, f"lead_status:{st}"
+                at = str(lrow["airtable_status"] or "").strip().lower()
+                if at in _GLOBAL_STOP_DNC_AIRTABLE_STATUSES:
+                    return True, f"airtable_status:{at}"
+                if lead_id is None and _table_exists_outreach(conn, "lead_events"):
+                    ph = ",".join("?" for _ in _GLOBAL_STOP_EVENT_TYPES)
+                    ev = conn.execute(
+                        f"SELECT event_type FROM lead_events WHERE lead_id = ? AND event_type IN ({ph}) ORDER BY id DESC LIMIT 1",
+                        (int(lrow["id"]), *sorted(_GLOBAL_STOP_EVENT_TYPES)),
+                    ).fetchone()
+                    if ev is not None:
+                        return True, f"lead_event:{ev['event_type']}"
+    return False, ""
+
+
 def _lead_has_any_reply(
     conn,
     *,
@@ -6140,7 +6404,31 @@ def _lead_has_any_reply(
     primary_phone: str | None,
     since_iso: str | None,
 ) -> bool:
-    if str(lead_status or "").strip().lower() in ("talking", "won", "call_scheduled", "on_hold"):
+    if str(lead_status or "").strip().lower() in (
+        "talking",
+        "won",
+        "lost",
+        "dnc",
+        "unsubscribed",
+        "bounced",
+        "cancelled",
+        "do_not_contact",
+        "call_scheduled",
+        "call_booked",
+        "replied",
+        "on_hold",
+    ):
+        return True
+    stopped_globally, _ = _check_recipient_global_stop_or_dnc(
+        conn,
+        {
+            "lead_id": lead_id,
+            "lead_status": lead_status,
+            "username": primary_username,
+            "phone": primary_phone,
+        },
+    )
+    if stopped_globally:
         return True
     rep_cr = conn.execute(
         "SELECT 1 FROM campaign_recipients WHERE lead_id = ? AND status = 'replied' LIMIT 1",
@@ -7112,6 +7400,12 @@ async def run_campaign_batch(
             batch_extra_lead_sel += ", l.pool_usd AS lead_pool_usd"
         if "company_domain" in batch_lead_cols:
             batch_extra_lead_sel += ", l.company_domain AS lead_company_domain"
+        if "status" in batch_lead_cols:
+            batch_extra_lead_sel += ", l.status AS lead_status"
+        if "email" in batch_lead_cols:
+            batch_extra_lead_sel += ", l.email AS lead_email"
+        if "airtable_status" in batch_lead_cols:
+            batch_extra_lead_sel += ", l.airtable_status AS lead_airtable_status"
         eligible_rows = conn.execute(
             f"""
             SELECT cr.*, l.niche AS lead_niche, l.created_at AS lead_created_at,
@@ -7191,6 +7485,21 @@ async def run_campaign_batch(
 
             step = steps[step_idx]
             now = utc_now()
+            stopped_globally, global_stop_reason = _check_recipient_global_stop_or_dnc(conn, rec)
+            if stopped_globally:
+                conn.execute(
+                    """
+                    UPDATE campaign_recipients
+                    SET status = 'completed',
+                        error_text = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (f"Global stop/DNC: {global_stop_reason}"[:300], now, rec["id"]),
+                )
+                conn.commit()
+                _release_followup_reservation(int(rec["id"]))
+                continue
             if respect_delays and step_idx >= 1 and rec.get("last_sent_at"):
                 delay_hours = int(step.get("delay_hours") or 0)
                 if delay_hours > 0:
@@ -7240,6 +7549,18 @@ async def run_campaign_batch(
             step_image_url = resolve_step_image_url(
                 step_ctx, step_idx, camp=camp, provider=camp_provider_hint
             )
+            initial_variant_key_pre = str(rec.get("variant_key") or "").strip() or None
+            if (
+                initial_variant_key_pre
+                and initial_variant_key_pre.upper() == "B"
+                and step_idx in (0, 1, 2)
+                and _should_render_egobreak_variant_b(camp, step, rec, step_idx=step_idx)
+            ):
+                pre_b_steps = _build_variant_b_steps(rec, provider=camp_provider_hint)
+                if pre_b_steps is not None and pre_b_steps[step_idx]:
+                    rendered_text = pre_b_steps[step_idx]
+                    if step_idx == 2:
+                        step_image_url = None
 
             if (
                 _has_legacy_creatoros_brand(camp.get("name"))
@@ -7656,7 +7977,9 @@ async def run_campaign_batch(
             spambot_retried_accounts: set[int] = set()
             premium_required_for_rec = False
             contact_req_cache: dict[str, dict[str, Any]] = {}
-            assigned_variant_key: str | None = str(rec.get("variant_key") or "").strip() or None
+            initial_variant_key: str | None = str(rec.get("variant_key") or "").strip() or None
+            assigned_variant_key: str | None = initial_variant_key
+            variant_b_steps_to_persist: tuple[str, str, str] | None = None
             rec_e164 = _normalize_phone_e164(clean_rec_phone)
             effective_rendered_text = rendered_text
             effective_step_image_url = step_image_url
@@ -7877,8 +8200,21 @@ async def run_campaign_batch(
 
                 account_raw = live_acc
                 acc_provider = (account_raw.get("provider") or "telegram").strip().lower()
+                assigned_variant_key = initial_variant_key
+                variant_b_steps_to_persist = None
                 effective_rendered_text = rendered_text
                 effective_step_image_url = None if acc_provider == "whatsapp" else step_image_url
+                if (
+                    step_idx in (1, 2)
+                    and (assigned_variant_key or "").upper() == "B"
+                    and _should_render_egobreak_variant_b(camp, step, rec, step_idx=step_idx)
+                ):
+                    b_followup_steps = _build_variant_b_steps(rec, provider=acc_provider)
+                    if b_followup_steps is not None and b_followup_steps[step_idx]:
+                        effective_rendered_text = b_followup_steps[step_idx]
+                        variant_b_steps_to_persist = b_followup_steps
+                        if step_idx == 2:
+                            effective_step_image_url = None
                 if acc_provider == "whatsapp" and (step_idx == 2 or int(step.get("step_order") or 0) == 3):
                     effective_step_image_url = None
                     if "doing me dirty" in effective_rendered_text.lower():
@@ -7912,6 +8248,30 @@ async def run_campaign_batch(
                 if not is_demo_session and active_gw is None:
                     chosen_state["disabled"] = True
                     continue
+                if acc_provider == "whatsapp" and not is_demo_session and step_idx == 0:
+                    try:
+                        from app.whatsapp_gateway import check_wa_reply_ratio_breaker
+
+                        wa_breaker = check_wa_reply_ratio_breaker(conn, chosen_account_id)
+                        if isinstance(wa_breaker, Mapping) and wa_breaker.get("tripped"):
+                            chosen_state["wa_cold_blocked"] = True
+                            chosen_state["disabled"] = True
+                            if wa_breaker.get("cooldown_until"):
+                                chosen_state["cooldown_until"] = set_account_cooldown_until(
+                                    conn, chosen_account_id, wa_breaker["cooldown_until"]
+                                )
+                            logger.warning(
+                                "WA reply-ratio circuit breaker tripped for account %s: %s",
+                                chosen_account_id,
+                                wa_breaker.get("reason"),
+                            )
+                            continue
+                    except Exception as wa_brk_exc:
+                        logger.debug(
+                            "check_wa_reply_ratio_breaker skipped for acc=%s: %s",
+                            chosen_account_id,
+                            wa_brk_exc,
+                        )
                 if (
                     acc_provider == "whatsapp"
                     and not is_demo_session
@@ -7965,6 +8325,24 @@ async def run_campaign_batch(
                 replied_skipped = False
                 dialog = None
                 slot_reserved = False
+                session_lease_acquired = False
+                session_lease_owner = f"outreach:{os.getpid()}:{int(campaign_id)}"
+                if acc_provider == "telegram" and use_gateway:
+                    lease_ok, lease_reason = acquire_single_session_lease(
+                        conn,
+                        chosen_account_id,
+                        owner_id=session_lease_owner,
+                        proxy_url=account_raw.get("proxy_url"),
+                    )
+                    if not lease_ok:
+                        logger.warning(
+                            "Single-session lease conflict for account %s: %s",
+                            chosen_account_id,
+                            lease_reason,
+                        )
+                        chosen_state["disabled"] = True
+                        continue
+                    session_lease_acquired = True
                 try:
                     if acc_provider == "whatsapp":
                         dialog = _ensure_recipient_dialog(
@@ -8260,25 +8638,26 @@ async def run_campaign_batch(
                         continue
                     slot_reserved = True
 
-                    if step_idx == 0 and not assigned_variant_key and _is_ab_stratified_campaign(camp):
-                        assigned_variant_key = assign_stratified_variant(
-                            conn, int(campaign_id), chosen_account_id
-                        )
+                    if step_idx == 0 and _is_ab_stratified_campaign(camp):
+                        if not assigned_variant_key:
+                            assigned_variant_key = assign_stratified_variant(
+                                conn, int(campaign_id), chosen_account_id
+                            )
+                        if (assigned_variant_key or "").upper() == "B":
+                            b_steps = (
+                                _build_variant_b_steps(rec, provider=acc_provider)
+                                if _should_render_egobreak_variant_b(camp, step, rec, step_idx=0)
+                                else None
+                            )
+                            if b_steps is not None and b_steps[0]:
+                                assigned_variant_key = "B"
+                                effective_rendered_text = b_steps[0]
+                                variant_b_steps_to_persist = b_steps
+                            else:
+                                # Never stamp variant_key='B' when Variant A copy is being sent
+                                assigned_variant_key = "A"
+                                variant_b_steps_to_persist = None
                         rec["variant_key"] = assigned_variant_key
-                        if assigned_variant_key == "B" and _should_render_egobreak_variant_b(
-                            camp, step, rec
-                        ):
-                            try:
-                                from leadgen.outreach_copy import build_egobreak_whale_sequence
-
-                                seq_b = build_egobreak_whale_sequence(rec)
-                                b_text = _sanitize_legacy_brand(str(getattr(seq_b, "step1_text", "") or "").strip())
-                                if b_text and not _has_legacy_creatoros_brand(b_text):
-                                    effective_rendered_text = b_text
-                            except ImportError:
-                                logger.debug("build_egobreak_whale_sequence unavailable; keeping default copy")
-                            except Exception as ab_exc:
-                                logger.debug("Variant B render skipped: %s", ab_exc)
 
                     if acc_provider == "whatsapp":
                         phone_digits = re.sub(
@@ -8536,7 +8915,8 @@ async def run_campaign_batch(
                             reply_snip = str(sb_probe.get("reply_text") or "").strip()
                             err_str = f"@SpamBot: {reply_snip or str(exc)}"[:300]
                             record_account_health_transition(conn, chosen_account_id, "frozen", err_str)
-                            _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
+                            if not sb_probe.get("limited_until_utc"):
+                                _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
                             record_source_send_outcome(conn, rec, outcome="spambot_hit")
                             if step_idx >= 1:
                                 break
@@ -8589,8 +8969,34 @@ async def run_campaign_batch(
                         elif err_kind == "account_dead":
                             chosen_state["dead"] = True
                             err_str = str(exc)[:300]
+                            is_wa_463 = acc_provider == "whatsapp" and _is_wa_463_or_cooldown_error(exc)
+                            if is_wa_463:
+                                chosen_state["wa_cold_blocked"] = True
+                                try:
+                                    from app.whatsapp_gateway import mark_wa_account_cooldown
+
+                                    wa_cd = mark_wa_account_cooldown(
+                                        conn,
+                                        account_id=chosen_account_id,
+                                        reason=err_str,
+                                    )
+                                    if isinstance(wa_cd, Mapping) and wa_cd.get("cooldown_until"):
+                                        chosen_state["cooldown_until"] = set_account_cooldown_until(
+                                            conn, chosen_account_id, wa_cd["cooldown_until"]
+                                        )
+                                except Exception as wa_cd_exc:
+                                    logger.debug(
+                                        "mark_wa_account_cooldown failed for acc=%s: %s",
+                                        chosen_account_id,
+                                        wa_cd_exc,
+                                    )
                             record_account_health_transition(conn, chosen_account_id, err_health, err_str)
-                            _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
+                            has_timed_cd = (
+                                err_health == "frozen"
+                                and get_account_cooldown_until(conn, chosen_account_id, now_dt=eff_now_dt) is not None
+                            )
+                            if err_health in ("unauthorized", "frozen", "banned", "dead") and not has_timed_cd:
+                                _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
                             if err_health in ("unauthorized", "banned"):
                                 for rid_k, (r_aid, _) in list(reserved_rec_to_acc.items()):
                                     if r_aid == chosen_account_id:
@@ -8634,6 +9040,20 @@ async def run_campaign_batch(
                     if not is_unregistered_wa and not _is_invalid_recipient_error(exc):
                         failed_in_batch += 1
                     break
+                finally:
+                    if session_lease_acquired:
+                        try:
+                            release_single_session_lease(
+                                conn,
+                                chosen_account_id,
+                                owner_id=session_lease_owner,
+                            )
+                        except Exception as rel_exc:
+                            logger.debug(
+                                "release_single_session_lease failed for acc=%s: %s",
+                                chosen_account_id,
+                                rel_exc,
+                            )
 
             if no_accounts_left or no_new_lead_quota_left:
                 break
@@ -8699,7 +9119,12 @@ async def run_campaign_batch(
                 if step_idx == 0
                 else int(rec.get("sent_account_id") or chosen_account_id)
             )
-            if assigned_variant_key and _ensure_variant_key_column(conn):
+            if (
+                variant_b_steps_to_persist is not None
+                and (assigned_variant_key or "").upper() == "B"
+                and _ensure_variant_key_column(conn)
+            ):
+                b_s1, b_s2, b_s3 = variant_b_steps_to_persist
                 conn.execute(
                     """
                     UPDATE campaign_recipients
@@ -8707,7 +9132,49 @@ async def run_campaign_batch(
                         status = ?,
                         assigned_account_id = ?,
                         sent_account_id = ?,
-                        variant_key = COALESCE(NULLIF(trim(COALESCE(variant_key, '')), ''), ?),
+                        variant_key = ?,
+                        step1_text = COALESCE(NULLIF(?, ''), step1_text),
+                        step2_text = COALESCE(NULLIF(?, ''), step2_text),
+                        step3_text = COALESCE(NULLIF(?, ''), step3_text),
+                        last_sent_at = ?,
+                        error_text = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_step,
+                        next_status,
+                        chosen_account_id,
+                        pinned_sent_acc,
+                        "B",
+                        b_s1,
+                        b_s2,
+                        b_s3,
+                        sent_at,
+                        now,
+                        rec["id"],
+                    ),
+                )
+                if b_s1:
+                    rec["step1_text"] = b_s1
+                if b_s2:
+                    rec["step2_text"] = b_s2
+                if b_s3:
+                    rec["step3_text"] = b_s3
+            elif assigned_variant_key and _ensure_variant_key_column(conn):
+                vk_expr = (
+                    "?"
+                    if step_idx == 0
+                    else "COALESCE(NULLIF(trim(COALESCE(variant_key, '')), ''), ?)"
+                )
+                conn.execute(
+                    f"""
+                    UPDATE campaign_recipients
+                    SET current_step = ?,
+                        status = ?,
+                        assigned_account_id = ?,
+                        sent_account_id = ?,
+                        variant_key = {vk_expr},
                         last_sent_at = ?,
                         error_text = NULL,
                         updated_at = ?
@@ -8911,17 +9378,27 @@ async def run_autopilot_tick(
         heal_orphaned_followups_from_dead_accounts(conn)
         dead_acc_rows = conn.execute(
             """
-            SELECT DISTINCT a.id
+            SELECT DISTINCT a.id, a.status, a.health
             FROM accounts a
             JOIN campaign_recipients cr ON cr.assigned_account_id = a.id
-            WHERE (a.status != 'connected' OR COALESCE(a.health, 'active') IN ('unauthorized', 'banned', 'frozen'))
+            WHERE (a.status != 'connected' OR COALESCE(a.health, 'active') IN ('unauthorized', 'banned', 'frozen', 'dead'))
               AND COALESCE(cr.current_step, 0) = 0
               AND cr.status IN ('pending', 'queued')
             """
         ).fetchall()
         for drow in dead_acc_rows:
-            _guard_failover_dead_account_pending(conn, int(drow["id"]), now_iso=tick_iso)
+            d_aid = int(drow["id"])
+            d_status = str(drow["status"] or "").strip().lower()
+            d_health = str(drow["health"] or "active").strip().lower()
+            if (
+                d_status == "connected"
+                and d_health == "frozen"
+                and get_account_cooldown_until(conn, d_aid, now_dt=effective_now) is not None
+            ):
+                continue
+            _guard_failover_dead_account_pending(conn, d_aid, now_iso=tick_iso)
         unread_drop_cooled_ids = _maybe_run_unread_drop_cooldown(conn, now_dt=effective_now)
+        a2a_warmup_pairs = _maybe_plan_a2a_warmup_tick(conn, now_dt=effective_now)
         promote_due_secondary_contacts(conn, now=tick_iso)
         running_rows = conn.execute(
             "SELECT id, name FROM campaigns WHERE status = 'running' ORDER BY id"
@@ -9000,6 +9477,7 @@ async def run_autopilot_tick(
         "results": results,
         "campaigns": results,
         "unread_drop_cooled_ids": unread_drop_cooled_ids,
+        "a2a_warmup_pairs": a2a_warmup_pairs,
         "slo_watchdog": slo_watchdog,
         "status": get_autopilot_status(conn, now_dt=effective_now),
     }
