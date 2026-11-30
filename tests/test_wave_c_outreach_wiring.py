@@ -349,6 +349,15 @@ def test_preflight_contact_requirements_zero_stars_reroute_and_premium_routing(
             email="founder@starsbrand.io",
             phone="+971501112233",
         )
+        r_stars_us, lead_stars_us = _seed_whale_recipient(
+            conn,
+            camp["id"],
+            username="paid_stars_us_whale",
+            company="USStarsBrand",
+            assigned_account_id=acc_std,
+            email="founder@usstars.io",
+            phone="+14155550199",
+        )
         r_prem, _ = _seed_whale_recipient(
             conn,
             camp["id"],
@@ -379,7 +388,7 @@ def test_preflight_contact_requirements_zero_stars_reroute_and_premium_routing(
                 out = {}
                 for target in usernames_or_peers:
                     t = str(target).lstrip("@").lower()
-                    if t.startswith("paid_stars_whale"):
+                    if t.startswith("paid_stars_"):
                         out[target] = {"kind": "paid_stars", "stars_amount": 50}
                     elif t.startswith("premium_only_whale"):
                         out[target] = {"kind": "premium_only", "stars_amount": 0}
@@ -402,14 +411,30 @@ def test_preflight_contact_requirements_zero_stars_reroute_and_premium_routing(
         ).fetchone()
         assert q_raw is not None
         q_items = json.loads(q_raw[0])
-        assert q_items[-1]["email"] == "founder@starsbrand.io"
-        assert "whatsapp" in q_items[-1]["fallback_channels"]
-        assert "email_backlog" in q_items[-1]["fallback_channels"]
+        by_email = {item["email"]: item for item in q_items}
+        assert "whatsapp" in by_email["founder@starsbrand.io"]["fallback_channels"]
+        assert "email_backlog" in by_email["founder@starsbrand.io"]["fallback_channels"]
+        # US +1 phone + email paid-stars lead NEVER routes to cold WhatsApp -> bridge enrichment + email_backlog
+        stars_us_row = as_dict(
+            conn.execute("SELECT * FROM campaign_recipients WHERE id = ?", (r_stars_us,)).fetchone()
+        )
+        assert stars_us_row["status"] == "failed"
+        assert stars_us_row["error_text"] == TG_PAID_STARS_REROUTED_ERROR
+        assert "whatsapp" not in by_email["founder@usstars.io"]["fallback_channels"]
+        assert by_email["founder@usstars.io"]["fallback_channels"] == [
+            "messenger_bridge_enrichment",
+            "email_backlog",
+        ]
         ev = conn.execute(
             "SELECT * FROM lead_events WHERE lead_id = ? AND event_type = ?",
             (lead_stars, TG_PAID_STARS_REROUTED_ERROR),
         ).fetchone()
         assert ev is not None
+        ev_us = conn.execute(
+            "SELECT * FROM lead_events WHERE lead_id = ? AND event_type = ?",
+            (lead_stars_us, TG_PAID_STARS_REROUTED_ERROR),
+        ).fetchone()
+        assert ev_us is not None
 
         # 2. Premium-only lead routed off non-premium acc_std onto acc_prem!
         prem_row = as_dict(conn.execute("SELECT * FROM campaign_recipients WHERE id = ?", (r_prem,)).fetchone())

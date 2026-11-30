@@ -957,3 +957,667 @@ def test_api_x_dm_report_replied_without_lead_id_resolves_or_inserts_handle_stop
         assert reason_unk == "global_stop:x_dm:x_dm_replied"
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit Regressions (P1 #3, P2 #1, P2 #2, P2 #4, P2 #5)
+# ---------------------------------------------------------------------------
+
+
+def test_send_x_dm_via_maritime_sidecar_sends_lead_id_parses_nested_detail_and_redacts_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    monkeypatch.setenv("X_SIDECAR_URL", "http://127.0.0.1:8821")
+    secret_tok = "maritime-super-secret-token-2026"
+    proxy_pass = "ResProxyPass99"
+    monkeypatch.setenv("X_SIDECAR_TOKEN", secret_tok)
+
+    account = {
+        "id": "x_maritime_sec",
+        "proxy_url": f"socks5://resuser:{proxy_pass}@res1.nodemaven.example:1080",
+    }
+    candidate = {
+        "lead_id": 42,
+        "x_handle": "@founder_sec",
+        "name": "Dana",
+        "company": "SecBrand",
+    }
+    clean_dm = "hey Dana — quick SoftUGC reels idea for SecBrand?"
+
+    # 1. Payload carries lead_id to x-sidecar
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _spy_ok(
+        endpoint: str, payload: dict[str, Any], headers: dict[str, str], timeout: float
+    ) -> dict[str, Any]:
+        captured_payloads.append(payload)
+        return {"ok": True, "delivered": True, "message_id": "xsidecar_sec_1"}
+
+    send_x_dm_via_maritime_sidecar(account, candidate, clean_dm, http_post_fn=_spy_ok)
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["lead_id"] == 42
+
+    # 2. FastAPI nested HTTPException detail dict on HTTP 403 -> XDMSessionExpiredError + secret redaction
+    def _raise_nested_403_challenge(req, timeout=45.0):
+        body = json.dumps(
+            {
+                "detail": {
+                    "error_kind": "challenge_blocked",
+                    "session_status": "challenge_blocked",
+                    "detail": (
+                        f"turnstile gate via socks5://resuser:{proxy_pass}@res1.nodemaven.example:1080 "
+                        f"auth Bearer {secret_tok}"
+                    ),
+                }
+            }
+        ).encode("utf-8")
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "Forbidden", {}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_nested_403_challenge)
+    with pytest.raises(XDMSessionExpiredError) as exc_chal:
+        send_x_dm_via_maritime_sidecar(account, candidate, clean_dm)
+    msg_chal = str(exc_chal.value)
+    assert "turnstile gate" in msg_chal
+    assert secret_tok not in msg_chal
+    assert proxy_pass not in msg_chal
+    assert "Bearer [redacted]" in msg_chal
+    assert "socks5://[redacted]@res1.nodemaven.example:1080" in msg_chal
+
+    # 3. FastAPI nested session_expired via session_status only -> XDMSessionExpiredError
+    def _raise_nested_403_session_status(req, timeout=45.0):
+        body = json.dumps(
+            {
+                "detail": {
+                    "session_status": "session_expired",
+                    "detail": f"re-login needed Bearer {secret_tok}",
+                }
+            }
+        ).encode("utf-8")
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "Forbidden", {}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_nested_403_session_status)
+    with pytest.raises(XDMSessionExpiredError) as exc_sess:
+        send_x_dm_via_maritime_sidecar(account, candidate, clean_dm)
+    assert "re-login needed" in str(exc_sess.value)
+    assert secret_tok not in str(exc_sess.value)
+
+    # 4. HTTP 500 error redacts secrets before raising AND run_x_dm_wave redacts persisted error_text
+    def _raise_http_500_leaking(req, timeout=45.0):
+        body = json.dumps(
+            {
+                "detail": (
+                    f"proxy dial failed http://admin:UltraSecret77@proxy.internal:8080 "
+                    f"with Bearer {secret_tok}"
+                )
+            }
+        ).encode("utf-8")
+        raise urllib.error.HTTPError(
+            req.full_url, 500, "Internal Server Error", {}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_http_500_leaking)
+    with pytest.raises(XDMDriverError) as exc_500:
+        send_x_dm_via_maritime_sidecar(account, candidate, clean_dm)
+    assert not isinstance(exc_500.value, XDMSessionExpiredError)
+    assert "UltraSecret77" not in str(exc_500.value)
+    assert secret_tok not in str(exc_500.value)
+    assert "http://[redacted]@proxy.internal:8080" in str(exc_500.value)
+
+    # 5. run_x_dm_wave also redacts secrets in error_text persisted to x_dm_dispatches
+    conn = connect(tmp_path / "x_dm_redact.db")
+    init_db(conn)
+    try:
+        lid = _seed_lead(conn, name="Dana", company="SecBrand")
+        res = run_x_dm_wave(
+            conn,
+            [account],
+            [{"lead_id": lid, "x_handle": "founder_sec", "name": "Dana", "company": "SecBrand"}],
+            dry_run=False,
+            send_fn=lambda a, c, t: (_ for _ in ()).throw(
+                RuntimeError(
+                    f"boom Bearer {secret_tok} socks5://resuser:{proxy_pass}@res1.nodemaven.example:1080"
+                )
+            ),
+            sleep_fn=lambda _: None,
+        )
+        assert res["failed"] == 1
+        assert all(secret_tok not in e and proxy_pass not in e for e in res["errors"])
+        err_row = conn.execute(
+            "SELECT error_text FROM x_dm_dispatches WHERE lead_id = ? AND status = 'failed'",
+            (lid,),
+        ).fetchone()
+        assert err_row is not None
+        assert secret_tok not in err_row["error_text"]
+        assert proxy_pass not in err_row["error_text"]
+        assert "Bearer [redacted]" in err_row["error_text"]
+        assert "socks5://[redacted]@res1.nodemaven.example:1080" in err_row["error_text"]
+    finally:
+        conn.close()
+
+
+def test_x_dm_sent_callback_plus_wave_deduplicates_external_id_and_preserves_15_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Callback + run_x_dm_wave sharing the same external_id must NOT double-count or halve the 15/acc cap."""
+    monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
+    secret = "sidecar-dedupe-secret-2026"
+    monkeypatch.setenv("X_SIDECAR_TOKEN", secret)
+
+    conn = connect(tmp_path / "x_dm_sent_dedupe.db")
+    init_db(conn)
+    ensure_x_dm_tables(conn)
+    try:
+        client = TestClient(create_app(conn=conn))
+        headers = {
+            "content-type": "application/json",
+            "user-agent": "python-httpx/0.27",
+            "authorization": f"Bearer {secret}",
+        }
+        account = {
+            "id": "x_blue_cap_1",
+            "proxy_url": "socks5://u1:p1@res-cap1.example:1080",
+        }
+        candidates = []
+        for idx in range(1, 16):
+            lid = _seed_lead(conn, name=f"Founder{idx}", company=f"CapBrand{idx}")
+            candidates.append(
+                {
+                    "lead_id": lid,
+                    "x_handle": f"cap_founder_{idx}",
+                    "name": f"Founder{idx}",
+                    "company": f"CapBrand{idx}",
+                }
+            )
+
+        def _sidecar_send_with_callback(
+            acc: dict[str, Any], cand: dict[str, Any], dm_text: str
+        ) -> dict[str, Any]:
+            handle = str(cand["x_handle"])
+            ext_id = f"xsidecar_ext_{handle}"
+            # Alternate omitting lead_id vs including lead_id to verify NULL backfill + dedupe
+            cb_lead_id = None if handle.endswith(("2", "4", "6", "8", "0")) else cand["lead_id"]
+            cb_resp = client.post(
+                "/api/x-dm/report",
+                content=json.dumps(
+                    {
+                        "event": "sent",
+                        "account_id": acc["id"],
+                        "lead_id": cb_lead_id,
+                        "x_handle": handle,
+                        "dm_text": dm_text,
+                        "message_id": ext_id,
+                        "pre_warm_liked": True,
+                    }
+                ).encode("utf-8"),
+                headers=headers,
+            )
+            assert cb_resp.status_code == 200, cb_resp.text
+            return {
+                "ok": True,
+                "delivered": True,
+                "x_handle": handle,
+                "message_id": ext_id,
+                "transport": "maritime_x_sidecar",
+            }
+
+        res = run_x_dm_wave(
+            conn,
+            [account],
+            candidates,
+            dry_run=False,
+            send_fn=_sidecar_send_with_callback,
+            sleep_fn=lambda _: None,
+        )
+        assert res["ok"] is True
+        assert res["planned"] == 15
+        assert res["sent"] == 15
+        assert res["skipped_cap"] == 0
+        assert res["failed"] == 0
+        assert res["per_account_counts"]["x_blue_cap_1"] == 15
+
+        # Strictly 15 sent rows in DB (NOT 30!), every row has non-NULL backfilled lead_id
+        rows = conn.execute(
+            "SELECT lead_id, x_handle, external_id FROM x_dm_dispatches WHERE status = 'sent'"
+        ).fetchall()
+        assert len(rows) == 15
+        assert all(r["lead_id"] is not None for r in rows)
+
+        # Strictly 1 x_dm_sent lead_event per lead
+        ev_count = conn.execute(
+            "SELECT COUNT(*) FROM lead_events WHERE event_type = 'x_dm_sent'"
+        ).fetchone()[0]
+        assert ev_count == 15
+
+        # Late duplicate callback with same external_id is idempotent (deduped=True, 0 extra rows)
+        dup_cb = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "sent",
+                    "account_id": "x_blue_cap_1",
+                    "lead_id": candidates[0]["lead_id"],
+                    "x_handle": candidates[0]["x_handle"],
+                    "dm_text": "duplicate callback",
+                    "message_id": f"xsidecar_ext_{candidates[0]['x_handle']}",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert dup_cb.status_code == 200
+        assert dup_cb.json()["ok"] is True
+        assert dup_cb.json()["deduped"] is True
+        assert (
+            conn.execute("SELECT COUNT(*) FROM x_dm_dispatches WHERE status = 'sent'").fetchone()[0]
+            == 15
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM lead_events WHERE event_type = 'x_dm_sent'").fetchone()[0]
+            == 15
+        )
+    finally:
+        conn.close()
+
+
+def test_api_x_dm_report_replied_polls_are_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated stateless poll-replies calls must not duplicate x_dm_dispatches, global_channel_stops, or lead_events."""
+    monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
+    secret = "sidecar-reply-idem-2026"
+    monkeypatch.setenv("X_SIDECAR_TOKEN", secret)
+
+    conn = connect(tmp_path / "x_dm_reply_idem.db")
+    init_db(conn)
+    ensure_warmbly_tables(conn)
+    ensure_x_dm_tables(conn)
+    try:
+        lead_id = _seed_lead(
+            conn,
+            name="Claire",
+            company="LumaSkin",
+            email="claire@lumaskin.io",
+            username="claire_tg",
+            manual_action_url="https://x.com/claire_luma",
+        )
+        client = TestClient(create_app(conn=conn))
+        headers = {
+            "content-type": "application/json",
+            "user-agent": "python-httpx/0.27",
+            "authorization": f"Bearer {secret}",
+        }
+
+        # Known lead: poll #1 creates rows; polls #2 (with lead_id) and #3 (handle only) are deduped
+        p1 = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "replied",
+                    "account_id": "x_blue_1",
+                    "lead_id": lead_id,
+                    "x_handle": "claire_luma",
+                    "snippet": "Interested, send sample",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert p1.status_code == 200
+        assert p1.json()["ok"] is True
+        assert not p1.json().get("deduped")
+
+        p2 = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "replied",
+                    "account_id": "x_blue_1",
+                    "lead_id": lead_id,
+                    "x_handle": "claire_luma",
+                    "snippet": "Interested, send sample",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert p2.status_code == 200
+        assert p2.json()["ok"] is True
+        assert p2.json()["deduped"] is True
+
+        p3 = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "replied",
+                    "account_id": "x_blue_1",
+                    "x_handle": "@claire_luma",
+                    "snippet": "Interested, send sample",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert p3.status_code == 200
+        assert p3.json()["ok"] is True
+        assert p3.json()["deduped"] is True
+
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM x_dm_dispatches WHERE lead_id = ? AND status = 'replied'",
+                (lead_id,),
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM global_channel_stops WHERE lead_id = ? AND reason = 'x_dm_replied'",
+                (lead_id,),
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM lead_events WHERE lead_id = ? AND event_type = 'global_reply_stop'",
+                (lead_id,),
+            ).fetchone()[0]
+            == 1
+        )
+
+        # Unknown handle-only lead: poll #1 creates 1 stop + 1 dispatch; poll #2 is deduped
+        u1 = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "replied",
+                    "account_id": "x_blue_1",
+                    "x_handle": "unlinked_poll",
+                    "snippet": "Sure thing",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert u1.status_code == 200
+        assert u1.json()["ok"] is True
+        assert not u1.json().get("deduped")
+
+        u2 = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "replied",
+                    "account_id": "x_blue_1",
+                    "x_handle": "unlinked_poll",
+                    "snippet": "Sure thing",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert u2.status_code == 200
+        assert u2.json()["ok"] is True
+        assert u2.json()["deduped"] is True
+
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM x_dm_dispatches WHERE lower(x_handle) = 'unlinked_poll' AND status = 'replied'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM global_channel_stops WHERE lower(x_handle) = 'unlinked_poll' AND reason = 'x_dm_replied'"
+            ).fetchone()[0]
+            == 1
+        )
+    finally:
+        conn.close()
+
+
+def test_api_x_dm_report_unknown_lead_id_with_fk_on_and_session_alerts_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown lead_id under PRAGMA foreign_keys=ON returns 200 + handle-only stop; session alerts persist to kv_settings."""
+    monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
+    secret = "sidecar-edge-secret-2026"
+    monkeypatch.setenv("X_SIDECAR_TOKEN", secret)
+
+    conn = connect(tmp_path / "x_dm_edge_fk_alerts.db")
+    init_db(conn)
+    ensure_warmbly_tables(conn)
+    ensure_x_dm_tables(conn)
+    try:
+        # Confirm PRAGMA foreign_keys = ON is active (same as production app/db.py)
+        conn.execute("PRAGMA foreign_keys = ON")
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+
+        client = TestClient(create_app(conn=conn))
+        headers = {
+            "content-type": "application/json",
+            "user-agent": "python-httpx/0.27",
+            "authorization": f"Bearer {secret}",
+        }
+
+        # 1. Unknown lead_id=999999 on event="replied" -> 200 (NOT 500 IntegrityError) + handle-only stop
+        r_unk_reply = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "replied",
+                    "account_id": "x_blue_1",
+                    "lead_id": 999999,
+                    "x_handle": "orphan_fk_ceo",
+                    "snippet": "Let's talk",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert r_unk_reply.status_code == 200, r_unk_reply.text
+        b_rep = r_unk_reply.json()
+        assert b_rep["ok"] is True
+        assert b_rep["lead_id"] is None
+        assert b_rep["global_stop"]["ok"] is True
+        assert b_rep["global_stop"]["x_handle"] == "orphan_fk_ceo"
+        stopped, stop_reason = is_lead_globally_stopped(conn, x_handle="orphan_fk_ceo")
+        assert stopped is True
+        assert stop_reason == "global_stop:x_dm:x_dm_replied"
+
+        # 2. Unknown lead_id=888888 on event="sent" -> 200 (NOT 500) with NULL lead_id
+        r_unk_sent = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "sent",
+                    "account_id": "x_blue_1",
+                    "lead_id": 888888,
+                    "x_handle": "orphan_sent_ceo",
+                    "dm_text": "hey quick SoftUGC note",
+                    "message_id": "xmsg_orphan_sent_1",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert r_unk_sent.status_code == 200, r_unk_sent.text
+        assert r_unk_sent.json()["lead_id"] is None
+
+        # 3. session_expired / challenge_blocked without x_handle or lead_id persists to kv_settings (capped at 100)
+        r_exp = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "session_expired",
+                    "account_id": "x_blue_poll_1",
+                    "detail": f"redirected to /i/flow/login Bearer {secret}",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert r_exp.status_code == 200, r_exp.text
+        assert r_exp.json()["ok"] is True
+        assert r_exp.json()["alert_persisted"] is True
+
+        r_chal = client.post(
+            "/api/x-dm/report",
+            content=json.dumps(
+                {
+                    "event": "challenge_blocked",
+                    "account_id": "x_blue_poll_2",
+                    "detail": "arkose challenge via socks5://u:SuperPass99@proxy.example:1080",
+                }
+            ).encode("utf-8"),
+            headers=headers,
+        )
+        assert r_chal.status_code == 200, r_chal.text
+        assert r_chal.json()["alert_persisted"] is True
+
+        kv_row = conn.execute(
+            "SELECT value FROM kv_settings WHERE key = 'wave_c_x_sidecar_session_alerts'"
+        ).fetchone()
+        assert kv_row is not None
+        alerts = json.loads(kv_row["value"])
+        assert len(alerts) == 2
+        assert alerts[0]["event"] == "session_expired"
+        assert alerts[0]["account_id"] == "x_blue_poll_1"
+        assert alerts[0]["x_handle"] is None
+        assert alerts[0]["lead_id"] is None
+        assert secret not in alerts[0]["detail"]
+        assert "Bearer [redacted]" in alerts[0]["detail"]
+        assert alerts[1]["event"] == "challenge_blocked"
+        assert "SuperPass99" not in alerts[1]["detail"]
+        assert "socks5://[redacted]@proxy.example:1080" in alerts[1]["detail"]
+
+        # Push 103 more alerts (total 105) -> ring buffer caps strictly at last 100 entries
+        for idx in range(103):
+            r_more = client.post(
+                "/api/x-dm/report",
+                content=json.dumps(
+                    {
+                        "event": "session_expired",
+                        "account_id": f"x_acc_ring_{idx}",
+                        "detail": f"expired #{idx}",
+                    }
+                ).encode("utf-8"),
+                headers=headers,
+            )
+            assert r_more.status_code == 200
+        kv_after = conn.execute(
+            "SELECT value FROM kv_settings WHERE key = 'wave_c_x_sidecar_session_alerts'"
+        ).fetchone()
+        alerts_after = json.loads(kv_after["value"])
+        assert len(alerts_after) == 100
+        assert alerts_after[-1]["account_id"] == "x_acc_ring_102"
+        assert alerts_after[0]["account_id"] == "x_acc_ring_3"
+    finally:
+        conn.close()
+
+
+def test_paid_stars_fallback_blocks_us_plus1_whatsapp_and_routes_to_bridge_enrichment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """US +1 phone + email paid-stars lead must NOT get 'whatsapp'; must get messenger_bridge_enrichment + email_backlog."""
+    monkeypatch.delenv("CRMTG_COLD_EMAIL_ENABLED", raising=False)
+    conn = connect(tmp_path / "paid_stars_us_wa_block.db")
+    init_db(conn)
+    try:
+        # Case 1: US +1 phone + email (no x_handle) -> NO whatsapp, gets messenger_bridge_enrichment + email_backlog
+        for idx, us_phone in enumerate(
+            ("+14155550199", "+1 (212) 555-0144", "14155550198", "0014155550197"),
+            start=1,
+        ):
+            lid = _seed_lead(
+                conn,
+                name=f"US Founder {idx}",
+                company=f"USBrand{idx}",
+                email=f"founder{idx}@usbrand.io",
+                phone=us_phone,
+            )
+            res = _enqueue_paid_stars_multichannel_fallback(
+                conn,
+                {
+                    "id": 200 + idx,
+                    "lead_id": lid,
+                    "username": f"us_tg_{idx}",
+                    "name": f"US Founder {idx}",
+                    "company": f"USBrand{idx}",
+                    "phone": us_phone,
+                    "email": f"founder{idx}@usbrand.io",
+                },
+                stars_amount=50,
+            )
+            assert res["rerouted"] is True
+            assert "whatsapp" not in res["fallback_channels"]
+            assert res["fallback_channels"] == [
+                "messenger_bridge_enrichment",
+                "email_backlog",
+            ]
+            assert res["warmbly"] == {
+                "skipped": True,
+                "reason": "cold_email_disabled",
+                "backlog": "email_backlog",
+            }
+
+        # Case 2: US +1 phone + x_handle + email -> x_dm + email_backlog (never whatsapp)
+        lid_us_x = _seed_lead(
+            conn,
+            name="US X Founder",
+            company="USXBrand",
+            email="ceo@usxbrand.io",
+            phone="+14155550100",
+        )
+        res_us_x = _enqueue_paid_stars_multichannel_fallback(
+            conn,
+            {
+                "id": 210,
+                "lead_id": lid_us_x,
+                "username": "us_x_tg",
+                "phone": "+14155550100",
+                "email": "ceo@usxbrand.io",
+                "extra_json": json.dumps({"x_handle": "us_x_founder"}),
+            },
+            stars_amount=25,
+        )
+        assert "whatsapp" not in res_us_x["fallback_channels"]
+        assert res_us_x["fallback_channels"] == ["x_dm", "email_backlog"]
+
+        # Case 3: US +1 phone only (no email, no x_handle) -> multichannel_research (never whatsapp)
+        lid_us_only = _seed_lead(
+            conn,
+            name="US Phone Only",
+            company="USPhoneCo",
+            phone="+13105550199",
+        )
+        res_us_only = _enqueue_paid_stars_multichannel_fallback(
+            conn,
+            {
+                "id": 211,
+                "lead_id": lid_us_only,
+                "username": "us_only_tg",
+                "phone": "+13105550199",
+            },
+            stars_amount=25,
+        )
+        assert "whatsapp" not in res_us_only["fallback_channels"]
+        assert res_us_only["fallback_channels"] == ["multichannel_research"]
+
+        # Case 4: Non-US UK phone + email -> whatsapp + email_backlog
+        lid_uk = _seed_lead(
+            conn,
+            name="UK Founder",
+            company="UKBrand",
+            email="founder@ukbrand.co.uk",
+            phone="+447700900111",
+        )
+        res_uk = _enqueue_paid_stars_multichannel_fallback(
+            conn,
+            {
+                "id": 212,
+                "lead_id": lid_uk,
+                "username": "uk_tg",
+                "phone": "+447700900111",
+                "email": "founder@ukbrand.co.uk",
+            },
+            stars_amount=25,
+        )
+        assert res_uk["fallback_channels"] == ["whatsapp", "email_backlog"]
+    finally:
+        conn.close()
