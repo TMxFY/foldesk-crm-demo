@@ -1,0 +1,974 @@
+"""In-house Playwright + Cookies X/Twitter DM Engine (up to 50 DM/day across 1:1 proxied accounts).
+
+Sacred invariants:
+- Rule 1: Strictly SoftUGC branding (zero legacy brand tokens).
+- Rule 5: `build_x_dm_preview` + `run_x_dm_wave(..., dry_run=True)` default preview gate.
+- Anti-ban: Hard <= 15 DM/account/day cap, strict 1:1 unique residential proxy per account in live mode,
+  exponential (Poisson) inter-arrival jitter, Global Reply-Stop enforcement.
+- Zero fake sends: live Playwright driver fails closed if cookies/proxy/session/composer are invalid.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import sqlite3
+import time
+from typing import Any, Callable, Mapping
+import urllib.parse
+
+from app.db import utc_now
+from app.events import ensure_events_table, record_lead_event
+from app.warmbly_bridge import has_creatoros_brand, is_lead_globally_stopped
+
+MAX_X_DM_PER_ACCOUNT_DAY = 15
+MAX_X_DM_WAVE_DAY = 50
+_ALLOWED_PROXY_SCHEMES = ("socks5://", "socks5h://", "http://", "https://")
+
+_X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+_X_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/@?([A-Za-z0-9_]{1,15})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+_X_RESERVED_PATHS = frozenset(
+    {
+        "home",
+        "explore",
+        "search",
+        "i",
+        "intent",
+        "share",
+        "hashtag",
+        "status",
+        "settings",
+        "notifications",
+        "messages",
+        "compose",
+        "login",
+        "signup",
+        "tos",
+        "privacy",
+        "about",
+        "help",
+        "jobs",
+        "download",
+        "account",
+        "oauth",
+        "logout",
+    }
+)
+_GENERIC_GREET_NAMES = frozenset(
+    {
+        "",
+        "contact",
+        "info",
+        "support",
+        "team",
+        "admin",
+        "sales",
+        "hello",
+        "hi",
+        "hey",
+        "founder",
+        "ceo",
+        "cmo",
+        "marketing",
+        "official",
+        "press",
+        "media",
+    }
+)
+_ANTI_NEEDY_RE = re.compile(
+    r"(?:just\s+checking\s+in|would\s+love\s+to\s+hop\s+on|no\s+worries\s+if\s+not|is\s+there\s+any\s+chance|doing\s+me\s+dirty)",
+    re.IGNORECASE,
+)
+_CLOSED_LEAD_STATUSES = frozenset(
+    {"won", "lost", "dnc", "unsubscribed", "bounced", "cancelled", "do_not_contact"}
+)
+_CLOSED_AIRTABLE_STATUSES = frozenset({"cancelled", "lost", "do not contact", "dnc"})
+
+
+class XDMDriverError(RuntimeError):
+    """Raised when live X DM delivery cannot proceed safely (fail-closed)."""
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def ensure_x_dm_tables(conn: sqlite3.Connection) -> None:
+    """Create X DM dispatch ledger table idempotently."""
+    ensure_events_table(conn)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS x_dm_dispatches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT NOT NULL,
+            lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+            x_handle TEXT NOT NULL,
+            dm_text TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (
+                status IN ('pending', 'queued', 'sent', 'failed', 'replied', 'stopped', 'dnc')
+            ),
+            external_id TEXT,
+            error_text TEXT,
+            sent_date TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_x_dm_acc_date ON x_dm_dispatches(account_id, sent_date, status)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_x_dm_handle ON x_dm_dispatches(lower(x_handle))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_x_dm_lead ON x_dm_dispatches(lead_id)"
+    )
+
+
+def extract_valid_x_handle(raw: Any, *, allow_bare: bool = False) -> str:
+    """Extract and validate a clean X/Twitter handle without leading '@'."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    m = _X_URL_RE.search(text)
+    if m:
+        cand = m.group(1).strip()
+        if cand.lower() not in _X_RESERVED_PATHS and _X_HANDLE_RE.fullmatch(cand):
+            return cand
+        return ""
+    if text.startswith("@"):
+        cand = text[1:].strip()
+        if cand.lower() not in _X_RESERVED_PATHS and _X_HANDLE_RE.fullmatch(cand):
+            return cand
+        return ""
+    if allow_bare:
+        cand = text.strip().lstrip("@")
+        if cand.lower() not in _X_RESERVED_PATHS and _X_HANDLE_RE.fullmatch(cand):
+            return cand
+    return ""
+
+
+def _extract_x_handle_from_row(row: Mapping[str, Any]) -> str:
+    # Explicit X/Twitter keys allow bare handles
+    for key in (
+        "x_handle",
+        "founder_x",
+        "twitter_handle",
+        "founder_twitter",
+        "x_url",
+        "twitter_url",
+        "twitter",
+    ):
+        val = row.get(key)
+        if val:
+            h = extract_valid_x_handle(val, allow_bare=True)
+            if h:
+                return h
+
+    # General URL fields require explicit x.com / twitter.com URL
+    for key in ("manual_action_url", "url", "social_url"):
+        val = row.get(key)
+        if val:
+            h = extract_valid_x_handle(val, allow_bare=False)
+            if h:
+                return h
+
+    sec_raw = row.get("secondary_contact_json")
+    if sec_raw:
+        parsed = sec_raw
+        if isinstance(sec_raw, str):
+            try:
+                parsed = json.loads(sec_raw)
+            except Exception:
+                parsed = sec_raw
+        if isinstance(parsed, Mapping):
+            for key in ("x_handle", "founder_x", "x_url", "twitter_url", "twitter"):
+                if parsed.get(key):
+                    h = extract_valid_x_handle(parsed.get(key), allow_bare=True)
+                    if h:
+                        return h
+            for v in parsed.values():
+                if isinstance(v, str):
+                    h = extract_valid_x_handle(v, allow_bare=False)
+                    if h:
+                        return h
+        elif isinstance(parsed, str):
+            h = extract_valid_x_handle(parsed, allow_bare=False)
+            if h:
+                return h
+    return ""
+
+
+def _parse_icp(val: Any) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def validate_x_proxy_url(proxy_url: str | None) -> str:
+    """Validate residential proxy URL (`socks5://` / `http://` with host & port)."""
+    clean = str(proxy_url or "").strip()
+    if not clean:
+        raise ValueError("Missing required 1:1 proxy_url for X account")
+    low = clean.lower()
+    if low == "auto" or not low.startswith(_ALLOWED_PROXY_SCHEMES):
+        raise ValueError(
+            "Invalid X proxy_url: expected socks5://user:pass@host:port or http://user:pass@host:port"
+        )
+    parsed = urllib.parse.urlparse(clean)
+    if not parsed.hostname or parsed.port is None:
+        raise ValueError("Invalid X proxy_url: hostname and port are required")
+    return clean
+
+
+def _proxy_identity_key(proxy_url: str) -> str:
+    parsed = urllib.parse.urlparse(proxy_url)
+    return f"{(parsed.scheme or '').lower()}://{(parsed.hostname or '').lower()}:{parsed.port}"
+
+
+def compute_poisson_jitter_seconds(
+    mean_seconds: float = 180.0,
+    *,
+    min_seconds: float = 35.0,
+    max_seconds: float = 600.0,
+    rng: random.Random | None = None,
+) -> float:
+    """Sample exponential inter-arrival time of a Poisson process, bounded to [min_seconds, max_seconds]."""
+    mean = max(1.0, float(mean_seconds or 180.0))
+    lo = max(0.0, float(min_seconds))
+    hi = max(lo, float(max_seconds))
+    gen = rng if rng is not None else random
+    u = min(1.0 - 1e-12, max(1e-12, float(gen.random())))
+    sample = -mean * math.log(1.0 - u)
+    return round(min(hi, max(lo, sample)), 3)
+
+
+def _is_handle_or_lead_excluded(
+    conn: sqlite3.Connection | None,
+    *,
+    lead_id: int | None,
+    x_handle: str,
+    email: str = "",
+    username: str = "",
+) -> tuple[bool, str]:
+    stopped, reason = is_lead_globally_stopped(
+        conn,
+        lead_id=lead_id,
+        email=email,
+        x_handle=x_handle,
+        username=username,
+    )
+    if stopped:
+        return True, reason
+
+    if conn is None:
+        return False, ""
+
+    if _table_exists(conn, "x_dm_dispatches"):
+        clauses = ["lower(x_handle) = ?"]
+        params: list[Any] = [x_handle.lower()]
+        if lead_id is not None:
+            clauses.append("lead_id = ?")
+            params.append(int(lead_id))
+        row = conn.execute(
+            f"""
+            SELECT status FROM x_dm_dispatches
+            WHERE ({' OR '.join(clauses)})
+              AND status IN ('sent', 'replied', 'stopped', 'dnc')
+            LIMIT 1
+            """,
+            params,
+        ).fetchone()
+        if row is not None:
+            return True, f"x_dm_already_{row['status']}"
+
+    if lead_id is not None and _table_exists(conn, "campaign_recipients"):
+        rep = conn.execute(
+            "SELECT 1 FROM campaign_recipients WHERE lead_id = ? AND status = 'replied' LIMIT 1",
+            (int(lead_id),),
+        ).fetchone()
+        if rep is not None:
+            return True, "campaign_recipient_replied"
+
+    if lead_id is not None and _table_exists(conn, "lead_events"):
+        ev = conn.execute(
+            """
+            SELECT event_type FROM lead_events
+            WHERE lead_id = ? AND event_type IN ('x_dm_sent', 'global_reply_stop', 'email_unsubscribe', 'email_bounce', 'dnc')
+            LIMIT 1
+            """,
+            (int(lead_id),),
+        ).fetchone()
+        if ev is not None:
+            return True, f"lead_event:{ev['event_type']}"
+
+    return False, ""
+
+
+def _read_jsonl_rows(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file() or path.stat().st_size == 0:
+        return []
+    out: list[dict[str, Any]] = []
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def load_x_dm_candidates(
+    conn: sqlite3.Connection | None,
+    state_dir: Path | str | None = None,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Load eligible X DM candidates from `leads` (`social_manual`) + `direct_x_leads.jsonl`.
+
+    Excludes invalid handles, closed/DNC leads, already contacted handles, and Global Reply-Stop leads.
+    """
+    cap = max(1, int(limit or 50))
+    candidates: list[dict[str, Any]] = []
+    seen_handles: set[str] = set()
+
+    # 1. SQLite `leads` (social_manual queue)
+    if conn is not None and _table_exists(conn, "leads"):
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)")}
+        sel_cols = [
+            c
+            for c in (
+                "id",
+                "name",
+                "company",
+                "email",
+                "username",
+                "url",
+                "manual_action_url",
+                "secondary_contact_json",
+                "niche",
+                "status",
+                "airtable_status",
+                "last_contacted",
+                "segment",
+                "lead_source",
+                "note",
+                "who_is_summary",
+            )
+            if c in cols
+        ]
+        if sel_cols and "segment" in cols:
+            rows = conn.execute(
+                f"SELECT {', '.join(sel_cols)} FROM leads WHERE segment = 'social_manual' ORDER BY id DESC"
+            ).fetchall()
+            for row in rows:
+                d = {k: row[k] for k in row.keys()}
+                st = str(d.get("status") or "").strip().lower()
+                at = str(d.get("airtable_status") or "").strip().lower()
+                if st in _CLOSED_LEAD_STATUSES or at in _CLOSED_AIRTABLE_STATUSES:
+                    continue
+                if str(d.get("last_contacted") or "").strip():
+                    continue
+                handle = _extract_x_handle_from_row(d)
+                if not handle:
+                    continue
+                h_low = handle.lower()
+                if h_low in seen_handles:
+                    continue
+                lead_id = int(d["id"])
+                excluded, _ = _is_handle_or_lead_excluded(
+                    conn,
+                    lead_id=lead_id,
+                    x_handle=handle,
+                    email=str(d.get("email") or ""),
+                    username=str(d.get("username") or ""),
+                )
+                if excluded:
+                    continue
+                seen_handles.add(h_low)
+                candidates.append(
+                    {
+                        "lead_id": lead_id,
+                        "x_handle": handle,
+                        "x_url": f"https://x.com/{handle}",
+                        "name": str(d.get("name") or "").strip(),
+                        "company": str(d.get("company") or d.get("name") or "").strip(),
+                        "website": str(d.get("url") or "").strip(),
+                        "email": str(d.get("email") or "").strip(),
+                        "category": str(d.get("niche") or "").strip(),
+                        "icp_score": 85.0,
+                        "source": "social_manual",
+                        "pain_signal": str(d.get("who_is_summary") or "").strip(),
+                        "creative_fatigue_days": None,
+                    }
+                )
+
+    # 2. `direct_x_leads.jsonl` in state_dir
+    resolved_dir = (
+        Path(state_dir)
+        if state_dir is not None
+        else Path(os.environ.get("LEADGEN_STATE_DIR", "data/leadgen_state"))
+    )
+    direct_x_path = resolved_dir / "direct_x_leads.jsonl"
+    for row in _read_jsonl_rows(direct_x_path):
+        if str(row.get("x_dm_sent_at") or "").strip():
+            continue
+        if bool(row.get("dnc")) or bool(row.get("do_not_contact")):
+            continue
+        st = str(row.get("status") or "").strip().lower()
+        if st in _CLOSED_LEAD_STATUSES:
+            continue
+        handle = _extract_x_handle_from_row(row)
+        if not handle:
+            continue
+        h_low = handle.lower()
+        if h_low in seen_handles:
+            continue
+
+        email = str(row.get("work_email") or row.get("email") or "").strip()
+        raw_lid = row.get("lead_id")
+        lead_id: int | None = None
+        if raw_lid is not None and str(raw_lid).strip() != "":
+            try:
+                lead_id = int(raw_lid)
+            except (TypeError, ValueError):
+                lead_id = None
+        elif conn is not None and email and _table_exists(conn, "leads"):
+            lrow = conn.execute(
+                "SELECT id FROM leads WHERE lower(COALESCE(email, '')) = lower(?) LIMIT 1",
+                (email,),
+            ).fetchone()
+            if lrow is not None:
+                lead_id = int(lrow["id"])
+
+        excluded, _ = _is_handle_or_lead_excluded(
+            conn,
+            lead_id=lead_id,
+            x_handle=handle,
+            email=email,
+            username=str(row.get("username") or ""),
+        )
+        if excluded:
+            continue
+
+        seen_handles.add(h_low)
+        fatigue_val = row.get("creative_fatigue_days")
+        try:
+            fatigue_days = int(fatigue_val) if fatigue_val is not None else None
+        except (TypeError, ValueError):
+            fatigue_days = None
+
+        candidates.append(
+            {
+                "lead_id": lead_id,
+                "x_handle": handle,
+                "x_url": f"https://x.com/{handle}",
+                "name": str(row.get("founder_name") or row.get("name") or "").strip(),
+                "company": str(
+                    row.get("company") or row.get("brand") or row.get("name") or ""
+                ).strip(),
+                "website": str(row.get("website") or row.get("project_url") or "").strip(),
+                "email": email,
+                "category": str(row.get("category") or row.get("niche") or "").strip(),
+                "icp_score": _parse_icp(row.get("icp_score")),
+                "source": "direct_x_leads",
+                "pain_signal": str(
+                    row.get("pain_signal_snippet")
+                    or row.get("their_angle")
+                    or ""
+                ).strip(),
+                "creative_fatigue_days": fatigue_days,
+            }
+        )
+
+    candidates.sort(key=lambda c: (-float(c.get("icp_score") or 0.0), c["x_handle"].lower()))
+    return candidates[:cap]
+
+
+def _render_x_dm_copy(candidate: Mapping[str, Any]) -> str:
+    """Build @Dre_Ghost_ zero-pitch / SoftUGC peer opener (strictly 0 legacy brand, 0 needy copy)."""
+    raw_name = str(candidate.get("name") or "").strip()
+    first = raw_name.split()[0] if raw_name else ""
+    greeting = f"Hey {first}" if first.lower() not in _GENERIC_GREET_NAMES and first.isalpha() else "Hey"
+
+    brand = str(candidate.get("company") or "").strip()
+    if not brand or has_creatoros_brand(brand):
+        brand = "your brand"
+
+    category = str(candidate.get("category") or "").strip()
+    vertical = category if category and not has_creatoros_brand(category) else "consumer"
+
+    fatigue_days = candidate.get("creative_fatigue_days")
+    pain_signal = str(candidate.get("pain_signal") or "").strip()
+    if has_creatoros_brand(pain_signal):
+        pain_signal = ""
+
+    if isinstance(fatigue_days, int) and fatigue_days >= 21:
+        text = (
+            f"{greeting} — noticed {brand} has been running the same video angle for {fatigue_days}d. "
+            f"Most {vertical} operators I talk to through SoftUGC hit a creative volume wall before ad spend caps out. "
+            f"Is fresh short-form volume the bottleneck right now, or something else?"
+        )
+    elif pain_signal:
+        snippet = pain_signal[:90].rstrip(" .")
+        text = (
+            f"{greeting} — saw your note on {snippet} for {brand}. "
+            f"We see the same short-form scaling gap across SoftUGC partners — "
+            f"is keeping daily reels output consistent the main bottleneck right now, or another lever?"
+        )
+    else:
+        text = (
+            f"{greeting} — looked at {brand}'s short-form output. "
+            f"Most {vertical} founders we talk to at SoftUGC tell me scaling daily reels without shoot overhead is the real bottleneck — "
+            f"is that where you're hitting it, or is organic video not a focus rn?"
+        )
+
+    if has_creatoros_brand(text):
+        raise ValueError("Sacred Rule 1 violation: legacy brand detected in X DM copy")
+    if _ANTI_NEEDY_RE.search(text):
+        raise ValueError("Anti-Needy guardrail violation in X DM copy")
+    return text
+
+
+def build_x_dm_preview(
+    candidates: list[dict[str, Any]],
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Build Rule 5 dry-run preview of up to `limit` real X DM recipients with exact copy."""
+    cap = max(1, int(limit or 5))
+    previews: list[dict[str, Any]] = []
+    for cand in candidates or ():
+        handle = _extract_x_handle_from_row(cand)
+        if not handle:
+            continue
+        dm_text = _render_x_dm_copy(cand)
+        previews.append(
+            {
+                "lead_id": cand.get("lead_id"),
+                "x_handle": handle,
+                "x_url": f"https://x.com/{handle}",
+                "company": str(cand.get("company") or "").strip(),
+                "name": str(cand.get("name") or "").strip(),
+                "icp_score": cand.get("icp_score"),
+                "source": str(cand.get("source") or "").strip(),
+                "dm_text": dm_text,
+                "char_count": len(dm_text),
+                "copy_style": "dre_ghost_zero_pitch_softugc",
+                "has_legacy_brand": has_creatoros_brand(dm_text),
+                "has_needy_language": bool(_ANTI_NEEDY_RE.search(dm_text)),
+            }
+        )
+        if len(previews) >= cap:
+            break
+    return previews
+
+
+def _load_cookies_for_account(account: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_cookies = account.get("cookies")
+    if isinstance(raw_cookies, list) and raw_cookies:
+        return [dict(c) for c in raw_cookies if isinstance(c, Mapping)]
+    cookies_path = str(account.get("cookies_path") or "").strip()
+    if cookies_path:
+        p = Path(cookies_path)
+        if p.is_file() and p.stat().st_size > 2:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(parsed, list) and parsed:
+                return [dict(c) for c in parsed if isinstance(c, Mapping)]
+    return []
+
+
+def send_x_dm_via_playwright(
+    account: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    dm_text: str,
+    *,
+    timeout_ms: int = 25000,
+) -> dict[str, Any]:
+    """Real Playwright + Cookies X DM driver. Fails closed on missing proxy/cookies/auth/composer."""
+    proxy_url = validate_x_proxy_url(account.get("proxy_url"))
+    cookies = _load_cookies_for_account(account)
+    if not cookies:
+        raise XDMDriverError("Missing valid X session cookies; refusing unauthenticated DM send")
+
+    has_auth_cookie = any(
+        str(c.get("name") or "").lower() in {"auth_token", "ct0"} and str(c.get("value") or "").strip()
+        for c in cookies
+    )
+    if not has_auth_cookie:
+        raise XDMDriverError("X cookie jar missing auth_token/ct0; refusing fake send")
+
+    handle = _extract_x_handle_from_row(candidate)
+    if not handle:
+        raise XDMDriverError("Invalid target X handle")
+    if has_creatoros_brand(dm_text):
+        raise XDMDriverError("Sacred Rule 1 violation: legacy brand blocked before send")
+
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+    except Exception as exc:
+        raise XDMDriverError(f"Playwright is not available for live X DM send: {exc}") from exc
+
+    parsed_proxy = urllib.parse.urlparse(proxy_url)
+    pw_proxy: dict[str, str] = {
+        "server": f"{parsed_proxy.scheme}://{parsed_proxy.hostname}:{parsed_proxy.port}"
+    }
+    if parsed_proxy.username:
+        pw_proxy["username"] = urllib.parse.unquote(parsed_proxy.username)
+    if parsed_proxy.password:
+        pw_proxy["password"] = urllib.parse.unquote(parsed_proxy.password)
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True, proxy=pw_proxy)
+        try:
+            context = browser.new_context()
+            context.add_cookies(cookies)
+            page = context.new_page()
+            page.set_default_timeout(timeout_ms)
+            page.goto(f"https://x.com/{handle}", wait_until="domcontentloaded")
+            cur_url = page.url.lower()
+            if "/login" in cur_url or "/i/flow/login" in cur_url or "/account/access" in cur_url:
+                raise XDMDriverError(f"X session unauthorized or challenged ({page.url})")
+
+            dm_btn = page.locator('[data-testid="sendDMFromProfile"]').first
+            if dm_btn.count() == 0:
+                raise XDMDriverError(f"Target @{handle} does not accept open DMs")
+            dm_btn.click()
+
+            composer = page.locator('[data-testid="dmComposerTextInput"]').first
+            composer.wait_for(state="visible", timeout=timeout_ms)
+            composer.fill(dm_text)
+
+            send_btn = page.locator('[data-testid="dmComposerSendButton"]').first
+            send_btn.wait_for(state="visible", timeout=timeout_ms)
+            send_btn.click()
+            page.wait_for_timeout(1500)
+
+            return {
+                "ok": True,
+                "delivered": True,
+                "x_handle": handle,
+                "message_id": f"xdm:{handle}:{int(time.time() * 1000)}",
+            }
+        finally:
+            browser.close()
+
+
+def _count_account_sent_today(
+    conn: sqlite3.Connection | None,
+    account_key: str,
+    today_str: str,
+) -> int:
+    if conn is None or not _table_exists(conn, "x_dm_dispatches"):
+        return 0
+    row = conn.execute(
+        """
+        SELECT COUNT(*) FROM x_dm_dispatches
+        WHERE account_id = ? AND sent_date = ? AND status = 'sent'
+        """,
+        (account_key, today_str),
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def run_x_dm_wave(
+    conn: sqlite3.Connection | None,
+    accounts: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    *,
+    dry_run: bool = True,
+    max_per_account_day: int = MAX_X_DM_PER_ACCOUNT_DAY,
+    send_fn: Callable[[dict[str, Any], dict[str, Any], str], dict[str, Any]] | None = None,
+    daily_wave_cap: int = MAX_X_DM_WAVE_DAY,
+    mean_interval_sec: float = 180.0,
+    sleep_fn: Callable[[float], Any] | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Execute or dry-run an X DM outreach wave with <= 15 DM/account/day, 1:1 proxy & Poisson jitter."""
+    if conn is not None and not dry_run:
+        ensure_x_dm_tables(conn)
+
+    today = _today_utc()
+    hard_per_acc_cap = min(max(1, int(max_per_account_day)), MAX_X_DM_PER_ACCOUNT_DAY)
+    hard_wave_cap = min(max(1, int(daily_wave_cap)), MAX_X_DM_WAVE_DAY)
+
+    # Validate accounts: 1:1 unique proxy required in live mode (and reported in dry_run)
+    valid_accounts: list[dict[str, Any]] = []
+    skipped_accounts: list[dict[str, Any]] = []
+    seen_proxies: dict[str, str] = {}
+
+    for idx, raw_acc in enumerate(accounts or ()):
+        acc = dict(raw_acc or {})
+        acc_id = str(acc.get("id") or acc.get("account_id") or acc.get("handle") or f"x_acc_{idx + 1}").strip()
+        proxy_raw = acc.get("proxy_url")
+        proxy_ok = False
+        proxy_err = ""
+        validated_proxy = ""
+        try:
+            validated_proxy = validate_x_proxy_url(proxy_raw)
+            pkey = _proxy_identity_key(validated_proxy)
+            if pkey in seen_proxies:
+                proxy_err = f"duplicate_proxy_not_1to1 (shared with {seen_proxies[pkey]})"
+            else:
+                seen_proxies[pkey] = acc_id
+                proxy_ok = True
+        except ValueError as exc:
+            proxy_err = str(exc)
+
+        if not proxy_ok:
+            skipped_accounts.append({"account_id": acc_id, "reason": proxy_err})
+            if not dry_run:
+                continue
+            # In dry_run, still do not schedule accounts without a valid 1:1 proxy so preview matches live reality
+            continue
+
+        already_sent = max(
+            int(acc.get("sent_today") or 0),
+            _count_account_sent_today(conn, acc_id, today),
+        )
+        remaining = max(0, hard_per_acc_cap - already_sent)
+        valid_accounts.append(
+            {
+                **acc,
+                "_account_key": acc_id,
+                "proxy_url": validated_proxy,
+                "_remaining_today": remaining,
+                "_sent_in_wave": 0,
+            }
+        )
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "max_per_account_day": hard_per_acc_cap,
+        "daily_wave_cap": hard_wave_cap,
+        "eligible_accounts": len(valid_accounts),
+        "skipped_accounts": skipped_accounts,
+        "planned": 0,
+        "sent": 0,
+        "failed": 0,
+        "skipped_cap": 0,
+        "skipped_stopped": 0,
+        "skipped_invalid": 0,
+        "preview": [],
+        "plan": [],
+        "jitter_delays_sec": [],
+        "per_account_counts": {a["_account_key"]: 0 for a in valid_accounts},
+        "errors": [],
+    }
+
+    if not valid_accounts:
+        if not dry_run:
+            result["ok"] = False
+            result["errors"].append("No eligible X accounts with valid unique 1:1 proxy_url")
+        return result
+
+    # Filter candidates & build round-robin plan respecting <= 15/account/day and <= 50/wave
+    plan: list[dict[str, Any]] = []
+    seen_handles: set[str] = set()
+    rr_cursor = 0
+
+    for raw_cand in candidates or ():
+        cand = dict(raw_cand or {})
+        handle = _extract_x_handle_from_row(cand)
+        if not handle or handle.lower() in seen_handles:
+            result["skipped_invalid"] += 1
+            continue
+
+        lead_id_raw = cand.get("lead_id")
+        try:
+            lead_id = int(lead_id_raw) if lead_id_raw is not None and str(lead_id_raw).strip() != "" else None
+        except (TypeError, ValueError):
+            lead_id = None
+
+        excluded, stop_reason = _is_handle_or_lead_excluded(
+            conn,
+            lead_id=lead_id,
+            x_handle=handle,
+            email=str(cand.get("email") or ""),
+            username=str(cand.get("username") or ""),
+        )
+        if excluded:
+            result["skipped_stopped"] += 1
+            continue
+
+        if len(plan) >= hard_wave_cap:
+            result["skipped_cap"] += 1
+            continue
+
+        # Round-robin pick next account with remaining daily capacity
+        chosen_acc = None
+        for offset in range(len(valid_accounts)):
+            cand_acc = valid_accounts[(rr_cursor + offset) % len(valid_accounts)]
+            if cand_acc["_remaining_today"] > 0:
+                chosen_acc = cand_acc
+                rr_cursor = (rr_cursor + offset + 1) % len(valid_accounts)
+                break
+        if chosen_acc is None:
+            result["skipped_cap"] += 1
+            continue
+
+        try:
+            dm_text = _render_x_dm_copy(cand)
+        except ValueError as exc:
+            result["skipped_invalid"] += 1
+            result["errors"].append(str(exc))
+            continue
+
+        seen_handles.add(handle.lower())
+        chosen_acc["_remaining_today"] -= 1
+        jitter_s = (
+            compute_poisson_jitter_seconds(mean_seconds=mean_interval_sec, rng=rng)
+            if len(plan) > 0
+            else 0.0
+        )
+        if jitter_s > 0:
+            result["jitter_delays_sec"].append(jitter_s)
+
+        plan.append(
+            {
+                "account": chosen_acc,
+                "account_id": chosen_acc["_account_key"],
+                "proxy_url": chosen_acc["proxy_url"],
+                "candidate": cand,
+                "lead_id": lead_id,
+                "x_handle": handle,
+                "dm_text": dm_text,
+                "jitter_sec": jitter_s,
+            }
+        )
+
+    result["planned"] = len(plan)
+    result["preview"] = [
+        {
+            "account_id": item["account_id"],
+            "lead_id": item["lead_id"],
+            "x_handle": item["x_handle"],
+            "x_url": f"https://x.com/{item['x_handle']}",
+            "dm_text": item["dm_text"],
+            "jitter_sec": item["jitter_sec"],
+        }
+        for item in plan[:5]
+    ]
+    result["plan"] = [
+        {
+            "account_id": item["account_id"],
+            "lead_id": item["lead_id"],
+            "x_handle": item["x_handle"],
+            "jitter_sec": item["jitter_sec"],
+        }
+        for item in plan
+    ]
+
+    if dry_run:
+        return result
+
+    driver = send_fn if send_fn is not None else send_x_dm_via_playwright
+    no_jitter_env = os.environ.get("CRMTG_FORCE_NO_JITTER") == "1"
+
+    for item in plan:
+        if item["jitter_sec"] > 0:
+            if sleep_fn is not None:
+                sleep_fn(item["jitter_sec"])
+            elif not no_jitter_env:
+                time.sleep(item["jitter_sec"])
+
+        acc_clean = {k: v for k, v in item["account"].items() if not k.startswith("_")}
+        now = utc_now()
+        try:
+            resp = driver(acc_clean, item["candidate"], item["dm_text"])
+            delivered = bool(
+                isinstance(resp, Mapping)
+                and resp.get("ok") is True
+                and (resp.get("delivered") is True or bool(str(resp.get("message_id") or "").strip()))
+            )
+            if not delivered:
+                raise XDMDriverError(
+                    str(resp.get("error") if isinstance(resp, Mapping) else "Unconfirmed X DM delivery")
+                )
+            ext_id = str(resp.get("message_id") or "").strip() or None
+            result["sent"] += 1
+            result["per_account_counts"][item["account_id"]] = (
+                result["per_account_counts"].get(item["account_id"], 0) + 1
+            )
+            if conn is not None:
+                conn.execute(
+                    """
+                    INSERT INTO x_dm_dispatches (
+                        account_id, lead_id, x_handle, dm_text, status, external_id, sent_date, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?)
+                    """,
+                    (
+                        item["account_id"],
+                        item["lead_id"],
+                        item["x_handle"],
+                        item["dm_text"],
+                        ext_id,
+                        today,
+                        now,
+                        now,
+                    ),
+                )
+                if item["lead_id"] is not None:
+                    record_lead_event(
+                        conn,
+                        item["lead_id"],
+                        "x_dm_sent",
+                        f"Отправлен X DM @{item['x_handle']} с аккаунта {item['account_id']}",
+                        {
+                            "account_id": item["account_id"],
+                            "x_handle": item["x_handle"],
+                            "external_id": ext_id,
+                            "channel": "x_dm",
+                        },
+                        created_at=now,
+                        commit=False,
+                    )
+                conn.commit()
+        except Exception as exc:
+            result["failed"] += 1
+            err_msg = f"@{item['x_handle']} ({item['account_id']}): {exc}"
+            result["errors"].append(err_msg)
+            if conn is not None:
+                conn.execute(
+                    """
+                    INSERT INTO x_dm_dispatches (
+                        account_id, lead_id, x_handle, dm_text, status, error_text, sent_date, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?)
+                    """,
+                    (
+                        item["account_id"],
+                        item["lead_id"],
+                        item["x_handle"],
+                        item["dm_text"],
+                        str(exc)[:500],
+                        today,
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+
+    result["ok"] = result["failed"] == 0 and len(result["errors"]) == 0
+    return result
