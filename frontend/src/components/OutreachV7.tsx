@@ -169,11 +169,40 @@ function fmtUsd(val: number | null | undefined): string {
   return num >= 100 ? `$${Math.round(num).toLocaleString("en-US")}` : `$${num.toFixed(2)}`;
 }
 
+function resolveSimGeo(geoRaw: string | null | undefined, phoneRaw?: string | null): string {
+  const geo = String(geoRaw || "").trim().toUpperCase();
+  if (geo === "GEORGIA") return "GE";
+  if (geo && geo !== "OTHER") return geo;
+  const digits = String(phoneRaw || "").trim().replace(/^00/, "").replace(/\D/g, "");
+  if (digits.length >= 4 && digits.startsWith("995")) return "GE";
+  return geo || "OTHER";
+}
+
 function simGeoToneClass(geoRaw: string | null | undefined): string {
   const geo = String(geoRaw || "OTHER").trim().toUpperCase();
   if (geo === "CIS") return "geo-cis";
-  if (geo === "TR" || geo === "EU" || geo === "US" || geo === "MENA") return "geo-global";
+  if (
+    geo === "GE" ||
+    geo === "GEORGIA" ||
+    geo === "TR" ||
+    geo === "EU" ||
+    geo === "US" ||
+    geo === "MENA" ||
+    geo === "UK"
+  ) {
+    return "geo-global";
+  }
   return "geo-other";
+}
+
+function simGeoTitle(geoRaw: string | null | undefined): string {
+  const geo = String(geoRaw || "OTHER").trim().toUpperCase();
+  if (geo === "GE" || geo === "GEORGIA") return "Georgia (+995) — non-CIS, разрешён для EN/GCC";
+  if (geo === "CIS") return "CIS (+7/+375) — исключён из EN/GCC";
+  if (geo === "TR" || geo === "EU" || geo === "US" || geo === "MENA" || geo === "UK") {
+    return `${geo} — non-CIS, разрешён для EN/GCC`;
+  }
+  return `SIM geo: ${geo}`;
 }
 
 function normalizeHealthRows(data: AccountHealthMatrixResponse | null): AccountHealthRow[] {
@@ -1499,8 +1528,8 @@ export function OutreachV7() {
                     </span>
                   ) : null}
                 </div>
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  CIS (+7) исключён из EN/GCC · Failover перебрасывает только Step 0 pending
+                <span className="v7-wavec-subcard-legend">
+                  CIS (+7) исключён из EN/GCC · GE/TR/EU/US разрешены · Cold Email выключен ($0) · X DM → Maritime x-sidecar
                 </span>
               </div>
 
@@ -1534,7 +1563,7 @@ export function OutreachV7() {
                           row.telegram_username || row.username
                             ? `@${String(row.telegram_username || row.username).replace(/^@+/, "")}`
                             : String(handleRaw);
-                        const simGeo = String(row.sim_geo || "OTHER").toUpperCase();
+                        const simGeo = resolveSimGeo(row.sim_geo, row.phone);
                         const sent7d = Number(row.sent_7d ?? 0);
                         const read7d = Number(row.read_7d ?? 0);
                         const readPct =
@@ -1594,6 +1623,7 @@ export function OutreachV7() {
                               <span
                                 className={`sim-geo-badge ${simGeoToneClass(simGeo)}`}
                                 data-sim-geo={simGeo}
+                                title={simGeoTitle(simGeo)}
                               >
                                 {simGeo}
                               </span>
