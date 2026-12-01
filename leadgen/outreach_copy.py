@@ -1287,7 +1287,7 @@ def _build_whale_egobreak_steps(
     audience: str,
     provider: Literal["telegram", "whatsapp"],
 ) -> tuple[str, str, str, str]:
-    """Build @Dre_Ghost_ Variant B (Zero-Pitch Ego Break + Voice Note follow-up + Anti-Needy Takeaway)."""
+    """Build @Dre_Ghost_ Variant B (Zero-Pitch Ego Break + Text AI-Character Fleet FUP + Anti-Needy Takeaway)."""
     extra = _extract_lead_extra(lead)
     fatigue_days = _extract_creative_fatigue_days(lead, extra)
     pain_snippet = _extract_pain_signal_snippet(lead, extra)
@@ -1340,7 +1340,7 @@ def build_egobreak_whale_sequence(
     provider: str | None = None,
     custom_step_templates: dict[str, Any] | str | None = None,
 ) -> OutreachSequence:
-    """Build @Dre_Ghost_ Variant B Tier-1 Whale sequence (Zero-Pitch Ego Break, Voice Note FUP, Anti-Needy Takeaway)."""
+    """Build @Dre_Ghost_ Variant B Tier-1 Whale sequence (Zero-Pitch Ego Break, Text Fleet FUP, Anti-Needy Takeaway)."""
     return build_outreach_sequence(
         lead,
         copy_profile="whale_egobreak",

@@ -849,7 +849,7 @@ _RU_VERTICAL_MAP: tuple[tuple[str, str], ...] = (
     ("мобильн", "mobile app"),
     ("приложен", "mobile app"),
     ("нейросет", "consumer AI"),
-    ("ии", "consumer AI"),
+    ("искусственн", "consumer AI"),
     ("гейминг", "gaming"),
     ("игр", "gaming"),
     ("эдтех", "edtech"),
@@ -858,6 +858,7 @@ _RU_VERTICAL_MAP: tuple[tuple[str, str], ...] = (
     ("e-com", "consumer"),
     ("d2c", "consumer"),
 )
+_RU_AI_WORD_RE = re.compile(r"(?<![а-яёa-z0-9])ии(?![а-яёa-z0-9])", re.I)
 
 
 def _normalize_en_vertical(category: str) -> str:
@@ -870,6 +871,8 @@ def _normalize_en_vertical(category: str) -> str:
         for needle, mapped in _RU_VERTICAL_MAP:
             if needle in low:
                 return mapped
+        if _RU_AI_WORD_RE.search(low):
+            return "consumer AI"
         return "consumer"
     if len(raw) > 40:
         return "consumer"
