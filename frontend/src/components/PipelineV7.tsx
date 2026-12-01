@@ -10,7 +10,13 @@ import {
   patchLeadApi,
 } from "../api";
 import type { ClientProfileData, LeadItem, StageItem } from "../types";
-import { formatMoney, formatShortTime, getInitials, safeHref } from "../utils/format";
+import {
+  formatAccountUsername,
+  formatMoney,
+  formatShortTime,
+  getInitials,
+  safeHref,
+} from "../utils/format";
 
 type PipeLead = LeadItem & {
   avatar_url?: string | null;
@@ -29,6 +35,8 @@ type InboxMapEntry = {
   avatarUrl?: string;
   lastMessageIsRead?: boolean;
   lastFromPeer?: number;
+  accountUsername?: string | null;
+  accountName?: string | null;
 };
 
 type PipeMode = "kanban" | "table";
@@ -182,6 +190,42 @@ function renderLeadReadChip(
   return null;
 }
 
+function resolveLeadAccount(
+  lead: PipeLead,
+  inboxInfo?: InboxMapEntry,
+  drawerOutreach?: {
+    sent_account_username?: string | null;
+    sent_account_name?: string | null;
+    assigned_account_username?: string | null;
+    assigned_account_name?: string | null;
+  } | null,
+  drawerProfile?: ClientProfileData | null,
+): { handle: string; name: string; title: string } {
+  const firstDlg = Array.isArray(drawerProfile?.dialogs) ? drawerProfile.dialogs[0] : null;
+  const dlgAccU = firstDlg && typeof firstDlg.account_username === "string" ? firstDlg.account_username : null;
+  const dlgAccName = firstDlg && typeof firstDlg.account_name === "string" ? firstDlg.account_name : null;
+
+  const rawU =
+    drawerOutreach?.sent_account_username ||
+    lead.sent_account_username ||
+    lead.account_username ||
+    inboxInfo?.accountUsername ||
+    drawerOutreach?.assigned_account_username ||
+    dlgAccU ||
+    "";
+  const rawName = String(
+    drawerOutreach?.sent_account_name ||
+      lead.account_name ||
+      inboxInfo?.accountName ||
+      drawerOutreach?.assigned_account_name ||
+      dlgAccName ||
+      "",
+  ).trim();
+  const handle = formatAccountUsername(rawU, rawName, lead.account_phone);
+  const title = rawName && handle && rawName !== handle ? `${rawName} (${handle})` : handle;
+  return { handle, name: rawName, title };
+}
+
 function normalizeWebsiteHref(raw: string | null | undefined): string | undefined {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return undefined;
@@ -248,6 +292,8 @@ export function PipelineV7() {
             avatar_url?: string | null;
             last_message_is_read?: boolean | null;
             last_from_peer?: number | null;
+            account_username?: string | null;
+            account_name?: string | null;
           }>;
         }>(
           "/api/inbox?limit=200&crm_only=1",
@@ -272,6 +318,9 @@ export function PipelineV7() {
               dlg?.last_from_peer != null && Number.isFinite(Number(dlg.last_from_peer))
                 ? Number(dlg.last_from_peer)
                 : undefined,
+            accountUsername:
+              typeof dlg?.account_username === "string" ? dlg.account_username : null,
+            accountName: typeof dlg?.account_name === "string" ? dlg.account_name : null,
           };
         }
       }
@@ -367,13 +416,27 @@ export function PipelineV7() {
         return false;
       }
       if (!q) return true;
-      const hay = [l.name, l.company, l.username, l.phone, l.niche, l.lead_source]
+      const inboxInfo = inboxMap[Number(l.id)];
+      const rawAccU = l.sent_account_username || l.account_username || inboxInfo?.accountUsername;
+      const cleanAccU = rawAccU ? String(rawAccU).replace(/^@+/, "") : "";
+      const hay = [
+        l.name,
+        l.company,
+        l.username,
+        l.phone,
+        l.niche,
+        l.lead_source,
+        l.account_name,
+        inboxInfo?.accountName,
+        cleanAccU,
+        cleanAccU ? `@${cleanAccU}` : null,
+      ]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [leads, filter, query]);
+  }, [leads, filter, query, inboxMap]);
 
   const totalPoolMoney = useMemo(
     () => leads.filter((l) => l.status !== "lost").reduce((s, l) => s + parseLeadAmount(l), 0),
@@ -638,6 +701,9 @@ export function PipelineV7() {
   const drawerReadChip = drawerReadLead
     ? renderLeadReadChip(drawerReadLead, inboxMap[Number(drawerReadLead.id)], true)
     : null;
+  const drawerAcc = effDrawerLead
+    ? resolveLeadAccount(effDrawerLead, inboxMap[Number(effDrawerLead.id)], drawerOutreach, drawerProfile)
+    : { handle: "", name: "", title: "" };
 
   return (
     <div className="v7-subview-root">
@@ -819,6 +885,7 @@ export function PipelineV7() {
                         lead.company || normalizeHandle(lead.username) || lead.niche || "Telegram CRM";
                       const vChip = renderVideoChip(lead.video_status);
                       const readChip = renderLeadReadChip(lead, inboxMap[Number(lead.id)]);
+                      const leadAcc = resolveLeadAccount(lead, inboxMap[Number(lead.id)]);
                       const timeLabel = formatShortTime(lead.last_message_at || lead.last_contacted);
                       return (
                         <button
@@ -867,8 +934,17 @@ export function PipelineV7() {
                               }}
                             >
                               {readChip}
+                              {leadAcc.handle ? (
+                                <span
+                                  className="account-handle-pill"
+                                  data-account-handle={leadAcc.handle}
+                                  title={leadAcc.title}
+                                >
+                                  {leadAcc.handle}
+                                </span>
+                              ) : null}
                               {vChip ||
-                                (!readChip ? (
+                                (!readChip && !leadAcc.handle ? (
                                   <span className="kanban-card-source">
                                     {lead.lead_source || "Telegram CRM"}
                                   </span>
@@ -894,6 +970,7 @@ export function PipelineV7() {
               <thead>
                 <tr>
                   <th>Лид и компания</th>
+                  <th>Аккаунт</th>
                   <th>Стадия (Airtable)</th>
                   <th>Статус видосов</th>
                   <th>Бюджет</th>
@@ -908,6 +985,7 @@ export function PipelineV7() {
                   const photo = resolveLeadAvatar(lead);
                   const displayName = lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
                   const handle = normalizeHandle(lead.username);
+                  const leadAcc = resolveLeadAccount(lead, inboxMap[Number(lead.id)]);
                   return (
                     <tr key={lead.id} onClick={() => void openDrawer(lead)}>
                       <td>
@@ -924,6 +1002,19 @@ export function PipelineV7() {
                             </div>
                           </div>
                         </div>
+                      </td>
+                      <td>
+                        {leadAcc.handle ? (
+                          <span
+                            className="account-handle-pill"
+                            data-account-handle={leadAcc.handle}
+                            title={leadAcc.title}
+                          >
+                            {leadAcc.handle}
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--text-muted)" }}>—</span>
+                        )}
                       </td>
                       <td>
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1009,6 +1100,29 @@ export function PipelineV7() {
               <div className="drawer-section">
                 <span className="dossier-sec-title">Параметры сделки</span>
                 <div className="prop-rows">
+                  <div className="prop-row">
+                    <span className="prop-label">Аккаунт</span>
+                    <div className="prop-val">
+                      {drawerAcc.handle ? (
+                        <>
+                          <span
+                            className="account-handle-pill"
+                            data-drawer-account={drawerAcc.handle}
+                            title={drawerAcc.title}
+                          >
+                            {drawerAcc.handle}
+                          </span>
+                          {drawerAcc.name && drawerAcc.name !== drawerAcc.handle ? (
+                            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                              {drawerAcc.name}
+                            </span>
+                          ) : null}
+                        </>
+                      ) : (
+                        <span style={{ color: "var(--text-muted)" }}>—</span>
+                      )}
+                    </div>
+                  </div>
                   <div className="prop-row">
                     <span className="prop-label">Стадия</span>
                     <div className="prop-val">
@@ -1193,8 +1307,21 @@ export function PipelineV7() {
                 ))}
                 {drawerRecentMessages.map((m, idx) => {
                   const dir = String(m.direction || "in");
+                  const msgAccHandle =
+                    dir === "out"
+                      ? formatAccountUsername(
+                          typeof m.account_username === "string" ? m.account_username : "",
+                          typeof m.account_name === "string" ? m.account_name : "",
+                        ) || drawerAcc.handle
+                      : "";
                   const senderLabel =
-                    dir === "note" ? "Заметка" : dir === "out" ? "Вы" : effDrawerLead.name || "Лид";
+                    dir === "note"
+                      ? "Заметка"
+                      : dir === "out"
+                        ? msgAccHandle
+                          ? `Вы · ${msgAccHandle}`
+                          : "Вы"
+                        : effDrawerLead.name || "Лид";
                   const senderColor =
                     dir === "note"
                       ? "var(--amber-muted)"

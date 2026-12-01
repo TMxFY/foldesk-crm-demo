@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { apiFetch } from "../api";
 import type {
+  AccountItem,
   ClientProfileData,
   DialogItem,
   LeadItem,
@@ -27,6 +28,7 @@ import {
   formatShortTime,
   formatVoiceDuration,
   normalizeDialogStamp,
+  resolveSenderAccountMeta,
   safeHref,
 } from "../utils/format";
 
@@ -56,6 +58,7 @@ type ExtMessageItem = MessageItem & {
 interface ClientContextPanelProps {
   isOpen: boolean;
   isPopupMode: boolean;
+  accounts?: AccountItem[];
   selectedDialog: DialogItem | null;
   selectedLead: LeadItem | null;
   selectedProfile: ClientProfileData | null;
@@ -102,6 +105,7 @@ function extractUrlFromText(raw: string | null | undefined, pattern: RegExp): st
 export function ClientContextPanel({
   isOpen,
   isPopupMode,
+  accounts = [],
   selectedDialog,
   selectedLead,
   selectedProfile,
@@ -185,6 +189,56 @@ export function ClientContextPanel({
     effectiveLead?.campaign_name || primaryOutreach?.campaign_name || "—";
   const step1Hook =
     effectiveLead?.step1_hook || primaryOutreach?.hook || effectiveLead?.offer_details || "";
+
+  const senderAccounts = useMemo(() => {
+    const items: Array<{ handle: string; title: string }> = [];
+    const seen = new Set<string>();
+    const pushMeta = (opts: {
+      username?: string | null;
+      name?: string | null;
+      phone?: string | null;
+      accountId?: number | null;
+    }) => {
+      const m = resolveSenderAccountMeta({ ...opts, accounts });
+      if (!m.handle) return;
+      const key = m.handle.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push({ handle: m.handle, title: m.title });
+    };
+
+    if (primaryOutreach) {
+      pushMeta({
+        username: primaryOutreach.sent_account_username || primaryOutreach.assigned_account_username,
+        name: primaryOutreach.sent_account_name || primaryOutreach.assigned_account_name,
+      });
+    }
+    if (selectedDialog) {
+      pushMeta({
+        username: selectedDialog.account_username,
+        name: selectedDialog.account_name,
+        phone: selectedDialog.account_phone,
+        accountId: selectedDialog.account_id,
+      });
+    }
+    if (effectiveLead) {
+      pushMeta({
+        username: effectiveLead.sent_account_username || effectiveLead.account_username,
+        name: effectiveLead.account_name,
+        phone: effectiveLead.account_phone,
+        accountId: effectiveLead.sent_account_id ?? effectiveLead.account_id,
+      });
+    }
+    for (const pd of selectedProfile?.dialogs || []) {
+      pushMeta({
+        username: typeof pd.account_username === "string" ? pd.account_username : null,
+        name: typeof pd.account_name === "string" ? pd.account_name : null,
+        phone: typeof pd.account_phone === "string" ? pd.account_phone : null,
+        accountId: pd.account_id != null ? Number(pd.account_id) : null,
+      });
+    }
+    return items;
+  }, [accounts, effectiveLead, primaryOutreach, selectedDialog, selectedProfile?.dialogs]);
 
   const displayName = effectiveLead?.name || selectedDialog?.name || "Без имени";
   const roleParts = [effectiveLead?.role, company].filter(Boolean);
@@ -605,6 +659,28 @@ export function ClientContextPanel({
                           <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>
                             Ещё не писали
                           </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="prop-row">
+                      <span className="prop-label" title="Аккаунт отправки">Аккаунт</span>
+                      <div className="prop-val">
+                        {senderAccounts.length > 0 ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                            {senderAccounts.map((sa) => (
+                              <span
+                                key={sa.handle}
+                                className="account-handle-pill"
+                                data-dossier-account={sa.handle}
+                                title={sa.title}
+                              >
+                                {sa.handle}
+                              </span>
+                            ))}
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>—</span>
                         )}
                       </div>
                     </div>

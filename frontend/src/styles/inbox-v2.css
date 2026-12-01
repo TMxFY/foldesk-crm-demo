@@ -2886,6 +2886,8 @@ li:hover .msg-row .msg-hover-react-bar {
   font-size: 12.5px;
   color: var(--text-secondary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .prop-val {
   min-width: 0;
@@ -4373,4 +4375,81 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
   #inbox-v2-host .composer-wrap {
     padding: 0 12px 12px;
   }
+}
+
+/* ==================== SENDER ACCOUNT @USERNAME PILLS ==================== */
+.account-handle-pill,
+.chat-row-account-pill,
+.thread-account-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 165px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  background: rgba(56, 189, 248, 0.1);
+  color: #7DD3FC;
+  flex-shrink: 0;
+}
+
+.account-handle-pill {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 1px 6px;
+}
+
+.chat-row-account-pill {
+  height: 17px;
+  line-height: 17px;
+  font-size: 10.5px;
+  padding: 0 5px;
+}
+
+.thread-account-pill {
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 1px 6px;
+  max-width: 150px;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.msg-sender-handle {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.78;
+  margin-right: 4px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-theme="light"] .account-handle-pill,
+[data-theme="light"] .chat-row-account-pill,
+[data-theme="light"] .thread-account-pill,
+html[data-theme="light"] .account-handle-pill,
+html[data-theme="light"] .chat-row-account-pill,
+html[data-theme="light"] .thread-account-pill {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.24);
+  color: #0369A1;
+}
+
+.chat-row.selected .chat-row-account-pill {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #FFFFFF;
+}
+
+html[data-theme="light"] .chat-row.selected .chat-row-account-pill {
+  background: rgba(2, 132, 199, 0.14);
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #075985;
 }

@@ -3759,17 +3759,45 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
         _sync_campaign_replies(conn, campaign_id, account_ids[0] if len(account_ids) == 1 else None)
 
     accounts_list = []
-    acc_name_map = {}
+    acc_meta_map: dict[int, dict[str, str | None]] = {}
+
+    def _resolve_acc_meta(aid: int | None) -> dict[str, str | None]:
+        if aid is None:
+            return {"name": None, "username": None}
+        aid_int = int(aid)
+        if aid_int in acc_meta_map:
+            return acc_meta_map[aid_int]
+        try:
+            ap = public_account(load_account(conn, aid_int))
+        except LookupError:
+            meta = {"name": None, "username": None}
+            acc_meta_map[aid_int] = meta
+            return meta
+        meta = {
+            "name": (
+                ap.get("telegram_name")
+                or ap.get("telegram_username")
+                or ap.get("phone")
+                or f"Аккаунт #{aid_int}"
+            ),
+            "username": _clean_handle(ap.get("telegram_username")),
+        }
+        acc_meta_map[aid_int] = meta
+        return meta
+
     for aid in account_ids:
         try:
             acc_pub = public_account(load_account(conn, aid))
             accounts_list.append(acc_pub)
-            acc_name_map[int(aid)] = (
-                acc_pub.get("telegram_name")
-                or acc_pub.get("telegram_username")
-                or acc_pub.get("phone")
-                or f"Аккаунт #{aid}"
-            )
+            acc_meta_map[int(aid)] = {
+                "name": (
+                    acc_pub.get("telegram_name")
+                    or acc_pub.get("telegram_username")
+                    or acc_pub.get("phone")
+                    or f"Аккаунт #{aid}"
+                ),
+                "username": _clean_handle(acc_pub.get("telegram_username")),
+            }
         except LookupError:
             continue
 
@@ -3871,9 +3899,13 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
         read_by_peer_id: dict[int, bool] = {}
         read_by_uname: dict[str, bool] = {}
         read_by_phone: dict[str, bool] = {}
+        dlg_acc_by_lead_id: dict[int, int] = {}
+        dlg_acc_by_peer_id: dict[int, int] = {}
+        dlg_acc_by_uname: dict[str, int] = {}
+        dlg_acc_by_phone: dict[str, int] = {}
         for drow in conn.execute(
             f"""
-            SELECT d.id, d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
+            SELECT d.id, d.account_id, d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
                    COALESCE(d.last_from_peer, 0) AS last_from_peer,
                    {read_outbox_select},
                    (
@@ -3888,11 +3920,22 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
             """
         ).fetchall():
             d_id = safe_int(drow["id"])
+            d_acc_id = safe_int(drow["account_id"])
             d_lid = safe_int(drow["lead_id"])
             d_pid = safe_int(drow["peer_id"])
             d_uname_raw = str(drow["uname"]).strip().lower() if drow["uname"] else ""
             d_uname = d_uname_raw.lstrip("@")
             d_phone = str(drow["phone"]).strip() if drow["phone"] else ""
+
+            if d_acc_id is not None:
+                if d_lid is not None:
+                    dlg_acc_by_lead_id.setdefault(d_lid, d_acc_id)
+                if d_pid is not None:
+                    dlg_acc_by_peer_id.setdefault(d_pid, d_acc_id)
+                if d_uname:
+                    dlg_acc_by_uname.setdefault(d_uname, d_acc_id)
+                if d_phone:
+                    dlg_acc_by_phone.setdefault(d_phone, d_acc_id)
 
             outbox_max = int(drow["read_outbox_max_id"] or 0)
             max_out_tg = max_out_tg_by_dlg.get(d_id, 0) if d_id is not None else 0
@@ -3932,28 +3975,43 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
                 if hks and hks not in seen_csv_headers_set:
                     seen_csv_headers_set.add(hks)
                     seen_csv_headers.append(hks)
-            assigned_id_int = safe_int(rd.get("sent_account_id")) or safe_int(
-                rd.get("assigned_account_id")
-            )
-            rd["error"] = rd.get("error_text")
-            if assigned_id_int is not None:
-                if assigned_id_int not in acc_name_map:
-                    try:
-                        ap = public_account(load_account(conn, assigned_id_int))
-                        acc_name_map[assigned_id_int] = (
-                            ap.get("telegram_name")
-                            or ap.get("telegram_username")
-                            or ap.get("phone")
-                            or f"Аккаунт #{assigned_id_int}"
-                        )
-                    except LookupError:
-                        acc_name_map[assigned_id_int] = None
-                rd["assigned_account_name"] = acc_name_map.get(assigned_id_int)
-            else:
-                rd["assigned_account_name"] = None
-
             cur_step = safe_int(rd.get("current_step"), 0) or 0
             status = rd.get("status")
+            rec_status_low = str(status or "").strip().lower()
+            rec_lid = safe_int(rd.get("lead_id"))
+            rec_tuid = safe_int(rd.get("telegram_user_id"))
+            rec_uname_norm = str(rd.get("username") or "").strip().lower().lstrip("@")
+            rec_phone_norm = str(rd.get("phone") or "").strip()
+
+            sent_id_int = safe_int(rd.get("sent_account_id"))
+            assigned_id_int = sent_id_int or safe_int(rd.get("assigned_account_id"))
+            effective_sent_id = sent_id_int
+            if assigned_id_int is None and (
+                cur_step >= 1
+                or bool(rd.get("last_sent_at"))
+                or rec_status_low in ("in_progress", "completed", "replied")
+            ):
+                dlg_acc_id = None
+                if rec_lid is not None:
+                    dlg_acc_id = dlg_acc_by_lead_id.get(rec_lid)
+                if dlg_acc_id is None and rec_tuid is not None:
+                    dlg_acc_id = dlg_acc_by_peer_id.get(rec_tuid)
+                if dlg_acc_id is None and rec_uname_norm:
+                    dlg_acc_id = dlg_acc_by_uname.get(rec_uname_norm)
+                if dlg_acc_id is None and rec_phone_norm:
+                    dlg_acc_id = dlg_acc_by_phone.get(rec_phone_norm)
+                if dlg_acc_id is not None:
+                    assigned_id_int = dlg_acc_id
+                    effective_sent_id = dlg_acc_id
+
+            rd["error"] = rd.get("error_text")
+            assigned_meta = _resolve_acc_meta(assigned_id_int)
+            sent_meta = _resolve_acc_meta(effective_sent_id)
+            rd["assigned_account_name"] = assigned_meta["name"]
+            rd["assigned_account_username"] = assigned_meta["username"]
+            rd["sent_account_username"] = sent_meta["username"]
+            rd["sent_account_name"] = sent_meta["name"]
+
             last_sent_at = rd.get("last_sent_at")
             if status in ("pending", "in_progress") and cur_step < len(steps):
                 rd["next_step_order"] = cur_step + 1
@@ -9311,17 +9369,22 @@ async def run_campaign_batch(
                         """,
                         (dialog["id"], lead_next_step, now, int(rec["lead_id"])),
                     )
+                chosen_acc_uname = _clean_handle(account_raw.get("telegram_username"))
+                event_title = f"Отправлен шаг {next_step}/{len(steps)} кампании «{camp['name']}»"
+                if chosen_acc_uname:
+                    event_title += f" с @{chosen_acc_uname}"
                 _record_lead_event_safe(
                     conn,
                     lead_id=int(rec["lead_id"]),
                     event_type="outreach_sent",
-                    title=f"Отправлен шаг {next_step}/{len(steps)} кампании «{camp['name']}»",
+                    title=event_title,
                     meta={
                         "campaign_id": campaign_id,
                         "campaign_name": camp["name"],
                         "step": next_step,
                         "total_steps": len(steps),
                         "account_id": chosen_account_id,
+                        "account_username": chosen_acc_uname,
                         "preview": effective_rendered_text[:120],
                     },
                     now=now,

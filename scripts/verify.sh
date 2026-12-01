@@ -1009,9 +1009,21 @@ if fe_thread_pane.is_file():
 fe_bundle_js = root / "app" / "static" / "inbox-v2" / "inbox-v2.js"
 if fe_bundle_js.is_file() and fe_dlg_pane.is_file():
     bundle_txt = fe_bundle_js.read_text(encoding="utf-8")
-    for b_tok in ("inbox-connect-account-btn", "inbox-picker-manage-accounts-btn"):
+    for b_tok in ("inbox-connect-account-btn", "inbox-picker-manage-accounts-btn", "assigned_account_username", "account-handle-pill"):
         if b_tok not in bundle_txt:
             errors.append(f"Gate U violation in app/static/inbox-v2/inbox-v2.js: stale bundle missing '{b_tok}' (run npm run build --prefix frontend)")
+
+# Sender @username ratchet: outreach.py & leads.py must populate account_username fields
+if (root / "app" / "outreach.py").is_file():
+    _outreach_u = (root / "app" / "outreach.py").read_text(encoding="utf-8")
+    for _tok in ('"assigned_account_username"', '"sent_account_username"'):
+        if _tok not in _outreach_u:
+            errors.append(f"Gate U violation in app/outreach.py: missing {_tok} enrichment")
+if (root / "app" / "leads.py").is_file():
+    _leads_u = (root / "app" / "leads.py").read_text(encoding="utf-8")
+    for _tok in ('"account_username"', '"sent_account_username"'):
+        if _tok not in _leads_u:
+            errors.append(f"Gate U violation in app/leads.py: missing {_tok} enrichment")
 
 acc_py_u = root / "app" / "accounts.py"
 if acc_py_u.is_file() and fe_thread_pane.is_file():

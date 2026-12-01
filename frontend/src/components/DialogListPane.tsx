@@ -35,6 +35,7 @@ import {
   isDialogWaitingOurAnswer,
   normalizeDialogStamp,
   normalizeProvider,
+  resolveSenderAccountMeta,
 } from "../utils/format";
 
 export type ListTabKey = "all" | "awaiting_reply" | "waiting_videos" | "videos_silent_24h";
@@ -1293,9 +1294,41 @@ export function DialogListPane({
                         Math.round(Number(dialog.sla_wait_minutes ?? (slaRaw === "breach_15m" ? 15 : 5))),
                       );
                       const isGhost = Boolean(dialog.is_ghosting_rescue);
-                      if (!intentBadge && !hasSla && !isGhost) return null;
+                      const senderAcc = resolveSenderAccountMeta({
+                        username: dialog.account_username,
+                        name: dialog.account_name,
+                        phone: dialog.account_phone,
+                        accountId: dialog.account_id,
+                        accounts,
+                      });
+                      const peerHandlesTooltip =
+                        peerCount > 1 && dialog.peer_dialogs?.length
+                          ? dialog.peer_dialogs
+                              .map((p) => {
+                                const m = resolveSenderAccountMeta({
+                                  username: p.account_username,
+                                  name: p.account_name,
+                                  accountId: p.account_id,
+                                  accounts,
+                                });
+                                return m.handle;
+                              })
+                              .filter(Boolean)
+                              .join(", ")
+                          : senderAcc.title;
+                      if (!senderAcc.handle && !intentBadge && !hasSla && !isGhost) return null;
                       return (
                         <span className="chat-row-ai-badges">
+                          {senderAcc.handle ? (
+                            <span
+                              className="chat-row-account-pill"
+                              data-account-handle={senderAcc.handle}
+                              title={peerHandlesTooltip || senderAcc.title}
+                            >
+                              {senderAcc.handle}
+                              {peerCount > 1 ? ` +${peerCount - 1}` : ""}
+                            </span>
+                          ) : null}
                           {intentBadge ? (
                             <span
                               className={`ai-intent-pill ${intentBadge.cls}`}

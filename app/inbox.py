@@ -590,7 +590,7 @@ def _public(row) -> dict:
     if "account_name" in data:
         out["account_name"] = data["account_name"]
     if "account_username" in data:
-        out["account_username"] = data["account_username"]
+        out["account_username"] = clean_tg_username(data["account_username"]) or None
     if "lead_status" in data and data["lead_status"] is not None:
         out["lead_status"] = data["lead_status"]
     out["ai_intent"] = data.get("ai_intent") or None
@@ -3199,6 +3199,7 @@ def _query_inbox_rows(
                 if lid is not None
                 else ("", "", "")
             )
+            clean_acc_u = clean_tg_username(row.get("account_username"))
             blob = " ".join((
                 row.get("name") or "",
                 row.get("username") or "",
@@ -3210,6 +3211,8 @@ def _query_inbox_rows(
                 l_company,
                 l_note,
                 row.get("account_name") or "",
+                clean_acc_u,
+                f"@{clean_acc_u}" if clean_acc_u else "",
                 row.get("account_phone") or "",
                 row.get("provider") or "",
             )).casefold()
@@ -3587,7 +3590,7 @@ def list_unified_inbox(
             {
                 "dialog_id": int(r["id"]),
                 "account_id": int(r["account_id"]),
-                "account_username": r.get("account_username"),
+                "account_username": clean_tg_username(r.get("account_username")) or None,
                 "account_name": r.get("account_name"),
                 "account_health": account_health_by_id.get(
                     int(r["account_id"]), "active"
@@ -4099,6 +4102,22 @@ def list_messages(
         raise LookupError("dialog")
     dialog_dict = as_dict(dialog)
     read_outbox_max_id = int(dialog_dict.get("read_outbox_max_id") or 0)
+    dlg_account_id = dialog_dict.get("account_id")
+    acc_uname: str | None = None
+    acc_name: str | None = None
+    if dlg_account_id is not None:
+        acc_row = conn.execute(
+            "SELECT telegram_username, telegram_name, phone FROM accounts WHERE id = ?",
+            (int(dlg_account_id),),
+        ).fetchone()
+        if acc_row is not None:
+            acc_uname = clean_tg_username(acc_row["telegram_username"]) or None
+            acc_name = (
+                acc_row["telegram_name"]
+                or acc_row["telegram_username"]
+                or acc_row["phone"]
+                or None
+            )
 
     clauses = ["dialog_id = ?"]
     params: list = [dialog_id]
@@ -4188,6 +4207,9 @@ def list_messages(
         default=-1,
     )
     for idx, m in enumerate(out):
+        m["account_id"] = int(dlg_account_id) if dlg_account_id is not None else None
+        m["account_username"] = acc_uname
+        m["account_name"] = acc_name
         if m.get("direction") == "out":
             tg_id = int(m.get("telegram_message_id") or 0)
             read_by_outbox = bool(
@@ -4691,7 +4713,27 @@ async def send_reply(
         "SELECT * FROM messages WHERE dialog_id = ? AND telegram_message_id = ?",
         (int(dialog_id), tg_mid),
     ).fetchone()
-    return _public_message(row)
+    msg_out = _public_message(row)
+    dlg_acc_id = dialog["account_id"] if dialog is not None else None
+    msg_acc_uname = None
+    msg_acc_name = None
+    if dlg_acc_id is not None:
+        acc_row = conn.execute(
+            "SELECT telegram_username, telegram_name, phone FROM accounts WHERE id = ?",
+            (int(dlg_acc_id),),
+        ).fetchone()
+        if acc_row is not None:
+            msg_acc_uname = clean_tg_username(acc_row["telegram_username"]) or None
+            msg_acc_name = (
+                acc_row["telegram_name"]
+                or acc_row["telegram_username"]
+                or acc_row["phone"]
+                or None
+            )
+    msg_out["account_id"] = int(dlg_acc_id) if dlg_acc_id is not None else None
+    msg_out["account_username"] = msg_acc_uname
+    msg_out["account_name"] = msg_acc_name
+    return msg_out
 
 
 async def edit_dialog_message(

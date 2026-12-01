@@ -49,6 +49,7 @@ import {
   accountDisplayHandle,
   accountRemainingQuota,
   buildTelegramLinks,
+  formatAccountUsername,
   formatBubbleTime,
   formatDayDividerLabel,
   getDayKey,
@@ -58,6 +59,7 @@ import {
   normalizeDialogStamp,
   normalizeProvider,
   renderSnippetTemplate,
+  resolveSenderAccountMeta,
 } from "../utils/format";
 import { readDraft, writeDraft } from "../utils/drafts";
 import { sanitizeMessageHtml } from "../utils/markdown";
@@ -1523,6 +1525,15 @@ export function ThreadPane({
   const ownerAcc = selectedDialog
     ? accounts.find((a) => Number(a.id) === Number(selectedDialog.account_id)) || null
     : null;
+  const ownerAccMeta = selectedDialog
+    ? resolveSenderAccountMeta({
+        username: selectedDialog.account_username || ownerAcc?.telegram_username || ownerAcc?.username,
+        name: selectedDialog.account_name || ownerAcc?.telegram_name,
+        phone: selectedDialog.account_phone || ownerAcc?.phone,
+        accountId: selectedDialog.account_id,
+        accounts,
+      })
+    : { handle: "", username: null, name: "", title: "" };
   const provider = normalizeProvider(selectedDialog?.provider || ownerAcc?.provider);
   const contactName = selectedDialog?.name || selectedDialog?.title || "Без имени";
   const contactCompany =
@@ -1718,6 +1729,15 @@ export function ThreadPane({
                         <span className="channel-badge channel-wa">WA</span>
                       ) : null}
                       <span className="thread-subtitle-text">{contactCompany || contactHandle || "Telegram"}</span>
+                      {ownerAccMeta.handle ? (
+                        <span
+                          className="thread-account-pill"
+                          data-thread-account={ownerAccMeta.handle}
+                          title={`Аккаунт отправки: ${ownerAccMeta.title}`}
+                        >
+                          с {ownerAccMeta.handle}
+                        </span>
+                      ) : null}
                       {extDialog?.online ? (
                         <>
                           <span>·</span>
@@ -2594,6 +2614,28 @@ export function ThreadPane({
                                   изменено
                                 </span>
                               ) : null}
+
+                              {isOut
+                                ? (() => {
+                                    const msgAccHandle = formatAccountUsername(
+                                      message.account_username ||
+                                        selectedDialog?.account_username ||
+                                        ownerAcc?.telegram_username ||
+                                        ownerAcc?.username,
+                                      message.account_name ||
+                                        selectedDialog?.account_name ||
+                                        ownerAcc?.telegram_name,
+                                    );
+                                    return msgAccHandle ? (
+                                      <span
+                                        className="msg-sender-handle"
+                                        title={`Отправлено с ${msgAccHandle}`}
+                                      >
+                                        {msgAccHandle}
+                                      </span>
+                                    ) : null;
+                                  })()
+                                : null}
 
                               {t ? <span className="msg-time">{t}</span> : null}
 

@@ -229,8 +229,6 @@ def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | N
         data["campaign_status"] = rec.get("status")
         data["campaign_step"] = rec.get("current_step")
         data["last_sent_at"] = rec.get("last_sent_at")
-        if rec.get("assigned_account_id") and not acc_id:
-            acc_id = rec["assigned_account_id"]
         if (
             rec.get("status") == "in_progress"
             and rec.get("last_sent_at")
@@ -312,8 +310,6 @@ def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | N
         data["last_message_at"] = dlg.get("last_message_at")
         data["last_message_preview"] = dlg.get("last_message_preview")
         data["last_from_peer"] = dlg.get("last_from_peer")
-        if dlg.get("account_id") and not acc_id:
-            acc_id = dlg["account_id"]
     else:
         data["last_message_at"] = None
         data["last_message_preview"] = None
@@ -392,28 +388,51 @@ def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | N
         data["avatar_url"] = None
 
     # 3. Account info
-    if acc_id is not None:
+    def _fetch_acc_row(target_aid: int | None) -> dict | None:
+        if target_aid is None:
+            return None
         if cache is not None:
-            acc = cache["acc_by_id"].get(int(acc_id))
-        else:
-            acc_row = conn.execute(
-                "SELECT phone, telegram_name, telegram_username FROM accounts WHERE id = ?",
-                (int(acc_id),),
-            ).fetchone()
-            acc = as_dict(acc_row) if acc_row is not None else None
-        if acc is not None:
-            data["account_phone"] = acc.get("phone")
-            data["account_name"] = (
-                acc.get("telegram_name")
-                or acc.get("telegram_username")
-                or acc.get("phone")
-            )
-        else:
-            data["account_phone"] = None
-            data["account_name"] = None
+            return cache["acc_by_id"].get(int(target_aid))
+        row_a = conn.execute(
+            "SELECT phone, telegram_name, telegram_username FROM accounts WHERE id = ?",
+            (int(target_aid),),
+        ).fetchone()
+        return as_dict(row_a) if row_a is not None else None
+
+    sent_acc_id = None
+    if rec is not None and rec.get("sent_account_id") is not None:
+        sent_acc_id = int(rec["sent_account_id"])
+    elif dlg is not None and dlg.get("account_id") is not None and (has_outgoing or has_replied or out_count > 0):
+        sent_acc_id = int(dlg["account_id"])
+
+    eff_acc_id = sent_acc_id
+    if eff_acc_id is None and dlg is not None and dlg.get("account_id") is not None:
+        eff_acc_id = int(dlg["account_id"])
+    if eff_acc_id is None and acc_id is not None:
+        eff_acc_id = int(acc_id)
+    if eff_acc_id is None and rec is not None and rec.get("assigned_account_id") is not None:
+        eff_acc_id = int(rec["assigned_account_id"])
+
+    acc = _fetch_acc_row(eff_acc_id)
+    sent_acc = acc if (sent_acc_id is not None and sent_acc_id == eff_acc_id) else _fetch_acc_row(sent_acc_id)
+
+    if acc is not None:
+        data["account_phone"] = acc.get("phone")
+        data["account_username"] = clean_tg_username(acc.get("telegram_username")) or None
+        data["account_name"] = (
+            acc.get("telegram_name")
+            or acc.get("telegram_username")
+            or acc.get("phone")
+        )
     else:
         data["account_phone"] = None
+        data["account_username"] = None
         data["account_name"] = None
+
+    data["sent_account_id"] = int(sent_acc_id) if sent_acc_id is not None else None
+    data["sent_account_username"] = (
+        (clean_tg_username(sent_acc.get("telegram_username")) or None) if sent_acc is not None else None
+    )
 
     return data
 
@@ -955,6 +974,7 @@ def search_leads(
     def matches(lead: dict) -> bool:
         phone_raw = lead.get("phone") or ""
         phone_digits = re.sub(r"\D", "", phone_raw)
+        acc_u = clean_tg_username(lead.get("sent_account_username") or lead.get("account_username"))
         blob = " ".join(
             (
                 lead.get("name") or "",
@@ -968,6 +988,9 @@ def search_leads(
                 lead.get("company") or "",
                 lead.get("niche") or "",
                 lead.get("note") or "",
+                lead.get("account_name") or "",
+                acc_u,
+                f"@{acc_u}" if acc_u else "",
             )
         )
         if folded in blob.casefold():
@@ -1942,6 +1965,8 @@ def export_leads_csv(
         "account_id",
         "account_phone",
         "account_name",
+        "account_username",
+        "sent_account_username",
         "campaign_status",
         "campaign_step",
         "last_sent_at",
@@ -2147,6 +2172,7 @@ def get_client_full_profile(
         if drow is None:
             raise LookupError("dialog")
         primary_dialog = as_dict(drow)
+        primary_dialog["account_username"] = clean_tg_username(primary_dialog.get("account_username")) or None
         if lead_id is None and primary_dialog.get("lead_id") is not None:
             lead_id = int(primary_dialog["lead_id"])
 
@@ -2258,6 +2284,7 @@ def get_client_full_profile(
             if did in seen_dids:
                 continue
             seen_dids.add(did)
+            d["account_username"] = clean_tg_username(d.get("account_username")) or None
             if eff_peer_id is None and d.get("peer_id") is not None:
                 eff_peer_id = int(d["peer_id"])
             if not eff_uname and d.get("username"):
@@ -2311,6 +2338,20 @@ def get_client_full_profile(
             rec_params,
         ).fetchall():
             rd = as_dict(rr)
+            rd["sent_account_username"] = clean_tg_username(rd.get("sent_account_username")) or None
+            if (
+                not rd.get("sent_account_username")
+                and client_dialogs
+                and (
+                    int(rd.get("current_step") or 0) >= 1
+                    or bool(rd.get("last_sent_at"))
+                    or str(rd.get("status") or "").strip().lower() in ("in_progress", "completed", "replied")
+                )
+            ):
+                fallback_dlg = client_dialogs[0]
+                rd["sent_account_username"] = clean_tg_username(fallback_dlg.get("account_username")) or None
+                if not rd.get("sent_account_name"):
+                    rd["sent_account_name"] = fallback_dlg.get("account_name")
             rd["extra"] = _parse_extra_profile_json(rd.get("extra_json"))
             outreach_rows.append(rd)
 
@@ -2328,7 +2369,8 @@ def get_client_full_profile(
         ph_ids = ",".join("?" for _ in dlg_ids)
         for mr in conn.execute(
             f"""
-            SELECT m.*, d.account_id, a.telegram_username AS account_username
+            SELECT m.*, d.account_id, a.telegram_username AS account_username,
+                   COALESCE(a.telegram_name, a.telegram_username, a.phone) AS account_name
             FROM messages m
             JOIN dialogs d ON d.id = m.dialog_id
             JOIN accounts a ON a.id = d.account_id
@@ -2338,7 +2380,9 @@ def get_client_full_profile(
             """,
             dlg_ids,
         ).fetchall():
-            recent_messages.append(as_dict(mr))
+            md = as_dict(mr)
+            md["account_username"] = clean_tg_username(md.get("account_username")) or None
+            recent_messages.append(md)
         for lr in conn.execute(
             f"""
             SELECT id, dialog_id, direction, sent_at, text
@@ -2389,7 +2433,8 @@ def get_client_full_profile(
                     "media_url": None,
                     "media_type": None,
                     "account_id": d.get("account_id"),
-                    "account_username": d.get("account_username"),
+                    "account_username": clean_tg_username(d.get("account_username")) or None,
+                    "account_name": d.get("account_name"),
                 }
             )
             if snap_dir == "in":
