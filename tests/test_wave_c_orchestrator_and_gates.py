@@ -1356,6 +1356,7 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
                 outp.write_text(inp.read_text(encoding="utf-8"), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    monkeypatch.setenv("CRMTG_ENABLE_COLD_TROJAN_DEMO", "1")
     res = repl.run_autonomous_replenish(
         conn,
         runner=passthrough_runner,
@@ -1377,4 +1378,74 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
     assert queued_rows[0]["status"] == "pending"
     assert int(queued_rows[0]["auto_send"]) == 0
     assert queued_rows[0]["icp_score"] >= 88
+    conn.close()
+
+
+def test_post_qualify_skips_cold_trojan_auto_enqueue_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CRMTG_ENABLE_COLD_TROJAN_DEMO", raising=False)
+    conn, _state_dir, _db_path = _setup_isolated_env(tmp_path, monkeypatch)
+    _seed_whales_running(conn)
+
+    cfg = get_leadgen_config(conn)
+    cfg["vacancies"]["enabled"] = False
+    cfg["ru_experts"]["enabled"] = False
+    cfg["b2b"]["limits"]["external_limit"] = 0
+    cfg["b2b"]["sources"] = {k: False for k in cfg["b2b"]["sources"]}
+    cfg["b2b"]["sources"]["treg_apollo"] = True
+    save_leadgen_config(conn, cfg)
+    monkeypatch.setattr(
+        repl, "emit_leadgen_daily_digest", lambda *a, **kw: {"daily_sent": False, "error": None}
+    )
+
+    batch_rows = [
+        {
+            "id": "t1:whale:1",
+            "name": "Marcus Vance",
+            "company": "ApexVideoAI",
+            "username": "marcus_apexvideo",
+            "tg_handle_verified": True,
+            "website": "https://apexvideo.ai",
+            "category": "Consumer AI",
+            "their_angle": "Subscription AI video editor scaling TikTok UGC",
+            "segment": "whale",
+            "lead_source": "treg_apollo",
+            "icp_score": 92,
+        }
+    ]
+
+    def fake_apollo(output_path: Path, seen_path: Path, **_kw: Any) -> dict[str, Any]:
+        Path(output_path).write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in batch_rows) + "\n",
+            encoding="utf-8",
+        )
+        return {"collected": len(batch_rows)}
+
+    def passthrough_runner(cmd: list[str] | str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        parts = list(cmd) if isinstance(cmd, list) else str(cmd).split()
+        joined = " ".join(str(x) for x in parts)
+        if any(s in joined for s in ("tg_enrich_leads.py", "tg_llm_qualify.py", "tg_curate.py")):
+            inp = Path(parts[parts.index("--input") + 1])
+            outp = Path(parts[parts.index("--output") + 1])
+            if inp.is_file():
+                outp.write_text(inp.read_text(encoding="utf-8"), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    res = repl.run_autonomous_replenish(
+        conn,
+        runner=passthrough_runner,
+        max_waves=1,
+        treg_apollo_collector_fn=fake_apollo,
+        waterfall_enrich_fn=lambda r, **_kw: dict(r),
+        budget_treg_balance_fn=lambda: 20.0,
+        budget_monid_balance_fn=lambda: 10.0,
+    )
+    assert res["ok"] is True
+    assert res["trojan_demo_queue"]["enqueued"] == 0
+    has_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trojan_demo_queue'"
+    ).fetchone()
+    if has_tbl:
+        assert conn.execute("SELECT COUNT(*) FROM trojan_demo_queue").fetchone()[0] == 0
     conn.close()
