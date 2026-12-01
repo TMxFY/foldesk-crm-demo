@@ -21,9 +21,9 @@ REVSHARE_OFFER_TEXT = (
     "Want to see 3 example reels for your brand, to check how it could work for you?"
 )
 WHALE_PITCH_TEXT = (
-    "We run SoftUGC: full-scale AI short-form mass production on our owned account network, "
-    "delivering 183.5M views in 90 days and 1 500+ reels/mo with zero shoots, "
-    "13-40x cheaper than standard clippers."
+    "We run SoftUGC: we build a dedicated AI character for your brand and scale a fleet of accounts "
+    "across our owned account network, delivering 183.5M views in 90 days and 1 500+ reels/mo "
+    "with zero shoots, 13-40x cheaper than standard clippers."
 )
 WHALE_CTA_TEMPLATE = "Want to see 3 demo reels for {brand}?"
 WHALE_OFFER_TEXT = (
@@ -113,7 +113,7 @@ PROFILE_METADATA: dict[str, dict[str, Any]] = {
         "allows_step3_image": True,
         "variant_key": "A",
         "prewarm_story": True,
-        "voice_followup": True,
+        "voice_followup": False,
     },
     "whale_egobreak": {
         "language": "en",
@@ -121,7 +121,7 @@ PROFILE_METADATA: dict[str, dict[str, Any]] = {
         "allows_step3_image": False,
         "variant_key": "B",
         "prewarm_story": True,
-        "voice_followup": True,
+        "voice_followup": False,
     },
     "vacancy_ru": {"language": "ru", "delays": (0, 24, 72), "allows_step3_image": False},
     "vacancy_en": {"language": "en", "delays": (0, 24, 72), "allows_step3_image": False},
@@ -1317,20 +1317,18 @@ def _build_whale_egobreak_steps(
         "— is that where you're hitting it, or something else?"
     )
 
-    voice_script_hint = _build_voice_script_hint(
-        brand=brand,
-        first_name=first_name,
-        audience=audience,
-    )
+    voice_script_hint = ""
     if provider == "whatsapp":
         step2 = (
-            f"Quick context on {target}: SoftUGC runs an owned AI short-form network at competitor scale "
-            "with zero shoots — happy to send 3 demo reels if relevant."
+            f"Quick context on {target}: at SoftUGC we build a dedicated AI character for your brand "
+            "and scale it across an owned fleet of accounts with zero shoots — "
+            "happy to send 3 demo reels if relevant."
         )
     else:
         step2 = (
-            f"Dropped a 20-sec voice note above on how SoftUGC bridges that short-form gap "
-            f"at competitor scale for brands like {target}."
+            f"Quick context on {target}: at SoftUGC we build a dedicated AI brand character "
+            "and run it across our owned account fleet (183.5M views in 90 days, zero shoots) — "
+            "happy to send 3 demo reels if relevant."
         )
     step3 = EGOBREAK_STEP3_TEXT
     return step1, step2, step3, voice_script_hint

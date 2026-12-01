@@ -1125,13 +1125,14 @@ def test_variant_b_renders_and_persists_all_three_steps_and_never_leaks_variant_
         assert row_b["step2_text"] == expected_b.step2_text
         assert row_b["step3_text"] == expected_b.step3_text
 
-        # Step 2 for both leads: Variant B sends Voice Note FUP (NOT VLAD_STEP2_TEMPLATE / Variant A!)
+        # Step 2 for both leads: Variant B sends calm text-only SoftUGC AI-character/fleet FUP (no fake voice note!)
         sent_log.clear()
         b2 = asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=2, respect_delays=False))
         assert b2["sent"] == 2
         texts_step2 = [item["text"] for item in sent_log]
         assert expected_b.step2_text in texts_step2
-        assert any("voice note" in t.lower() for t in texts_step2)
+        assert all("voice note" not in t.lower() for t in texts_step2)
+        assert any("ai brand character" in t.lower() and "fleet" in t.lower() for t in texts_step2)
 
         # Step 3 for both leads: Variant B sends EGOBREAK_STEP3_TEXT with image_path=None (no Kermit meme!)
         sent_log.clear()

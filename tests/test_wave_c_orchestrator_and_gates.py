@@ -84,9 +84,12 @@ def test_wave_c_leadgen_settings_budget_cap_sources_and_whales_invariants() -> N
     assert DEFAULT_LEADGEN_CONFIG["enrichment"]["daily_budget_cap_usd"] == 25.0
 
     b2b_sources = DEFAULT_LEADGEN_CONFIG["b2b"]["sources"]
-    assert b2b_sources["dexscreener_boosts"] is True
-    assert b2b_sources["rootdata_funded"] is True
+    assert b2b_sources["dexscreener_boosts"] is False
+    assert b2b_sources["rootdata_funded"] is False
     assert b2b_sources["treg_apollo"] is True
+    assert b2b_sources["meta_ads"] is True
+    assert b2b_sources["app_stores"] is True
+    assert b2b_sources["tiktok_shop"] is True
 
     assert DEFAULT_LEADGEN_CONFIG["whales"]["mobile_enrich_min_icp"] == 85
     assert DEFAULT_LEADGEN_CONFIG["whales"]["paid_stars_enabled"] is False
@@ -1260,9 +1263,9 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
         "tma_apps": False,
         "tg_catalog_discovery": False,
         "follower_graph": False,
-        "dexscreener_boosts": True,
+        "dexscreener_boosts": False,
         "rootdata_funded": False,
-        "treg_apollo": False,
+        "treg_apollo": True,
     }
     save_leadgen_config(conn, cfg)
     monkeypatch.setattr(
@@ -1281,7 +1284,7 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
             "category": "Consumer AI",
             "their_angle": "Subscription AI video editor scaling TikTok UGC",
             "segment": "whale",
-            "lead_source": "dexscreener_boosts",
+            "lead_source": "treg_apollo",
             "icp_score": 92,
         },
         {
@@ -1294,7 +1297,7 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
             "category": "AI SaaS",
             "their_angle": "Small utility app",
             "segment": "whale",
-            "lead_source": "dexscreener_boosts",
+            "lead_source": "treg_apollo",
             "icp_score": 82,
         },
         {
@@ -1306,7 +1309,7 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
             "category": "Prop Trading",
             "their_angle": "Funded accounts",
             "segment": "whale",
-            "lead_source": "dexscreener_boosts",
+            "lead_source": "treg_apollo",
             "icp_score": 95,
         },
         {
@@ -1318,12 +1321,25 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
             "website": "https://legacyco.io",
             "their_angle": f"Migrating off {legacy_brand_str}",
             "segment": "whale",
-            "lead_source": "dexscreener_boosts",
+            "lead_source": "treg_apollo",
             "icp_score": 94,
+        },
+        {
+            "id": "t1:meme:5",
+            "name": "Meme Dev",
+            "company": "PepeRocket",
+            "username": "pepe_dev_ok",
+            "tg_handle_verified": True,
+            "website": "https://peperocket.fun",
+            "category": "Memecoin",
+            "their_angle": "Solana pump.fun memecoin launch",
+            "segment": "whale",
+            "lead_source": "dexscreener_boosts",
+            "icp_score": 96,
         },
     ]
 
-    def fake_dex(output_path: Path, seen_path: Path, **_kw: Any) -> dict[str, Any]:
+    def fake_apollo(output_path: Path, seen_path: Path, **_kw: Any) -> dict[str, Any]:
         Path(output_path).write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in batch_rows) + "\n",
             encoding="utf-8",
@@ -1344,7 +1360,7 @@ def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
         conn,
         runner=passthrough_runner,
         max_waves=1,
-        dexscreener_collector_fn=fake_dex,
+        treg_apollo_collector_fn=fake_apollo,
         waterfall_enrich_fn=lambda r, **_kw: dict(r),
         budget_treg_balance_fn=lambda: 20.0,
         budget_monid_balance_fn=lambda: 10.0,
