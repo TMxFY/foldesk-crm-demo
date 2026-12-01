@@ -879,8 +879,17 @@ def _normalize_en_vertical(category: str) -> str:
     return raw
 
 
+def _strip_forbidden_dashes(text: str) -> str:
+    """Replace em-dashes, en-dashes, and double hyphens cleanly (humanizer pass)."""
+    s = re.sub(r"\s*(?:—|–|--+)\s*", ", ", str(text or ""))
+    s = re.sub(r"[ \t]+([,.;:!?])", r"\1", s)
+    s = re.sub(r"([,;:])\s*,+", r"\1", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
+
+
 def _render_x_dm_copy(candidate: Mapping[str, Any]) -> str:
-    """Build @Dre_Ghost_ zero-pitch / SoftUGC peer opener (strictly 0 legacy brand, 0 needy copy, 0 Cyrillic)."""
+    """Build humanized SoftUGC peer opener (0 legacy brand, 0 needy, 0 Cyrillic, 0 em/en/double dashes)."""
     raw_name = str(candidate.get("name") or "").strip()
     first = raw_name.split()[0] if raw_name else ""
     greeting = (
@@ -889,37 +898,35 @@ def _render_x_dm_copy(candidate: Mapping[str, Any]) -> str:
         else "Hey"
     )
 
-    brand = str(candidate.get("company") or "").strip()
+    brand = _strip_forbidden_dashes(str(candidate.get("company") or "").strip())
     if not brand or has_creatoros_brand(brand) or _CYRILLIC_RE.search(brand):
         brand = "your brand"
 
-    vertical = _normalize_en_vertical(str(candidate.get("category") or ""))
+    vertical = _strip_forbidden_dashes(_normalize_en_vertical(str(candidate.get("category") or "")))
 
     fatigue_days = candidate.get("creative_fatigue_days")
-    pain_signal = str(candidate.get("pain_signal") or "").strip()
+    pain_signal = _strip_forbidden_dashes(str(candidate.get("pain_signal") or "").strip())
     if has_creatoros_brand(pain_signal) or _CYRILLIC_RE.search(pain_signal):
         pain_signal = ""
 
     if isinstance(fatigue_days, int) and fatigue_days >= 21:
         text = (
-            f"{greeting} — noticed {brand} has been running the same video angle for {fatigue_days}d. "
-            f"Most {vertical} operators we build a dedicated AI brand character + owned account fleet for at SoftUGC "
-            f"hit a creative volume wall before ad spend caps out. "
-            f"Is scaling fresh short-form volume the bottleneck right now, or something else?"
+            f"{greeting}, noticed {brand} has been running the same video ad for {fatigue_days}d. "
+            f"Most {vertical} teams we work with at SoftUGC hit a creative volume wall before ad spend caps out. "
+            f"Is fresh short-form volume the bottleneck right now, or something else?"
         )
     elif pain_signal:
         snippet = pain_signal[:90].rstrip(" .")
         text = (
-            f"{greeting} — saw your note on {snippet} for {brand}. "
-            f"At SoftUGC we build a dedicated AI character for consumer brands and scale it across an owned fleet of accounts — "
-            f"is keeping daily short-form output consistent the main bottleneck right now, or another lever?"
+            f"{greeting}, saw your note on {snippet} for {brand}. "
+            f"We run SoftUGC, AI short-form production on our owned account network with zero shoots, and see this exact gap a lot. "
+            f"Is keeping daily reels output consistent the main bottleneck right now, or another lever?"
         )
     else:
         text = (
-            f"{greeting} — looked at {brand}'s short-form output. "
-            f"Most {vertical} founders we build a dedicated AI brand character + owned account fleet for at SoftUGC "
-            f"tell me scaling daily reels without shoot overhead is the real bottleneck — "
-            f"is that where you're hitting it, or is organic video not a focus rn?"
+            f"{greeting}, looked at {brand}'s short-form output. "
+            f"Most {vertical} founders we talk to at SoftUGC say scaling daily reels without shoot overhead is the real bottleneck. "
+            f"Is that where you're hitting it, or is organic video not a focus rn?"
         )
 
     if has_creatoros_brand(text):
@@ -928,6 +935,8 @@ def _render_x_dm_copy(candidate: Mapping[str, Any]) -> str:
         raise ValueError("Anti-Needy guardrail violation in X DM copy")
     if _CYRILLIC_RE.search(text):
         raise ValueError("Language guardrail violation: Cyrillic detected in English X DM copy")
+    if any(tok in text for tok in ("—", "–", "--")):
+        raise ValueError("Dash guardrail violation: em-dash/en-dash/double-hyphen forbidden in X DM copy")
     return text
 
 

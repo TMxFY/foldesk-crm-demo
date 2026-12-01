@@ -558,7 +558,7 @@ def is_cold_email_enabled() -> bool:
 
 
 def _is_wa_cold_phone_eligible(phone: str | None) -> bool:
-    """Return True iff `phone` is non-empty and NOT a cold-blocked US/NANPA (+1) number."""
+    """Return True iff `phone` is non-empty and allowed for cold WA (now includes +1 US unless CRMTG_BLOCK_US_COLD_WA=1)."""
     raw = str(phone or "").strip()
     if not raw:
         return False
@@ -579,6 +579,8 @@ def _is_wa_cold_phone_eligible(phone: str | None) -> bool:
             break
         if not digits:
             return False
+        if str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() not in ("1", "true", "yes", "on"):
+            return True
         compact = re.sub(r"[\s\-().]+", "", raw)
         has_plus_one = compact.startswith(("+1", "+001", "+0111"))
         is_nanpa = (len(digits) == 11 and digits.startswith("1")) or (

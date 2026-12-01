@@ -236,15 +236,16 @@ def _build_default_10s_script(candidate: Mapping[str, Any]) -> str:
     company = str(candidate.get("company") or candidate.get("brand") or "your brand").strip()
     hook = str(candidate.get("product_hook") or candidate.get("their_angle") or "").strip()
     if hook:
+        clean_hook = re.sub(r"\s*(?:—|–|--+)\s*", ", ", hook[:90])
         script = (
-            f"[0-3s Hook] Stop scrolling if you're looking at {company} — {hook[:90]}.\n"
-            f"[3-7s Visual] Dedicated AI brand character in a native 9:16 UGC cut built for fleet scaling.\n"
-            f"[7-10s Proof] Produced via SoftUGC AI character & account-fleet pipeline (10s micro-demo)."
+            f"[0-3s Hook] Stop scrolling if you're looking at {company}: {clean_hook}.\n"
+            f"[3-7s Visual] Native 9:16 UGC product cut built for mass short-form testing.\n"
+            f"[7-10s Proof] Produced via SoftUGC AI short-form pipeline (10s custom micro-demo)."
         )
     else:
         script = (
             f"[0-3s Hook] Why {company} stands out in your feed right now.\n"
-            f"[3-7s Visual] Dedicated AI brand character in a native 9:16 showcase highlighting the hero product.\n"
+            f"[3-7s Visual] Native 9:16 creator showcase highlighting the hero product.\n"
             f"[7-10s Proof] Custom 10s SoftUGC micro-demo sample built for manual preview."
         )
     return script

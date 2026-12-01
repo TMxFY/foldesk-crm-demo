@@ -483,7 +483,9 @@ def test_tier1_mobile_gate_blocks_expensive_mobile_below_icp_85() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_waha_wiring_skips_us_and_verifies_non_us_phones() -> None:
+def test_waha_wiring_skips_us_and_verifies_non_us_phones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     waha_calls: list[str] = []
 
     def spy_waha(phone: str) -> dict[str, Any]:
@@ -494,7 +496,8 @@ def test_waha_wiring_skips_us_and_verifies_non_us_phones() -> None:
             return {"phone": phone, "exists": False, "jid": "", "checked": True, "error": ""}
         return {"phone": phone, "exists": None, "jid": "", "checked": False, "error": "waha_unreachable"}
 
-    # 1) US +1 phone -> WAHA NEVER called, wa_skipped_us=True, wa_verified=False, no fabricated whatsapp
+    # 1) US +1 phone: unblocked by default for WAHA, and strictly skipped when CRMTG_BLOCK_US_COLD_WA=1
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
     out_us = contact_waterfall.enrich_lead_contacts(
         {
             "id": "us_lead",
@@ -512,6 +515,25 @@ def test_waha_wiring_skips_us_and_verifies_non_us_phones() -> None:
     assert out_us["wa_skipped_us"] is True
     assert out_us["wa_verified"] is False
     assert not out_us.get("whatsapp")
+
+    # With default WAHA mode (CRMTG_BLOCK_US_COLD_WA unset), +1 IS verified on WAHA when registered
+    monkeypatch.delenv("CRMTG_BLOCK_US_COLD_WA", raising=False)
+    out_us_open = contact_waterfall.enrich_lead_contacts(
+        {
+            "id": "us_lead_open",
+            "company": "USBrand",
+            "project_url": "https://usbrand.com",
+            "phone": "+14155550199",
+            "icp_score": 90,
+        },
+        allow_paid_tier2=False,
+        http_get_fn=_empty_http,
+        tg_bridge_fn=lambda r: r,
+        waha_check_fn=lambda p: {"phone": p, "exists": True, "jid": "14155550199@c.us", "checked": True, "error": ""},
+    )
+    assert not out_us_open.get("wa_skipped_us")
+    assert out_us_open["wa_verified"] is True
+    assert out_us_open["whatsapp"] == "https://wa.me/14155550199"
 
     # 2) GCC +971 phone -> WAHA called, exists=True -> wa_verified=True + wa_jid + whatsapp URL
     out_gcc = contact_waterfall.enrich_lead_contacts(

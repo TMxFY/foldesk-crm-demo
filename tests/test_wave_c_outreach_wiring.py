@@ -414,17 +414,14 @@ def test_preflight_contact_requirements_zero_stars_reroute_and_premium_routing(
         by_email = {item["email"]: item for item in q_items}
         assert "whatsapp" in by_email["founder@starsbrand.io"]["fallback_channels"]
         assert "email_backlog" in by_email["founder@starsbrand.io"]["fallback_channels"]
-        # US +1 phone + email paid-stars lead NEVER routes to cold WhatsApp -> bridge enrichment + email_backlog
+        # US +1 phone is now unblocked by default for WAHA (unless CRMTG_BLOCK_US_COLD_WA=1)
         stars_us_row = as_dict(
             conn.execute("SELECT * FROM campaign_recipients WHERE id = ?", (r_stars_us,)).fetchone()
         )
         assert stars_us_row["status"] == "failed"
         assert stars_us_row["error_text"] == TG_PAID_STARS_REROUTED_ERROR
-        assert "whatsapp" not in by_email["founder@usstars.io"]["fallback_channels"]
-        assert by_email["founder@usstars.io"]["fallback_channels"] == [
-            "messenger_bridge_enrichment",
-            "email_backlog",
-        ]
+        assert "whatsapp" in by_email["founder@usstars.io"]["fallback_channels"]
+        assert "email_backlog" in by_email["founder@usstars.io"]["fallback_channels"]
         ev = conn.execute(
             "SELECT * FROM lead_events WHERE lead_id = ? AND event_type = ?",
             (lead_stars, TG_PAID_STARS_REROUTED_ERROR),
@@ -1125,14 +1122,16 @@ def test_variant_b_renders_and_persists_all_three_steps_and_never_leaks_variant_
         assert row_b["step2_text"] == expected_b.step2_text
         assert row_b["step3_text"] == expected_b.step3_text
 
-        # Step 2 for both leads: Variant B sends calm text-only SoftUGC AI-character/fleet FUP (no fake voice note!)
+        # Step 2 for both leads: Variant B sends calm text-only SoftUGC owned-account-network FUP (no voice note, no AI character, no dashes)
         sent_log.clear()
         b2 = asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=2, respect_delays=False))
         assert b2["sent"] == 2
         texts_step2 = [item["text"] for item in sent_log]
         assert expected_b.step2_text in texts_step2
         assert all("voice note" not in t.lower() for t in texts_step2)
-        assert any("ai brand character" in t.lower() and "fleet" in t.lower() for t in texts_step2)
+        assert all("ai character" not in t.lower() and "ai brand character" not in t.lower() for t in texts_step2)
+        assert all("—" not in t and "–" not in t and "--" not in t for t in texts_step2)
+        assert any("owned account network" in t.lower() for t in texts_step2)
 
         # Step 3 for both leads: Variant B sends EGOBREAK_STEP3_TEXT with image_path=None (no Kermit meme!)
         sent_log.clear()

@@ -302,6 +302,8 @@ def _is_us_phone_for_wa(raw_phone: Any) -> bool:
         blocked, _reason = is_us_cold_wa_blocked(phone)
         return bool(blocked)
     except Exception:
+        if str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() not in ("1", "true", "yes", "on"):
+            return False
         digits = re.sub(r"\D", "", phone)
         return len(digits) == 11 and digits.startswith("1")
 

@@ -161,13 +161,16 @@ def test_build_egobreak_whale_sequence_creative_fatigue_and_cadence() -> None:
     assert has_needy_language(s1) == []
     assert check_copy_language(s1, "en")[0] is True
 
-    # Step 2: Day 2/3 calm 1-line text-only follow-up (NO fake voice note!) pitching AI brand character + fleet
+    # Step 2: Day 2/3 calm 1-line text-only follow-up (NO fake voice note, NO AI character, NO em/en/double dashes)
     s2 = seq.step2_text
     assert "\n" not in s2
     assert "softugc" in s2.lower()
-    assert "ai brand character" in s2.lower() or "ai character" in s2.lower()
-    assert "fleet" in s2.lower()
+    assert "owned account network" in s2.lower()
+    assert "ai character" not in s2.lower() and "ai brand character" not in s2.lower()
     assert "voice note" not in s2.lower()
+    assert "—" not in s2 and "–" not in s2 and "--" not in s2
+    assert "—" not in seq.step1_text and "–" not in seq.step1_text and "--" not in seq.step1_text
+    assert "—" not in seq.step3_text and "–" not in seq.step3_text and "--" not in seq.step3_text
     assert has_needy_language(s2) == []
     assert check_copy_language(s2, "en")[0] is True
     assert seq.steps[1].send_as_voice is False
@@ -261,7 +264,7 @@ def test_egobreak_blocks_needy_overrides_and_keeps_whale_mass_intact() -> None:
             custom_step_templates={"step3": VLAD_STEP3_TEXT},
         )
 
-    # Variant A (whale_mass) stays text-only with Story pre-warm + AI brand character & fleet pitch
+    # Variant A (whale_mass) uses proven owned-account-network SoftUGC pitch (zero AI character, zero em/en/double dashes)
     seq_a = build_outreach_sequence(
         {"company": "Kalshi", "category": "Fintech", "segment": "whale"},
         copy_profile="whale_mass",
@@ -270,8 +273,10 @@ def test_egobreak_blocks_needy_overrides_and_keeps_whale_mass_intact() -> None:
     assert seq_a.copy_profile == "whale_mass"
     assert seq_a.variant_key == "A"
     assert WHALE_PITCH_TEXT in seq_a.step1_text
-    assert "dedicated AI character" in seq_a.step1_text
-    assert "fleet of accounts" in seq_a.step1_text
+    assert "owned account network" in seq_a.step1_text
+    assert "ai character" not in seq_a.step1_text.lower()
+    assert "—" not in seq_a.step1_text and "–" not in seq_a.step1_text and "--" not in seq_a.step1_text
+    assert "—" not in seq_a.step2_text and "–" not in seq_a.step2_text and "--" not in seq_a.step2_text
     assert seq_a.step3_text == VLAD_STEP3_TEXT
     assert seq_a.step3_image_url == VLAD_STEP3_IMAGE_URL
     assert seq_a.prewarm_story is True
