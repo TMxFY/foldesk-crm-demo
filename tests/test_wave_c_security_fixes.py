@@ -471,6 +471,7 @@ def test_whatsapp_463_cooldown_persists_and_survives_gateway_restart(tmp_path: P
 
 def test_whatsapp_us_plus1_blocks_international_exit_prefix_bypasses(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
     us_bypass_variants = (
         "+14155550199",
         "14155550199",
@@ -513,6 +514,7 @@ def test_whatsapp_us_plus1_blocks_international_exit_prefix_bypasses(tmp_path: P
 
 def test_whatsapp_csw_fails_closed_on_null_sent_at_and_cross_account(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
     db_path = tmp_path / "wa_csw_failclosed.db"
     conn = connect(db_path)
     init_db(conn)

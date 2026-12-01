@@ -260,8 +260,9 @@ def test_us_plus_one_phone_strictly_never_routes_to_whatsapp_non_us(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CRMTG_COLD_EMAIL_ENABLED", raising=False)
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
 
-    # 1) US phone + X handle -> falls back to x_dm_sidecar
+    # 1) When CRMTG_BLOCK_US_COLD_WA=1, US phone + X handle falls back to x_dm_sidecar
     r_x = contact_waterfall.resolve_preferred_outreach_route(
         {**us_fields, "x_handle": "@Dre_Ghost_", "work_email": "founder@usbrand.com"}
     )
@@ -436,13 +437,15 @@ def test_enrich_lead_contacts_wires_outreach_route_across_all_branches(
     assert out_wa["needs_messenger_bridge"] is False
     assert out_wa["route_target"] == "+971509998877"
 
-    # C) US +1 phone (including +001 exit prefix) skips WAHA & routes to x_dm_sidecar
+    # C) With opt-in CRMTG_BLOCK_US_COLD_WA=1, US +1 phone (including +001) skips WAHA & routes to x_dm_sidecar;
+    #    with default unblocked WAHA mode, WA-verified +1 routes cleanly to whatsapp_non_us
     waha_calls: list[str] = []
 
     def spy_waha(phone: str) -> dict[str, Any]:
         waha_calls.append(phone)
         return {"phone": phone, "exists": True, "jid": f"{phone.lstrip('+')}@c.us", "checked": True, "error": ""}
 
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
     out_us_x = contact_waterfall.enrich_lead_contacts(
         {
             "id": "e2e_us_x",
@@ -463,6 +466,7 @@ def test_enrich_lead_contacts_wires_outreach_route_across_all_branches(
     assert out_us_x["channel_route"] == "x_dm_sidecar"
     assert out_us_x["route_target"] == "@Dre_Ghost_"
     assert out_us_x["needs_messenger_bridge"] is False
+    monkeypatch.delenv("CRMTG_BLOCK_US_COLD_WA", raising=False)
 
     # D) Email-only via treg cascade: Cold Email OFF -> email_backlog + needs_messenger_bridge=True
     def treg_email_only(ep: str, **kw: Any) -> dict[str, Any]:

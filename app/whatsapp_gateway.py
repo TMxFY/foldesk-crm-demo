@@ -117,12 +117,12 @@ def is_us_cold_wa_blocked(
     phone: str,
     *,
     active_inbound_csw: bool = False,
+    enforce_meta_131049: bool | None = None,
 ) -> tuple[bool, str]:
-    """Strictly block cold WhatsApp outbound to +1 US/NANPA numbers (Meta Error 131049, Apr 1 2025).
+    """Check cold WhatsApp outbound policy for +1 US/NANPA numbers.
 
-    Strips leading 00 / +00 / 011 / +011 international exit prefixes (including whitespace-separated
-    forms like ``00 1 ...``, ``+001...``, ``011 1 ...``) before checking NANPA +1.
-    Allows non-US geos (GCC/MENA, EU, UK, LATAM, CIS) or explicit active inbound CSW replies.
+    Unblocked by default for WAHA / WhatsApp Web (`CRMTG_BLOCK_US_COLD_WA=0`, returns ``allowed_us_waha_unblocked``).
+    Set ``CRMTG_BLOCK_US_COLD_WA=1`` or ``enforce_meta_131049=True`` if strict Meta Cloud API 131049 blocking is needed.
     """
     raw = str(phone or "").strip()
     digits = _normalize_wa_e164_digits(raw)
@@ -143,6 +143,14 @@ def is_us_cold_wa_blocked(
 
     if active_inbound_csw:
         return False, "allowed_active_inbound_csw"
+
+    should_enforce = (
+        bool(enforce_meta_131049)
+        if enforce_meta_131049 is not None
+        else str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() in ("1", "true", "yes", "on")
+    )
+    if not should_enforce:
+        return False, "allowed_us_waha_unblocked"
 
     return True, "blocked_us_nanpa_meta_131049"
 

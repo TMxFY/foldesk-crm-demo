@@ -362,13 +362,19 @@ def test_warmbly_webhooks_trigger_global_stop_across_tg_wa_x_email_trojan(tmp_pa
 
 def test_whatsapp_us_plus1_cold_block_and_csw_allowance(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    monkeypatch.delenv("CRMTG_BLOCK_US_COLD_WA", raising=False)
 
-    # Unit matrix: +1 US/NANPA blocked for cold, non-US allowed, CSW reply allowed
-    assert is_us_cold_wa_blocked("+14155550199")[0] is True
-    assert is_us_cold_wa_blocked("+1 (212) 555-0144")[0] is True
-    assert is_us_cold_wa_blocked("14155550199")[0] is True
-    assert is_us_cold_wa_blocked("0014155550199")[0] is True
-    assert is_us_cold_wa_blocked("+14155550199", active_inbound_csw=True) == (
+    # Default WAHA mode: +1 US/NANPA is UNBLOCKED; opt-in Meta 131049 flag still enforces strict block
+    assert is_us_cold_wa_blocked("+14155550199") == (False, "allowed_us_waha_unblocked")
+    assert is_us_cold_wa_blocked("+1 (212) 555-0144")[0] is False
+    assert is_us_cold_wa_blocked("+14155550199", enforce_meta_131049=True) == (
+        True,
+        "blocked_us_nanpa_meta_131049",
+    )
+    assert is_us_cold_wa_blocked("+1 (212) 555-0144", enforce_meta_131049=True)[0] is True
+    assert is_us_cold_wa_blocked("14155550199", enforce_meta_131049=True)[0] is True
+    assert is_us_cold_wa_blocked("0014155550199", enforce_meta_131049=True)[0] is True
+    assert is_us_cold_wa_blocked("+14155550199", active_inbound_csw=True, enforce_meta_131049=True) == (
         False,
         "allowed_active_inbound_csw",
     )
@@ -388,13 +394,22 @@ def test_whatsapp_us_plus1_cold_block_and_csw_allowance(tmp_path: Path, monkeypa
     )
     gw = WhatsAppGateway(client_factory=factory, db_path=db_path)
 
-    # Cold outbound to +1 MUST fail BEFORE checking WA or sending
+    # Default WAHA mode ALLOWS cold outbound to +1 US numbers
+    rec_us = asyncio.run(
+        gw.send_message(str(sess), "+14155550199", "Hey, SoftUGC outreach", simulate_typing=False)
+    )
+    assert rec_us["external_message_id"]
+    assert len(records["sent_messages"]) == 1
+
+    # Opt-in Meta 131049 env flag (CRMTG_BLOCK_US_COLD_WA=1) blocks cold +1 BEFORE checking WA or sending
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
+    before_checks = len(records["checked_numbers"])
     with pytest.raises(GatewayError, match=r"131049|US/NANPA|\+1"):
         asyncio.run(gw.send_message(str(sess), "+14155550199", "Hey, cold pitch", simulate_typing=False))
-    assert records["checked_numbers"] == []
-    assert records["sent_messages"] == []
+    assert len(records["checked_numbers"]) == before_checks
+    assert len(records["sent_messages"]) == 1
 
-    # Active inbound CSW reply to +1 IS allowed (explicit flag or recent inbound history)
+    # Active inbound CSW reply to +1 IS allowed even when CRMTG_BLOCK_US_COLD_WA=1
     rec_csw = asyncio.run(
         gw.send_message(
             str(sess),
@@ -405,14 +420,14 @@ def test_whatsapp_us_plus1_cold_block_and_csw_allowance(tmp_path: Path, monkeypa
         )
     )
     assert rec_csw["external_message_id"]
-    assert len(records["sent_messages"]) == 1
+    assert len(records["sent_messages"]) == 2
 
     # Non-US (UAE GCC) cold outbound IS allowed
     rec_gcc = asyncio.run(
         gw.send_message(str(sess), "+971501234567", "Hey from SoftUGC", simulate_typing=False)
     )
     assert rec_gcc["external_message_id"]
-    assert len(records["sent_messages"]) == 2
+    assert len(records["sent_messages"]) == 3
 
     asyncio.run(gw.close_all())
     conn.close()
@@ -610,15 +625,15 @@ def test_x_dm_worker_candidates_preview_caps_proxy_and_fail_closed(tmp_path: Pat
     assert "already_sent" not in handles
     assert len(cands) == 21  # 1 DB + 20 JSONL
 
-    # Rule 5 preview (default 5, @Dre_Ghost_ zero-pitch SoftUGC, 0 legacy brand, 0 needy, 0 Cyrillic)
+    # Rule 5 preview (default 5, humanized SoftUGC, 0 legacy brand, 0 needy, 0 Cyrillic, 0 AI character, 0 dashes)
     previews = build_x_dm_preview(cands)
     assert len(previews) == 5
     for p in previews:
         assert p["has_legacy_brand"] is False
         assert p["has_needy_language"] is False
         assert "SoftUGC" in p["dm_text"]
-        assert "dedicated AI" in p["dm_text"]
-        assert "fleet" in p["dm_text"].lower()
+        assert "ai character" not in p["dm_text"].lower() and "ai brand character" not in p["dm_text"].lower()
+        assert "—" not in p["dm_text"] and "–" not in p["dm_text"] and "--" not in p["dm_text"]
         assert "28d" in previews[0]["dm_text"]  # highest ICP FatigueBrand cites 28d fatigue
 
     # Russian categories & Cyrillic pain signals NEVER leak into English X DM copy

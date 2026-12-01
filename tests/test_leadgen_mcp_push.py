@@ -27,18 +27,19 @@ def db_conn(tmp_path):
 
 
 def test_micro_ping_first_touch_with_personal_name_and_filters():
-    # 1. Valid English first name + company
+    # 1. Valid English first name + company (zero em-dash/en-dash/double-hyphen)
     ping_with_name = micro_ping_first_touch("Alex Rivera", "ClipForge", category="SaaS")
-    assert ping_with_name.startswith("Hey Alex, saw ClipForge —")
+    assert ping_with_name.startswith("Hey Alex, saw ClipForge,")
+    assert "—" not in ping_with_name and "–" not in ping_with_name and "--" not in ping_with_name
     assert "organic IG/TikTok reels" in ping_with_name
     assert len(ping_with_name) <= 120
     assert "\n" not in ping_with_name
     assert "http" not in ping_with_name.lower()
     assert "183.5" not in ping_with_name
 
-    # 2. Empty name -> clean "Hey, saw <Company> — ..."
+    # 2. Empty name -> clean "Hey, saw <Company>, ..."
     ping_no_name = micro_ping_first_touch("", "ClipForge")
-    assert ping_no_name.startswith("Hey, saw ClipForge —")
+    assert ping_no_name.startswith("Hey, saw ClipForge,")
     assert len(ping_no_name) <= 120
 
     # 3. Brand/role words or placeholders in `name` must NOT be treated as a personal first name
@@ -53,7 +54,7 @@ def test_micro_ping_first_touch_with_personal_name_and_filters():
         "U+0048",
     ):
         msg = micro_ping_first_touch(non_person, "ClipForge", site="https://clipforge.ai")
-        assert msg.startswith("Hey, saw ClipForge —"), f"Failed to filter non-person {non_person!r}: {msg}"
+        assert msg.startswith("Hey, saw ClipForge,"), f"Failed to filter non-person {non_person!r}: {msg}"
         assert "[" not in msg and "]" not in msg
         assert len(msg) <= 120
 
@@ -88,7 +89,7 @@ def test_build_lead_payload_micro_ping_vs_full_mode():
     assert payload_ping["username"] == "alex_founder"
     assert payload_ping["company"] == "ScreenStudio"
     assert len(payload_ping["step1_text"]) <= 120
-    assert payload_ping["step1_text"].startswith("Hey, saw ScreenStudio —")
+    assert payload_ping["step1_text"].startswith("Hey, saw ScreenStudio,")
     assert "183.5M" not in payload_ping["step1_text"]
     assert "183.5M" in payload_ping["step2_text"]
     assert "13 to 40x" in payload_ping["step2_text"] or "13-40x" in payload_ping["step2_text"]
@@ -135,7 +136,7 @@ def test_load_leads_from_jsonl_and_pack_tab_filters_ru(tmp_path):
     lead = loaded[0]
     assert lead["username"] == "sarah_pulsenote"
     assert lead["company"] == "PulseNote AI"
-    assert lead["step1_text"].startswith("Hey Sarah, saw PulseNote AI —")
+    assert lead["step1_text"].startswith("Hey Sarah, saw PulseNote AI,")
     assert "183.5M" in lead["step2_text"]
     assert lead["step3_text"]
 
@@ -169,7 +170,7 @@ def test_push_leads_via_mcp_local_and_http_mock_and_fallback(db_conn):
     rec = camp["recipients"][0]
     assert rec["username"] == "david_hyperclip"
     assert rec["company"] == "HyperClip"
-    assert rec["step1_text"].startswith("Hey David, saw HyperClip —")
+    assert rec["step1_text"].startswith("Hey David, saw HyperClip,")
     assert "183.5M" in rec["step2_text"]
     assert rec["step3_text"]
 

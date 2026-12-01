@@ -21,9 +21,9 @@ REVSHARE_OFFER_TEXT = (
     "Want to see 3 example reels for your brand, to check how it could work for you?"
 )
 WHALE_PITCH_TEXT = (
-    "We run SoftUGC: we build a dedicated AI character for your brand and scale a fleet of accounts "
-    "across our owned account network, delivering 183.5M views in 90 days and 1 500+ reels/mo "
-    "with zero shoots, 13-40x cheaper than standard clippers."
+    "We run SoftUGC: full-scale AI short-form mass production on our owned account network, "
+    "delivering 183.5M views in 90 days and 1 500+ reels/mo with zero shoots, "
+    "13-40x cheaper than standard clippers."
 )
 WHALE_CTA_TEMPLATE = "Want to see 3 demo reels for {brand}?"
 WHALE_OFFER_TEXT = (
@@ -505,18 +505,18 @@ def micro_ping_first_touch(
     first_name = _extract_personal_first_name(name, comp)
     if first_name:
         msg = (
-            f"Hey {first_name}, saw {comp} — are you already running organic "
+            f"Hey {first_name}, saw {comp}, are you already running organic "
             f"IG/TikTok reels for it, or mostly focusing on product?"
         )
         if len(msg) > 120:
-            msg = f"Hey {first_name}, saw {comp} — running organic IG/TikTok reels yet, or focused on product?"
+            msg = f"Hey {first_name}, saw {comp}, running organic IG/TikTok reels yet, or focused on product?"
     else:
         msg = (
-            f"Hey, saw {comp} — are you already running organic "
+            f"Hey, saw {comp}, are you already running organic "
             f"IG/TikTok reels for it, or mostly focusing on product?"
         )
         if len(msg) > 120:
-            msg = f"Hey, saw {comp} — running organic IG/TikTok reels yet, or mostly focused on product?"
+            msg = f"Hey, saw {comp}, running organic IG/TikTok reels yet, or mostly focused on product?"
     return msg[:120].strip()
 
 
@@ -772,11 +772,24 @@ def normalize_tg_handle(raw: Any, *, strict: bool = False) -> str:
     return text
 
 
-def sanitize_copy_text(text: str) -> str:
-    """Normalize line endings and scrub any legacy brand token to SoftUGC."""
+_DASH_REPL_RE = re.compile(r"\s*(?:—|–|--+)\s*")
+
+
+def humanize_outreach_copy(text: str) -> str:
+    """Humanizer pass: eliminate all em-dashes, en-dashes, and double hyphens while preserving natural punctuation."""
     s = str(text or "").replace("\u2028", "\n").replace("\r\n", "\n")
-    s = _LEGACY_BRAND_RE.sub("SoftUGC", s)
-    return s.strip()
+    s = _DASH_REPL_RE.sub(", ", s)
+    s = re.sub(r"[ \t]+([,.;?!])", r"\1", s)
+    s = re.sub(r"([,;:])\s*,+", r"\1", s)
+    s = re.sub(r"([.!?])\s*,", r"\1", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return "\n".join(line.strip() for line in s.split("\n")).strip()
+
+
+def sanitize_copy_text(text: str) -> str:
+    """Normalize line endings, humanize punctuation (zero em/en/double dashes), and scrub legacy brand."""
+    s = _LEGACY_BRAND_RE.sub("SoftUGC", str(text or ""))
+    return humanize_outreach_copy(s)
 
 
 def normalize_provider(provider: str | None = None) -> Literal["telegram", "whatsapp"]:
@@ -1230,7 +1243,7 @@ def _infer_egobreak_gap_and_bottleneck(
         or re.search(r"\b(?:d2c|dtc|e-?com(?:merce)?|shopify|tiktok\s*shop|skincare|beauty|supplement|physical\s+product)\b", blob)
     ):
         return (
-            f"Looked at {target}'s Reels and TikTok cadence — daily volume looks light compared to what consumer brands need to compound right now.",
+            f"Looked at {target}'s Reels and TikTok cadence, and daily volume looks light compared to what consumer brands need to compound right now.",
             "waiting weeks on product seeding and creator shoots bottlenecks daily short-form volume",
         )
     if (
@@ -1239,21 +1252,21 @@ def _infer_egobreak_gap_and_bottleneck(
         or re.search(r"\b(?:crypto|web3|defi|dex|token|wallet|protocol|ton|tma|mini\s*app|on-?chain)\b", blob)
     ):
         return (
-            f"Looked at {target}'s footprint outside X and Telegram — short-form video discovery looks pretty light right now.",
+            f"Looked at {target}'s footprint outside X and Telegram. Short-form video discovery looks pretty light right now.",
             "breaking out of the same crypto-native crowd without leaning on one-day KOL spikes is the hard part",
         )
     if re.search(r"\b(?:prop\s*trad|prop\s*firm|funded\s+trader|fintech|igaming|broker|trading|payment|neobank)\b", blob):
         return (
-            f"Looked at {target}'s organic short-form channels — output looks thin relative to how tight paid acquisition has gotten in the category.",
+            f"Looked at {target}'s organic short-form channels. Output looks thin relative to how tight paid acquisition has gotten in the category.",
             "keeping consistent organic acquisition flowing without relying on fragile ad accounts is where growth stalls",
         )
     if re.search(r"\b(?:gcc|mena|dubai|uae|riyadh|ksa|saudi|qatar|kuwait)\b", blob):
         return (
-            f"Looked at {target}'s short-form video presence across TikTok and Snapchat — cadence looks lighter than the brand's actual footprint.",
+            f"Looked at {target}'s short-form video presence across TikTok and Snapchat, and cadence looks lighter than the brand's actual footprint.",
             "maintaining daily short-form output without slow studio production is the main drag",
         )
     return (
-        f"Looked at {target}'s organic short-form presence — output looks pretty thin compared to the product itself.",
+        f"Looked at {target}'s organic short-form presence. Output looks pretty thin compared to the product itself.",
         "producing enough daily short-form volume to actually compound organic acquisition is where teams stall",
     )
 
@@ -1313,22 +1326,20 @@ def _build_whale_egobreak_steps(
 
     step1 = (
         f"{greeting}\n\n"
-        f"{observation} Most founders at your scale tell me {bottleneck} "
-        "— is that where you're hitting it, or something else?"
+        f"{observation} Most founders at your scale tell me {bottleneck}. "
+        "Is that where you're hitting it, or something else?"
     )
 
     voice_script_hint = ""
     if provider == "whatsapp":
         step2 = (
-            f"Quick context on {target}: at SoftUGC we build a dedicated AI character for your brand "
-            "and scale it across an owned fleet of accounts with zero shoots — "
-            "happy to send 3 demo reels if relevant."
+            f"Quick context on {target}: we run SoftUGC, full-scale AI short-form production "
+            "on our owned account network with zero shoots. Happy to send 3 demo reels if relevant."
         )
     else:
         step2 = (
-            f"Quick context on {target}: at SoftUGC we build a dedicated AI brand character "
-            "and run it across our owned account fleet (183.5M views in 90 days, zero shoots) — "
-            "happy to send 3 demo reels if relevant."
+            f"Quick context on {target}: we run SoftUGC, full-scale AI short-form production "
+            "on our owned account network (183.5M views in 90 days, zero shoots). Happy to send 3 demo reels if relevant."
         )
     step3 = EGOBREAK_STEP3_TEXT
     return step1, step2, step3, voice_script_hint
@@ -2177,10 +2188,10 @@ VLAD_SONNET_SYSTEM_PROMPT = (
     "1. \"pain\": 2 short, concrete sentences in English. If \"brand\" is non-empty, start with \"Saw <brand>.\" "
     "(if \"brand\" is empty, start with \"Came across what you're building.\"). Diagnose the REAL acquisition/distribution "
     "bottleneck specific to THIS exact product (from what_they_do & website) - never paste their bio/slogan back verbatim, "
-    "never compliment them, NO em-dashes (— or –), NO placeholders, NO \"(generated)\" label, ZERO Cyrillic.\n"
+    "never compliment them, NO em-dashes (— or –) or double hyphens (--), NO placeholders, NO \"(generated)\" label, ZERO Cyrillic.\n"
     "2. \"pitch\": 2 short sentences in English presenting SoftUGC lightly tailored to how organic AI short-form video + "
     "our owned account network drives their specific funnel. MUST keep exact facts: \"SoftUGC\", \"183.5M views in 90 days\", "
-    "\"no shoots\", \"13 to 40x less than standard clippers\". NO em-dashes (— or –).\n"
+    "\"no shoots\", \"13 to 40x less than standard clippers\". NO em-dashes (— or –) or double hyphens (--).\n"
     "3. \"audience\": pick the single most accurate noun for their end customers from STRICTLY "
     "[\"buyers\", \"students\", \"users\", \"players\", \"listeners\"].\n\n"
     "Return ONLY a valid JSON array: [{\"i\": 0, \"pain\": \"...\", \"pitch\": \"...\", \"audience\": \"users\"}, ...]"
@@ -2196,7 +2207,7 @@ WHALE_SONNET_SYSTEM_PROMPT = (
     "(or \"Came across what you're building.\" if brand is empty) and diagnose their real short-form scale bottleneck.\n"
     "3. \"pitch\": 2 short sentences in English pitching SoftUGC mass AI short-form production. MUST keep exact facts: "
     "\"SoftUGC\", \"183.5M views in 90 days\", \"owned account network\", \"1 500+ reels/mo\", "
-    "\"13-40x cheaper than standard clippers\". NO em-dashes (— or –), NO placeholders, ZERO Cyrillic.\n"
+    "\"13-40x cheaper than standard clippers\". NO em-dashes (— or –) or double hyphens (--), NO placeholders, ZERO Cyrillic.\n"
     "4. \"audience\": pick one of [\"buyers\", \"students\", \"users\", \"players\", \"listeners\"].\n\n"
     "Return ONLY a valid JSON array: [{\"i\": 0, \"pain\": \"...\", \"pitch\": \"...\", \"audience\": \"users\"}, ...]"
 )
@@ -2208,14 +2219,14 @@ VACANCY_RU_SYSTEM_PROMPT = (
     "2. Позиционирование: строим систему лидгена (короткие ролики + воронка), не разовый фриланс.\n"
     "3. Обязательно упомяни кейс 183,5 млн просмотров за 90 дней, поток до 90 роликов/мес, "
     "ссылку на витрину showcase_url и предложение начать с теста (без цены $80-100 в Step 1).\n"
-    "4. НЕ используй длинные тире (— и –) и устаревшие бренды.\n"
+    "4. НЕ используй длинные тире (— и –) или двойные дефисы (--) и устаревшие бренды.\n"
     "Верни ТОЛЬКО JSON массив: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"users\"}, ...]"
 )
 
 VACANCY_EN_SYSTEM_PROMPT = (
     "You write concise business outreach replies to EN video/content vacancies and client reels inquiries for SoftUGC.\n"
     "Rules:\n"
-    "1. English only, ZERO Cyrillic, NO em-dashes (— or –), NO revshare/CPA.\n"
+    "1. English only, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO revshare/CPA.\n"
     "2. Position SoftUGC as a full short-form leadgen system (AI UGC reels + funnel), mention 183.5M views in 90 days, "
     "up to 90 reels/mo, include showcase_url, and offer a small test batch (save $80-100 pricing details for Step 2).\n"
     "Return ONLY a valid JSON array: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"users\"}, ...]"
@@ -2224,7 +2235,7 @@ VACANCY_EN_SYSTEM_PROMPT = (
 RU_EXPERT_SYSTEM_PROMPT = (
     "Ты пишешь мягкое личное первое сообщение в Telegram от Тима (Tim RbM) российскому эксперту про продюсирование.\n"
     "Правила:\n"
-    "1. Строго на русском языке, тёплый личный тон без канцелярита и длинных тире (— и –).\n"
+    "1. Строго на русском языке, тёплый личный тон без канцелярита, длинных тире (— и –) и двойных дефисов (--).\n"
     "2. НЕ называй цену/фикс 100-300K ₽ и проценты в холодном первом сообщении.\n"
     "3. Коротко отметь подачу/экспертизу, предложи выстроить продюсирование и контент-воронку под ключ и созвониться на 15 минут.\n"
     "Верни ТОЛЬКО JSON массив: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"buyers\"}, ...]"
@@ -2235,14 +2246,14 @@ SOCIAL_MANUAL_BRIDGE_SYSTEM_PROMPT = (
     "Rules:\n"
     "1. Strictly ONE line (no newlines), matching the requested language ('en', 'ru', or 'ar').\n"
     "2. Ask whether WhatsApp or Telegram is better to send a 15-sec custom sample reel for their brand.\n"
-    "3. NO em-dashes (— or –).\n"
+    "3. NO em-dashes (— or –) or double hyphens (--).\n"
     "Return ONLY a valid JSON array: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"users\"}, ...]"
 )
 
 GCC_MENA_AR_SYSTEM_PROMPT = (
     "You write natural modern Gulf business Arabic (فصحى بيضاء خليجية) cold DMs for SoftUGC targeting GCC/MENA brands.\n"
     "Rules:\n"
-    "1. Natural Gulf business Arabic ONLY, ZERO Cyrillic, NO em-dashes (— or –), NO legacy brand names (only SoftUGC).\n"
+    "1. Natural Gulf business Arabic ONLY, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO legacy brand names (only SoftUGC).\n"
     "2. Mention SoftUGC, 183.5M views in 90 days across TikTok/Instagram/Snapchat owned accounts, zero live shoots.\n"
     "3. Respect the lead's offer_model: if 'fix_retainer' (clinics/D2C), pitch $1.5k 1st month / $1.2k monthly + CPA; "
     "if 'revshare_cpa' (apps/crypto/infobiz), pitch revshare or CPA covering production costs only.\n"
@@ -2253,7 +2264,7 @@ GCC_MENA_AR_SYSTEM_PROMPT = (
 GCC_MENA_EN_SYSTEM_PROMPT = (
     "You write tailored GCC/MENA B2B cold DMs for SoftUGC in natural business English.\n"
     "Rules:\n"
-    "1. English only, ZERO Cyrillic, NO em-dashes (— or –), NO legacy brand names (only SoftUGC).\n"
+    "1. English only, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO legacy brand names (only SoftUGC).\n"
     "2. Mention SoftUGC, 183.5M views in 90 days across owned TikTok/Instagram/Snapchat accounts, zero shoots.\n"
     "3. Respect offer_model ('fix_retainer': $1.5k 1st month / $1.2k/mo + CPA; 'revshare_cpa': revshare or CPA) and tone ('brand' vs 'growth').\n"
     "4. Offer 3 free demo reels tailored for their brand.\n"

@@ -3208,7 +3208,20 @@ def _resolve_wa_confirmed_non_us_phone(row: Mapping[str, Any]) -> tuple[str, str
         or (not wa_url and not wa_jid and raw_phone and _is_us_or_nanp_phone(raw_phone, default_country=row_cc))
         or (wa_phone and _is_us_or_nanp_phone(wa_phone, default_country=row_cc))
     ):
-        return "", "us_phone_wa_blocked"
+        us_blocked = False
+        try:
+            from app.whatsapp_gateway import is_us_cold_wa_blocked
+
+            us_blocked = bool(is_us_cold_wa_blocked(wa_phone or wa_url or raw_phone)[0])
+        except ImportError:
+            us_blocked = str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        if us_blocked:
+            return "", "us_phone_wa_blocked"
 
     if row.get("wa_verified") is False or row.get("wa_exists") is False:
         return "", "wa_not_confirmed"
@@ -4203,11 +4216,26 @@ def enrich_lead_contacts(
             extra_candidates=dm_candidates[2:MAX_DM_CANDIDATES],
         )
 
-    # --- Layer 2 ($0 WAHA Core): verify WhatsApp existence for resolved non-US phones ---
+    # --- Layer 2 ($0 WAHA Core): verify WhatsApp existence for resolved phones (unblocked for +1 US unless CRMTG_BLOCK_US_COLD_WA=1) ---
     resolved_phone = _normalize_phone_e164(out.get("phone") or "", default_country=row_cc)
     if resolved_phone:
-        if is_us_phone(resolved_phone) or _is_us_or_nanp_phone(out.get("phone") or "", default_country=row_cc):
-            # Strict US (+1) cold WhatsApp block — never verify/send cold WA to +1 numbers
+        us_cold_blocked = False
+        is_nanp_num = is_us_phone(resolved_phone) or _is_us_or_nanp_phone(
+            out.get("phone") or "", default_country=row_cc
+        )
+        if is_nanp_num:
+            try:
+                from app.whatsapp_gateway import is_us_cold_wa_blocked
+
+                us_cold_blocked = bool(is_us_cold_wa_blocked(resolved_phone)[0])
+            except ImportError:
+                us_cold_blocked = str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                    "on",
+                )
+        if us_cold_blocked:
             out["wa_skipped_us"] = True
             out["wa_verified"] = False
         else:
