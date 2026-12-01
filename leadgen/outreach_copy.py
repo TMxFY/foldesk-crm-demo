@@ -772,7 +772,7 @@ def normalize_tg_handle(raw: Any, *, strict: bool = False) -> str:
     return text
 
 
-_DASH_REPL_RE = re.compile(r"\s*(?:—|–|--+)\s*")
+_DASH_REPL_RE = re.compile(r"\s*(?:—|--+)\s*|\s+–\s+")
 
 
 def humanize_outreach_copy(text: str) -> str:

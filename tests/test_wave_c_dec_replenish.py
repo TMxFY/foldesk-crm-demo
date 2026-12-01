@@ -345,7 +345,8 @@ def test_replenish_summary_default_3_channel_backlog_x_sidecar_and_zero_warmbly(
     assert res["cold_email_enabled"] is False
     assert res["active_channels"] == ["telegram", "whatsapp_non_us", "x_sidecar"]
     assert "warmbly_email" not in res["active_channels"]
-    assert res["email_backlog_count"] == 6
+    # US +13105550144 is now eligible for WAHA by default instead of parked in email_backlog
+    assert res["email_backlog_count"] == 5
     assert res["x_sidecar_candidates_count"] == 3
     assert res["budget_state"]["treg_balance_usd"] == 18.50
     assert res["budget_state"]["daily_cap_usd"] == 25.0
@@ -360,7 +361,7 @@ def test_replenish_summary_default_3_channel_backlog_x_sidecar_and_zero_warmbly(
     last_summary = json.loads((state_dir / "last_run_summary.json").read_text(encoding="utf-8"))
     assert last_summary["cold_email_enabled"] is False
     assert last_summary["active_channels"] == ["telegram", "whatsapp_non_us", "x_sidecar"]
-    assert last_summary["email_backlog_count"] == 6
+    assert last_summary["email_backlog_count"] == 5
     assert last_summary["x_sidecar_candidates_count"] == 3
     conn.close()
 

@@ -1514,8 +1514,9 @@ def test_api_x_dm_report_unknown_lead_id_with_fk_on_and_session_alerts_persisten
 def test_paid_stars_fallback_blocks_us_plus1_whatsapp_and_routes_to_bridge_enrichment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """US +1 phone + email paid-stars lead must NOT get 'whatsapp'; must get messenger_bridge_enrichment + email_backlog."""
+    """When CRMTG_BLOCK_US_COLD_WA=1, US +1 skips WA; in default WAHA mode, +1 IS eligible for whatsapp fallback."""
     monkeypatch.delenv("CRMTG_COLD_EMAIL_ENABLED", raising=False)
+    monkeypatch.setenv("CRMTG_BLOCK_US_COLD_WA", "1")
     conn = connect(tmp_path / "paid_stars_us_wa_block.db")
     init_db(conn)
     try:
@@ -1619,5 +1620,27 @@ def test_paid_stars_fallback_blocks_us_plus1_whatsapp_and_routes_to_bridge_enric
             stars_amount=25,
         )
         assert res_uk["fallback_channels"] == ["whatsapp", "email_backlog"]
+
+        # Case 5: Default unblocked WAHA mode (CRMTG_BLOCK_US_COLD_WA unset) allows US +1 whatsapp fallback
+        monkeypatch.delenv("CRMTG_BLOCK_US_COLD_WA", raising=False)
+        lid_us_open = _seed_lead(
+            conn,
+            name="US Open Founder",
+            company="USOpenCo",
+            email="open@usopenco.io",
+            phone="+14155550191",
+        )
+        res_us_open = _enqueue_paid_stars_multichannel_fallback(
+            conn,
+            {
+                "id": 213,
+                "lead_id": lid_us_open,
+                "username": "us_open_tg",
+                "phone": "+14155550191",
+                "email": "open@usopenco.io",
+            },
+            stars_amount=25,
+        )
+        assert res_us_open["fallback_channels"] == ["whatsapp", "email_backlog"]
     finally:
         conn.close()
