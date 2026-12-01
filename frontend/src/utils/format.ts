@@ -74,11 +74,60 @@ export function accountRemainingQuota(acc: AccountItem): { sent: number; limit: 
   return { sent, limit, remaining };
 }
 
+export function formatAccountUsername(
+  username?: string | null,
+  fallbackName?: string | null,
+  fallbackPhone?: string | null,
+): string {
+  const cleanU = String(username || "").trim().replace(/^@+/, "");
+  if (cleanU && cleanU.toLowerCase() !== "null" && cleanU.toLowerCase() !== "undefined") {
+    return `@${cleanU}`;
+  }
+  const name = String(fallbackName || "").trim();
+  if (name) return name;
+  const phone = String(fallbackPhone || "").trim();
+  if (phone) return phone;
+  return "";
+}
+
+export function resolveSenderAccountMeta(opts: {
+  username?: string | null;
+  name?: string | null;
+  phone?: string | null;
+  accountId?: number | null;
+  accounts?: AccountItem[];
+}): { handle: string; username: string | null; name: string; title: string } {
+  const matchedAcc =
+    opts.accountId != null && Array.isArray(opts.accounts)
+      ? opts.accounts.find((a) => Number(a.id) === Number(opts.accountId)) || null
+      : null;
+  const rawU = opts.username || matchedAcc?.telegram_username || matchedAcc?.username || "";
+  const cleanU = String(rawU).trim().replace(/^@+/, "");
+  const validU =
+    cleanU && cleanU.toLowerCase() !== "null" && cleanU.toLowerCase() !== "undefined"
+      ? cleanU
+      : null;
+  const rawName = String(opts.name || matchedAcc?.telegram_name || "").trim();
+  const rawPhone = String(opts.phone || matchedAcc?.phone || "").trim();
+  const handle = validU ? `@${validU}` : rawName || rawPhone || "";
+  const title =
+    rawName && handle && rawName !== handle
+      ? `${rawName} (${handle})`
+      : handle;
+  return {
+    handle,
+    username: validU,
+    name: rawName,
+    title,
+  };
+}
+
 export function accountDisplayHandle(acc: AccountItem | null | undefined): string {
   if (!acc) return "аккаунт";
-  const uname = acc.telegram_username || acc.username;
-  if (uname) return `@${uname.replace(/^@+/, "")}`;
-  return acc.telegram_name || acc.phone || `#${acc.id}`;
+  return (
+    formatAccountUsername(acc.telegram_username || acc.username, acc.telegram_name, acc.phone) ||
+    `#${acc.id}`
+  );
 }
 
 export function normalizeDialogStamp(val: string | null | undefined): string {

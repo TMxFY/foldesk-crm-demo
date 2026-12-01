@@ -617,6 +617,7 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
         <ClientContextPanel
           isOpen={clientPanelOpen}
           isPopupMode={dealPopupOpen}
+          accounts={store.accounts}
           selectedDialog={store.selectedDialog}
           selectedLead={store.selectedLead}
           selectedProfile={store.selectedProfile}

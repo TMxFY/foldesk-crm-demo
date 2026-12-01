@@ -69,6 +69,11 @@ export interface LeadNoteItem {
 export interface LeadItem {
   id: number;
   account_id?: number | null;
+  account_phone?: string | null;
+  account_name?: string | null;
+  account_username?: string | null;
+  sent_account_id?: number | null;
+  sent_account_username?: string | null;
   dialog_id?: number | null;
   telegram_user_id?: number | null;
   username?: string | null;
@@ -224,6 +229,9 @@ export interface MessageReaction {
 export interface MessageItem {
   id: number;
   dialog_id: number;
+  account_id?: number | null;
+  account_username?: string | null;
+  account_name?: string | null;
   telegram_message_id?: number | null;
   direction: "in" | "out" | "note" | string;
   text?: string | null;
@@ -375,8 +383,10 @@ export interface ClientProfileData {
     campaign_id?: number;
     campaign_name?: string;
     status?: string;
-    sent_account_username?: string;
-    sent_account_name?: string;
+    sent_account_username?: string | null;
+    sent_account_name?: string | null;
+    assigned_account_username?: string | null;
+    assigned_account_name?: string | null;
     current_step?: number;
     last_sent_at?: string;
     hook?: string;

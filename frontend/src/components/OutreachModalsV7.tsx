@@ -43,7 +43,10 @@ export interface CampaignRecipientRaw {
   last_sent_text?: string | null;
   next_followup_at?: string | null;
   assigned_account_name?: string | null;
+  assigned_account_username?: string | null;
   sent_account_id?: number | null;
+  sent_account_username?: string | null;
+  sent_account_name?: string | null;
   assigned_account_id?: number | null;
   error?: string | null;
   error_text?: string | null;

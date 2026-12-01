@@ -1553,9 +1553,17 @@ function resolveLeadTracking(lead) {
     if (recMatch) break;
   }
   const accountName = lead.account_name
-    || (recMatch && recMatch.assigned_account_name)
-    || (acc && (acc.telegram_name || (acc.telegram_username ? `@${acc.telegram_username}` : acc.phone)))
+    || (recMatch && (recMatch.sent_account_name || recMatch.assigned_account_name))
+    || (acc && (acc.telegram_name || (acc.telegram_username ? `@${String(acc.telegram_username).replace(/^@+/, "")}` : acc.phone)))
     || "";
+  const rawAccUname = lead.sent_account_username
+    || lead.account_username
+    || (recMatch && (recMatch.sent_account_username || recMatch.assigned_account_username))
+    || (dlg && dlg.account_username)
+    || (acc && acc.telegram_username)
+    || "";
+  const accountUsername = String(rawAccUname).trim().replace(/^@+/, "");
+  const accountHandle = accountUsername ? `@${accountUsername}` : accountName;
   const accountPhone = lead.account_phone || (acc && acc.phone) || "";
   const campaignStatus = lead.campaign_status || (recMatch && recMatch.status) || "";
   const lastFromPeer = lead.last_from_peer != null
@@ -1598,6 +1606,8 @@ function resolveLeadTracking(lead) {
   const isPositiveReply = offerTypeStr.includes("+ Позитив") || nextStepStr.includes("+ Позитив") || noteStr.includes("+ Позитив");
   return {
     accountName,
+    accountUsername,
+    accountHandle,
     accountPhone,
     campaignStatus,
     lastFromPeer,
@@ -1627,7 +1637,7 @@ function matchFollowupFilter(lead, followup) {
 
 function leadTrackingBox(lead) {
   const tr = resolveLeadTracking(lead);
-  const senderLabel = tr.accountName || tr.accountPhone || "Не назначен";
+  const senderLabel = tr.accountHandle || tr.accountName || tr.accountPhone || "Не назначен";
   const lastTouchRaw = tr.lastSentAt || tr.lastMessageAt;
   const lastTouchLabel = lastTouchRaw ? formatDue(lastTouchRaw) : "Нет касаний";
   let chainBadge = el("span", { className: "badge b-off" }, ["Вне цепочки"]);
@@ -3358,7 +3368,9 @@ function renderFullCampaignCards(onlyCampaignId = null) {
               : null,
           ].filter(Boolean));
 
-          const senderText = rec.assigned_account_name
+          const recAccUname = String(rec.sent_account_username || rec.assigned_account_username || "").trim().replace(/^@+/, "");
+          const recAccName = rec.sent_account_name || rec.assigned_account_name || "";
+          const senderText = (recAccUname ? `@${recAccUname}` : recAccName)
             || (attachedIds.length ? `В пуле (${attachedIds.length} акк.)` : "Не назначен");
           const stepCell = el("div", { className: "recipient-cell" }, [
             el("span", { className: "recipient-sender" }, [senderText]),
@@ -3945,11 +3957,13 @@ function renderDialogs() {
       : (provider === "whatsapp" && dialog.phone ? dialog.phone : "без ника");
     const sub = dialog.last_message_preview ? `${user} · ${dialog.last_message_preview}` : user;
     const current = isSameDialog(state.selectedDialog, dialog);
-    const ownerUname = ownerAcc && (ownerAcc.telegram_username || ownerAcc.username);
-    const sessionTag = ownerAcc
-      ? el("span", { className: "dialog-session-pill" }, [
-        ownerUname ? `@${ownerUname}` : (ownerAcc.telegram_name || ownerAcc.phone || `#${ownerAcc.id}`),
-      ])
+    const rawOwnerUname = dialog.account_username || (ownerAcc && (ownerAcc.telegram_username || ownerAcc.username)) || "";
+    const ownerUname = String(rawOwnerUname).trim().replace(/^@+/, "");
+    const sessionTagText = ownerUname
+      ? `@${ownerUname}`
+      : ((ownerAcc && (ownerAcc.telegram_name || ownerAcc.phone || `#${ownerAcc.id}`)) || dialog.account_name || "");
+    const sessionTag = sessionTagText
+      ? el("span", { className: "dialog-session-pill" }, [sessionTagText])
       : null;
     let statusBadge = null;
     if (isDialogWaitingOurAnswer(dialog)) {
@@ -4516,7 +4530,12 @@ function renderThread() {
   const isDeadSession = ownerHealth === "unauthorized"
     || ownerHealth === "banned"
     || Boolean(ownerAcc && ownerStatus && ownerStatus !== "connected");
-  const ownerAccLabel = (ownerAcc && (ownerAcc.telegram_name || ownerAcc.phone)) || accountLabel();
+  const rawThreadAccUname = dialog.account_username || (ownerAcc && (ownerAcc.telegram_username || ownerAcc.username)) || "";
+  const cleanThreadAccUname = String(rawThreadAccUname).trim().replace(/^@+/, "");
+  const ownerAccLabel = (cleanThreadAccUname ? `@${cleanThreadAccUname}` : "")
+    || dialog.account_name
+    || (ownerAcc && (ownerAcc.telegram_name || ownerAcc.phone))
+    || accountLabel();
   const provider = normalizeProvider(dialog.provider || (ownerAcc && ownerAcc.provider) || "telegram");
   const contactHint = dialog.username
     ? `@${dialog.username}${dialog.phone ? ` · ${dialog.phone}` : ""}`
@@ -4667,10 +4686,15 @@ function renderThread() {
     }
 
     const isRead = Boolean(message.is_read || message.read_at);
+    const rawMsgAccUname = message.account_username || cleanThreadAccUname || "";
+    const cleanMsgAccUname = String(rawMsgAccUname).trim().replace(/^@+/, "");
     const metaChildren = [
       el("span", { className: "msg-actions-inline" }, actionButtons),
       message.edited_at
         ? el("span", { className: "msg-edited-badge", title: `Изменено: ${message.edited_at}` }, ["изменено"])
+        : null,
+      (isOut && cleanMsgAccUname)
+        ? el("span", { className: "msg-sender-handle", title: `Отправлено с @${cleanMsgAccUname}` }, [`@${cleanMsgAccUname}`])
         : null,
       t ? el("span", { className: "msg-time" }, [t]) : null,
       isOut
@@ -5752,9 +5776,9 @@ function renderBoard() {
         if (tr.isPositiveReply) {
           tagNodes.push(el("span", { className: "badge b-won" }, ["+ Позитив"]));
         }
-        if (tr.accountName || tr.accountPhone) {
+        if (tr.accountHandle || tr.accountName || tr.accountPhone) {
           tagNodes.push(el("span", { className: "card-tag card-account-tag" }, [
-            `${tr.accountName || tr.accountPhone}`,
+            `${tr.accountHandle || tr.accountName || tr.accountPhone}`,
           ]));
         }
         tagNodes.push(el("span", {
@@ -6036,8 +6060,8 @@ function renderLeadTable() {
       : (provider === "whatsapp" && lead.phone ? lead.phone : "");
     const tr = resolveLeadTracking(lead);
     const trackingPills = [];
-    if (tr.accountName || tr.accountPhone) {
-      trackingPills.push(el("span", { className: "hint" }, [`Акк: ${tr.accountName || tr.accountPhone}`]));
+    if (tr.accountHandle || tr.accountName || tr.accountPhone) {
+      trackingPills.push(el("span", { className: "hint" }, [`Акк: ${tr.accountHandle || tr.accountName || tr.accountPhone}`]));
     }
     const lastTouchRaw = tr.lastSentAt || tr.lastMessageAt;
     if (lastTouchRaw) {
@@ -15776,7 +15800,14 @@ function renderClientProfileBody(data) {
 
   // CRM Dossier section
   if (lead) {
+    const rawLeadAccUname = String(lead.sent_account_username || lead.account_username || "").trim().replace(/^@+/, "");
+    const leadSenderDisplay = rawLeadAccUname
+      ? (lead.account_name && lead.account_name !== `@${rawLeadAccUname}`
+        ? `@${rawLeadAccUname} (${lead.account_name})`
+        : `@${rawLeadAccUname}`)
+      : (lead.account_name || lead.account_phone || null);
     const dealFields = [
+      profileField("Аккаунт отправки", leadSenderDisplay),
       profileField("Компания", lead.company),
       profileField("Ниша", lead.niche),
       profileField("Источник", lead.lead_source),
@@ -15810,8 +15841,9 @@ function renderClientProfileBody(data) {
     const outreachCards = outreach.map((rec) => {
       const stMeta = RECIPIENT_STATUS_LABEL[rec.status] || [rec.status || "—", "b-new"];
       const ex = rec.extra || {};
+      const cleanRecU = String(rec.sent_account_username || rec.assigned_account_username || "").trim().replace(/^@+/, "");
       const metaFields = [
-        profileField("Аккаунт отправки", rec.sent_account_username ? `@${rec.sent_account_username}` : rec.sent_account_name),
+        profileField("Аккаунт отправки", cleanRecU ? `@${cleanRecU}` : (rec.sent_account_name || rec.assigned_account_name)),
         profileField("Шаг / Дата", `Шаг ${rec.current_step || 0}${rec.last_sent_at ? ` · ${formatShortTime(rec.last_sent_at)}` : ""}`),
         profileField("Категория", rec.category),
         profileField("Их угол", rec.their_angle),
@@ -15860,7 +15892,8 @@ function renderClientProfileBody(data) {
     blocks.push(el("section", { className: "client-profile-section" }, [
       el("h4", {}, [`Диалоги по сессиям (${dialogs.length})`]),
       el("div", { className: "stack" }, dialogs.map((d) => {
-        const accLabel = d.account_username ? `@${d.account_username}` : (d.account_name || `#${d.account_id}`);
+        const cleanDlgU = String(d.account_username || "").trim().replace(/^@+/, "");
+        const accLabel = cleanDlgU ? `@${cleanDlgU}` : (d.account_name || `#${d.account_id}`);
         return el("button", {
           type: "button",
           className: "client-profile-dialog-row",
@@ -15899,7 +15932,10 @@ function renderClientProfileBody(data) {
           el("div", { className: "row" }, [
             el("span", { className: `badge ${isOut ? "b-talk" : "b-ok"}` }, [isOut ? "→ Вы" : "← Клиент"]),
             el("span", { className: "hint" }, [
-              `${m.account_username ? `@${m.account_username} · ` : ""}${m.sent_at ? formatDue(m.sent_at) || formatShortTime(m.sent_at) : ""}`,
+              `${(() => {
+                const cu = String(m.account_username || "").trim().replace(/^@+/, "");
+                return cu ? `@${cu} · ` : "";
+              })()}${m.sent_at ? formatDue(m.sent_at) || formatShortTime(m.sent_at) : ""}`,
             ]),
           ]),
           el("p", { className: "client-profile-bio-text" }, [bodyTxt]),

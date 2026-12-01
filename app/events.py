@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 
-from app.db import as_dict, utc_now
+from app.db import as_dict, clean_tg_username, utc_now
 
 EVENT_TYPES = (
     "created",
@@ -315,6 +315,7 @@ def get_today_focus(
                 "last_message_preview": d.get("last_message_preview"),
                 "last_from_peer": int(d.get("last_from_peer") or 1),
                 "account_name": d.get("account_name"),
+                "account_username": clean_tg_username(d.get("account_username")) or None,
                 "account_phone": d.get("account_phone"),
                 "lead_status": lead_status,
             }

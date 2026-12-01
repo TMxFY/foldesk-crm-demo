@@ -1369,6 +1369,13 @@ export function useInboxStore() {
       }
 
       if (cleanQ && !serverQueryApplied) {
+        const ownerAcc = accounts.find((a) => Number(a.id) === Number(dialog.account_id));
+        const peerHandles = (dialog.peer_dialogs || [])
+          .flatMap((p) => {
+            const u = String(p.account_username || "").replace(/^@+/, "");
+            return [u, u ? `@${u}` : "", p.account_name || ""];
+          });
+        const ownUname = String(dialog.account_username || ownerAcc?.telegram_username || ownerAcc?.username || "").replace(/^@+/, "");
         const haystack = [
           dialog.name,
           dialog.title,
@@ -1377,6 +1384,10 @@ export function useInboxStore() {
           dialog.company,
           dialog.lead_company,
           dialog.last_message_preview,
+          dialog.account_name,
+          ownUname,
+          ownUname ? `@${ownUname}` : "",
+          ...peerHandles,
           lead?.name,
           lead?.company,
           lead?.username,

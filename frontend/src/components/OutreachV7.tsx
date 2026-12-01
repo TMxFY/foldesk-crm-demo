@@ -30,7 +30,7 @@ import type {
   StratifiedAbReport,
   StratifiedAbVariantStats,
 } from "../types";
-import { accountDisplayHandle, isAccountDead } from "../utils/format";
+import { accountDisplayHandle, isAccountDead, resolveSenderAccountMeta } from "../utils/format";
 import {
   CampaignStudioModal,
   LEADGEN_SOURCES,
@@ -828,7 +828,18 @@ export function OutreachV7() {
     return recipients.filter((r) => {
       if (!matchesRecipientFilter(r, recipientFilter)) return false;
       if (!q) return true;
-      const hay = [r.name, r.company, r.username, r.phone, r.assigned_account_name]
+      const rawAccUname = r.sent_account_username || r.assigned_account_username;
+      const cleanAccUname = rawAccUname ? String(rawAccUname).replace(/^@+/, "") : "";
+      const hay = [
+        r.name,
+        r.company,
+        r.username,
+        r.phone,
+        r.assigned_account_name,
+        r.sent_account_name,
+        cleanAccUname,
+        cleanAccUname ? `@${cleanAccUname}` : null,
+      ]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
@@ -1292,6 +1303,12 @@ export function OutreachV7() {
                           recStatus === "completed" ||
                           recStatus === "replied";
                         const isReadRecipient = Boolean(rec.is_read || rec.read_at || recStatus === "replied");
+                        const senderMeta = resolveSenderAccountMeta({
+                          username: rec.sent_account_username || rec.assigned_account_username,
+                          name: rec.sent_account_name || rec.assigned_account_name,
+                          accountId: rec.sent_account_id ?? rec.assigned_account_id,
+                          accounts,
+                        });
                         return (
                           <div
                             key={String(rec.id ?? `${activeDetail.id}-rec-${idx}`)}
@@ -1357,8 +1374,26 @@ export function OutreachV7() {
                                 flexWrap: "wrap",
                               }}
                             >
-                              <span>
-                                Отправитель: {rec.assigned_account_name || "из пула ротации"}
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                                Отправитель:{" "}
+                                {senderMeta.handle ? (
+                                  <>
+                                    <span
+                                      className="account-handle-pill"
+                                      data-sender-handle={senderMeta.handle}
+                                      title={senderMeta.title}
+                                    >
+                                      {senderMeta.handle}
+                                    </span>
+                                    {senderMeta.name && senderMeta.name !== senderMeta.handle ? (
+                                      <span style={{ color: "var(--text-secondary)" }}>
+                                        · {senderMeta.name}
+                                      </span>
+                                    ) : null}
+                                  </>
+                                ) : (
+                                  "из пула ротации"
+                                )}
                               </span>
                               <span style={{ fontFamily: "var(--font-mono)" }}>
                                 {formatSentStamp(rec.last_sent_at)}
