@@ -891,6 +891,7 @@ def _enqueue_tier1_trojan_candidates(
             "lead_id": lead_id,
             "company": company,
             "website": str(raw.get("website") or raw.get("project_url") or raw.get("url") or "").strip(),
+            "company_domain": str(raw.get("company_domain") or "").strip(),
             "contact_handle": contact_handle,
             "username": tg_handle,
             "x_handle": x_handle,
@@ -6336,6 +6337,8 @@ def _run_autonomous_replenish_locked(
                                 str(state_dir / "rootdata_seen.json"),
                                 "--limit",
                                 str(rd_lim),
+                                "--min-raise-usd",
+                                "5000000",
                             ]
                             web_tasks.append((
                                 "rootdata_funded",

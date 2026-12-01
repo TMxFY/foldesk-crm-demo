@@ -117,7 +117,7 @@ def _extract_valid_brand_host(raw_url: str) -> str:
         return ""
     candidate = url if "://" in url else f"https://{url}"
     try:
-        host = (urlparse(candidate).hostname or "").strip().lower().lstrip("www.")
+        host = (urlparse(candidate).hostname or "").strip().lower().removeprefix("www.")
     except Exception:
         return ""
     if not host or "." not in host or " " in host:
@@ -131,7 +131,7 @@ def _extract_corporate_email_domain(raw_email: str) -> str:
     em = str(raw_email or "").strip().lower()
     if "@" not in em or " " in em:
         return ""
-    domain = em.rsplit("@", 1)[-1].strip().lstrip("www.")
+    domain = em.rsplit("@", 1)[-1].strip().removeprefix("www.")
     if not domain or "." not in domain:
         return ""
     if domain in _FREEMAIL_DOMAINS:
@@ -142,12 +142,12 @@ def _extract_corporate_email_domain(raw_email: str) -> str:
 def _evaluate_trojan_brand_quality(
     *,
     company: str,
-    website: str,
+    website_candidates: tuple[str, ...],
     email: str,
-    source: str,
+    sources: tuple[str, ...],
     category: str,
     context_texts: tuple[str, ...],
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str]:
     """Strict high-LTV brand gate: allow real scalable brands only, reject memecoins/agencies/no-domain leads."""
     comp_clean = company.strip()
     comp_low = comp_clean.lower()
@@ -157,23 +157,31 @@ def _evaluate_trojan_brand_quality(
         or comp_clean.startswith("@")
         or comp_low.startswith(("http://", "https://", "t.me/"))
     ):
-        return False, "low_quality_company_name"
+        return False, "low_quality_company_name", ""
 
-    src_low = source.strip().lower()
-    if src_low in _BLOCKED_LOW_LTV_SOURCES or src_low.startswith(("dexscreener", "pumpfun", "pump_fun", "memecoin")):
-        return False, f"blocked_low_ltv_source:{src_low}"
+    for src in sources:
+        src_low = str(src or "").strip().lower()
+        if not src_low:
+            continue
+        if src_low in _BLOCKED_LOW_LTV_SOURCES or src_low.startswith(("dexscreener", "pumpfun", "pump_fun", "memecoin")):
+            return False, f"blocked_low_ltv_source:{src_low}", ""
 
-    blob = " ".join(part for part in (comp_clean, category, website, *context_texts) if part).lower()
+    cleaned_sites = tuple(str(s or "").strip() for s in website_candidates if str(s or "").strip())
+    blob = " ".join(part for part in (comp_clean, category, *cleaned_sites, *context_texts) if part).lower()
     for kw in _BLOCKED_LOW_LTV_KEYWORDS:
         if kw in blob:
-            return False, f"blocked_low_ltv_keyword:{kw}"
+            return False, f"blocked_low_ltv_keyword:{kw}", ""
 
-    valid_host = _extract_valid_brand_host(website)
+    best_site = ""
+    for raw_site in cleaned_sites:
+        if _extract_valid_brand_host(raw_site):
+            best_site = raw_site
+            break
     corp_domain = _extract_corporate_email_domain(email)
-    if not valid_host and not corp_domain:
-        return False, "missing_verified_brand_website"
+    if not best_site and not corp_domain:
+        return False, "missing_verified_brand_website", ""
 
-    return True, "ok"
+    return True, "ok", best_site
 
 
 def _today_utc() -> str:
@@ -331,17 +339,18 @@ def enqueue_trojan_candidate(
         }
 
     email = str(candidate.get("email") or lead_row.get("email") or "").strip()
-    website_raw = str(
-        candidate.get("website")
-        or candidate.get("url")
-        or candidate.get("company_domain")
-        or lead_row.get("url")
-        or lead_row.get("company_domain")
-        or ""
-    ).strip()
-    source_raw = str(
-        candidate.get("lead_source") or candidate.get("source") or lead_row.get("lead_source") or ""
-    ).strip()
+    website_candidates = (
+        str(candidate.get("website") or "").strip(),
+        str(candidate.get("url") or "").strip(),
+        str(candidate.get("company_domain") or "").strip(),
+        str(lead_row.get("url") or "").strip(),
+        str(lead_row.get("company_domain") or "").strip(),
+    )
+    sources = (
+        str(candidate.get("lead_source") or "").strip(),
+        str(candidate.get("source") or "").strip(),
+        str(lead_row.get("lead_source") or "").strip(),
+    )
     category_raw = str(candidate.get("category") or lead_row.get("niche") or "").strip()
 
     stopped, stop_reason = is_lead_globally_stopped(
@@ -369,11 +378,11 @@ def enqueue_trojan_candidate(
             "auto_sent": False,
         }
 
-    ok_quality, quality_reason = _evaluate_trojan_brand_quality(
+    ok_quality, quality_reason, resolved_website = _evaluate_trojan_brand_quality(
         company=company,
-        website=website_raw,
+        website_candidates=website_candidates,
         email=email,
-        source=source_raw,
+        sources=sources,
         category=category_raw,
         context_texts=(
             product_hook,
@@ -392,7 +401,7 @@ def enqueue_trojan_candidate(
             "auto_sent": False,
         }
 
-    website = website_raw or None
+    website = resolved_website or next((s for s in website_candidates if s), None)
     contact_handle = (
         str(
             candidate.get("contact_handle")

@@ -641,14 +641,22 @@ def test_x_dm_worker_candidates_preview_caps_proxy_and_fail_closed(tmp_path: Pat
                 "x_handle": "misc_ru_founder",
                 "name": "Sam",
                 "company": "GlowDrop",
-                "category": "Неизвестная категория",
+                "category": "Инвестиции и компании",
+            },
+            {
+                "x_handle": "ai_ru_founder",
+                "name": "Max",
+                "company": "SynthFace",
+                "category": "ИИ-сервис",
             },
         ]
     )
-    assert len(ru_previews) == 3
+    assert len(ru_previews) == 4
     assert "prop trading" in ru_previews[0]["dm_text"]
     assert "crypto exchange" in ru_previews[1]["dm_text"]
     assert "consumer" in ru_previews[2]["dm_text"]
+    assert "consumer AI" not in ru_previews[2]["dm_text"]
+    assert "consumer AI" in ru_previews[3]["dm_text"]
     for rp in ru_previews:
         assert not any("\u0400" <= ch <= "\u04FF" for ch in rp["dm_text"])
 
@@ -816,6 +824,61 @@ def test_trojan_demo_queue_icp_gate_cap_15_and_zero_auto_send(tmp_path: Path):
     )
     assert social_only_site["enqueued"] is False
     assert social_only_site["reason"] == "missing_verified_brand_website"
+
+    # Regression for P1 #1 (removeprefix('www.') vs lstrip('www.')): domains starting with 'w' pass!
+    w_brand = enqueue_trojan_candidate(
+        conn,
+        {
+            "company": "WhoopWear",
+            "website": "https://wx.com",
+            "email": "founder@wme.com",
+            "icp_score": 93,
+        },
+    )
+    assert w_brand["enqueued"] is True
+    assert w_brand["item"]["website"] == "https://wx.com"
+
+    # Regression for P1 #2: social url in leads.url does NOT shadow valid leads.company_domain
+    social_plus_domain_lid = _seed_lead(
+        conn,
+        name="Maya Brand",
+        company="GlowLabs",
+        username="maya_glowlabs",
+    )
+    conn.execute(
+        "UPDATE leads SET url = 'https://t.me/glowlabs_official', company_domain = 'glowlabs.co' WHERE id = ?",
+        (social_plus_domain_lid,),
+    )
+    conn.commit()
+    social_plus_domain = enqueue_trojan_candidate(
+        conn,
+        {"lead_id": social_plus_domain_lid, "company": "GlowLabs", "icp_score": 92},
+    )
+    assert social_plus_domain["enqueued"] is True
+    assert social_plus_domain["item"]["website"] == "glowlabs.co"
+
+    # Regression for P2 #1: blocked DB lead_source cannot be shadowed by caller source="direct_x_leads"
+    meme_lid = _seed_lead(
+        conn,
+        name="Shadow Meme",
+        company="RugToken",
+        username="rug_dev",
+    )
+    conn.execute(
+        "UPDATE leads SET lead_source = 'dexscreener_boosts', company_domain = 'rugtoken.io' WHERE id = ?",
+        (meme_lid,),
+    )
+    conn.commit()
+    shadowed = enqueue_trojan_candidate(
+        conn,
+        {"lead_id": meme_lid, "company": "RugToken", "source": "direct_x_leads", "icp_score": 95},
+    )
+    assert shadowed["enqueued"] is False
+    assert shadowed["reason"] == "blocked_low_ltv_source:dexscreener_boosts"
+
+    # Clean up extra regression rows before exact 15/day approval cap loop below
+    conn.execute("DELETE FROM trojan_demo_queue")
+    conn.commit()
 
     # Enqueue 16 Tier-1 whales (ICP >= 88)
     item_ids: list[int] = []
