@@ -799,6 +799,20 @@ def _mark_async_follower_graph_rows_consumed(
         logger.debug("Failed saving follower_graph_latest_consumed.json: %s", exc)
 
 
+def is_cold_trojan_demo_auto_enqueue_enabled(
+    whales_cfg: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only when cold Step-1 10s Trojan demo auto-enqueue is explicitly opted in."""
+    raw_env = (os.environ.get("CRMTG_ENABLE_COLD_TROJAN_DEMO") or "").strip().lower()
+    if raw_env in {"1", "true", "yes", "on"}:
+        return True
+    if raw_env in {"0", "false", "no", "off"}:
+        return False
+    if isinstance(whales_cfg, Mapping) and "trojan_demo_auto_enqueue" in whales_cfg:
+        return bool(whales_cfg.get("trojan_demo_auto_enqueue"))
+    return False
+
+
 def _enqueue_tier1_trojan_candidates(
     conn: sqlite3.Connection,
     rows: list[dict[str, Any]],
@@ -7203,7 +7217,7 @@ def _run_autonomous_replenish_locked(
                         if q_u and q_u in wave_rejected_dm_handles:
                             continue
                         trojan_pool.append(q_row)
-                    if trojan_pool:
+                    if trojan_pool and is_cold_trojan_demo_auto_enqueue_enabled(whales_cfg):
                         t_st = _enqueue_tier1_trojan_candidates(conn, trojan_pool)
                         for tk, tv in t_st.items():
                             trojan_queue_stats[tk] = trojan_queue_stats.get(tk, 0) + int(tv)
