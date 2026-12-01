@@ -832,41 +832,90 @@ def load_x_dm_candidates(
     return candidates[:cap]
 
 
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+_RU_VERTICAL_MAP: tuple[tuple[str, str], ...] = (
+    ("проп", "prop trading"),
+    ("биржа", "crypto exchange"),
+    ("cex", "crypto exchange"),
+    ("крипто", "Web3"),
+    ("блокчейн", "Web3"),
+    ("финтех", "fintech"),
+    ("платеж", "fintech"),
+    ("банкинг", "fintech"),
+    ("интернет-магазин", "consumer"),
+    ("маркетплейс", "consumer"),
+    ("бьюти", "beauty"),
+    ("косметик", "beauty"),
+    ("мобильн", "mobile app"),
+    ("приложен", "mobile app"),
+    ("нейросет", "consumer AI"),
+    ("ии", "consumer AI"),
+    ("гейминг", "gaming"),
+    ("игр", "gaming"),
+    ("эдтех", "edtech"),
+    ("образован", "edtech"),
+    ("онлайн-школ", "edtech"),
+    ("e-com", "consumer"),
+    ("d2c", "consumer"),
+)
+
+
+def _normalize_en_vertical(category: str) -> str:
+    """Normalize lead category to clean English vertical label (zero Cyrillic leakage)."""
+    raw = str(category or "").strip()
+    if not raw or has_creatoros_brand(raw):
+        return "consumer"
+    low = raw.lower()
+    if _CYRILLIC_RE.search(raw):
+        for needle, mapped in _RU_VERTICAL_MAP:
+            if needle in low:
+                return mapped
+        return "consumer"
+    if len(raw) > 40:
+        return "consumer"
+    return raw
+
+
 def _render_x_dm_copy(candidate: Mapping[str, Any]) -> str:
-    """Build @Dre_Ghost_ zero-pitch / SoftUGC peer opener (strictly 0 legacy brand, 0 needy copy)."""
+    """Build @Dre_Ghost_ zero-pitch / SoftUGC peer opener (strictly 0 legacy brand, 0 needy copy, 0 Cyrillic)."""
     raw_name = str(candidate.get("name") or "").strip()
     first = raw_name.split()[0] if raw_name else ""
-    greeting = f"Hey {first}" if first.lower() not in _GENERIC_GREET_NAMES and first.isalpha() else "Hey"
+    greeting = (
+        f"Hey {first}"
+        if first.lower() not in _GENERIC_GREET_NAMES and first.isascii() and first.isalpha()
+        else "Hey"
+    )
 
     brand = str(candidate.get("company") or "").strip()
-    if not brand or has_creatoros_brand(brand):
+    if not brand or has_creatoros_brand(brand) or _CYRILLIC_RE.search(brand):
         brand = "your brand"
 
-    category = str(candidate.get("category") or "").strip()
-    vertical = category if category and not has_creatoros_brand(category) else "consumer"
+    vertical = _normalize_en_vertical(str(candidate.get("category") or ""))
 
     fatigue_days = candidate.get("creative_fatigue_days")
     pain_signal = str(candidate.get("pain_signal") or "").strip()
-    if has_creatoros_brand(pain_signal):
+    if has_creatoros_brand(pain_signal) or _CYRILLIC_RE.search(pain_signal):
         pain_signal = ""
 
     if isinstance(fatigue_days, int) and fatigue_days >= 21:
         text = (
             f"{greeting} — noticed {brand} has been running the same video angle for {fatigue_days}d. "
-            f"Most {vertical} operators I talk to through SoftUGC hit a creative volume wall before ad spend caps out. "
-            f"Is fresh short-form volume the bottleneck right now, or something else?"
+            f"Most {vertical} operators we build a dedicated AI brand character + owned account fleet for at SoftUGC "
+            f"hit a creative volume wall before ad spend caps out. "
+            f"Is scaling fresh short-form volume the bottleneck right now, or something else?"
         )
     elif pain_signal:
         snippet = pain_signal[:90].rstrip(" .")
         text = (
             f"{greeting} — saw your note on {snippet} for {brand}. "
-            f"We see the same short-form scaling gap across SoftUGC partners — "
-            f"is keeping daily reels output consistent the main bottleneck right now, or another lever?"
+            f"At SoftUGC we build a dedicated AI character for consumer brands and scale it across an owned fleet of accounts — "
+            f"is keeping daily short-form output consistent the main bottleneck right now, or another lever?"
         )
     else:
         text = (
             f"{greeting} — looked at {brand}'s short-form output. "
-            f"Most {vertical} founders we talk to at SoftUGC tell me scaling daily reels without shoot overhead is the real bottleneck — "
+            f"Most {vertical} founders we build a dedicated AI brand character + owned account fleet for at SoftUGC "
+            f"tell me scaling daily reels without shoot overhead is the real bottleneck — "
             f"is that where you're hitting it, or is organic video not a focus rn?"
         )
 
@@ -874,6 +923,8 @@ def _render_x_dm_copy(candidate: Mapping[str, Any]) -> str:
         raise ValueError("Sacred Rule 1 violation: legacy brand detected in X DM copy")
     if _ANTI_NEEDY_RE.search(text):
         raise ValueError("Anti-Needy guardrail violation in X DM copy")
+    if _CYRILLIC_RE.search(text):
+        raise ValueError("Language guardrail violation: Cyrillic detected in English X DM copy")
     return text
 
 

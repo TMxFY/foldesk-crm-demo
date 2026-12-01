@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import re
 import sqlite3
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from app.db import as_dict, utc_now
 from app.events import ensure_events_table, record_lead_event
@@ -22,6 +23,157 @@ MAX_DAILY_APPROVED = 15
 TROJAN_AUTO_SEND_ALLOWED = False
 
 _VALID_DECISIONS = frozenset({"approved", "rejected"})
+_BLOCKED_LOW_LTV_SOURCES = frozenset(
+    {
+        "dexscreener_boosts",
+        "dexscreener",
+        "pump_fun",
+        "pumpfun",
+        "memecoin",
+        "rootdata_funded",
+        "kwork",
+        "profi_ru",
+        "hh_ru",
+        "upwork",
+        "tg_jobs",
+        "freelance",
+        "ofm_groups",
+    }
+)
+_BLOCKED_LOW_LTV_KEYWORDS: tuple[str, ...] = (
+    "memecoin",
+    "meme coin",
+    "pump.fun",
+    "pumpfun",
+    "dexscreener",
+    "shitcoin",
+    "rugpull",
+    "bonding curve",
+    "presale token",
+    "token launch",
+    "airdrop",
+    "solana meme",
+    "smm agency",
+    "ugc agency",
+    "video editing agency",
+    "clipping agency",
+    "marketing agency",
+    "creative agency",
+    "content agency",
+    "freelance",
+    "freelancer",
+    "solo creator",
+    "onlyfans agency",
+    "ofm agency",
+    "dropshipping",
+)
+_GENERIC_COMPANY_NAMES = frozenset(
+    {"unknown", "n/a", "na", "none", "null", "tbd", "test", "brand", "company", "your brand", "stealth"}
+)
+_FREEMAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "hotmail.com",
+        "outlook.com",
+        "live.com",
+        "icloud.com",
+        "me.com",
+        "mail.ru",
+        "bk.ru",
+        "inbox.ru",
+        "list.ru",
+        "yandex.ru",
+        "yandex.com",
+        "proton.me",
+        "protonmail.com",
+        "aol.com",
+    }
+)
+_NON_BRAND_WEBSITE_HOSTS = frozenset(
+    {
+        "t.me",
+        "telegram.me",
+        "telegram.dog",
+        "dexscreener.com",
+        "pump.fun",
+        "linktr.ee",
+        "beacons.ai",
+        "x.com",
+        "twitter.com",
+        "instagram.com",
+        "tiktok.com",
+        "facebook.com",
+        "youtube.com",
+        "linkedin.com",
+    }
+)
+
+
+def _extract_valid_brand_host(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    candidate = url if "://" in url else f"https://{url}"
+    try:
+        host = (urlparse(candidate).hostname or "").strip().lower().lstrip("www.")
+    except Exception:
+        return ""
+    if not host or "." not in host or " " in host:
+        return ""
+    if any(host == bad or host.endswith(f".{bad}") for bad in _NON_BRAND_WEBSITE_HOSTS):
+        return ""
+    return host
+
+
+def _extract_corporate_email_domain(raw_email: str) -> str:
+    em = str(raw_email or "").strip().lower()
+    if "@" not in em or " " in em:
+        return ""
+    domain = em.rsplit("@", 1)[-1].strip().lstrip("www.")
+    if not domain or "." not in domain:
+        return ""
+    if domain in _FREEMAIL_DOMAINS:
+        return ""
+    return domain
+
+
+def _evaluate_trojan_brand_quality(
+    *,
+    company: str,
+    website: str,
+    email: str,
+    source: str,
+    category: str,
+    context_texts: tuple[str, ...],
+) -> tuple[bool, str]:
+    """Strict high-LTV brand gate: allow real scalable brands only, reject memecoins/agencies/no-domain leads."""
+    comp_clean = company.strip()
+    comp_low = comp_clean.lower()
+    if (
+        len(comp_clean) < 2
+        or comp_low in _GENERIC_COMPANY_NAMES
+        or comp_clean.startswith("@")
+        or comp_low.startswith(("http://", "https://", "t.me/"))
+    ):
+        return False, "low_quality_company_name"
+
+    src_low = source.strip().lower()
+    if src_low in _BLOCKED_LOW_LTV_SOURCES or src_low.startswith(("dexscreener", "pumpfun", "pump_fun", "memecoin")):
+        return False, f"blocked_low_ltv_source:{src_low}"
+
+    blob = " ".join(part for part in (comp_clean, category, website, *context_texts) if part).lower()
+    for kw in _BLOCKED_LOW_LTV_KEYWORDS:
+        if kw in blob:
+            return False, f"blocked_low_ltv_keyword:{kw}"
+
+    valid_host = _extract_valid_brand_host(website)
+    corp_domain = _extract_corporate_email_domain(email)
+    if not valid_host and not corp_domain:
+        return False, "missing_verified_brand_website"
+
+    return True, "ok"
 
 
 def _today_utc() -> str:
@@ -78,13 +230,13 @@ def _build_default_10s_script(candidate: Mapping[str, Any]) -> str:
     if hook:
         script = (
             f"[0-3s Hook] Stop scrolling if you're looking at {company} — {hook[:90]}.\n"
-            f"[3-7s Visual] Fast native UGC product cut showing the core value prop in real hands.\n"
-            f"[7-10s Proof] Produced via SoftUGC AI short-form pipeline (10s custom micro-demo)."
+            f"[3-7s Visual] Dedicated AI brand character in a native 9:16 UGC cut built for fleet scaling.\n"
+            f"[7-10s Proof] Produced via SoftUGC AI character & account-fleet pipeline (10s micro-demo)."
         )
     else:
         script = (
             f"[0-3s Hook] Why {company} stands out in your feed right now.\n"
-            f"[3-7s Visual] Native creator-style 9:16 showcase highlighting the hero product.\n"
+            f"[3-7s Visual] Dedicated AI brand character in a native 9:16 showcase highlighting the hero product.\n"
             f"[7-10s Proof] Custom 10s SoftUGC micro-demo sample built for manual preview."
         )
     return script
@@ -151,7 +303,25 @@ def enqueue_trojan_candidate(
     except (TypeError, ValueError):
         lead_id = None
 
-    company = str(candidate.get("company") or candidate.get("brand") or candidate.get("name") or "").strip()
+    lead_row: dict[str, Any] = {}
+    if lead_id is not None:
+        try:
+            row_db = conn.execute(
+                "SELECT company, url, company_domain, email, lead_source, niche, note, description, who_is_summary FROM leads WHERE id = ? LIMIT 1",
+                (lead_id,),
+            ).fetchone()
+            if row_db is not None:
+                lead_row = as_dict(row_db) or {}
+        except sqlite3.Error:
+            lead_row = {}
+
+    company = str(
+        candidate.get("company")
+        or candidate.get("brand")
+        or lead_row.get("company")
+        or candidate.get("name")
+        or ""
+    ).strip()
     if not company:
         return {
             "ok": False,
@@ -160,10 +330,24 @@ def enqueue_trojan_candidate(
             "auto_sent": False,
         }
 
+    email = str(candidate.get("email") or lead_row.get("email") or "").strip()
+    website_raw = str(
+        candidate.get("website")
+        or candidate.get("url")
+        or candidate.get("company_domain")
+        or lead_row.get("url")
+        or lead_row.get("company_domain")
+        or ""
+    ).strip()
+    source_raw = str(
+        candidate.get("lead_source") or candidate.get("source") or lead_row.get("lead_source") or ""
+    ).strip()
+    category_raw = str(candidate.get("category") or lead_row.get("niche") or "").strip()
+
     stopped, stop_reason = is_lead_globally_stopped(
         conn,
         lead_id=lead_id,
-        email=str(candidate.get("email") or ""),
+        email=email,
         x_handle=str(candidate.get("x_handle") or ""),
         username=str(candidate.get("username") or candidate.get("contact_handle") or ""),
     )
@@ -185,7 +369,30 @@ def enqueue_trojan_candidate(
             "auto_sent": False,
         }
 
-    website = str(candidate.get("website") or candidate.get("url") or "").strip() or None
+    ok_quality, quality_reason = _evaluate_trojan_brand_quality(
+        company=company,
+        website=website_raw,
+        email=email,
+        source=source_raw,
+        category=category_raw,
+        context_texts=(
+            product_hook,
+            str(candidate.get("their_angle") or ""),
+            str(candidate.get("what_they_do") or ""),
+            str(candidate.get("notes") or lead_row.get("note") or ""),
+            str(lead_row.get("description") or ""),
+            str(lead_row.get("who_is_summary") or ""),
+        ),
+    )
+    if not ok_quality:
+        return {
+            "ok": False,
+            "enqueued": False,
+            "reason": quality_reason,
+            "auto_sent": False,
+        }
+
+    website = website_raw or None
     contact_handle = (
         str(
             candidate.get("contact_handle")

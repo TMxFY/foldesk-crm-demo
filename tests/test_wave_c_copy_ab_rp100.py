@@ -134,15 +134,16 @@ def test_build_egobreak_whale_sequence_creative_fatigue_and_cadence() -> None:
     assert seq.language == "en"
     assert seq.provider == "telegram"
     assert seq.prewarm_story is True
-    assert seq.voice_followup is True
+    assert seq.voice_followup is False
     assert seq.step3_image_url is None
 
-    # Step ordering invariant: Step 1 strictly before follow-ups, NO cold video circles
+    # Step ordering invariant: Step 1 strictly before follow-ups, NO cold video circles or voice notes
     assert [s.step_order for s in seq.steps] == [1, 2, 3]
     assert seq.steps[0].delay_hours == 0
     assert seq.steps[1].delay_hours == 48
     assert seq.steps[2].delay_hours == 72
     assert all(s.send_as_video_note is False for s in seq.steps)
+    assert all(s.send_as_voice is False for s in seq.steps)
 
     # Step 1: Zero-Pitch Ego Break citing 34 days fatigue, NO SoftUGC pitch, NO vanity numbers
     s1 = seq.step1_text
@@ -160,17 +161,18 @@ def test_build_egobreak_whale_sequence_creative_fatigue_and_cadence() -> None:
     assert has_needy_language(s1) == []
     assert check_copy_language(s1, "en")[0] is True
 
-    # Step 2: Day 2/3 calm 1-line text + voice-note metadata & SoftUGC competitor-scale proof cue
+    # Step 2: Day 2/3 calm 1-line text-only follow-up (NO fake voice note!) pitching AI brand character + fleet
     s2 = seq.step2_text
     assert "\n" not in s2
     assert "softugc" in s2.lower()
+    assert "ai brand character" in s2.lower() or "ai character" in s2.lower()
+    assert "fleet" in s2.lower()
+    assert "voice note" not in s2.lower()
     assert has_needy_language(s2) == []
-    assert seq.steps[1].send_as_voice is True
+    assert check_copy_language(s2, "en")[0] is True
+    assert seq.steps[1].send_as_voice is False
     assert seq.steps[1].send_as_video_note is False
-    assert "SoftUGC" in seq.steps[1].voice_script_hint
-    assert "183.5M" in seq.steps[1].voice_script_hint
-    assert has_needy_language(seq.steps[1].voice_script_hint) == []
-    assert LEGACY_FORBIDDEN.lower() not in seq.steps[1].voice_script_hint.lower()
+    assert seq.steps[1].voice_script_hint == ""
 
     # Step 3: Anti-Needy Takeaway, zero meme image
     assert seq.step3_text == "If scaling short-form isn't a focus right now I'll leave it."
@@ -182,11 +184,11 @@ def test_build_egobreak_whale_sequence_creative_fatigue_and_cadence() -> None:
     d = seq.to_dict()
     assert d["variant_key"] == "B"
     assert d["prewarm_story"] is True
-    assert d["voice_followup"] is True
+    assert d["voice_followup"] is False
     assert d["send_as_video_note"] is False
-    assert d["steps"][1]["send_as_voice"] is True
+    assert d["steps"][1]["send_as_voice"] is False
     assert d["steps"][1]["send_as_video_note"] is False
-    assert "SoftUGC" in d["steps"][1]["voice_script_hint"]
+    assert d["steps"][1]["voice_script_hint"] == ""
 
 
 def test_egobreak_priority_pain_snippet_and_vertical_fallbacks() -> None:
@@ -259,7 +261,7 @@ def test_egobreak_blocks_needy_overrides_and_keeps_whale_mass_intact() -> None:
             custom_step_templates={"step3": VLAD_STEP3_TEXT},
         )
 
-    # Variant A (whale_mass) stays 100% intact with Story pre-warm + Voice follow-up flags on TG
+    # Variant A (whale_mass) stays text-only with Story pre-warm + AI brand character & fleet pitch
     seq_a = build_outreach_sequence(
         {"company": "Kalshi", "category": "Fintech", "segment": "whale"},
         copy_profile="whale_mass",
@@ -268,11 +270,13 @@ def test_egobreak_blocks_needy_overrides_and_keeps_whale_mass_intact() -> None:
     assert seq_a.copy_profile == "whale_mass"
     assert seq_a.variant_key == "A"
     assert WHALE_PITCH_TEXT in seq_a.step1_text
+    assert "dedicated AI character" in seq_a.step1_text
+    assert "fleet of accounts" in seq_a.step1_text
     assert seq_a.step3_text == VLAD_STEP3_TEXT
     assert seq_a.step3_image_url == VLAD_STEP3_IMAGE_URL
     assert seq_a.prewarm_story is True
-    assert seq_a.voice_followup is True
-    assert seq_a.steps[1].send_as_voice is True
+    assert seq_a.voice_followup is False
+    assert all(not s.send_as_voice for s in seq_a.steps)
     assert all(not s.send_as_video_note for s in seq_a.steps)
 
     # Explicit variant_key="B" on whale_mass cleanly routes to whale_egobreak

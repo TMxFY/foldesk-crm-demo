@@ -610,14 +610,47 @@ def test_x_dm_worker_candidates_preview_caps_proxy_and_fail_closed(tmp_path: Pat
     assert "already_sent" not in handles
     assert len(cands) == 21  # 1 DB + 20 JSONL
 
-    # Rule 5 preview (default 5, @Dre_Ghost_ zero-pitch SoftUGC, 0 legacy brand, 0 needy)
+    # Rule 5 preview (default 5, @Dre_Ghost_ zero-pitch SoftUGC, 0 legacy brand, 0 needy, 0 Cyrillic)
     previews = build_x_dm_preview(cands)
     assert len(previews) == 5
     for p in previews:
         assert p["has_legacy_brand"] is False
         assert p["has_needy_language"] is False
         assert "SoftUGC" in p["dm_text"]
+        assert "dedicated AI" in p["dm_text"]
+        assert "fleet" in p["dm_text"].lower()
         assert "28d" in previews[0]["dm_text"]  # highest ICP FatigueBrand cites 28d fatigue
+
+    # Russian categories & Cyrillic pain signals NEVER leak into English X DM copy
+    ru_previews = build_x_dm_preview(
+        [
+            {
+                "x_handle": "funded_founder",
+                "name": "Alex",
+                "company": "ApexProp",
+                "category": "Проп трейдинг",
+                "pain_signal": "ищем таргетолога срочно",
+            },
+            {
+                "x_handle": "cex_founder",
+                "name": "Иван",
+                "company": "NovaEx",
+                "category": "CEX / биржа",
+            },
+            {
+                "x_handle": "misc_ru_founder",
+                "name": "Sam",
+                "company": "GlowDrop",
+                "category": "Неизвестная категория",
+            },
+        ]
+    )
+    assert len(ru_previews) == 3
+    assert "prop trading" in ru_previews[0]["dm_text"]
+    assert "crypto exchange" in ru_previews[1]["dm_text"]
+    assert "consumer" in ru_previews[2]["dm_text"]
+    for rp in ru_previews:
+        assert not any("\u0400" <= ch <= "\u04FF" for ch in rp["dm_text"])
 
     # Poisson jitter bounds & variance
     rng = random.Random(42)
@@ -727,10 +760,62 @@ def test_trojan_demo_queue_icp_gate_cap_15_and_zero_auto_send(tmp_path: Path):
     # Legacy brand copy rejected
     bad_brand = enqueue_trojan_candidate(
         conn,
-        {"company": "WhaleCo", "icp_score": 95, "script_10s": "Made with Creator" + "OS engine"},
+        {
+            "company": "WhaleCo",
+            "website": "https://whaleco.com",
+            "icp_score": 95,
+            "script_10s": "Made with Creator" + "OS engine",
+        },
     )
     assert bad_brand["ok"] is False
     assert bad_brand["reason"] == "legacy_brand_forbidden_softugc_only"
+
+    # Strict high-LTV brand quality filters: reject memecoins, small agencies, and website-less leads even at ICP 96!
+    meme_src = enqueue_trojan_candidate(
+        conn,
+        {
+            "company": "PepeMoon",
+            "website": "https://pepemoon.io",
+            "lead_source": "dexscreener_boosts",
+            "icp_score": 96,
+        },
+    )
+    assert meme_src["enqueued"] is False
+    assert meme_src["reason"] == "blocked_low_ltv_source:dexscreener_boosts"
+
+    agency_kw = enqueue_trojan_candidate(
+        conn,
+        {
+            "company": "ViralClipLab",
+            "website": "https://viralcliplab.com",
+            "category": "SMM Agency",
+            "icp_score": 95,
+        },
+    )
+    assert agency_kw["enqueued"] is False
+    assert agency_kw["reason"] == "blocked_low_ltv_keyword:smm agency"
+
+    no_site = enqueue_trojan_candidate(
+        conn,
+        {
+            "company": "MysteryBrand",
+            "email": "founder@gmail.com",
+            "icp_score": 94,
+        },
+    )
+    assert no_site["enqueued"] is False
+    assert no_site["reason"] == "missing_verified_brand_website"
+
+    social_only_site = enqueue_trojan_candidate(
+        conn,
+        {
+            "company": "OnlyTgBrand",
+            "website": "https://t.me/onlytgbrand",
+            "icp_score": 94,
+        },
+    )
+    assert social_only_site["enqueued"] is False
+    assert social_only_site["reason"] == "missing_verified_brand_website"
 
     # Enqueue 16 Tier-1 whales (ICP >= 88)
     item_ids: list[int] = []

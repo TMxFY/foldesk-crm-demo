@@ -898,6 +898,12 @@ def _enqueue_tier1_trojan_candidates(
             "email": email_val,
             "channel": channel,
             "icp_score": score,
+            "lead_source": str(raw.get("lead_source") or raw.get("source") or "").strip(),
+            "source": str(raw.get("source") or raw.get("lead_source") or "").strip(),
+            "category": str(raw.get("category") or "").strip(),
+            "their_angle": str(raw.get("their_angle") or "").strip(),
+            "what_they_do": str(raw.get("what_they_do") or "").strip(),
+            "notes": str(raw.get("notes") or "").strip(),
             "product_hook": str(
                 raw.get("product_hook") or raw.get("their_angle") or raw.get("what_they_do") or ""
             ).strip(),
@@ -6202,7 +6208,7 @@ def _run_autonomous_replenish_locked(
 
                     # Wave C: $0 DEXScreener Boosts & Paid Ads vein
                     if (
-                        sources_cfg.get("dexscreener_boosts", True)
+                        sources_cfg.get("dexscreener_boosts", False)
                         and "dexscreener_boosts" not in quarantined
                         and not _skip_roi_deprioritized("dexscreener_boosts")
                     ):
@@ -6270,7 +6276,7 @@ def _run_autonomous_replenish_locked(
 
                     # Wave C: $0 RootData / DefiLlama Freshly Funded vein
                     if (
-                        sources_cfg.get("rootdata_funded", True)
+                        sources_cfg.get("rootdata_funded", False)
                         and "rootdata_funded" not in quarantined
                         and not _skip_roi_deprioritized("rootdata_funded")
                     ):
@@ -6303,7 +6309,7 @@ def _run_autonomous_replenish_locked(
                                         seen_arg,
                                         limit=lim_arg,
                                         max_age_days=30,
-                                        min_raise_usd=500000.0,
+                                        min_raise_usd=5000000.0,
                                         http_get_fn=waterfall_http_get_fn,
                                     )
                                 except Exception as exc:
