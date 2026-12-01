@@ -281,6 +281,8 @@ def test_fail_closed_bearer_auth_and_secret_safe_staged_dm_send() -> None:
 
         put_calls = [c for c in fake.calls if c["path"].endswith("/files") and c["method"] == "PUT"]
         assert len(put_calls) == 1
+        staged_q = unquote((parse_qs(put_calls[0]["query"]).get("path") or [""])[0])
+        assert staged_q.startswith("/home/desk/"), f"unexpected stage root: {staged_q}"
         staged_env = json.loads(put_calls[0]["body"].decode("utf-8"))
         assert "authorization" not in {k.lower() for k in staged_env["headers"]}
         assert "superProxyPass99" in base64.b64decode(staged_env["body_b64"]).decode("utf-8")
@@ -451,3 +453,15 @@ def test_cold_trojan_demo_auto_enqueue_disabled_by_default(monkeypatch: pytest.M
     assert is_cold_trojan_demo_auto_enqueue_enabled() is True
     monkeypatch.setenv("CRMTG_ENABLE_COLD_TROJAN_DEMO", "0")
     assert is_cold_trojan_demo_auto_enqueue_enabled({"trojan_demo_auto_enqueue": True}) is False
+
+
+def test_maritime_stage_dir_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MARITIME_STAGE_DIR", "/data/softugc-x/.stage/")
+    fake = _FakeMaritimeAPI()
+    br = bridge_mod.MaritimeXBridge(
+        computer_id="vm-x-1",
+        api_key="maritime-secret-key",
+        urlopen_fn=fake,
+        retry_delay_s=0.0,
+    )
+    assert br._stage_dir == "/data/softugc-x/.stage"

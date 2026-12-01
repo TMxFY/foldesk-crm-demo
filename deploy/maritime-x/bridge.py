@@ -39,7 +39,7 @@ logger = logging.getLogger("softugc.maritime_x_bridge")
 
 _DEFAULT_MARITIME_BASE = "https://api.maritime.sh"
 _DEFAULT_DISPATCH_SCRIPT = "/home/desk/softugc-x/maritime_x_dispatch.py"
-_DEFAULT_STAGE_DIR = "/tmp"
+_DEFAULT_STAGE_DIR = "/home/desk"
 _INLINE_B64_LIMIT = 4096
 _REAPER_POLL_S = 5.0
 IDLE_SLEEP_SECONDS = max(1.0, float(os.getenv("MARITIME_IDLE_SLEEP_S", "60") or "60"))
@@ -182,7 +182,7 @@ class MaritimeXBridge:
         idle_sleep_seconds: float | None = None,
         health_cache_ttl: float = _HEALTH_CACHE_TTL_S,
         dispatch_script: str = _DEFAULT_DISPATCH_SCRIPT,
-        stage_dir: str = _DEFAULT_STAGE_DIR,
+        stage_dir: str | None = None,
         urlopen_fn: Callable[..., Any] | None = None,
         health_cache: dict[str, Any] | None = None,
         retry_delay_s: float = 1.5,
@@ -193,7 +193,8 @@ class MaritimeXBridge:
         self._idle_sleep_override = idle_sleep_seconds
         self._health_cache_ttl = max(0.0, float(health_cache_ttl))
         self._dispatch_script = dispatch_script
-        self._stage_dir = (stage_dir or _DEFAULT_STAGE_DIR).rstrip("/") or _DEFAULT_STAGE_DIR
+        resolved_stage_dir = (stage_dir if stage_dir is not None else os.getenv("MARITIME_STAGE_DIR") or "")
+        self._stage_dir = (resolved_stage_dir or _DEFAULT_STAGE_DIR).rstrip("/") or _DEFAULT_STAGE_DIR
         self._urlopen_fn = urlopen_fn
         self._health_cache = _HEALTH_CACHE if health_cache is None else health_cache
         self._retry_delay_s = max(0.0, float(retry_delay_s))
