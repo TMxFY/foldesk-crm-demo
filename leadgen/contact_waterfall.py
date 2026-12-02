@@ -2128,6 +2128,12 @@ def _extract_phones_with_hints_from_payload(
 
 
 def _parse_hlr_line_type(payload: Any) -> str:
+    if isinstance(payload, tuple):
+        status = payload[0] if payload else None
+        body = payload[1] if len(payload) > 1 else None
+        if isinstance(status, int) and status >= 400:
+            return ""
+        payload = body
     if not isinstance(payload, dict):
         return ""
     containers: list[dict[str, Any]] = [payload]

@@ -27,12 +27,42 @@ from datetime import datetime, timezone
 import requests
 
 try:
-    from relay_route import chain, completions_url, endpoint as relay_endpoint, has_llm_api_key, is_kie_configured, note_failure, resolve_model
+    from relay_route import (
+        GatewayResponseError,
+        chain,
+        completions_url,
+        endpoint as relay_endpoint,
+        extract_completion_text,
+        has_llm_api_key,
+        is_kie_configured,
+        note_failure,
+        resolve_model,
+    )
 except ImportError:
     try:
-        from leadgen.relay_route import chain, completions_url, endpoint as relay_endpoint, has_llm_api_key, is_kie_configured, note_failure, resolve_model
+        from leadgen.relay_route import (
+            GatewayResponseError,
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            extract_completion_text,
+            has_llm_api_key,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
     except ImportError:
-        from scripts.relay_route import chain, completions_url, endpoint as relay_endpoint, has_llm_api_key, is_kie_configured, note_failure, resolve_model
+        from scripts.relay_route import (
+            GatewayResponseError,
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            extract_completion_text,
+            has_llm_api_key,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
 
 try:
     from outreach_copy import (
@@ -939,7 +969,14 @@ def llm_chat(messages, max_tokens=2000):
                 log(f"  {model} unavailable ({r.status_code}), next model")
                 continue
             r.raise_for_status()
-        content = r.json()["choices"][0]["message"]["content"]
+        try:
+            content = extract_completion_text(r.json(), model=req_model)
+        except GatewayResponseError as exc:
+            last = f"{req_model} {exc.status_code}"
+            if note_failure(model, exc.status_code, exc.body):
+                log(f"  {model} gateway error ({exc.status_code}), next model")
+                continue
+            raise
         if isinstance(content, str) and content.strip():
             return content
         last = f"{model} empty content"

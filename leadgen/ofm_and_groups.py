@@ -677,11 +677,27 @@ def _post_chat_completions(
     timeout: int = 20,
 ) -> str:
     try:
-        from leadgen.relay_route import completions_url, resolve_model
+        from leadgen.relay_route import (
+            GatewayResponseError,
+            completions_url,
+            extract_completion_text,
+            is_kie_configured,
+            resolve_model,
+        )
     except Exception:
+        GatewayResponseError = None  # type: ignore[assignment,misc]
         completions_url = None
+        extract_completion_text = None
+        is_kie_configured = None
         resolve_model = None
-    eff_model = resolve_model(model, base_url) if (resolve_model and "api.kie.ai" in base_url.lower()) else model
+    use_kie = bool(
+        resolve_model
+        and (
+            "api.kie.ai" in base_url.lower()
+            or (is_kie_configured and is_kie_configured() and "relay.fast" not in base_url.lower())
+        )
+    )
+    eff_model = resolve_model(model, base_url) if use_kie else model
     req_url = completions_url(eff_model, base_url) if completions_url else f"{base_url.rstrip('/')}/chat/completions"
     payload = json.dumps(
         {
@@ -704,7 +720,9 @@ def _post_chat_completions(
     )
     with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return str(data["choices"][0]["message"]["content"] or "").strip()
+    if extract_completion_text is not None:
+        return extract_completion_text(data, model=eff_model).strip()
+    return str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
 
 
 _OFM_LLM_PROMPT = """Verify OFM buyer candidates for a short-form Reels/TikTok/IG traffic service.
@@ -748,14 +766,15 @@ def refine_ofm_buyers_with_llm(
 
     eff_base = (
         base_url
-        or os.environ.get("LLM_BASE_URL")
         or r_base
+        or os.environ.get("LLM_BASE_URL")
         or "https://relay.fast/v1"
     ).strip().rstrip("/")
 
     try:
-        from leadgen.relay_route import note_failure
+        from leadgen.relay_route import GatewayResponseError, note_failure
     except Exception:
+        GatewayResponseError = None  # type: ignore[assignment,misc]
         note_failure = None
 
     batch_size = 12
@@ -816,7 +835,11 @@ def refine_ofm_buyers_with_llm(
                 if note_failure and note_failure(model, exc.code, body):
                     continue
                 break
-            except Exception:
+            except Exception as exc:
+                if GatewayResponseError is not None and isinstance(exc, GatewayResponseError):
+                    if note_failure and note_failure(model, exc.status_code, exc.body):
+                        continue
+                    break
                 if note_failure and note_failure(model, 0, ""):
                     continue
                 continue
