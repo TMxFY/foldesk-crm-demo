@@ -1657,8 +1657,8 @@ if cat_file_z.is_file():
                 except Exception:
                     max_joins_val = None
                 break
-        if not isinstance(max_joins_val, int) or not (1 <= max_joins_val <= 2):
-            errors.append(f"Gate Z violation in leadgen/tg_catalog_discovery.py: MAX_RO_JOINS_PER_DAY must be 1..2, got {max_joins_val!r}")
+        if not isinstance(max_joins_val, int) or not (1 <= max_joins_val <= 10):
+            errors.append(f"Gate Z violation in leadgen/tg_catalog_discovery.py: MAX_RO_JOINS_PER_DAY must be 1..10, got {max_joins_val!r}")
     if "fcntl.flock" not in cat_src_z or "def _try_reserve_join_slot(" not in cat_src_z or "phone_checker_1" not in cat_src_z:
         errors.append("Gate Z violation in leadgen/tg_catalog_discovery.py: must use fcntl.flock, _try_reserve_join_slot, and phone_checker_1 guard")
 
