@@ -1731,8 +1731,8 @@ def _emit_critical_low_water_alert(
         reasons.append("missing_scraper_tg_session")
         reason_labels.append("нет SCRAPER_TG_SESSION")
     if not has_llm_key:
-        reasons.append("missing_relayfast_api_key")
-        reason_labels.append("нет RELAYFAST_API_KEY")
+        reasons.append("missing_llm_api_key")
+        reason_labels.append("нет KIE_API_KEY / RELAYFAST_API_KEY")
     if missing_treg_cli:
         reasons.append("missing_treg_cli")
         reason_labels.append("нет treg CLI / TREG_API_KEY")
@@ -2310,6 +2310,7 @@ def run_contact_waterfall_with_budget(
     dm_finder_fn: Callable[[str, str], dict[str, Any]] | None = None,
     dm_multi_finder_fn: Callable[..., list[dict[str, Any]]] | None = None,
     tg_bridge_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    max_wall_clock_sec: float = 900.0,
 ) -> tuple[list[dict[str, Any]], EnrichmentBudgetState]:
     """Check balances/daily cap first, then run contact_waterfall with budget_guard_fn and ledger spend tracking."""
     state = (
@@ -2345,7 +2346,21 @@ def run_contact_waterfall_with_budget(
 
     eff_tg_bridge_fn = tg_bridge_fn if tg_bridge_fn is not None else _budgeted_tg_bridge
     out_rows: list[dict[str, Any]] = []
-    for row in rows:
+    deadline = (
+        time.monotonic() + float(max_wall_clock_sec)
+        if max_wall_clock_sec is not None and float(max_wall_clock_sec) > 0
+        else None
+    )
+    for idx, row in enumerate(rows):
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.warning(
+                "contact_waterfall wall-clock cap %.1fs reached at row %d/%d; preserving remaining rows untouched",
+                float(max_wall_clock_sec),
+                idx,
+                len(rows),
+            )
+            out_rows.extend(dict(r) for r in rows[idx:])
+            break
         item = dict(row)
         enriched = _call_with_supported_kwargs(
             active_enrich,
@@ -5243,6 +5258,7 @@ def run_autonomous_replenish(
     dexscreener_collector_fn: Callable[..., Any] | None = None,
     rootdata_collector_fn: Callable[..., Any] | None = None,
     treg_apollo_collector_fn: Callable[..., Any] | None = None,
+    llm_preflight_fn: Callable[[], tuple[bool, str]] | None = None,
     max_waves: int | None = None,
     max_wall_clock_sec: int = 1500,
     web_discovery_workers: int | None = None,
@@ -5290,6 +5306,7 @@ def run_autonomous_replenish(
             dexscreener_collector_fn=dexscreener_collector_fn,
             rootdata_collector_fn=rootdata_collector_fn,
             treg_apollo_collector_fn=treg_apollo_collector_fn,
+            llm_preflight_fn=llm_preflight_fn,
             max_waves=max_waves,
             max_wall_clock_sec=max_wall_clock_sec,
             web_discovery_workers=web_discovery_workers,
@@ -5358,6 +5375,7 @@ def _run_autonomous_replenish_locked(
     dexscreener_collector_fn: Callable[..., Any] | None = None,
     rootdata_collector_fn: Callable[..., Any] | None = None,
     treg_apollo_collector_fn: Callable[..., Any] | None = None,
+    llm_preflight_fn: Callable[[], tuple[bool, str]] | None = None,
     max_waves: int | None = None,
     max_wall_clock_sec: int = 1500,
     web_discovery_workers: int | None = None,
@@ -5377,9 +5395,9 @@ def _run_autonomous_replenish_locked(
         if (validated_session is not None and validated_session.is_file())
         else None
     )
-    has_llm_key = bool(
-        (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-    )
+    from leadgen.relay_route import has_llm_api_key
+
+    has_llm_key = has_llm_api_key()
 
     # 2. Subtract quarantined sources & apply active_market_profile overlay
     quarantined = load_quarantined_sources(conn)
@@ -5508,10 +5526,44 @@ def _run_autonomous_replenish_locked(
             notify_fn=budget_notify_fn,
             allow_unavailable=offline_mock_mode,
         )
+        llm_preflight_failed = False
+        _run_real_llm_preflight = (
+            llm_preflight_fn is not None
+            or (
+                is_real_subprocess_runner
+                and has_llm_key
+                and getattr(subprocess.run, "__module__", "") == "subprocess"
+                and budget_treg_balance_fn is None
+            )
+        )
         if not budget_state.paid_allowed:
             reason_tag = f"budget_guard_stop:{budget_state.stop_reason or 'cap_reached'}"
             if reason_tag not in replenish_reasons:
                 replenish_reasons.append(reason_tag)
+        elif _run_real_llm_preflight:
+            from leadgen.budget_guard import _dispatch_alert
+            from leadgen.relay_route import probe_llm_health
+
+            llm_ok, llm_reason = (llm_preflight_fn or probe_llm_health)()
+            if not llm_ok:
+                llm_preflight_failed = True
+                budget_state.paid_allowed = False
+                budget_state.stop_reason = llm_reason
+                reason_tag = f"llm_preflight_blocked:{llm_reason}"
+                if reason_tag not in replenish_reasons:
+                    replenish_reasons.append(reason_tag)
+                _dispatch_alert(
+                    conn,
+                    tier="llm_stop",
+                    day=budget_state.day,
+                    text=(
+                        "🛑 LLM Pre-Flight STOP (платный сбор Treg остановлен)\n"
+                        f"Причина: {llm_reason}\n"
+                        "Квалификатор не работает — сначала пополните/почините LLM-ключ (KIE_API_KEY / KIE_AI_API)."
+                    ),
+                    notify_fn=budget_notify_fn,
+                    cfg=eff_cfg,
+                )
 
         pre_existing_recipient_ids: set[int] = {
             int(r[0]) for r in conn.execute("SELECT id FROM campaign_recipients").fetchall()
@@ -5550,10 +5602,10 @@ def _run_autonomous_replenish_locked(
             enrich_cfg = eff_cfg.get("enrichment") if isinstance(eff_cfg.get("enrichment"), Mapping) else {}
             raw_low_bal = enrich_cfg.get("low_balance_stop_usd")
             low_bal_stop = DEFAULT_LOW_BALANCE_STOP_USD if raw_low_bal is None else float(raw_low_bal)
-            treg_paid_allowed = is_provider_paid_allowed(
+            treg_paid_allowed = (not llm_preflight_failed) and is_provider_paid_allowed(
                 budget_state, "treg", low_balance_stop_usd=low_bal_stop
             )
-            monid_paid_allowed = is_provider_paid_allowed(
+            monid_paid_allowed = (not llm_preflight_failed) and is_provider_paid_allowed(
                 budget_state, "monid", low_balance_stop_usd=low_bal_stop
             )
             sub_env = dict(os.environ)
@@ -6362,12 +6414,19 @@ def _run_autonomous_replenish_locked(
                             ))
 
                     # Wave C: Pay-per-call treg Apollo whale & tech-stack vein (strict budget_guard)
+                    treg_apollo_cfg = (
+                        eff_cfg.get("treg_apollo")
+                        if isinstance(eff_cfg.get("treg_apollo"), Mapping)
+                        else {}
+                    )
                     if (
                         sources_cfg.get("treg_apollo", True)
                         and "treg_apollo" not in quarantined
                         and not _skip_roi_deprioritized("treg_apollo")
                     ):
-                        if not paid_cli_discovery_allowed:
+                        if not bool(treg_apollo_cfg.get("enabled", True)):
+                            _add_reason("disabled_by_config:treg_apollo")
+                        elif not paid_cli_discovery_allowed:
                             _add_reason("budget_guard_skipped:treg_apollo")
                         elif (
                             treg_apollo_collector_fn is not None
@@ -6375,7 +6434,13 @@ def _run_autonomous_replenish_locked(
                             or treg_ready
                             or not is_real_subprocess_runner
                         ):
-                            ap_base = min(100, max(10, int(limits_cfg.get("treg_apollo_limit") or 40)))
+                            cfg_ap_lim = treg_apollo_cfg.get("max_per_run_limit")
+                            raw_ap_lim = (
+                                int(cfg_ap_lim)
+                                if cfg_ap_lim is not None
+                                else int(limits_cfg.get("treg_apollo_limit") or 40)
+                            )
+                            ap_base = min(100, max(1, raw_ap_lim))
                             ap_lim = _scale_source_limit(
                                 ap_base,
                                 _source_roi_w("treg_apollo"),

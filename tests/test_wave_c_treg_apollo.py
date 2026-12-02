@@ -9,6 +9,7 @@ import pytest
 from leadgen.treg_apollo_vein import (
     BULK_ENRICH_BATCH_SIZE,
     COST_BULK_ENRICH_BATCH_USD,
+    COST_BULK_ENRICH_PER_PERSON_USD,
     COST_COMPANIES_SEARCH_USD,
     DEFAULT_VERTICALS,
     ENDPOINT_COMPANIES_SEARCH,
@@ -305,8 +306,8 @@ def test_five_locked_verticals_end_to_end_and_canonical_schema(tmp_path: Path) -
     assert res["people_enriched"] == 5
     assert res["skipped_budget"] is False
     assert res["output_path"] == str(out_path)
-    # 5 company search pages ($0.026 each) + 1 bulk_enrich batch ($0.026) = $0.156 (people.search is FREE)
-    expected_cost = round(5 * COST_COMPANIES_SEARCH_USD + COST_BULK_ENRICH_BATCH_USD, 6)
+    # 5 company search pages ($0.026 each) + 5 matched people ($0.026 each) = $0.260 (people.search is FREE)
+    expected_cost = round(5 * COST_COMPANIES_SEARCH_USD + 5 * COST_BULK_ENRICH_PER_PERSON_USD, 6)
     assert res["cost_usd"] == expected_cost
 
     # Free people.search must never record paid spend
@@ -529,9 +530,9 @@ def test_budget_cap_degradation_and_allow_paid_false(tmp_path: Path, monkeypatch
     assert res3["cost_usd"] == 0.0
     assert called == []
 
-    # 4. Mid-run budget cap: enough for 1 company search ($0.026) + 1 bulk_enrich ($0.026) = $0.052, cap = $0.06
+    # 4. Mid-run budget cap: enough for 1 company search ($0.026) + 1 batch of 10 ($0.26) = $0.286, cap = $0.30
     spent = {"usd": 0.0}
-    cap_usd = 0.06
+    cap_usd = 0.30
     bulk_batches_seen: list[int] = []
 
     def tight_guard(provider: str, endpoint: str, est_cost: float) -> bool:
@@ -592,13 +593,13 @@ def test_budget_cap_degradation_and_allow_paid_false(tmp_path: Path, monkeypatch
         cost_record_fn=tight_record,
     )
     # 1st company search ($0.026) -> ok; 2nd company search ($0.026 -> $0.052) -> ok;
-    # 1st bulk_enrich ($0.026 -> $0.078 > $0.06) -> blocked!
+    # 1st bulk_enrich of 10 ($0.26 -> $0.312 > $0.30) -> blocked!
     assert res4["skipped_budget"] is True
     assert res4["cost_usd"] <= cap_usd + 1e-9
     assert bulk_batches_seen == []
 
-    # Now with cap = $0.06 and 1 vertical: 1 company search ($0.026) + 1st batch of 10 ($0.026) = $0.052,
-    # 2nd batch of 5 ($0.026 -> $0.078 > $0.06) blocked, preserving the first 10 enriched leads!
+    # Now with cap = $0.30 and 1 vertical: 1 company search ($0.026) + 1st batch of 10 ($0.26) = $0.286,
+    # 2nd batch of 5 ($0.13 -> $0.416 > $0.30) blocked, preserving the first 10 enriched leads!
     spent["usd"] = 0.0
     bulk_batches_seen.clear()
     out5 = tmp_path / "partial_enrich.jsonl"
@@ -866,7 +867,7 @@ def test_real_budget_guard_sqlite_integration_and_apollo_edge_cases(tmp_path: Pa
         record_enrichment_spend,
     )
 
-    cfg = {"enrichment": {"daily_budget_cap_usd": 0.06}}
+    cfg = {"enrichment": {"daily_budget_cap_usd": 0.09}}
 
     def mock_treg_envelope(endpoint: str, *, method: str = "POST", data: dict[str, Any] | None = None) -> dict[str, Any]:
         if endpoint == ENDPOINT_COMPANIES_SEARCH:
@@ -957,7 +958,7 @@ def test_real_budget_guard_sqlite_integration_and_apollo_edge_cases(tmp_path: Pa
         assert rows[0]["linkedin_url"] == "https://www.linkedin.com/in/freja-lind"
         assert rows[0]["geo"] == "SE"
 
-        # Next run hits the $0.06 daily cap ($0.052 + $0.026 > $0.06) -> graceful skip!
+        # Next run hits the daily cap at bulk_enrich ($0.052 + $0.026 search + $0.052 est bulk > $0.09) -> graceful skip!
         res2 = collect_treg_apollo_leads(
             tmp_path / "edge2.jsonl",
             seen_path,
@@ -968,5 +969,18 @@ def test_real_budget_guard_sqlite_integration_and_apollo_edge_cases(tmp_path: Pa
         )
         assert res2["skipped_budget"] is True
         assert res2["collected"] == 0
-        assert res2["cost_usd"] == 0.0
+        assert res2["cost_usd"] == 0.026
+
+        # Third run hits the cap before company_search ($0.078 + $0.026 > $0.09) -> $0 spent!
+        res3 = collect_treg_apollo_leads(
+            tmp_path / "edge3.jsonl",
+            seen_path,
+            verticals=["d2c_ecom"],
+            treg_fn=mock_treg_envelope,
+            budget_guard_fn=guard,
+            cost_record_fn=record,
+        )
+        assert res3["skipped_budget"] is True
+        assert res3["collected"] == 0
+        assert res3["cost_usd"] == 0.0
 

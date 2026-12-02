@@ -541,7 +541,10 @@ def apply_vlad_sonnet_or_fallback(rows: list[dict]) -> list[dict]:
             infer_lead_audience,
         )
 
-    api_key = (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
+    try:
+        from leadgen.relay_route import has_llm_api_key
+    except ImportError:
+        from relay_route import has_llm_api_key  # type: ignore[no-redef]
     try:
         from app.runtime_config import should_allow_auto_sonnet as _allow_auto_sonnet
 
@@ -552,7 +555,7 @@ def apply_vlad_sonnet_or_fallback(rows: list[dict]) -> list[dict]:
             or os.environ.get("CRMTG_EPHEMERAL_RUNTIME") != "1"
             or os.environ.get("CRMTG_AUTO_SONNET") == "1"
         )
-    allow_sonnet = bool(api_key) and sonnet_runtime_ok
+    allow_sonnet = has_llm_api_key() and sonnet_runtime_ok
 
     whale_sources = {
         "tma_apps",

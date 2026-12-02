@@ -69,12 +69,36 @@ except Exception:
 _ORIG_QUALIFY_CREATOR_ROWS = qualify_creator_rows
 
 try:
-    from relay_route import chain, note_failure
+    from relay_route import (
+        chain,
+        completions_url,
+        endpoint as relay_endpoint,
+        is_billing_or_quota_error,
+        is_kie_configured,
+        note_failure,
+        resolve_model,
+    )
 except ImportError:
     try:
-        from leadgen.relay_route import chain, note_failure
+        from leadgen.relay_route import (
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            is_billing_or_quota_error,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
     except ImportError:
-        from scripts.relay_route import chain, note_failure
+        from scripts.relay_route import (
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            is_billing_or_quota_error,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
 
 try:
     from supply_side import (
@@ -214,13 +238,19 @@ def lead_view(i, r):
 
 
 def call_llm(batch, model, timeout=None):
-    """Send one batch to Relay Fast; return parsed list or raise."""
-    api_key = (os.getenv("RELAYFAST_API_KEY") or os.getenv("LLM_API_KEY") or API_KEY or "").strip()
+    """Send one batch to active LLM gateway (Kie.ai or Relay Fast); return parsed list or raise."""
+    if is_kie_configured():
+        api_key, eff_base = relay_endpoint()
+        req_model = resolve_model(model, eff_base)
+    else:
+        api_key = (os.getenv("RELAYFAST_API_KEY") or os.getenv("LLM_API_KEY") or API_KEY or "").strip()
+        eff_base = (os.getenv("LLM_BASE_URL") or BASE_URL or "https://relay.fast/v1").rstrip("/")
+        req_model = model
     if not api_key:
-        raise RuntimeError("RELAYFAST_API_KEY / LLM_API_KEY not configured")
+        raise RuntimeError("LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not configured")
     eff_timeout = TIMEOUT if timeout is None else max(3.0, float(timeout))
     payload = {
-        "model": model,
+        "model": req_model,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(
@@ -229,7 +259,7 @@ def call_llm(batch, model, timeout=None):
         "temperature": 0,
     }
     resp = requests.post(
-        f"{BASE_URL}/chat/completions",
+        completions_url(req_model, eff_base),
         headers={"Authorization": f"Bearer {api_key}",
                  "Content-Type": "application/json"},
         json=payload,
@@ -239,6 +269,13 @@ def call_llm(batch, model, timeout=None):
     data = resp.json()
     if not isinstance(data, dict):
         raise ValueError(f"non-dict response: {str(data)[:200]}")
+    if not data.get("choices") and isinstance(data.get("code"), int) and data["code"] >= 400:
+        err_code = int(data["code"])
+        err_msg = str(data.get("msg") or data.get("message") or "")
+        syn_resp = requests.Response()
+        syn_resp.status_code = err_code
+        syn_resp._content = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        raise requests.HTTPError(f"{err_code}: {err_msg[:200]}", response=syn_resp)
     choices = data.get("choices") or []
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ValueError(f"missing choices in response: {str(data)[:200]}")
@@ -280,6 +317,12 @@ def call_llm_retry(batch, *, deadline_mono: float | None = None):
             response = exc.response
             status = response.status_code if response is not None else 0
             body = (response.text or "")[:400] if response is not None else ""
+            if is_billing_or_quota_error(status, body):
+                print(
+                    f"ERROR: LLM billing/quota exhausted ({status}): {body[:180]}",
+                    file=sys.stderr,
+                )
+                raise
             if note_failure(model, status, body):
                 print(f"    {model} unavailable ({status}), next model", file=sys.stderr)
                 continue
@@ -626,9 +669,16 @@ def qualify_loaded(
 
     rows = routed
     total = len(rows)
-    api_key = (os.getenv("RELAYFAST_API_KEY") or os.getenv("LLM_API_KEY") or API_KEY or "").strip()
+    api_key = (
+        os.getenv("KIE_API_KEY")
+        or os.getenv("KIE_AI_API")
+        or os.getenv("RELAYFAST_API_KEY")
+        or os.getenv("LLM_API_KEY")
+        or API_KEY
+        or ""
+    ).strip()
     if total and not api_key:
-        print("ERROR: RELAYFAST_API_KEY not set; fail-closed quarantining uncertain rows", file=sys.stderr)
+        print("ERROR: LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not set; fail-closed quarantining uncertain rows", file=sys.stderr)
         for r in rows:
             dropped += 1
             _quarantine_row(r, "missing_llm_api_key", quarantine)

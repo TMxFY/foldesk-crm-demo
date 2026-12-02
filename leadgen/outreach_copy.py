@@ -2627,13 +2627,28 @@ def _post_chat_completions(
         else:
             raise RuntimeError(f"Unsupported llm_post_fn return type: {type(raw_res).__name__}")
     else:
-        key = (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-        base = (os.environ.get("LLM_BASE_URL") or "https://relay.fast/v1").rstrip("/")
+        try:
+            from leadgen.relay_route import (
+                completions_url,
+                endpoint as relay_endpoint,
+                is_kie_configured,
+                resolve_model,
+            )
+        except ImportError:
+            from relay_route import (  # type: ignore[no-redef]
+                completions_url,
+                endpoint as relay_endpoint,
+                is_kie_configured,
+                resolve_model,
+            )
+        key, base = relay_endpoint()
         if not key:
-            raise RuntimeError("RELAYFAST_API_KEY not set")
+            raise RuntimeError("LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not set")
+        req_model = resolve_model(model, base) if is_kie_configured() else model
+        req_url = completions_url(req_model, base)
         body = json.dumps(
             {
-                "model": model,
+                "model": req_model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": json.dumps(user_items, ensure_ascii=False)},
@@ -2644,7 +2659,7 @@ def _post_chat_completions(
             ensure_ascii=False,
         ).encode("utf-8")
         req = urllib.request.Request(
-            f"{base}/chat/completions",
+            req_url,
             data=body,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             method="POST",
@@ -2965,8 +2980,11 @@ def generate_outreach_copy_batch(
 
     prov = normalize_provider(provider)
     custom = _parse_custom_step_templates(custom_step_templates)
-    key = (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-    can_call_llm = bool(use_llm and (llm_post_fn is not None or key))
+    try:
+        from leadgen.relay_route import has_llm_api_key
+    except ImportError:
+        from relay_route import has_llm_api_key  # type: ignore[no-redef]
+    can_call_llm = bool(use_llm and (llm_post_fn is not None or has_llm_api_key()))
 
     llm_by_idx: dict[int, dict[str, str]] = {}
     if can_call_llm:
@@ -3016,8 +3034,11 @@ def build_ofm_vlad_copy_batch(rows: list[dict]) -> list[dict]:
             or os.environ.get("CRMTG_EPHEMERAL_RUNTIME") != "1"
             or os.environ.get("CRMTG_AUTO_SONNET") == "1"
         )
-    api_key = (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-    allow_sonnet = bool(api_key) and sonnet_ok
+    try:
+        from leadgen.relay_route import has_llm_api_key
+    except ImportError:
+        from relay_route import has_llm_api_key  # type: ignore[no-redef]
+    allow_sonnet = has_llm_api_key() and sonnet_ok
 
     ofm_fallback_step1 = (
         "Hey,\n\n"

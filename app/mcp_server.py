@@ -1765,8 +1765,9 @@ def _auto_enrich_b2b_items_with_sonnet(
                 ofm_items[idx].update(drafted)
         return ofm_items
 
-    api_key = (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-    if not api_key:
+    from leadgen.relay_route import has_llm_api_key
+
+    if not has_llm_api_key():
         return items
     if not should_allow_auto_sonnet():
         return items

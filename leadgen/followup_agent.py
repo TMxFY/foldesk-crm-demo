@@ -36,12 +36,12 @@ except ImportError:
         from scripts.outreach_copy import clean_brand_name, followup_one, followup_two
 
 try:
-    from relay_route import chain, note_failure
+    from relay_route import chain, completions_url, endpoint as relay_endpoint, is_kie_configured, note_failure, resolve_model
 except ImportError:
     try:
-        from leadgen.relay_route import chain, note_failure
+        from leadgen.relay_route import chain, completions_url, endpoint as relay_endpoint, is_kie_configured, note_failure, resolve_model
     except ImportError:
-        from scripts.relay_route import chain, note_failure
+        from scripts.relay_route import chain, completions_url, endpoint as relay_endpoint, is_kie_configured, note_failure, resolve_model
 
 ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_STATE_DIR = Path(
@@ -295,8 +295,7 @@ def _save_cache(cache: dict[str, list[str]], path: Path = CACHE_PATH) -> None:
 
 
 def _post_relay_json(system_prompt: str, user_payload: list[dict], temperature: float = 0.4) -> list[dict]:
-    base = (os.environ.get("LLM_BASE_URL") or "https://relay.fast/v1").rstrip("/")
-    key = os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or ""
+    key, base = relay_endpoint()
     if not key or not user_payload:
         return []
     messages = [
@@ -304,11 +303,12 @@ def _post_relay_json(system_prompt: str, user_payload: list[dict], temperature: 
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
     ]
     for model in chain():
+        req_model = resolve_model(model, base) if is_kie_configured() else model
         try:
             resp = requests.post(
-                f"{base}/chat/completions",
+                completions_url(req_model, base),
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": messages, "temperature": temperature, "max_tokens": 2500},
+                json={"model": req_model, "messages": messages, "temperature": temperature, "max_tokens": 2500},
                 timeout=TIMEOUT,
             )
         except requests.RequestException:

@@ -261,6 +261,8 @@ def is_provider_paid_allowed(
     """
     if state is None:
         return True
+    if str(state.stop_reason or "").startswith("llm_"):
+        return False
     if state.paid_allowed:
         return True
     if state.daily_cap_usd <= 0.0 or state.spent_usd >= state.daily_cap_usd - _EPS:
