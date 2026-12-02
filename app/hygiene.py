@@ -1613,9 +1613,9 @@ def audit_server_leadgen_readiness(
 
     cfg = get_leadgen_config(conn)
     leadgen_enabled = bool(cfg.get("enabled", True))
-    llm_key_ready = bool(
-        (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-    )
+    from leadgen.relay_route import has_llm_api_key
+
+    llm_key_ready = has_llm_api_key()
     typesafe_ready = bool(os.environ.get("TYPESAFE_API_KEY", "").strip())
     treg_ready = _check_treg_ready()
     monid_ready = _check_monid_ready()

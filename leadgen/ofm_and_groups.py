@@ -676,9 +676,16 @@ def _post_chat_completions(
     messages: list[dict[str, str]],
     timeout: int = 20,
 ) -> str:
+    try:
+        from leadgen.relay_route import completions_url, resolve_model
+    except Exception:
+        completions_url = None
+        resolve_model = None
+    eff_model = resolve_model(model, base_url) if (resolve_model and "api.kie.ai" in base_url.lower()) else model
+    req_url = completions_url(eff_model, base_url) if completions_url else f"{base_url.rstrip('/')}/chat/completions"
     payload = json.dumps(
         {
-            "model": model,
+            "model": eff_model,
             "messages": messages,
             "temperature": 0,
             "max_tokens": 2000,
@@ -686,7 +693,7 @@ def _post_chat_completions(
         ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/chat/completions",
+        req_url,
         data=payload,
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -721,8 +728,17 @@ def refine_ofm_buyers_with_llm(
     """Optional batched RelayFast verification. Deterministic pass-through when no key."""
     if not candidates:
         return []
+    try:
+        from leadgen.relay_route import endpoint as relay_endpoint
+        r_key, r_base = relay_endpoint()
+    except Exception:
+        r_key, r_base = "", "https://relay.fast/v1"
+
     eff_key = (
         api_key
+        or r_key
+        or os.environ.get("KIE_API_KEY")
+        or os.environ.get("KIE_AI_API")
         or os.environ.get("RELAYFAST_API_KEY")
         or os.environ.get("LLM_API_KEY")
         or ""
@@ -733,6 +749,7 @@ def refine_ofm_buyers_with_llm(
     eff_base = (
         base_url
         or os.environ.get("LLM_BASE_URL")
+        or r_base
         or "https://relay.fast/v1"
     ).strip().rstrip("/")
 
@@ -2089,12 +2106,18 @@ def main(argv: list[str] | None = None) -> int:
 
     seen_arg = Path(args.seen) if args.seen else None
     eff_session = _default_tg_session(args.session)
+    try:
+        from leadgen.relay_route import has_llm_api_key
+    except Exception:
+        has_llm_api_key = lambda: bool(
+            (os.environ.get("KIE_API_KEY") or os.environ.get("KIE_AI_API") or os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
+        )
     eff_llm_verify = (
         False
         if args.no_llm_verify
         else bool(
             args.llm_verify
-            or (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
+            or has_llm_api_key()
         )
     )
 

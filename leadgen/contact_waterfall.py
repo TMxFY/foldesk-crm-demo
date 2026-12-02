@@ -160,6 +160,9 @@ def _infer_row_country_code(row: Mapping[str, Any] | None, domain: str = "") -> 
 
 COST_CRAWL4AI_EMAIL_USD = 0.00095
 COST_CRAWL4AI_PHONE_USD = 0.00095
+COST_BLITZAPI_PHONE_USD = 0.001
+COST_QUICKENRICH_PHONE_USD = 0.004834
+COST_LEADOCEAN_PHONE_USD = 0.005
 COST_CRAWL4AI_SEARCH_USD = 0.00015
 COST_BLITZAPI_EMAIL_USD = 0.001
 COST_TREG_EMAIL_FIND_USD = 0.00095
@@ -2048,6 +2051,7 @@ def _extract_phones_with_hints_from_payload(
             "phones",
             "phone_number",
             "phone_numbers",
+            "employee_phone",
             "mobile_phone",
             "mobile_phones",
             "mobile",
@@ -2075,7 +2079,8 @@ def _extract_phones_with_hints_from_payload(
     def _walk(node: Any, inherited_hint: str = "") -> None:
         if isinstance(node, dict):
             local_hint = str(
-                node.get("line_type")
+                node.get("employee_phone_type")
+                or node.get("line_type")
                 or node.get("telephone_number_type")
                 or node.get("line")
                 or node.get("type")
@@ -2848,40 +2853,73 @@ def _run_phone_waterfall_for_dm(
         except Exception as exc:
             logger.debug("contactout phone availability pre-check failed: %s", exc)
 
-    # b) crawl4ai.people.phone.find ($0.00095 explicit endpoint; not in treg auto-router)
-    rem_after_prev = max(0.0, remaining_fn() - spent)
-    if rem_after_prev + 1e-9 >= COST_CRAWL4AI_PHONE_USD and _check_budget_guard(
-        budget_guard_fn, "treg", COST_CRAWL4AI_PHONE_USD, endpoint="crawl4ai.people.phone.find"
-    ):
-        if dm_li:
-            c4_query = {"linkedin": dm_li}
-        elif dm_name and dom:
-            c4_query = {"name": dm_name, "domain": dom}
-        else:
-            c4_query = {"email": dm_email}
+    # b) Sub-1c explicit phone providers (crawl4ai $0.00095 -> blitzapi $0.001 -> quickenrich $0.004834;
+    #    misses are free on Treg; runs across all leads within per-lead budget cap)
+    if dm_li:
+        c4_query: dict[str, str] = {"linkedin": dm_li}
+    elif dm_name and dom:
+        c4_query = {"name": dm_name, "domain": dom}
+    else:
+        c4_query = {"email": dm_email}
+
+    cheap_phone_steps: list[tuple[str, float, dict[str, Any]]] = [
+        ("crawl4ai.people.phone.find", COST_CRAWL4AI_PHONE_USD, {"query": c4_query}),
+    ]
+    if dm_li:
+        cheap_phone_steps.append(
+            (
+                "blitzapi.people.phone.find",
+                COST_BLITZAPI_PHONE_USD,
+                {"method": "POST", "data": {"person_linkedin_url": dm_li}},
+            )
+        )
+    name_parts = [p for p in dm_name.split(None, 1) if p]
+    if dm_li:
+        cheap_phone_steps.append(
+            ("quickenrich.people.phone.find", COST_QUICKENRICH_PHONE_USD, {"query": {"linkedin_url": dm_li}})
+        )
+    elif len(name_parts) == 2 and dom:
+        cheap_phone_steps.append(
+            (
+                "quickenrich.people.phone.find",
+                COST_QUICKENRICH_PHONE_USD,
+                {"query": {"company_url": dom, "first_name": name_parts[0], "last_name": name_parts[1]}},
+            )
+        )
+
+    for cheap_ep, cheap_est_cost, cheap_kw in cheap_phone_steps:
+        rem_after_prev = max(0.0, remaining_fn() - spent)
+        if rem_after_prev + 1e-9 < cheap_est_cost:
+            continue
+        if not _check_budget_guard(budget_guard_fn, "treg", cheap_est_cost, endpoint=cheap_ep):
+            continue
         try:
-            c4_resp = _call_treg_with_cap(
+            cheap_resp = _call_treg_with_cap(
                 active_treg,
-                "crawl4ai.people.phone.find",
+                cheap_ep,
                 max_cost=rem_after_prev,
-                query=c4_query,
+                **cheap_kw,
             )
         except Exception:
-            c4_resp = None
-        c4_cands = _extract_phones_with_hints_from_payload(c4_resp, default_country=default_country)
-        c4_cost = _extract_payload_cost(c4_resp, COST_CRAWL4AI_PHONE_USD) if (c4_cands or _extract_payload_cost(c4_resp, 0.0) > 0) else 0.0
-        if c4_cost > 0:
-            spent += c4_cost
+            cheap_resp = None
+        cheap_cands = _extract_phones_with_hints_from_payload(cheap_resp, default_country=default_country)
+        cheap_cost = (
+            _extract_payload_cost(cheap_resp, cheap_est_cost)
+            if (cheap_cands or _extract_payload_cost(cheap_resp, 0.0) > 0)
+            else 0.0
+        )
+        if cheap_cost > 0:
+            spent += cheap_cost
             _record_cost_event(
                 cost_record_fn,
                 provider="treg",
-                endpoint="crawl4ai.people.phone.find",
+                endpoint=cheap_ep,
                 lead_key=lead_key,
-                cost_usd=c4_cost,
-                hit=bool(c4_cands),
+                cost_usd=cheap_cost,
+                hit=bool(cheap_cands),
             )
-        if c4_cands:
-            mob_phone, mob_type = _pick_first_mobile(c4_cands)
+        if cheap_cands:
+            mob_phone, mob_type = _pick_first_mobile(cheap_cands)
             if mob_phone:
                 return {
                     "phone": mob_phone,

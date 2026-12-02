@@ -313,8 +313,9 @@ def _is_vacancy_source_or_cat(source: str | None, category: str | None) -> bool:
 
 
 def _should_auto_sonnet() -> bool:
-    key = (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
-    if not key:
+    from leadgen.relay_route import has_llm_api_key
+
+    if not has_llm_api_key():
         return False
     try:
         from app.runtime_config import should_allow_auto_sonnet

@@ -16,7 +16,7 @@ BuiltWith, and Prospeo subscriptions):
 2. `apollo.people.search` (FREE) — finds decision-makers (Founder, Co-Founder,
    CEO, CMO, Head of Growth, VP Growth, Head of Marketing, Performance Marketing)
    per discovered company domain without spending credits.
-3. `apollo.people.bulk_enrich` ($0.026 per batch of up to 10 people = $0.0026/lead)
+3. `apollo.people.bulk_enrich` ($0.026 per matched person = $0.26 per 10-person batch)
    — enriches deduped, agency-filtered LPRs in strict batches of <=10 to obtain
    verified work emails, LinkedIn URLs, titles, and geo.
 
@@ -76,11 +76,12 @@ ENDPOINT_PEOPLE_BULK_ENRICH = "apollo.people.bulk_enrich"
 
 COST_COMPANIES_SEARCH_USD = 0.026
 COST_PEOPLE_SEARCH_USD = 0.0
-COST_BULK_ENRICH_BATCH_USD = 0.026
+COST_BULK_ENRICH_PER_PERSON_USD = 0.026
 BULK_ENRICH_BATCH_SIZE = 10
+COST_BULK_ENRICH_BATCH_USD = round(COST_BULK_ENRICH_PER_PERSON_USD * BULK_ENRICH_BATCH_SIZE, 6)
 DEFAULT_MAX_PEOPLE_PER_COMPANY = 2
 SEEN_DAYS = 90
-DEFAULT_LIVE_RUN_SAFETY_CAP_USD = 2.0
+DEFAULT_LIVE_RUN_SAFETY_CAP_USD = 0.50
 
 TARGET_LPR_TITLES: tuple[str, ...] = (
     "Founder",
@@ -1747,7 +1748,7 @@ def collect_treg_apollo_leads(
             batch_cand_keys.update(dkeys)
             candidates.append(cand)
 
-    # Stage 3: apollo.people.bulk_enrich ($0.026 per batch of up to 10 people)
+    # Stage 3: apollo.people.bulk_enrich ($0.026 per matched person, up to 10 people = $0.26/batch)
     emitted: list[dict[str, Any]] = []
     batch_emitted_keys: set[str] = set()
     cand_idx = 0
@@ -1761,7 +1762,8 @@ def collect_treg_apollo_leads(
         if not batch:
             break
 
-        if not _allow_paid_call(ENDPOINT_PEOPLE_BULK_ENRICH, COST_BULK_ENRICH_BATCH_USD):
+        batch_est_cost = round(len(batch) * COST_BULK_ENRICH_PER_PERSON_USD, 6)
+        if not _allow_paid_call(ENDPOINT_PEOPLE_BULK_ENRICH, batch_est_cost):
             skipped_budget = True
             break
 
@@ -1785,7 +1787,11 @@ def collect_treg_apollo_leads(
         call_cost = (
             round(float(explicit_cost), 6)
             if explicit_cost is not None
-            else (COST_BULK_ENRICH_BATCH_USD if (status is not None and status < 400 and matched_count > 0) else 0.0)
+            else (
+                round(matched_count * COST_BULK_ENRICH_PER_PERSON_USD, 6)
+                if (status is not None and status < 400 and matched_count > 0)
+                else 0.0
+            )
         )
         if call_cost > 0 or (status is not None and status < 400):
             _record_cost_event(

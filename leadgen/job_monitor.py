@@ -402,7 +402,7 @@ def _opencode_ask(prompt, timeout=300, model=None):
 
 
 def ask_llm(prompt: str, timeout: int = 240) -> str:
-    if relay_route is not None and (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY")):
+    if relay_route is not None and relay_route.has_llm_api_key():
         try:
             return relay_route.chat(
                 [{"role": "user", "content": prompt}],

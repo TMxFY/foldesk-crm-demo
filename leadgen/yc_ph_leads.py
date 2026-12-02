@@ -27,12 +27,12 @@ from datetime import datetime, timezone
 import requests
 
 try:
-    from relay_route import chain, note_failure
+    from relay_route import chain, completions_url, endpoint as relay_endpoint, has_llm_api_key, is_kie_configured, note_failure, resolve_model
 except ImportError:
     try:
-        from leadgen.relay_route import chain, note_failure
+        from leadgen.relay_route import chain, completions_url, endpoint as relay_endpoint, has_llm_api_key, is_kie_configured, note_failure, resolve_model
     except ImportError:
-        from scripts.relay_route import chain, note_failure
+        from scripts.relay_route import chain, completions_url, endpoint as relay_endpoint, has_llm_api_key, is_kie_configured, note_failure, resolve_model
 
 try:
     from outreach_copy import (
@@ -914,17 +914,17 @@ def html_to_text(html):
 # ---------------- LLM (Relay Fast) ----------------
 
 def llm_chat(messages, max_tokens=2000):
-    base = (os.environ.get("LLM_BASE_URL") or "https://relay.fast/v1").rstrip("/")
-    key = os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY")
+    key, base = relay_endpoint()
     if not key:
-        raise RuntimeError("RELAYFAST_API_KEY not set")
+        raise RuntimeError("LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not set")
     last = "LLM failed"
     for model in chain():
+        req_model = resolve_model(model, base) if is_kie_configured() else model
         try:
             r = requests.post(
-                base + "/chat/completions",
+                completions_url(req_model, base),
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": model, "messages": messages, "max_tokens": max_tokens,
+                json={"model": req_model, "messages": messages, "max_tokens": max_tokens,
                       "temperature": 0.4},
                 timeout=90)
         except requests.RequestException as exc:
@@ -1135,7 +1135,7 @@ def llm_first_touch(lead):
         not ru
         and not llm_disabled
         and os.environ.get("CRMTG_EPHEMERAL_RUNTIME") != "1"
-        and (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY"))
+        and has_llm_api_key()
     ):
         try:
             from outreach_copy import generate_vlad_sonnet_batch
