@@ -277,12 +277,12 @@ def test_verify_sh_gate_z_fails_on_unsafe_ro_joins(tmp_path: Path) -> None:
         if src.is_file():
             shutil.copy2(src, sandbox / rel)
 
-    # Break Gate Z invariant: set MAX_RO_JOINS_PER_DAY = 5 (> 2)
+    # Break Gate Z invariant: set MAX_RO_JOINS_PER_DAY = 25 (> 10)
     cat_path = sandbox / "leadgen" / "tg_catalog_discovery.py"
     txt = cat_path.read_text(encoding="utf-8")
     new_txt = re.sub(
-        r"(?m)^MAX_RO_JOINS_PER_DAY(?:\s*:\s*int)?\s*=\s*2\b",
-        "MAX_RO_JOINS_PER_DAY = 5",
+        r"(?m)^MAX_RO_JOINS_PER_DAY(?:\s*:\s*int)?\s*=\s*\d+\b",
+        "MAX_RO_JOINS_PER_DAY = 25",
         txt,
         count=1,
     )

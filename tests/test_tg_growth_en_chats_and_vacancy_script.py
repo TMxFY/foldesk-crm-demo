@@ -75,7 +75,7 @@ def test_multi_ro_session_join_ledger_isolates_daily_caps(tmp_path: Path) -> Non
         ["tondev_eng", "hxfounder", "mmuaeng"],
         state_dir=state_dir,
         join_fn=lambda h: joined_s1.append(h) or True,
-        max_joins_per_day=5,  # hard-capped at MAX_RO_JOINS_PER_DAY = 2
+        max_joins_per_day=2,
         session_key="signals_ro_1",
     )
     assert res_s1["effective_cap"] == 2
@@ -83,12 +83,12 @@ def test_multi_ro_session_join_ledger_isolates_daily_caps(tmp_path: Path) -> Non
     assert res_s1["remaining_quota"] == 0
     assert "mmuaeng" in res_s1["skipped"]
 
-    # Second RO session gets its own independent 2/day slot on the same UTC day
+    # Second RO session gets its own independent daily slot on the same UTC day
     res_s2 = tg_catalog_discovery.safe_join_public_groups(
         ["mmuaeng", "dubaistartups", "vibevo_io"],
         state_dir=state_dir,
         join_fn=lambda h: joined_s2.append(h) or True,
-        max_joins_per_day=5,
+        max_joins_per_day=2,
         session_key="signals_ro_2",
     )
     assert res_s2["effective_cap"] == 2
@@ -96,23 +96,35 @@ def test_multi_ro_session_join_ledger_isolates_daily_caps(tmp_path: Path) -> Non
     assert res_s2["remaining_quota"] == 0
     assert "vibevo_io" in res_s2["skipped"]
 
-    # First session remains capped at 0 remaining quota
+    # First session remains capped at 0 remaining quota for max_joins_per_day=2
     res_s1_again = tg_catalog_discovery.safe_join_public_groups(
         ["vibevo_io"],
         state_dir=state_dir,
         join_fn=lambda h: True,
+        max_joins_per_day=2,
         session_key="signals_ro_1",
     )
     assert res_s1_again["joined"] == []
     assert "vibevo_io" in res_s1_again["skipped"]
 
-    # Default legacy session_key="" still works independently and preserves top-level fields
+    # Default legacy session_key="" hard-caps at MAX_RO_JOINS_PER_DAY (10)
     res_default = tg_catalog_discovery.safe_join_public_groups(
         ["innmind", "ai_founders_club", "buyermedia"],
         state_dir=state_dir,
         join_fn=lambda h: True,
+        max_joins_per_day=2,
     )
     assert res_default["joined"] == ["innmind", "ai_founders_club"]
+    hard_cap = tg_catalog_discovery.safe_join_public_groups(
+        [f"group_{i}" for i in range(12)],
+        state_dir=tmp_path / "hard_cap_state",
+        join_fn=lambda h: True,
+        max_joins_per_day=25,
+        session_key="signals_ro_fast",
+    )
+    assert hard_cap["effective_cap"] == 10
+    assert len(hard_cap["joined"]) == 10
+    assert len(hard_cap["skipped"]) == 2
     ledger = json.loads((state_dir / "ro_join_ledger.json").read_text(encoding="utf-8"))
     assert ledger["count"] == 2
     assert set(ledger["sessions"]["signals_ro_1"]["handles"]) == {"tondev_eng", "hxfounder"}
@@ -258,6 +270,10 @@ def test_cli_multi_session_safe_join_skips_missing_isolates_errors_and_dedups_di
             str(state_dir),
             "--no-paid",
             "--safe-join",
+            "--max-joins-per-day",
+            "2",
+            "--join-delay-sec",
+            "0",
             "--sessions",
             ",".join(str(p) for p in (s_missing, s_broken, s_ok1, s_ok2)),
             "--handles",

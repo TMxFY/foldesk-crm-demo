@@ -320,7 +320,7 @@ def test_safe_join_public_groups_ledger_cap_isolation_and_captcha_deferral(tmp_p
         ],
         state_dir=state_dir,
         client=FakeJoinClient(),
-        max_joins_per_day=10,  # must still hard-cap at MAX_RO_JOINS_PER_DAY (2)
+        max_joins_per_day=2,
     )
     assert res1["effective_cap"] == 2
     assert res1["joined"] == ["valid_chat_1", "valid_chat_2"]
@@ -333,6 +333,15 @@ def test_safe_join_public_groups_ledger_cap_isolation_and_captcha_deferral(tmp_p
         "missrose_error_chat",
     }
     assert "valid_chat_3" in res1["skipped"]
+
+    # Hard cap clamp: requesting > MAX_RO_JOINS_PER_DAY (e.g. 25) clamps strictly to MAX_RO_JOINS_PER_DAY (10)
+    hard_cap_probe = tg_catalog_discovery.safe_join_public_groups(
+        ["cap_probe_chat"],
+        state_dir=tmp_path / "hard_cap_probe",
+        client=None,
+        max_joins_per_day=25,
+    )
+    assert hard_cap_probe["effective_cap"] == tg_catalog_discovery.MAX_RO_JOINS_PER_DAY == 10
 
     # Ledger persisted with count=2
     ledger = json.loads((state_dir / "ro_join_ledger.json").read_text(encoding="utf-8"))
@@ -616,14 +625,14 @@ def test_edge_cases_cli_tgstat_block_day_rollover_adspy_rotation_and_graph_reple
             "--no-paid",
             "--safe-join",
             "--max-joins-per-day",
-            "5",
+            "25",
         ]
     )
     assert rc == 0
     cli_payload = json.loads(capsys.readouterr().out)
     assert "cli_tma_chan" in cli_payload["discovered"]
     assert cli_payload["paid_search_used"] is False
-    assert cli_payload["safe_join"]["effective_cap"] == 2
+    assert cli_payload["safe_join"]["effective_cap"] == 10
     assert cli_payload["safe_join"]["joined"] == []
 
     # 4) tg_ad_spy caps & rotates > MAX_DISCOVERED_AD_SPY_CHANNELS cleanly via seen cursor

@@ -11,7 +11,7 @@ Deep module owning:
   missing handles, gambling/adult/scam/Fragment spam
 - Atomic, deduplicated persistence into `discovered_ad_spy_channels.txt`,
   `discovered_graph_seeds.txt`, `discovered_comment_channels.txt`, and `tg_catalog_state.json`
-- Safe, isolated RO public group joining (`MAX_RO_JOINS_PER_DAY = 2` via UTC-day ledger
+- Safe, isolated RO public group joining (`MAX_RO_JOINS_PER_DAY = 10` per RO session via UTC-day ledger
   `ro_join_ledger.json`) with automatic captcha/approval deferral to `manual_join_queue.jsonl`
 """
 from __future__ import annotations
@@ -69,7 +69,7 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-MAX_RO_JOINS_PER_DAY = 2
+MAX_RO_JOINS_PER_DAY = 10
 
 # 74 curated EN/global handles (live-verified first) across Consumer AI, SaaS founders,
 # Mobile UA/ASO, E-com/D2C, Prop Trading, and Telegram Stars/TMA news & founder chats.
@@ -1404,6 +1404,7 @@ async def _safe_join_public_groups_async(
     join_fn: Callable[[str], Any] | None = None,
     max_joins_per_day: int = MAX_RO_JOINS_PER_DAY,
     session_key: str = "",
+    join_delay_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Async implementation of safe_join_public_groups so live Telethon clients stay on one event loop."""
     state_path = _resolve_state_dir(state_dir)
@@ -1542,6 +1543,8 @@ async def _safe_join_public_groups_async(
             if JoinChannelRequest is None:
                 _release_reserved_join_slot(ledger_path, utc_day, clean, session_key=norm_session_key)
                 raise RuntimeError("Telethon JoinChannelRequest is unavailable")
+            if join_delay_sec > 0 and joined:
+                await asyncio.sleep(float(join_delay_sec))
             await client(JoinChannelRequest(clean))
             used_now = _record_join_ledger(ledger_path, utc_day, clean, session_key=norm_session_key)
             joined_today.add(low)
@@ -1589,8 +1592,9 @@ def safe_join_public_groups(
     join_fn: Callable[[str], Any] | None = None,
     max_joins_per_day: int = MAX_RO_JOINS_PER_DAY,
     session_key: str = "",
+    join_delay_sec: float = 0.0,
 ) -> dict[str, Any]:
-    """Join public TG groups using an explicit isolated client/join_fn with 2/day UTC ledger & captcha deferral."""
+    """Join public TG groups using an explicit isolated client/join_fn with UTC-day ledger & captcha deferral."""
     return _run_coro(
         _safe_join_public_groups_async(
             handles,
@@ -1599,6 +1603,7 @@ def safe_join_public_groups(
             join_fn=join_fn,
             max_joins_per_day=max_joins_per_day,
             session_key=session_key,
+            join_delay_sec=join_delay_sec,
         )
     )
 
@@ -1637,7 +1642,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--sessions",
         default="",
-        help="Optional comma-separated isolated RO Telethon .session paths (each capped at <=2 joins/day)",
+        help=f"Optional comma-separated isolated RO Telethon .session paths (each capped at <={MAX_RO_JOINS_PER_DAY} joins/day)",
+    )
+    ap.add_argument(
+        "--join-delay-sec",
+        type=float,
+        default=3.5,
+        help="Pause in seconds between live Telethon joins (default: 3.5)",
     )
     ap.add_argument(
         "--handles",
@@ -1730,6 +1741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     client = None
                     try:
                         client = TelegramClient(sess_path, api_id, api_hash)
+                        _assert_isolated_client(client)
                         await client.connect()
                         if not await client.is_user_authorized():
                             per_session_results.append(
@@ -1759,6 +1771,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             client=client,
                             max_joins_per_day=args.max_joins_per_day,
                             session_key=sess_key,
+                            join_delay_sec=max(0.0, float(getattr(args, "join_delay_sec", 0.0))),
                         )
                         per_session_results.append(res_s)
                         for h in res_s.get("joined") or ():
