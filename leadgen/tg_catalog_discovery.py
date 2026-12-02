@@ -71,89 +71,106 @@ logger = logging.getLogger(__name__)
 
 MAX_RO_JOINS_PER_DAY = 2
 
-# 70 curated EN/global handles across Consumer AI, SaaS founders, Mobile UA/ASO,
-# E-com/D2C, Prop Trading, and Telegram Stars/TMA news & founder chats.
+# 74 curated EN/global handles (live-verified first) across Consumer AI, SaaS founders,
+# Mobile UA/ASO, E-com/D2C, Prop Trading, and Telegram Stars/TMA news & founder chats.
 CURATED_CHANNEL_POOL: tuple[str, ...] = (
-    # Consumer AI & AI Builders (12)
+    # Live-verified EN/Global groups & comment channels (Telethon-verified, 34)
+    "tondev_eng",
+    "chat_affiliates",
+    "lab10community",
+    "hxfounder",
+    "ProductHuntMafiaBoost",
+    "growthproducthunt",
+    "mmuaeng",
+    "ai_founders_club",
+    "metasmastery",
+    "drop_shopfy",
+    "dropshipping3",
+    "Amazonsellerprocess",
+    "aastusaas",
+    "TonDevGang",
+    "mediabuyeronline",
+    "microsaasideas",
+    "AI_Tech_Nomad",
+    "unicornembassy_yerevan",
+    "unicornembassy_georgia",
+    "unicornembassy_istanbul",
+    "miniappscenternews",
+    "innmind",
+    "exportecommerce",
+    "buyermedia",
+    "smol_digital",
+    "indiehackers31337",
+    "AI_Agents0",
+    "vibevo_io",
+    "solombuyer",
+    "unicorn_embassy",
+    "MetaFacebook_ADS",
+    "MiniAppsForLife",
+    "neurounit",
+    "hellotegra",
+    # Consumer AI & AI Builders (8)
     "huggingface",
     "openai_news",
     "ai_founders",
-    "ai_products",
     "ai_newz",
     "bytebytego",
-    "aitoolsclub",
     "latent_space",
-    "aibreakfast",
     "therundownai",
     "bensbites",
-    "deeplearning_ai",
-    # SaaS Founders & Indie Makers (14)
+    # SaaS Founders & Indie Makers (10)
     "saasgrowth",
     "indiehackers",
     "microconf",
     "startups",
-    "nocodefounders",
-    "producthunt_news",
     "b2bsaas",
     "bootstrapped",
     "growthhacking",
-    "saas_insider",
-    "indie_makers",
     "levelsio",
     "saas_founders",
     "producthunt",
-    # Mobile UA / ASO / Subscription Apps (10)
+    # Mobile UA / ASO / Subscription Apps (6)
     "mobileapps_dev",
     "appgrowth",
     "app_growth",
     "aso_pro",
     "asotrips",
     "app2top",
-    "mobile_ua_club",
-    "sub_apps_growth",
-    "aso_insider",
-    "paywall_lab",
-    # E-com / Shopify / D2C (10)
+    # E-com / Shopify / D2C (6)
     "shopifyeasy",
     "shopify_merchants",
     "dtc_brands",
     "ecommerce_news",
     "d2c_marketing",
     "shopify_plus",
-    "ad_tech",
-    "ecom_founders",
-    "dtc_operators",
-    "ecom_growth_lab",
-    # Prop Trading / Quant / Fintech (10)
+    # Prop Trading / Fintech (3)
     "ftmo_official",
     "tradingview",
-    "prop_firms_news",
-    "quant_trading_hub",
-    "fintech_builders",
-    "algo_trading_club",
-    "funded_traders_chat",
-    "fx_prop_desk",
-    "fintech_founders",
-    "prop_trading_insider",
-    # Telegram Stars / TMA News & Founder Chats (14)
+    "ad_tech",
+    # Telegram Stars / TMA News & Founder Chats (7)
     "tondev_news",
     "toncore",
     "tontech",
     "tginfo",
     "t_tutorial",
-    "tma_builders",
     "telegram_mini_apps",
-    "stars_economy",
-    "ton_apps_news",
-    "tma_founders_chat",
-    "miniapps_dev",
     "ton_builders",
-    "tg_ads_builders",
-    "telegram_dev_news",
 )
 
-# 20 curated GCC/MENA business, startup, e-commerce, crypto, and health-tech handles.
+# Curated GCC/MENA business, startup, e-commerce, and growth handles.
 CURATED_MENA_CHANNEL_POOL: tuple[str, ...] = (
+    # Live-verified Dubai / UAE / Saudi groups & channels (Telethon-verified)
+    "uae_life_business_hub",
+    "Dubai_business_elite",
+    "holaconsultingchat",
+    "business_padel",
+    "SaudiBusinessCouncil",
+    "dubai_7uae",
+    "BusinessBayD",
+    "dubaistartups",
+    "dropshippingn",
+    "saudi_for_business",
+    # Legacy MENA handles retained for catalog backfill
     "dubai_startups",
     "dubaibusinesschat",
     "uae_entrepreneurs",
@@ -293,10 +310,15 @@ _JUNK_HANDLE_RE = re.compile(
     r"fragment|fragment_monitor|tonviewer|getgems|casino|slots|betting|bets|"
     r"1win|1xbet|mostbet|pinup|pin_up|giveaway|airdrop|rozygrysh|"
     r"porn|porno|xxx|nsfw|escort|hentai|sex|sliv|onlyfans_leak|"
-    r"scam|drainer|carding|obnal|darknet|hamster_kombat|tap_to_earn|tapalk"
+    r"scam|drainer|carding|obnal|darknet|hamster_kombat|tap_to_earn|tapalk|"
+    r"rostov|uaejobs|jobs_uae"
     r")(?:$|_)|"
-    r"(?:casino|slots|roulette|gambl|betting|juicybets|bets$|minigame|goblinmine|"
-    r"mines_ton|ton_?mines|tondoge|dogechat|dogecoin|taptoearn|tap2earn|clicker|"
+    r"(?:casino|slots|slotcoin|megabet|roulette|gambl|betting|juicybets|bets$|minigame|goblinmine|"
+    r"mines_ton|ton_?mines|tondoge|toncocks|dogechat|dogecoin|taptoearn|tap2earn|taptopia|clicker|"
+    r"cischatcryptico|bullrunton|earnigram|digitgold|sengoku_ton|whitelischat|"
+    r"pokergram|rumblearcade|quizwars|tonraids|bytelords|tradyfi|goldgame|"
+    r"anonymous_numbers|ulurubet|ottersgames|podsgames|gatto_game|astrex_game|battleplanes|"
+    r"uaejobsnow|emaratijob|glavnyi_rostov|privet_rostov|bullsbears|abilov_capital|"
     r"giveaway|airdrop|farmcoin|cryptofarm|hash2cash|footballlot|luckyknight|"
     r"rocketcase|mooncards|tonjiggle|hamster|gameru$)",
     re.IGNORECASE,
@@ -307,13 +329,14 @@ _JUNK_TEXT_RE = re.compile(
     r"\b(?:username\s+auction|nft\s+auction|buy\s+usernames?|usernames?\s+for\s+sale|"
     r"аукцион\w*\s+(?:юзернейм\w*|никнейм\w*|ников|номеров)|выкуп\w*\s+юзернейм\w*|"
     r"купить\s+юзернейм\w*|номер\w*\s+\+888|"
-    r"casino|казино|slots|слоты|букмекер\w*|betting|sportsbook|ставки\s+на\s+спорт|"
+    r"casino|казино|slots|slotcoin|megabet|слоты|букмекер\w*|betting|sportsbook|ставки\s+на\s+спорт|"
     r"gambl\w*|гембл\w*|mini[\s\-]*game\w*|мини[- ]?игр\w*|play[\s\-]*(?:to|2)[\s\-]*earn|"
     r"1win|1xbet|mostbet|pin-?up|фриспин\w*|freespin\w*|лудоман\w*|онлайн[- ]?казино|рулетк\w*|"
     r"porn|porno|порно|xxx|nsfw|escort|эскорт|hentai|хентай|интим\s+чат|секс[- ]?чат|"
     r"сливы?\s+(?:девушек|18\+|онлифанс)|onlyfans\s+leak|"
     r"giveaway\w*|розыгрыш\w*|гивэве\w*|airdrop\w*|аирдроп\w*|раздача\s+призов|"
-    r"tap[- ]?(?:to|2)[- ]?earn|тапалк\w*|clicker\w*|кликер\w*|meme[\s\-]*coin\w*|"
+    r"tap[- ]?(?:to|2)[- ]?earn|taptopia|тапалк\w*|clicker\w*|кликер\w*|meme[\s\-]*coin\w*|"
+    r"pump\s*(?:&|and|/)\s*dump|памп\s*и?\s*дамп|ростов[- ]на[- ]дону|"
     r"фарм\w*\s+монет|крипто[- ]?игр\w*|carding|кардинг|obnal|обнал|wallet\s+drainer|крипто\s*скам"
     r")\b)",
     re.IGNORECASE,
@@ -1017,18 +1040,39 @@ def _ro_join_process_lock(state_path: Path):
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def _read_join_ledger_unlocked(ledger_path: Path, utc_day: str) -> tuple[dict[str, Any], int, set[str], set[str]]:
+def _normalize_session_key(session_key: str | Path | None) -> str:
+    raw = str(session_key or "").strip()
+    if not raw:
+        return ""
+    stem = Path(raw).stem if ("/" in raw or "\\" in raw or raw.endswith(".session")) else raw
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_").lower()
+    return cleaned
+
+
+def _read_join_ledger_unlocked(
+    ledger_path: Path,
+    utc_day: str,
+    *,
+    session_key: str = "",
+) -> tuple[dict[str, Any], int, set[str], set[str]]:
     data = _read_json_safe(ledger_path, {})
     if not isinstance(data, dict):
         data = {}
-    days = data.get("days") if isinstance(data.get("days"), dict) else {}
-    day_entry = days.get(utc_day) if isinstance(days.get(utc_day), dict) else None
-    if day_entry is None and str(data.get("date") or "") == utc_day:
-        day_entry = {
-            "count": int(data.get("count") or 0),
-            "handles": list(data.get("handles") or []),
-            "in_flight": list(data.get("in_flight") or []),
-        }
+    norm_session = _normalize_session_key(session_key)
+    if norm_session:
+        sessions = data.get("sessions") if isinstance(data.get("sessions"), dict) else {}
+        sess_blob = sessions.get(norm_session) if isinstance(sessions.get(norm_session), dict) else {}
+        days = sess_blob.get("days") if isinstance(sess_blob.get("days"), dict) else {}
+        day_entry = days.get(utc_day) if isinstance(days.get(utc_day), dict) else None
+    else:
+        days = data.get("days") if isinstance(data.get("days"), dict) else {}
+        day_entry = days.get(utc_day) if isinstance(days.get(utc_day), dict) else None
+        if day_entry is None and str(data.get("date") or "") == utc_day:
+            day_entry = {
+                "count": int(data.get("count") or 0),
+                "handles": list(data.get("handles") or []),
+                "in_flight": list(data.get("in_flight") or []),
+            }
     if day_entry is None:
         return data, 0, set(), set()
     joined_set = {
@@ -1045,9 +1089,18 @@ def _read_join_ledger_unlocked(ledger_path: Path, utc_day: str) -> tuple[dict[st
     return data, count, joined_set, in_flight_set
 
 
-def _read_join_ledger(ledger_path: Path, utc_day: str) -> tuple[dict[str, Any], int, set[str]]:
+def _read_join_ledger(
+    ledger_path: Path,
+    utc_day: str,
+    *,
+    session_key: str = "",
+) -> tuple[dict[str, Any], int, set[str]]:
     with _ro_join_process_lock(ledger_path.parent):
-        data, count, joined_set, _in_flight = _read_join_ledger_unlocked(ledger_path, utc_day)
+        data, count, joined_set, _in_flight = _read_join_ledger_unlocked(
+            ledger_path,
+            utc_day,
+            session_key=session_key,
+        )
         return data, count, joined_set
 
 
@@ -1057,36 +1110,78 @@ def _write_join_ledger_unlocked(
     data: dict[str, Any],
     joined_set: set[str],
     in_flight_set: set[str],
+    *,
+    session_key: str = "",
 ) -> int:
-    days = dict(data.get("days") or {}) if isinstance(data.get("days"), dict) else {}
     ordered = sorted(joined_set)
     in_flight_ordered = sorted(h for h in in_flight_set if h not in joined_set)
     new_count = len(ordered)
-    days[utc_day] = {
-        "count": new_count,
-        "handles": ordered,
-        "in_flight": in_flight_ordered,
-        "updated_at": _utc_now_iso(),
-    }
-    recent_days = dict(sorted(days.items())[-14:])
-    payload = {
-        "date": utc_day,
-        "count": new_count,
-        "handles": ordered,
-        "days": recent_days,
-    }
+    norm_session = _normalize_session_key(session_key)
+    payload: dict[str, Any] = dict(data) if isinstance(data, dict) else {}
+    if norm_session:
+        sessions = dict(payload.get("sessions") or {}) if isinstance(payload.get("sessions"), dict) else {}
+        sess_blob = dict(sessions.get(norm_session) or {}) if isinstance(sessions.get(norm_session), dict) else {}
+        sess_days = dict(sess_blob.get("days") or {}) if isinstance(sess_blob.get("days"), dict) else {}
+        sess_days[utc_day] = {
+            "count": new_count,
+            "handles": ordered,
+            "in_flight": in_flight_ordered,
+            "updated_at": _utc_now_iso(),
+        }
+        recent_sess_days = dict(sorted(sess_days.items())[-14:])
+        sessions[norm_session] = {
+            "date": utc_day,
+            "count": new_count,
+            "handles": ordered,
+            "days": recent_sess_days,
+        }
+        payload["sessions"] = sessions
+        payload.setdefault("date", utc_day)
+        payload.setdefault("count", 0)
+        payload.setdefault("handles", [])
+        payload.setdefault("days", {})
+    else:
+        days = dict(payload.get("days") or {}) if isinstance(payload.get("days"), dict) else {}
+        days[utc_day] = {
+            "count": new_count,
+            "handles": ordered,
+            "in_flight": in_flight_ordered,
+            "updated_at": _utc_now_iso(),
+        }
+        recent_days = dict(sorted(days.items())[-14:])
+        payload["date"] = utc_day
+        payload["count"] = new_count
+        payload["handles"] = ordered
+        payload["days"] = recent_days
     _atomic_write_json(ledger_path, payload)
     return new_count + len(in_flight_ordered)
 
 
-def _record_join_ledger(ledger_path: Path, utc_day: str, handle: str) -> int:
+def _record_join_ledger(
+    ledger_path: Path,
+    utc_day: str,
+    handle: str,
+    *,
+    session_key: str = "",
+) -> int:
     clean = _normalize_tg_handle(handle).lower()
     with _ro_join_process_lock(ledger_path.parent):
-        data, _, joined_set, in_flight_set = _read_join_ledger_unlocked(ledger_path, utc_day)
+        data, _, joined_set, in_flight_set = _read_join_ledger_unlocked(
+            ledger_path,
+            utc_day,
+            session_key=session_key,
+        )
         if clean:
             joined_set.add(clean)
             in_flight_set.discard(clean)
-        _write_join_ledger_unlocked(ledger_path, utc_day, data, joined_set, in_flight_set)
+        _write_join_ledger_unlocked(
+            ledger_path,
+            utc_day,
+            data,
+            joined_set,
+            in_flight_set,
+            session_key=session_key,
+        )
         return len(joined_set) + len(in_flight_set)
 
 
@@ -1095,10 +1190,16 @@ def _try_reserve_join_slot(
     utc_day: str,
     handle: str,
     effective_cap: int,
+    *,
+    session_key: str = "",
 ) -> tuple[bool, int, str]:
     clean = _normalize_tg_handle(handle).lower()
     with _ro_join_process_lock(ledger_path.parent):
-        data, used_total, joined_set, in_flight_set = _read_join_ledger_unlocked(ledger_path, utc_day)
+        data, used_total, joined_set, in_flight_set = _read_join_ledger_unlocked(
+            ledger_path,
+            utc_day,
+            session_key=session_key,
+        )
         if clean in joined_set:
             return False, used_total, "already_joined_today"
         if clean in in_flight_set:
@@ -1106,17 +1207,41 @@ def _try_reserve_join_slot(
         if used_total >= effective_cap:
             return False, used_total, "daily_cap_reached"
         in_flight_set.add(clean)
-        reserved_total = _write_join_ledger_unlocked(ledger_path, utc_day, data, joined_set, in_flight_set)
+        reserved_total = _write_join_ledger_unlocked(
+            ledger_path,
+            utc_day,
+            data,
+            joined_set,
+            in_flight_set,
+            session_key=session_key,
+        )
         return True, reserved_total, "reserved"
 
 
-def _release_reserved_join_slot(ledger_path: Path, utc_day: str, handle: str) -> int:
+def _release_reserved_join_slot(
+    ledger_path: Path,
+    utc_day: str,
+    handle: str,
+    *,
+    session_key: str = "",
+) -> int:
     clean = _normalize_tg_handle(handle).lower()
     with _ro_join_process_lock(ledger_path.parent):
-        data, _, joined_set, in_flight_set = _read_join_ledger_unlocked(ledger_path, utc_day)
+        data, _, joined_set, in_flight_set = _read_join_ledger_unlocked(
+            ledger_path,
+            utc_day,
+            session_key=session_key,
+        )
         if clean in in_flight_set:
             in_flight_set.discard(clean)
-            return _write_join_ledger_unlocked(ledger_path, utc_day, data, joined_set, in_flight_set)
+            return _write_join_ledger_unlocked(
+                ledger_path,
+                utc_day,
+                data,
+                joined_set,
+                in_flight_set,
+                session_key=session_key,
+            )
         return len(joined_set) + len(in_flight_set)
 
 
@@ -1271,26 +1396,28 @@ def _inspect_join_result_for_captcha(res: Any) -> tuple[bool, bool, str, str]:
     return False, True, "", ""
 
 
-def safe_join_public_groups(
+async def _safe_join_public_groups_async(
     handles: Sequence[str],
     *,
     state_dir: Path | str,
     client: Any = None,
     join_fn: Callable[[str], Any] | None = None,
     max_joins_per_day: int = MAX_RO_JOINS_PER_DAY,
+    session_key: str = "",
 ) -> dict[str, Any]:
-    """Join public TG groups using an explicit isolated client/join_fn with 2/day UTC ledger & captcha deferral."""
+    """Async implementation of safe_join_public_groups so live Telethon clients stay on one event loop."""
     state_path = _resolve_state_dir(state_dir)
     state_path.mkdir(parents=True, exist_ok=True)
     _assert_isolated_client(client)
 
     effective_cap = min(max(0, int(max_joins_per_day)), MAX_RO_JOINS_PER_DAY)
     utc_day = _utc_today_str()
+    norm_session_key = _normalize_session_key(session_key)
     ledger_path = state_path / "ro_join_ledger.json"
     queue_path = state_path / "manual_join_queue.jsonl"
     probe_cache_path = state_path / "tme_probe_cache.json"
 
-    _, used_before, joined_today = _read_join_ledger(ledger_path, utc_day)
+    _, used_before, joined_today = _read_join_ledger(ledger_path, utc_day, session_key=norm_session_key)
     manual_handles = {str(r.get("handle") or "").lower() for r in _load_manual_join_queue_rows(queue_path)}
     probe_cache = _read_json_safe(probe_cache_path, {})
     if not isinstance(probe_cache, dict):
@@ -1321,6 +1448,7 @@ def safe_join_public_groups(
         return {
             "state_dir": str(state_path),
             "utc_day": utc_day,
+            "session_key": norm_session_key,
             "effective_cap": effective_cap,
             "used_before": used_before,
             "used_after": used_before,
@@ -1350,94 +1478,96 @@ def safe_join_public_groups(
         skipped.append(handle_val)
         skipped_details.append({"handle": handle_val, "reason": reason_val})
 
-    async def _run_joins_async() -> int:
-        used_now = used_before
-        for clean in normalized:
-            low = clean.lower()
-            if _is_bot_handle(clean) or _is_junk_channel(clean):
-                _skip(clean, "bot_or_junk")
-                continue
-            if low in manual_handles:
-                _skip(clean, "already_deferred_manual")
-                continue
-            if low in joined_today:
-                _skip(clean, "already_joined_today")
-                continue
+    used_now = used_before
+    for clean in normalized:
+        low = clean.lower()
+        if _is_bot_handle(clean) or _is_junk_channel(clean):
+            _skip(clean, "bot_or_junk")
+            continue
+        if low in manual_handles:
+            _skip(clean, "already_deferred_manual")
+            continue
+        if low in joined_today:
+            _skip(clean, "already_joined_today")
+            continue
 
-            cached_entry = probe_cache.get(low) if isinstance(probe_cache.get(low), Mapping) else {}
-            cached_text = f"{clean} {cached_entry.get('title', '')} {cached_entry.get('bio', '')}"
-            pre_sig = _detect_captcha_signature(cached_text)
-            if pre_sig:
-                _defer(clean, f"precheck_captcha:{pre_sig}", pre_sig)
-                continue
+        cached_entry = probe_cache.get(low) if isinstance(probe_cache.get(low), Mapping) else {}
+        cached_text = f"{clean} {cached_entry.get('title', '')} {cached_entry.get('bio', '')}"
+        pre_sig = _detect_captcha_signature(cached_text)
+        if pre_sig:
+            _defer(clean, f"precheck_captcha:{pre_sig}", pre_sig)
+            continue
 
-            if used_now >= effective_cap:
-                _skip(clean, "daily_cap_reached")
-                continue
+        if used_now >= effective_cap:
+            _skip(clean, "daily_cap_reached")
+            continue
 
-            # Pre-join message inspection if client exposes get_messages without failing
-            if join_fn is None and client is not None:
-                pre_msg_sig = await _inspect_client_messages_for_captcha(client, clean)
-                if pre_msg_sig:
-                    _defer(clean, f"precheck_messages:{pre_msg_sig}", pre_msg_sig)
-                    continue
-
-            reserved, used_now, reserve_reason = _try_reserve_join_slot(
-                ledger_path, utc_day, clean, effective_cap
-            )
-            if not reserved:
-                _skip(clean, reserve_reason)
+        # Pre-join message inspection if client exposes get_messages without failing
+        if join_fn is None and client is not None:
+            pre_msg_sig = await _inspect_client_messages_for_captcha(client, clean)
+            if pre_msg_sig:
+                _defer(clean, f"precheck_messages:{pre_msg_sig}", pre_msg_sig)
                 continue
 
-            try:
-                if join_fn is not None:
-                    raw_res = join_fn(clean)
-                    if inspect.isawaitable(raw_res):
-                        raw_res = await raw_res
-                    is_def, did_join, def_reason, def_sig = _inspect_join_result_for_captcha(raw_res)
-                    if did_join:
-                        used_now = _record_join_ledger(ledger_path, utc_day, clean)
-                        joined_today.add(low)
-                        joined.append(clean)
-                    else:
-                        used_now = _release_reserved_join_slot(ledger_path, utc_day, clean)
-                    if is_def:
-                        _defer(clean, def_reason, def_sig)
-                    elif not did_join:
-                        _skip(clean, def_reason or "join_declined")
-                    continue
+        reserved, used_now, reserve_reason = _try_reserve_join_slot(
+            ledger_path,
+            utc_day,
+            clean,
+            effective_cap,
+            session_key=norm_session_key,
+        )
+        if not reserved:
+            _skip(clean, reserve_reason)
+            continue
 
-                # Telethon client path
-                if JoinChannelRequest is None:
-                    _release_reserved_join_slot(ledger_path, utc_day, clean)
-                    raise RuntimeError("Telethon JoinChannelRequest is unavailable")
-                await client(JoinChannelRequest(clean))
-                used_now = _record_join_ledger(ledger_path, utc_day, clean)
-                joined_today.add(low)
-                joined.append(clean)
-
-                post_sig = await _inspect_client_messages_for_captcha(client, clean)
-                if post_sig:
-                    _defer(clean, f"postjoin_captcha:{post_sig}", post_sig)
-            except BaseException as exc:
-                used_now = _release_reserved_join_slot(ledger_path, utc_day, clean)
-                is_def, def_reason, def_sig = _is_deferred_join_exception(exc)
+        try:
+            if join_fn is not None:
+                raw_res = join_fn(clean)
+                if inspect.isawaitable(raw_res):
+                    raw_res = await raw_res
+                is_def, did_join, def_reason, def_sig = _inspect_join_result_for_captcha(raw_res)
+                if did_join:
+                    used_now = _record_join_ledger(ledger_path, utc_day, clean, session_key=norm_session_key)
+                    joined_today.add(low)
+                    joined.append(clean)
+                else:
+                    used_now = _release_reserved_join_slot(ledger_path, utc_day, clean, session_key=norm_session_key)
                 if is_def:
                     _defer(clean, def_reason, def_sig)
-                elif isinstance(exc, FloodWaitError) or type(exc).__name__ == "FloodWaitError":
-                    errors.append({"handle": clean, "error": f"FloodWaitError:{exc}"})
-                    _skip(clean, "flood_wait")
-                    break
-                else:
-                    errors.append({"handle": clean, "error": f"{type(exc).__name__}: {exc}"})
-                    _skip(clean, f"error:{type(exc).__name__}")
-        return used_now
+                elif not did_join:
+                    _skip(clean, def_reason or "join_declined")
+                continue
 
-    _run_coro(_run_joins_async())
-    _, used_after, _ = _read_join_ledger(ledger_path, utc_day)
+            # Telethon client path
+            if JoinChannelRequest is None:
+                _release_reserved_join_slot(ledger_path, utc_day, clean, session_key=norm_session_key)
+                raise RuntimeError("Telethon JoinChannelRequest is unavailable")
+            await client(JoinChannelRequest(clean))
+            used_now = _record_join_ledger(ledger_path, utc_day, clean, session_key=norm_session_key)
+            joined_today.add(low)
+            joined.append(clean)
+
+            post_sig = await _inspect_client_messages_for_captcha(client, clean)
+            if post_sig:
+                _defer(clean, f"postjoin_captcha:{post_sig}", post_sig)
+        except BaseException as exc:
+            used_now = _release_reserved_join_slot(ledger_path, utc_day, clean, session_key=norm_session_key)
+            is_def, def_reason, def_sig = _is_deferred_join_exception(exc)
+            if is_def:
+                _defer(clean, def_reason, def_sig)
+            elif isinstance(exc, FloodWaitError) or type(exc).__name__ == "FloodWaitError":
+                errors.append({"handle": clean, "error": f"FloodWaitError:{exc}"})
+                _skip(clean, "flood_wait")
+                break
+            else:
+                errors.append({"handle": clean, "error": f"{type(exc).__name__}: {exc}"})
+                _skip(clean, f"error:{type(exc).__name__}")
+
+    _, used_after, _ = _read_join_ledger(ledger_path, utc_day, session_key=norm_session_key)
     return {
         "state_dir": str(state_path),
         "utc_day": utc_day,
+        "session_key": norm_session_key,
         "effective_cap": effective_cap,
         "used_before": used_before,
         "used_after": used_after,
@@ -1449,6 +1579,28 @@ def safe_join_public_groups(
         "skipped_details": skipped_details,
         "errors": errors,
     }
+
+
+def safe_join_public_groups(
+    handles: Sequence[str],
+    *,
+    state_dir: Path | str,
+    client: Any = None,
+    join_fn: Callable[[str], Any] | None = None,
+    max_joins_per_day: int = MAX_RO_JOINS_PER_DAY,
+    session_key: str = "",
+) -> dict[str, Any]:
+    """Join public TG groups using an explicit isolated client/join_fn with 2/day UTC ledger & captcha deferral."""
+    return _run_coro(
+        _safe_join_public_groups_async(
+            handles,
+            state_dir=state_dir,
+            client=client,
+            join_fn=join_fn,
+            max_joins_per_day=max_joins_per_day,
+            session_key=session_key,
+        )
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1481,6 +1633,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--session",
         default="",
         help="Optional isolated RO Telethon .session path (signals_ro* / phone_checker_*)",
+    )
+    ap.add_argument(
+        "--sessions",
+        default="",
+        help="Optional comma-separated isolated RO Telethon .session paths (each capped at <=2 joins/day)",
     )
     ap.add_argument(
         "--handles",
@@ -1519,26 +1676,137 @@ def main(argv: Sequence[str] | None = None) -> int:
                     if line.strip() and not line.strip().lower().startswith("id")
                 ]
 
-        sess = str(args.session or "").strip()
+        raw_sessions: list[str] = []
+        for s in str(getattr(args, "sessions", "") or "").split(","):
+            s_clean = s.strip()
+            if s_clean and s_clean not in raw_sessions:
+                raw_sessions.append(s_clean)
+        single_sess = str(args.session or "").strip()
+        if single_sess and single_sess not in raw_sessions:
+            raw_sessions.append(single_sess)
+        valid_sessions = [
+            s
+            for s in raw_sessions
+            if _is_isolated_ro_session_path(s) and Path(s).expanduser().is_file()
+        ]
+
         api_id = int(os.getenv("TG_API_ID", "0") or 0)
         api_hash = str(os.getenv("TG_API_HASH", "") or "").strip()
-        if sess and _is_isolated_ro_session_path(sess) and api_id and api_hash:
+        if valid_sessions and api_id and api_hash:
             from telethon import TelegramClient
 
-            async def _run_cli_joins() -> dict[str, Any]:
-                client = TelegramClient(sess, api_id, api_hash)
-                await client.start()
-                try:
-                    return safe_join_public_groups(
-                        raw_handles,
-                        state_dir=state_path,
-                        client=client,
-                        max_joins_per_day=args.max_joins_per_day,
-                    )
-                finally:
-                    await client.disconnect()
+            async def _run_cli_joins_multi() -> dict[str, Any]:
+                per_session_results: list[dict[str, Any]] = []
+                agg_joined: list[str] = []
+                agg_deferred: list[str] = []
+                agg_skipped: list[str] = []
+                agg_errors: list[dict[str, str]] = []
+                joined_across_sessions: set[str] = set()
+                # Seed cross-session dedup with handles already joined by any session in the ledger
+                ledger_blob = _read_json_safe(state_path / "ro_join_ledger.json", {})
+                if isinstance(ledger_blob, dict):
+                    for h in ledger_blob.get("handles") or ():
+                        norm_h = _normalize_tg_handle(str(h)).lower()
+                        if norm_h:
+                            joined_across_sessions.add(norm_h)
+                    for sess_entry in (ledger_blob.get("sessions") or {}).values():
+                        if isinstance(sess_entry, dict):
+                            for h in sess_entry.get("handles") or ():
+                                norm_h = _normalize_tg_handle(str(h)).lower()
+                                if norm_h:
+                                    joined_across_sessions.add(norm_h)
+                            for day_entry in (sess_entry.get("days") or {}).values():
+                                if isinstance(day_entry, dict):
+                                    for h in day_entry.get("handles") or ():
+                                        norm_h = _normalize_tg_handle(str(h)).lower()
+                                        if norm_h:
+                                            joined_across_sessions.add(norm_h)
 
-            summary["safe_join"] = _run_coro(_run_cli_joins())
+                for sess_path in valid_sessions:
+                    sess_key = _normalize_session_key(sess_path)
+                    remaining_handles = [
+                        h for h in raw_handles if _normalize_tg_handle(h).lower() not in joined_across_sessions
+                    ]
+                    client = None
+                    try:
+                        client = TelegramClient(sess_path, api_id, api_hash)
+                        await client.connect()
+                        if not await client.is_user_authorized():
+                            per_session_results.append(
+                                {
+                                    "session_key": sess_key,
+                                    "skipped_reason": "session_unauthorized",
+                                    "joined": [],
+                                    "deferred": [],
+                                    "skipped": list(remaining_handles),
+                                    "errors": [],
+                                }
+                            )
+                            continue
+                        existing_dialogs = await client.get_dialogs(limit=200)
+                        already_in_dialog = {
+                            str(getattr(d.entity, "username", "") or "").strip().lower()
+                            for d in existing_dialogs
+                            if getattr(d.entity, "username", None)
+                        }
+                        joined_across_sessions.update(already_in_dialog)
+                        candidate_handles = [
+                            h for h in remaining_handles if _normalize_tg_handle(h).lower() not in already_in_dialog
+                        ]
+                        res_s = await _safe_join_public_groups_async(
+                            candidate_handles,
+                            state_dir=state_path,
+                            client=client,
+                            max_joins_per_day=args.max_joins_per_day,
+                            session_key=sess_key,
+                        )
+                        per_session_results.append(res_s)
+                        for h in res_s.get("joined") or ():
+                            joined_across_sessions.add(_normalize_tg_handle(h).lower())
+                            if h not in agg_joined:
+                                agg_joined.append(h)
+                        for h in res_s.get("deferred") or ():
+                            if h not in agg_deferred:
+                                agg_deferred.append(h)
+                        for h in res_s.get("skipped") or ():
+                            if h not in agg_skipped:
+                                agg_skipped.append(h)
+                        agg_errors.extend(res_s.get("errors") or ())
+                    except Exception as exc:
+                        err_entry = {"session": sess_key, "error": f"{type(exc).__name__}: {exc}"}
+                        agg_errors.append(err_entry)
+                        per_session_results.append(
+                            {
+                                "session_key": sess_key,
+                                "skipped_reason": f"session_error:{type(exc).__name__}",
+                                "joined": [],
+                                "deferred": [],
+                                "skipped": list(remaining_handles),
+                                "errors": [err_entry],
+                            }
+                        )
+                    finally:
+                        if client is not None:
+                            try:
+                                await client.disconnect()
+                            except Exception as disc_exc:
+                                logger.debug("RO join client disconnect failed for %s: %s", sess_key, disc_exc)
+
+                if len(per_session_results) == 1:
+                    return per_session_results[0]
+                return {
+                    "state_dir": str(state_path),
+                    "utc_day": _utc_today_str(),
+                    "effective_cap_per_session": min(max(0, int(args.max_joins_per_day)), MAX_RO_JOINS_PER_DAY),
+                    "sessions_count": len(valid_sessions),
+                    "joined": agg_joined,
+                    "deferred": agg_deferred,
+                    "skipped": agg_skipped,
+                    "errors": agg_errors,
+                    "per_session": per_session_results,
+                }
+
+            summary["safe_join"] = _run_coro(_run_cli_joins_multi())
         else:
             summary["safe_join"] = safe_join_public_groups(
                 raw_handles,

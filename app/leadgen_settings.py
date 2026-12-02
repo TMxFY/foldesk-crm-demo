@@ -72,6 +72,17 @@ MARKET_PROFILES: tuple[str, ...] = ("global", "gcc_december")
 GCC_PRIMARY_GEOS: list[str] = ["SA", "AE", "QA", "KW", "BH", "OM"]
 GCC_EXTENDED_GEOS: list[str] = ["EG", "JO"]
 DEFAULT_GCC_TG_GROUPS: list[str] = [
+    # Live-verified Dubai / UAE / Saudi business, startup & e-com groups (Telethon-verified)
+    "uae_life_business_hub",
+    "Dubai_business_elite",
+    "holaconsultingchat",
+    "business_padel",
+    "SaudiBusinessCouncil",
+    "dubai_7uae",
+    "BusinessBayD",
+    "dubaistartups",
+    "dropshippingn",
+    # Legacy MENA handles retained for catalog backfill
     "dubai_startups",
     "dubaibusinesschat",
     "uae_entrepreneurs",
@@ -210,6 +221,28 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
         },
         "tg_groups_old": ["producthunt_heroes", "id1613398776"],
         "tg_groups_new": [
+            # Live-verified EN/Global SaaS, AI, TMA, Mobile UA, E-com & Affiliate founder groups
+            "tondev_eng",
+            "chat_affiliates",
+            "lab10community",
+            "hxfounder",
+            "ProductHuntMafiaBoost",
+            "growthproducthunt",
+            "mmuaeng",
+            "ai_founders_club",
+            "metasmastery",
+            "drop_shopfy",
+            "dropshipping3",
+            "Amazonsellerprocess",
+            "aastusaas",
+            "TonDevGang",
+            "mediabuyeronline",
+            "microsaasideas",
+            "AI_Tech_Nomad",
+            "unicornembassy_yerevan",
+            "unicornembassy_georgia",
+            "unicornembassy_istanbul",
+            # Existing baseline founder chats preserved
             "productcircle_chat",
             "saasfounders",
             "saas_chat",
@@ -219,8 +252,26 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
             "marketing_chat",
         ],
         "gcc_tg_groups": list(DEFAULT_GCC_TG_GROUPS),
-        "tg_comment_channels": [],
+        "tg_comment_channels": [
+            "miniappscenternews",
+            "innmind",
+            "exportecommerce",
+            "buyermedia",
+            "smol_digital",
+            "indiehackers31337",
+            "saas_founders",
+            "saudi_for_business",
+            "AI_Agents0",
+            "vibevo_io",
+            "solombuyer",
+            "unicorn_embassy",
+            "MetaFacebook_ADS",
+            "MiniAppsForLife",
+            "neurounit",
+            "hellotegra",
+        ],
         "ofm_tg_groups": [
+            "TipsyAgency",
             "FranceOFM",
             "ofmfrancenetwork",
             "networkOFM",
@@ -315,7 +366,7 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
             r"|\bhr\b|hr'?tg|найм|hiring|карьер|career|заказ"
         ),
         "source_stop": r"kurilo|аренда|прокат|spam|premium bot|wallet",
-        "extra_chats": ["itconnectbelgrade"],
+        "extra_chats": ["itconnectbelgrade", "affiliate_job"],
         "pause_between_chats": 1.5,
     },
     "ru_experts": {
@@ -762,7 +813,9 @@ def _normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
         g for g in cleaned_new_groups if g.lower() not in REMOVED_LEGACY_TG_GROUPS
     ]
     b2b["gcc_tg_groups"] = _clean_chat_list(b2b.get("gcc_tg_groups", DEFAULT_LEADGEN_CONFIG["b2b"]["gcc_tg_groups"]))
-    b2b["tg_comment_channels"] = _clean_chat_list(b2b.get("tg_comment_channels", []))
+    b2b["tg_comment_channels"] = _clean_chat_list(
+        b2b.get("tg_comment_channels", DEFAULT_LEADGEN_CONFIG["b2b"]["tg_comment_channels"])
+    )
     b2b["ofm_tg_groups"] = _clean_chat_list(b2b.get("ofm_tg_groups", DEFAULT_LEADGEN_CONFIG["b2b"]["ofm_tg_groups"]))
     raw_fb_urls = b2b.get("fb_group_urls", [])
     clean_fb: list[str] = []
@@ -850,7 +903,7 @@ def _normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     vac["source_stop"] = str(
         vac.get("source_stop") or DEFAULT_LEADGEN_CONFIG["vacancies"]["source_stop"]
     ).strip()
-    vac["extra_chats"] = _clean_chat_list(vac.get("extra_chats", ["itconnectbelgrade"]))
+    vac["extra_chats"] = _clean_chat_list(vac.get("extra_chats", DEFAULT_LEADGEN_CONFIG["vacancies"]["extra_chats"]))
 
     try:
         pause = float(vac.get("pause_between_chats", 1.5))

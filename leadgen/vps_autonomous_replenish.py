@@ -3804,19 +3804,21 @@ def _build_assisted_vacancy_draft(
         return re.sub(r"\bcreator\s*os\b", "SoftUGC", rendered, flags=re.I).strip()
 
     if language == "ru":
-        head = f"Добрый день! По вакансии «{title}»" + (f" ({company})" if company else "") + "."
+        ctx_line = f"По задаче «{title}»" + (f" ({company})" if company else "")
         return (
-            f"{head}\n\n"
-            "Внедряем AI UGC и системный продакшн Reels/Shorts/TikTok под ключ (SoftUGC): "
-            "консистентные AI-персонажи и серийный выпуск без затрат на съёмку.\n"
-            f"Портфолио и кейсы: {showcase_url} — могу собрать тестовый ролик 10–15 сек по вашему ТЗ."
+            f"{ctx_line}: обычно на такие роли приходят фрилансеры с ручными съёмками и потолком 10-15 роликов/мес. "
+            "В SoftUGC закрываем это как систему лидгена под ключ: AI UGC-конвейер (Reels / Shorts / TikTok) + "
+            "воронка в ManyChat / Telegram + аналитика конверсий (кейс: 183,5 млн просмотров за 90 дней, до 90 роликов/мес).\n\n"
+            f"Витрина и кейсы: {showcase_url}\n"
+            "Скиньте ссылку на продукт: за 24 часа соберу 3 конкретных хука и концепт первого AI-ролика под вашу аудиторию."
         )
-    head_en = f"Hi! Saw your \"{title}\" opening" + (f" at {company}" if company else "") + "."
+    ctx_en = f"Re: \"{title}\"" + (f" at {company}" if company else "")
     return (
-        f"{head_en}\n\n"
-        "At SoftUGC we build scalable AI UGC & short-form video pipelines for TikTok, Reels, and Shorts "
-        f"with consistent AI creators and fast weekly hook testing (cases: {showcase_url}). "
-        "Happy to share a quick 10-15s sample tailored to your product."
+        f"{ctx_en}. Most applicants pitch 10-15 manual shoots/mo that stall on creative fatigue. "
+        "At SoftUGC we deploy a turnkey AI UGC leadgen engine for TikTok, Reels, and Shorts "
+        "(consistent AI creators + ManyChat/DM funnel + conversion analytics; 183.5M views in 90 days, up to 90 videos/mo).\n\n"
+        f"Showreel & cases: {showcase_url}\n"
+        "Drop your product link and I'll send 3 tailored hook angles + a first concept within 24h."
     )
 
 
@@ -5820,6 +5822,37 @@ def _run_autonomous_replenish_locked(
                         ]
                         if not cat_paid_allowed:
                             cat_cmd.append("--no-paid")
+                        if is_real_subprocess_runner and ro_sessions:
+                            gcc_targets = list(b2b_cfg.get("gcc_tg_groups") or [])
+                            en_targets = list(b2b_cfg.get("tg_groups_new") or [])
+                            comment_targets = list(b2b_cfg.get("tg_comment_channels") or [])
+                            ordered_targets = (
+                                gcc_targets + en_targets + comment_targets
+                                if eff_market_profile == "gcc_december"
+                                else en_targets + comment_targets + gcc_targets
+                            )
+                            dedup_targets: list[str] = []
+                            seen_tgt: set[str] = set()
+                            for h in ordered_targets:
+                                clean_h = str(h or "").strip().lstrip("@")
+                                low_h = clean_h.lower()
+                                if not clean_h or low_h in seen_tgt:
+                                    continue
+                                if _norm_quarantine_token(clean_h) in quarantined or low_h in quarantined:
+                                    continue
+                                seen_tgt.add(low_h)
+                                dedup_targets.append(clean_h)
+                                if len(dedup_targets) >= 80:
+                                    break
+                            cat_cmd.extend(
+                                [
+                                    "--safe-join",
+                                    "--sessions",
+                                    ",".join(str(p) for p in ro_sessions),
+                                ]
+                            )
+                            if dedup_targets:
+                                cat_cmd.extend(["--handles", ",".join(dedup_targets)])
                         _exec_stage("tg_catalog_discovery", cat_cmd)
 
                 for wave_idx in range(1, effective_max_waves + 1):
