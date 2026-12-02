@@ -76,61 +76,43 @@ DEFAULT_CAMPAIGN_NAME = os.environ.get("JOBS_CAMPAIGN_NAME") or str(
 PROD_LOCAL_DB = Path("/Users/timofei/dev/Python/new era/crmtg/data/crm.db")
 WORKERS = 3
 
-EXAMPLES = """ПРИМЕР 1 — вакансия: реалистичный ИИ-персонаж под ключ (@romapronik)
+EXAMPLES = """ПРИМЕР 1 (вакансия: реалистичный ИИ-персонаж под ключ, @romapronik)
 
-Добрый день! По задаче с реалистичным ИИ-персонажем под ключ.
+По задаче с реалистичным ИИ-персонажем: 9 из 10 откликов здесь это один фрилансер с плавающим лицом от серии к серии и потолком 10 роликов в месяц. В SoftUGC мы собираем это как систему лидгена под ключ: консистентный AI-персонаж + выпуск Reels/Shorts/TikTok на потоке + воронка в ManyChat/TG + аналитика конверсий.
 
-Это моя основная специализация. Работаю на Nano Banana Pro и Higgsfield
-(персонаж), Kling / Seedance / Omni / HeyGen (видео), ElevenLabs (голос и
-липсинк). Консистентность держу: лицо, одежда, стиль сохраняются от серии к
-серии.
+Стек: Nano Banana Pro и Higgsfield (персонаж), Kling / Seedance / Omni / HeyGen (видео), ElevenLabs (голос и липсинк). Лицо, мимика и стиль держатся от выпуска к выпуску.
 
-Что делал:
-— Faceless-канал на AI-персонажах: 183,5 млн просмотров за 90 дней, 241K
-  подписчиков, 94,8% холодный охват
-— Продакшн на потоке: 90 AI-роликов в месяц для одного клиента
-— Реализм: люди, которых не отличить от живых — продукт в кадре, сторителлинг,
-  RU и EN
+Факты из продакшна:
+- Faceless AI-канал: 183,5 млн просмотров за 90 дней, 241K подписчиков, 94,8% холодный охват
+- Конвейер под ключ: до 90 AI-роликов в месяц на проект (RU и EN), без студий и актёров
 
-Кейсы (строго реалистичные персонажи с видео и озвучкой):
-• Шоурил: https://tmxfy.github.io/
-• PDF кейсов: https://drive.google.com/file/d/1Aet4uXbGJwtDeJoh1fep0xeSlMTAH65w/view
-• Полная папка с видео: https://drive.google.com/drive/folders/1EhiDsB4E4AJ6sgpn5_TcXBk0ObHyw212
+Витрина и кейсы: https://tmxfy.github.io/
 
-По условиям скажу точно после ТЗ: какой персонаж, сколько роликов в месяц,
-какой хронометраж?
+Скиньте ссылку на продукт или референс: за 24 часа соберу 3 конкретных хука и концепт первого ролика под вашу аудиторию. Какой объём выпусков в месяц держите?
 
 
-ПРИМЕР 2 — вакансия: рилсмейкер в трейдинг-проект (@elvinagaripova)
+ПРИМЕР 2 (вакансия: рилсмейкер в трейдинг-проект, @elvinagaripova)
 
-Добрый день! По рилсмейкеру в трейдинг-проект.
-
-Работаю в нише трейдинга и строю системы клиппинга для блогеров.
+По рилсмейкеру в трейдинг: обычные креаторы выдыхаются через 2 недели на поиске идей, а охваты падают. В SoftUGC строим систему лидгена на коротких видео: серийный AI UGC и клиппинг + воронка в ManyChat/TG + аналитика по лидам, руками работает моя команда креаторов.
 
 Цифры:
-— Faceless-канал: 183,5 млн просмотров за 90 дней, 241K подписчиков, 94,8%
-  холодный охват
-— Монетизация через воронку: выручка $30 000/мес
-— Темп: 20–30 сценариев в месяц рабочий объём, держал 90 единиц контента на
-  проект
+- Faceless-сетка: 183,5 млн просмотров за 90 дней, 241K подписчиков, 94,8% холодный охват
+- Монетизация воронки: выручка $30 000/мес; в финнишах строил ИИ-сериал под банкротство и разбор кредитов (лоу-тикет $27)
+- Поток: 20-90 роликов в месяц стабильно
 
-Финансовые ниши: строил воронку для компании по банкротству и разбору кредитов
-(ИИ-сериал «выбирается из долгов»), лоу-тикет $27.
+Кейсы: https://tmxfy.github.io/
 
-Кейсы:
-• Сайт: https://tmxfy.github.io/
-• PDF кейсов: https://drive.google.com/file/d/1Aet4uXbGJwtDeJoh1fep0xeSlMTAH65w/view
-• Видео: https://drive.google.com/drive/folders/1EhiDsB4E4AJ6sgpn5_TcXBk0ObHyw212
+Скиньте ссылку на канал или оффер: накидаю 3 рабочих захода под вашу ЦА до созвона. Какой сейчас целевой CPA на подписчика или лид?"""
 
-Фикс плюс бонус за результат — только так и работаю. Какой сейчас CPA на
-подписчика или лид?"""
-
-PROMPT = """Ты пишешь отклик и два коротких фоллоу-апа на вакансию ЗА ТИМА (бренд SoftUGC) для рассылки в CRM.
+PROMPT = """Ты пишешь выделяющийся, предметный отклик и два коротких фоллоу-апа на вакансию ЗА ТИМА (бренд SoftUGC) для рассылки в CRM.
 
 Кто такой Тим: практик AI UGC и основатель SoftUGC. Строит систему лидгена под ключ:
 AI-ролики и короткие вертикалки (Reels / Shorts / TikTok) + воронка в ManyChat / Telegram +
 аналитика конверсий. Он архитектор и владелец, руками работает его команда креаторов.
 Пришёл из разработки, 5+ лет программирования.
+
+═══ ЯЗЫК ОТКЛИКА ═══
+{language_rule}
 
 ═══ БАНК КЕЙСОВ (единственный источник цифр — не выдумывай своих) ═══
 {bank}
@@ -149,30 +131,32 @@ AI-ролики и короткие вертикалки (Reels / Shorts / TikTo
 {text}
 
 ═══ ПРАВИЛА ДЛЯ ПЕРВОГО СООБЩЕНИЯ (text / Step 1) ═══
+ЧЕМ ВЫДЕЛЯЕМСЯ СРЕДИ 50 ШАБЛОННЫХ ОТКЛИКОВ:
+— НИКАКИХ шаблонных заходов вроде «Добрый день! По вакансии...», «Меня зовут...», «Имею большой опыт...», «Hi! I saw your job post...».
+— Начинай сразу с короткого, бьющего в боль наблюдения по их задаче (почему 1 обычный фрилансер/съёмка здесь упирается в потолок скорости, выгорания креативов или стоимости) И переводи рамку на систему лидгена под ключ (SoftUGC).
+— Обязательно дай конкретную бесплатную микро-ценность в CTA: предложи скинуть ссылку на продукт/оффер, чтобы за 24 часа собрать 3 конкретных хука и концепт первого AI-ролика под их аудиторию.
+— Держи текст плотным и читаемым с телефона (до 850 знаков), ровно ОДНА чистая ссылка-витрина {showcase_url} (не вываливай стену из 3–4 ссылок в первом холодном касании — дополнительные ссылки только если релевантна техзадача).
+
 СКЕЛЕТ:
-1. «Добрый день! По <конкретной вакансии>.» — назвать её словами заказчика
-2. Позиционирование «система лидгена»: одно-два предложения, что строим не просто разовые
-   ролики, а связку Reels/Shorts + воронка в ManyChat/TG + аналитика (AI UGC + своя команда)
-3. «Что делал:» — от двух до четырёх релевантных кейсов с цифрами ПОД ЭТУ вакансию
-4. Блок ссылок:
-   — всегда сайт-витрина: {showcase_url} и PDF кейсов https://drive.google.com/file/d/1Aet4uXbGJwtDeJoh1fep0xeSlMTAH65w/view
-   — видео и креаторские вакансии, плюсом: папка с видео https://drive.google.com/drive/folders/1EhiDsB4E4AJ6sgpn5_TcXBk0ObHyw212
-   — технические и воронковые, плюсом: Notion https://destiny-occupation-0eb.notion.site/2418af798589806abbccd94a57083c2f?v=2418af798589809389ed000c2f3f02ac
-5. Предложение тестового запуска/пилота под их задачу и ровно один вопрос по делу в конце (объём, ниша, формат, метрика, ТЗ)
+1. Паттерн-интеррапт по их конкретной задаче/нише (1–2 предложения) + позиционирование «система лидгена» в SoftUGC: связка AI UGC / Reels / Shorts / TikTok + воронка в ManyChat/TG + аналитика (AI-продакшн + своя команда).
+2. 2–3 релевантные цифры из банка кейсов строго ПОД ЭТУ вакансию (короткие буллиты).
+3. Одна чистая ссылка-витрина: {showcase_url} (для чисто технических/ботовых задач допустим Notion https://destiny-occupation-0eb.notion.site/2418af798589806abbccd94a57083c2f?v=2418af798589809389ed000c2f3f02ac).
+4. Микро-ценность + ровно один предметный вопрос в конце (объём роликов/мес, метрика CPA/лидов или ссылка на продукт для 3 хуков за 24ч).
 
 ЖЕЛЕЗНЫЕ ЗАПРЕТЫ:
-— Везде, где в задаче есть креаторы или UGC — заходить с «система лидгена на AI UGC» (ролики + воронка ManyChat + аналитика), вторым слоем своя команда.
+— Везде использовать исключительно бренд SoftUGC.
+— Везде, где в задаче есть креаторы, контент или UGC — заходить с «система лидгена на AI UGC» (ролики + воронка ManyChat + аналитика), вторым слоем своя команда.
 — Экономику «минута AI UGC ≈ 0,5$ генераций» вставлять ТОЛЬКО если заказчик выбирает между живыми съёмками и AI в найме.
-— Не называть в холодном Step 1 себестоимость (600 ₽ за ролик), «15 минут на ролик» и цену тестовой серии $80–$100 (прайс теста и 10-сек фрагмент — только в Step 2!).
-— Без штампов ИИ («не просто X, а Y», «комплексный», «уникальный», «ключевой»), без эмодзи, без лести.
+— Не называть в холодном Step 1 себестоимость (600 ₽ за ролик), «15 минут на ролик» и цену тестовой серии $80–$100 (прайс теста и 10–15 сек фрагмент — только в Step 2!).
+— Без штампов ИИ («не просто X, а Y», «комплексный», «уникальный», «ключевой», «буду рад сотрудничеству»), без длинных тире (—), без эмодзи, без лести.
 
 ═══ ПРАВИЛА ДЛЯ ФОЛЛОУ-АПОВ (followup_1 и followup_2) ═══
-— followup_1 (Step 2, через 24 часа, если не ответили): 1–2 коротких предложения в спокойном деловом тоне. Без «просто напоминаю о себе». Предложи начать с тестового фрагмента 10–15 секунд по их референсу/ТЗ или запустить тестовую серию ($80–$100), чтобы проверить качество и отклик в воронке до основного объёма.
-— followup_2 (Step 3, через 72 часа, финальный пинг): 1–2 коротких предложения. Спокойно уточни, открыта ли ещё задача по {role} или уже взяли исполнителя; если актуально — предложи быстрый созвон на 10 минут.
+— followup_1 (Step 2, через 24 часа, если не ответили): 1–2 коротких предложения в спокойном деловом тоне. Без «просто напоминаю о себе» и без «Добрый день! Возвращаюсь...». Предложи не спорить на словах: скинуть референс/ссылку на продукт, чтобы собрать тестовый фрагмент 10–15 секунд по их ТЗ или запустить тестовую серию ($80–$100) и проверить качество и отклик в воронке до основного объёма.
+— followup_2 (Step 3, через 72 часа, финальный пинг): 1–2 коротких предложения. Спокойно закрой петлю по задаче «{role}»: уже нашли команду или ещё актуально? Если в поиске — предложи быстрый 10-минутный разбор с 2–3 живыми идеями хуков под их продукт.
 
 Верни СТРОГО один JSON без пояснений:
 {{"text": "готовый текст первого отклика целиком, с переносами строк",
-  "followup_1": "короткий фоллоу-ап через 24ч с предложением 10-сек фрагмента или тестовой серии $80-$100",
+  "followup_1": "короткий фоллоу-ап через 24ч с предложением 10–15 сек фрагмента или тестовой серии $80–$100",
   "followup_2": "короткий финальный фоллоу-ап через 72ч (1–2 предложения)",
   "cases": "какие цифры взял и почему именно они, одной строкой",
   "risk": "чем отклик может не зайти, одной строкой; нечем — пусто"}}"""
@@ -180,6 +164,36 @@ AI-ролики и короткие вертикалки (Reels / Shorts / TikTo
 
 def _sanitize_brand_copy(text: str) -> str:
     return re.sub(r"\bCreator\s*OS\b|creatoros", "SoftUGC", str(text or ""), flags=re.IGNORECASE)
+
+
+_URL_OR_TOKEN_RE = re.compile(
+    r"https?://\S+|(?:www\.|t\.me/|telegram\.me/)\S+|@[A-Za-z0-9_]+|#[A-Za-z0-9_]+",
+    re.IGNORECASE,
+)
+
+
+def _is_english_vacancy(item: Mapping[str, Any]) -> bool:
+    explicit = str(item.get("language") or "").strip().lower()
+    if explicit.startswith("en"):
+        return True
+    if explicit.startswith("ru"):
+        return False
+    # Inspect the raw source post body first so Russian LLM triage fields (`role`/`why`)
+    # do not drown out an English job post.
+    primary = " ".join(str(item.get(k) or "").strip() for k in ("text", "description") if str(item.get(k) or "").strip())
+    sample = primary or " ".join(
+        str(item.get(k) or "").strip() for k in ("title", "role", "head", "why") if str(item.get(k) or "").strip()
+    )
+    cleaned = _URL_OR_TOKEN_RE.sub(" ", sample)
+    cyr = len(re.findall(r"[А-Яа-яЁё]", cleaned))
+    lat = len(re.findall(r"[A-Za-z]", cleaned))
+    if cyr >= 4:
+        return False
+    if lat >= 20 and cyr == 0:
+        return True
+    if lat >= 20 and (cyr / max(1, cyr + lat)) < 0.05:
+        return True
+    return False
 
 
 def parse_custom_step_templates(raw: Any) -> dict[str, str]:
@@ -385,30 +399,53 @@ def _json_block(res: str | None) -> dict[str, Any] | None:
         return None
 
 
+def _english_display_role(item: Mapping[str, Any], default: str = "your short-form / UGC role") -> str:
+    raw = str(item.get("title") or item.get("role") or item.get("head") or "").strip().lstrip("🔥 ").strip()
+    if not raw or re.search(r"[А-Яа-яЁё]", raw):
+        return default
+    return raw
+
+
 def build_default_step1(
     item: Mapping[str, Any],
     *,
     showcase_url: str = DEFAULT_SHOWCASE_URL,
     copy_settings: Mapping[str, Any] | None = None,
 ) -> str:
-    """Deterministic RU Step 1 pitch: cases + showcase link + leadgen system positioning + test offer."""
+    """Deterministic standout RU/EN Step 1 pitch: pattern-interrupt + SoftUGC system + free 3-hook value CTA."""
     settings = dict(copy_settings) if copy_settings is not None else resolve_vacancy_copy_settings()
     effective_showcase = (showcase_url or settings.get("showcase_url") or DEFAULT_SHOWCASE_URL).strip()
     if settings.get("step1_template"):
         return render_vacancy_template(settings["step1_template"], item, showcase_url=effective_showcase)
 
     role = str(item.get("role") or item.get("head") or "вакансии").strip().lstrip("🔥 ").strip()
+    if _is_english_vacancy(item):
+        en_role = _english_display_role(item, "your UGC / short-form role")
+        text_en = (
+            f"Re: \"{en_role}\". Most replies here are solo freelancers capping at 10-15 manual shoots/mo "
+            "before creative fatigue hits.\n\n"
+            "At SoftUGC we deploy a turnkey AI UGC leadgen system instead: serial Reels / Shorts / TikTok "
+            "with consistent AI creators + ManyChat / DM funnel + conversion analytics (backed by our in-house team).\n\n"
+            "Production proof:\n"
+            "- Faceless AI channel network: 183.5M views in 90 days, 241K followers, 94.8% cold reach\n"
+            "- Turnkey output: up to 90 AI videos/mo per client with 2-3x reach lift\n\n"
+            f"Showreel & cases: {effective_showcase}\n\n"
+            "Drop your product or offer link: within 24h I'll send 3 concrete hook angles + a first AI video concept "
+            "tailored to your audience (no strings). What monthly video volume and lead target are you aiming for?"
+        )
+        return _sanitize_brand_copy(text_en)
+
     text = (
-        f"Добрый день! По задаче «{role}».\n\n"
-        "В SoftUGC строим систему лидгена под ключ: AI UGC и короткие вертикальные ролики "
+        f"По задаче «{role}»: большинство откликов сюда это один фрилансер с ручными съёмками и потолком 10-15 роликов/мес.\n\n"
+        "В SoftUGC закрываем это как систему лидгена под ключ: AI UGC и короткие вертикалки "
         "(Reels / Shorts / TikTok) + воронка в ManyChat / Telegram + аналитика конверсий "
-        "(AI-продакшн + своя команда креаторов).\n\n"
-        "Что делал:\n"
-        "— Faceless-канал на AI-роликах: 183,5 млн просмотров за 90 дней, 241K подписчиков, 94,8% холодный охват\n"
-        "— Конвейер под ключ для клиентов: до 90 роликов/мес с ростом охватов ×2–×3\n\n"
-        f"Сайт-витрина и кейсы: {effective_showcase}\n\n"
-        "Можем начать с тестового запуска под ваш продукт, чтобы проверить метрики в деле. "
-        "Какой объём роликов в месяц планируете и какая сейчас цель по воронке?"
+        "(AI-продакшн на потоке + своя команда креаторов).\n\n"
+        "Факты из продакшна:\n"
+        "- Faceless-сетка на AI-роликах: 183,5 млн просмотров за 90 дней, 241K подписчиков, 94,8% холодный охват\n"
+        "- Конвейер под ключ для клиентов: до 90 роликов/мес с ростом охватов ×2-×3\n\n"
+        f"Витрина и кейсы: {effective_showcase}\n\n"
+        "Скиньте ссылку на продукт или оффер: за 24 часа соберу 3 конкретных хука и концепт первого AI-ролика "
+        "под вашу аудиторию, чтобы предметно оценить уровень. Какой объём роликов в месяц и какую цель по лидам держите?"
     )
     return _sanitize_brand_copy(text)
 
@@ -426,37 +463,53 @@ def build_default_followups(
         else resolve_vacancy_copy_settings(vac_cfg=vac_cfg, campaign_overrides=campaign_overrides)
     )
     showcase = settings.get("showcase_url") or DEFAULT_SHOWCASE_URL
-    role = (item.get("role") or "вакансии").strip()
+    is_en = _is_english_vacancy(item)
+    role = _english_display_role(item, "your role") if is_en else (item.get("role") or "вакансии").strip()
     layer = (item.get("layer") or "").strip().lower()
 
     if settings.get("step2_template"):
         f1 = render_vacancy_template(settings["step2_template"], item, showcase_url=showcase)
+    elif is_en:
+        f1 = (
+            f"Skip the back-and-forth on \"{role}\": drop your product link or a reference and we'll cut a "
+            "10–15s custom AI UGC sample or run a $80–$100 pilot batch so you can judge quality and funnel response before scaling."
+        )
     elif "автоматиз" in layer or "бот" in role.lower():
         f1 = (
-            f"Добрый день! Возвращаюсь по задаче ({role}). "
-            "Если скинете короткое описание текущей воронки или ТЗ, сразу скажу по срокам и архитектуре."
+            f"Чтобы не обсуждать «{role}» в теории, скиньте короткое описание текущей воронки или ТЗ: "
+            "сразу распишу архитектуру связки, сроки и точки роста."
         )
     else:
         f1 = (
-            f"Добрый день! Возвращаюсь по задаче ({role}). "
-            "Можем начать с тестового фрагмента 10–15 секунд по вашему референсу/ТЗ "
-            "или запустить тестовую серию ($80–$100), чтобы проверить качество и отклик в воронке до основного объёма."
+            f"Чтобы не спорить на словах по «{role}», скиньте референс или ссылку на продукт: "
+            "соберём тестовый фрагмент 10–15 секунд по вашему ТЗ или запустим тестовую серию ($80–$100), "
+            "чтобы проверить качество и отклик в воронке до основного объёма."
         )
 
     if settings.get("step3_template"):
         f2 = render_vacancy_template(settings["step3_template"], item, showcase_url=showcase)
+    elif is_en:
+        f2 = (
+            f"Closing the loop on \"{role}\": already filled the role, or still open to seeing "
+            "2-3 tailored AI UGC hook angles on a quick 10-min call?"
+        )
     else:
         f2 = (
-            f"Подскажите, задача по «{role}» ещё открыта или уже нашли исполнителя? "
-            "Если актуально, можем созвониться на 10 минут и обсудить запуск."
+            f"Закрываю задачу по «{role}» в трекере: уже нашли команду или ещё актуально? "
+            "Если в поиске, готов на 10-минутный разбор с 2-3 живыми идеями хуков под ваш продукт."
         )
     return _sanitize_brand_copy(f1), _sanitize_brand_copy(f2)
 
 
 def build_micro_ping(item: Mapping[str, Any]) -> str:
+    if _is_english_vacancy(item):
+        role = _english_display_role(item, "your UGC / short-form opening")
+        return _sanitize_brand_copy(
+            f"Still hiring for \"{role}\"? Drop your product link and I'll send 3 tailored AI UGC hook angles + cases."
+        )
     role = (item.get("role") or "задаче").strip()
     return _sanitize_brand_copy(
-        f"Добрый день! Подскажите, ещё ищете исполнителя по задаче «{role}»? Могу скинуть релевантные кейсы и примеры."
+        f"Задача по «{role}» ещё открыта? Скиньте ссылку на продукт, пришлю кейсы SoftUGC и 3 конкретных хука под вашу ЦА."
     )
 
 
@@ -468,7 +521,7 @@ def build_reply_prompt(
     vac_cfg: Mapping[str, Any] | None = None,
     campaign_overrides: Any = None,
 ) -> str:
-    """Build the vacancy reply prompt incorporating `showcase_url` and `editable_prompt_override`."""
+    """Build the vacancy reply prompt incorporating `showcase_url`, auto RU/EN language, and `editable_prompt_override`."""
     settings = (
         dict(copy_settings)
         if copy_settings is not None
@@ -476,10 +529,18 @@ def build_reply_prompt(
     )
     showcase_url = settings.get("showcase_url") or DEFAULT_SHOWCASE_URL
     override = (settings.get("editable_prompt_override") or "").strip()
+    is_en = _is_english_vacancy(item)
+    language_rule = (
+        "Вакансия на АНГЛИЙСКОМ языке — пиши text, followup_1 и followup_2 на живом, резком, нативном английском "
+        "(zero fluff, US/Global founder tone, бренд SoftUGC, кейс 183.5M views / 90 days, $80–$100 pilot ONLY in followup_1)."
+        if is_en
+        else "Вакансия на РУССКОМ языке — пиши text, followup_1 и followup_2 на живом деловом русском языке в голосе Тима (SoftUGC)."
+    )
 
     ctx = {
         "bank": bank,
         "examples": EXAMPLES,
+        "language_rule": language_rule,
         "role": item.get("role") or "не разобрано",
         "why": item.get("why") or "",
         "pay": item.get("pay") or "не названа",
@@ -655,7 +716,7 @@ def build_vacancy_mcp_lead(
         "category": layer or None,
         "niche": layer or None,
         "segment": str(item.get("segment") or "vacancy"),
-        "language": str(item.get("language") or "ru"),
+        "language": str(item.get("language") or ("en" if _is_english_vacancy(item) else "ru")),
         "source": str(item.get("source") or "tg_jobs"),
         "their_angle": their_angle,
         "our_angle": our_angle,
