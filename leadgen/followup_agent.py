@@ -36,12 +36,39 @@ except ImportError:
         from scripts.outreach_copy import clean_brand_name, followup_one, followup_two
 
 try:
-    from relay_route import chain, completions_url, endpoint as relay_endpoint, is_kie_configured, note_failure, resolve_model
+    from relay_route import (
+        GatewayResponseError,
+        chain,
+        completions_url,
+        endpoint as relay_endpoint,
+        extract_completion_text,
+        is_kie_configured,
+        note_failure,
+        resolve_model,
+    )
 except ImportError:
     try:
-        from leadgen.relay_route import chain, completions_url, endpoint as relay_endpoint, is_kie_configured, note_failure, resolve_model
+        from leadgen.relay_route import (
+            GatewayResponseError,
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            extract_completion_text,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
     except ImportError:
-        from scripts.relay_route import chain, completions_url, endpoint as relay_endpoint, is_kie_configured, note_failure, resolve_model
+        from scripts.relay_route import (
+            GatewayResponseError,
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            extract_completion_text,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
 
 ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_STATE_DIR = Path(
@@ -319,7 +346,16 @@ def _post_relay_json(system_prompt: str, user_payload: list[dict], temperature: 
             if note_failure(model, resp.status_code, (resp.text or "")[:300]):
                 continue
             break
-        content = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        try:
+            content = extract_completion_text(resp.json(), model=req_model)
+        except GatewayResponseError as exc:
+            if note_failure(model, exc.status_code, exc.body):
+                continue
+            break
+        except ValueError:
+            if note_failure(model, 0, ""):
+                continue
+            break
         if not isinstance(content, str) or not content.strip():
             if note_failure(model, 0, ""):
                 continue

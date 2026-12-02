@@ -2631,6 +2631,7 @@ def _post_chat_completions(
             from leadgen.relay_route import (
                 completions_url,
                 endpoint as relay_endpoint,
+                extract_completion_text,
                 is_kie_configured,
                 resolve_model,
             )
@@ -2638,6 +2639,7 @@ def _post_chat_completions(
             from relay_route import (  # type: ignore[no-redef]
                 completions_url,
                 endpoint as relay_endpoint,
+                extract_completion_text,
                 is_kie_configured,
                 resolve_model,
             )
@@ -2666,7 +2668,7 @@ def _post_chat_completions(
         )
         with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        content = str(payload["choices"][0]["message"]["content"] or "").strip()
+        content = extract_completion_text(payload, model=req_model).strip()
 
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.MULTILINE).strip()
     m = re.search(r"\[.*\]", content, flags=re.DOTALL)

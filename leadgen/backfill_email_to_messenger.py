@@ -170,20 +170,24 @@ def rescue_quarantined_leads(
 
     re_quarantined: list[dict[str, Any]] = []
     if qualify_fn is not None:
-        rescued_rows = list(qualify_fn(candidates, batch_size=batch_size, quarantine_out=re_quarantined) or [])
+        raw_qual = qualify_fn(candidates, batch_size=batch_size, quarantine_out=re_quarantined)
     else:
         from leadgen.tg_llm_qualify import qualify_loaded
 
         eff_qdir = quarantine_dir or str(qpath.parent / "rescue_quarantine")
-        rescued_rows = list(
-            qualify_loaded(
-                candidates,
-                batch_size=max(1, int(batch_size)),
-                quarantine_out=re_quarantined,
-                quarantine_dir=eff_qdir,
-            )
-            or []
+        raw_qual = qualify_loaded(
+            candidates,
+            batch_size=max(1, int(batch_size)),
+            quarantine_out=re_quarantined,
+            quarantine_dir=eff_qdir,
         )
+
+    if isinstance(raw_qual, tuple):
+        rescued_rows = [dict(r) for r in (raw_qual[0] or []) if isinstance(r, Mapping)]
+        dropped_count = int(raw_qual[1] or 0) if len(raw_qual) > 1 and not re_quarantined else len(re_quarantined)
+    else:
+        rescued_rows = [dict(r) for r in (raw_qual or []) if isinstance(r, Mapping)]
+        dropped_count = len(re_quarantined)
 
     if output_path is not None:
         _atomic_write_jsonl(Path(output_path), rescued_rows)
@@ -193,7 +197,7 @@ def rescue_quarantined_leads(
         "scanned": scanned,
         "candidates": len(candidates),
         "rescued": len(rescued_rows),
-        "dropped": len(re_quarantined),
+        "dropped": dropped_count,
         "output_path": str(output_path or ""),
     }
 
@@ -397,6 +401,58 @@ def _resolve_phones_via_tg_and_wa(
     return tg_results, wa_results
 
 
+def _persist_lead_messenger_fields(
+    conn: sqlite3.Connection,
+    lead_id: int,
+    *,
+    phone: str = "",
+    username: str = "",
+    telegram_user_id: int | None = None,
+    now: str = "",
+) -> None:
+    """Safely update phone/username/manual_action_url and optional telegram_user_id without index crashes."""
+    ts = now or utc_now()
+    clean_phone = str(phone or "").strip()
+    clean_u = str(username or "").strip().lstrip("@")
+    manual_wa = f"https://wa.me/{clean_phone.lstrip('+')}" if (clean_phone and not clean_u) else ""
+
+    if clean_phone or clean_u:
+        conn.execute(
+            """
+            UPDATE leads
+            SET phone = CASE WHEN ? != '' AND TRIM(COALESCE(phone, '')) = '' THEN ? ELSE phone END,
+                username = CASE WHEN ? != '' AND TRIM(COALESCE(username, '')) = '' THEN ? ELSE username END,
+                manual_action_url = CASE
+                    WHEN ? != '' AND TRIM(COALESCE(manual_action_url, '')) = '' THEN ?
+                    ELSE manual_action_url
+                END,
+                provider = CASE
+                    WHEN ? != '' AND TRIM(COALESCE(provider, '')) = '' THEN 'telegram'
+                    ELSE provider
+                END,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (clean_phone, clean_phone, clean_u, clean_u, manual_wa, manual_wa, clean_u, ts, int(lead_id)),
+        )
+    if telegram_user_id is not None:
+        conn.execute("SAVEPOINT sp_tg_uid")
+        try:
+            conn.execute(
+                """
+                UPDATE leads
+                SET telegram_user_id = COALESCE(telegram_user_id, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (int(telegram_user_id), ts, int(lead_id)),
+            )
+            conn.execute("RELEASE SAVEPOINT sp_tg_uid")
+        except sqlite3.IntegrityError:
+            conn.execute("ROLLBACK TO SAVEPOINT sp_tg_uid")
+            conn.execute("RELEASE SAVEPOINT sp_tg_uid")
+
+
 def backfill_phones_to_tg(
     conn: sqlite3.Connection,
     *,
@@ -462,30 +518,13 @@ def backfill_phones_to_tg(
                     }
                 )
                 if apply:
-                    now = utc_now()
-                    if tg_res.telegram_user_id is not None:
-                        conn.execute(
-                            """
-                            UPDATE leads
-                            SET username = ?,
-                                telegram_user_id = COALESCE(telegram_user_id, ?),
-                                provider = CASE WHEN TRIM(COALESCE(provider, '')) = '' THEN 'telegram' ELSE provider END,
-                                updated_at = ?
-                            WHERE id = ? AND TRIM(COALESCE(username, '')) = ''
-                            """,
-                            (clean_u, int(tg_res.telegram_user_id), now, int(ld["id"])),
-                        )
-                    else:
-                        conn.execute(
-                            """
-                            UPDATE leads
-                            SET username = ?,
-                                provider = CASE WHEN TRIM(COALESCE(provider, '')) = '' THEN 'telegram' ELSE provider END,
-                                updated_at = ?
-                            WHERE id = ? AND TRIM(COALESCE(username, '')) = ''
-                            """,
-                            (clean_u, now, int(ld["id"])),
-                        )
+                    _persist_lead_messenger_fields(
+                        conn,
+                        int(ld["id"]),
+                        username=clean_u,
+                        telegram_user_id=tg_res.telegram_user_id,
+                        now=utc_now(),
+                    )
     if apply and matched_leads:
         conn.commit()
 
@@ -540,8 +579,21 @@ def backfill_email_to_messenger(
     spent_total = 0.0
     discovered_phones: dict[int, str] = {}
     discovered_tg: dict[int, str] = {}
+    discovered_tg_uids: dict[int, int] = {}
     free_site_hits = 0
     paid_phone_hits = 0
+
+    def _bridge_site_fetch(domain: str) -> str:
+        clean = str(domain or "").strip().lower().removeprefix("www.").strip("/")
+        if not clean or "." not in clean or http_get_fn is None:
+            return ""
+        try:
+            res = http_get_fn(f"https://{clean}")
+        except Exception:
+            return ""
+        if isinstance(res, str):
+            return res
+        return str(getattr(res, "text", "") or "")
 
     def _guard(provider: str, endpoint: str, est_cost: float) -> bool:
         if spent_total + est_cost > float(max_usd) + 1e-9:
@@ -571,17 +623,14 @@ def backfill_email_to_messenger(
         if site_url and site_url.startswith("http"):
             try:
                 crawled = crawl_domain_and_bio_links(
-                    {
-                        "company": ld.get("company") or "",
-                        "project_url": site_url,
-                        "company_domain": dom,
-                        "founder_name": full_name,
-                        "founder_linkedin": li_url,
-                    },
+                    site_url,
+                    extra_links=([li_url] if li_url else ()),
                     http_get_fn=http_get_fn,
                 )
             except Exception:
                 crawled = {}
+            if not li_url and isinstance(crawled, Mapping) and crawled.get("founder_linkedin"):
+                li_url = str(crawled.get("founder_linkedin") or "").strip()
             c_tg = str(crawled.get("telegram_username") or "").strip().lstrip("@")
             c_wa = normalize_e164(str(crawled.get("whatsapp") or ""))
             if c_tg and _is_real_personal_tg_handle(c_tg):
@@ -607,7 +656,7 @@ def backfill_email_to_messenger(
                     bridged = bridge_lead_to_telegram(
                         lead_payload,
                         allow_paid=False,
-                        fetch_site_fn=http_get_fn,
+                        fetch_site_fn=_bridge_site_fetch,
                         tme_fetch_fn=lambda *a, **kw: None,
                         search_fn=lambda *a, **kw: [],
                     )
@@ -656,6 +705,8 @@ def backfill_email_to_messenger(
         wa_m = wa_from_phone.get(e164)
         if tg_m and tg_m.telegram_username and _is_real_personal_tg_handle(tg_m.telegram_username):
             discovered_tg[lid] = tg_m.telegram_username.strip().lstrip("@")
+            if tg_m.telegram_user_id is not None:
+                discovered_tg_uids[lid] = int(tg_m.telegram_user_id)
             tg_via_phone_hits += 1
         if wa_m and wa_m.whatsapp_exists:
             wa_via_phone_hits += 1
@@ -663,43 +714,14 @@ def backfill_email_to_messenger(
     if apply and (discovered_phones or discovered_tg):
         now = utc_now()
         for lid in sorted(set(discovered_phones.keys()) | set(discovered_tg.keys())):
-            ph = discovered_phones.get(lid, "")
-            u = discovered_tg.get(lid, "")
-            if ph and u:
-                conn.execute(
-                    """
-                    UPDATE leads
-                    SET phone = CASE WHEN TRIM(COALESCE(phone, '')) = '' THEN ? ELSE phone END,
-                        username = CASE WHEN TRIM(COALESCE(username, '')) = '' THEN ? ELSE username END,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (ph, u, now, lid),
-                )
-            elif ph:
-                conn.execute(
-                    """
-                    UPDATE leads
-                    SET phone = CASE WHEN TRIM(COALESCE(phone, '')) = '' THEN ? ELSE phone END,
-                        manual_action_url = CASE
-                            WHEN TRIM(COALESCE(manual_action_url, '')) = '' THEN ?
-                            ELSE manual_action_url
-                        END,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (ph, f"https://wa.me/{ph.lstrip('+')}", now, lid),
-                )
-            elif u:
-                conn.execute(
-                    """
-                    UPDATE leads
-                    SET username = CASE WHEN TRIM(COALESCE(username, '')) = '' THEN ? ELSE username END,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (u, now, lid),
-                )
+            _persist_lead_messenger_fields(
+                conn,
+                lid,
+                phone=discovered_phones.get(lid, ""),
+                username=discovered_tg.get(lid, ""),
+                telegram_user_id=discovered_tg_uids.get(lid),
+                now=now,
+            )
         conn.commit()
 
     return {

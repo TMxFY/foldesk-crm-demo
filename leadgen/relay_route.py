@@ -17,10 +17,7 @@ from urllib.parse import urlparse
 
 KIE_DEFAULT_BASE_URL = "https://api.kie.ai"
 KIE_PRIMARY = "gemini-3-8-flash-openai"
-KIE_FALLBACKS = (
-    "gemini-4-neon-openai",
-    "claude-sonnet-5",
-)
+KIE_FALLBACKS = ("gemini-4-neon-openai",)
 
 PRIMARY = "claude-sonnet-5"
 # claude-haiku-5-5 is the in-family backup; grok and the flash models cover a
@@ -154,18 +151,54 @@ def _ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+class GatewayResponseError(RuntimeError):
+    """Structured gateway/API error returned inside an HTTP-200 JSON envelope."""
+
+    def __init__(self, status_code: int, body: str = "", *, model: str = "") -> None:
+        self.status_code = int(status_code)
+        self.body = str(body or "")
+        self.model = str(model or "")
+        prefix = f"{self.model} " if self.model else ""
+        super().__init__(f"{prefix}{self.status_code}: {self.body[:200]}")
+
+
+def extract_completion_text(payload: Any, *, model: str = "") -> str:
+    """Extract assistant content from OpenAI/Kie payloads; raise GatewayResponseError on JSON error envelopes."""
+    if isinstance(payload, dict) and not payload.get("choices") and isinstance(payload.get("code"), int):
+        err_code = int(payload["code"])
+        err_msg = str(payload.get("msg") or payload.get("message") or "")
+        if err_code >= 400:
+            raise GatewayResponseError(err_code, err_msg, model=model)
+    if not isinstance(payload, dict):
+        return ""
+    choices = payload.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return ""
+    msg = choices[0].get("message") or {}
+    content = msg.get("content") if isinstance(msg, dict) else ""
+    return content if isinstance(content, str) else str(content or "")
+
+
+def _kie_mode_for_base(base: str | None) -> bool:
+    eff = (base or "").strip().lower()
+    if "api.kie.ai" in eff:
+        return True
+    if "relay.fast" in eff:
+        return False
+    return is_kie_configured()
+
+
 def endpoint() -> tuple[str, str]:
     if is_kie_configured():
         key = kie_api_key() or (
             os.getenv("LLM_API_KEY") or os.getenv("RELAYFAST_API_KEY") or ""
         ).strip()
-        raw_root = (
-            os.getenv("KIE_API_URL")
-            or os.getenv("KIE_BASE_URL")
-            or os.getenv("LLM_BASE_URL")
-            or KIE_DEFAULT_BASE_URL
-        ).strip()
-        root = _kie_root_origin(raw_root)
+        raw_root = (os.getenv("KIE_API_URL") or os.getenv("KIE_BASE_URL") or "").strip()
+        if not raw_root:
+            llm_base = (os.getenv("LLM_BASE_URL") or "").strip()
+            if "api.kie.ai" in llm_base.lower():
+                raw_root = llm_base
+        root = _kie_root_origin(raw_root or KIE_DEFAULT_BASE_URL)
         slug = (
             os.getenv("KIE_LLM_MODEL")
             or os.getenv("LEADGEN_LLM_MODEL")
@@ -184,7 +217,7 @@ def has_llm_api_key() -> bool:
 def resolve_model(model: str = "", base: str | None = None) -> str:
     eff_base = (base or endpoint()[1]).rstrip("/")
     clean = (model or "").strip()
-    if "api.kie.ai" in eff_base.lower():
+    if _kie_mode_for_base(eff_base):
         if not clean or clean in {PRIMARY, "claude-haiku-5-5"} or not (
             clean.endswith("-openai") or clean.startswith("gpt-")
         ):
@@ -199,7 +232,7 @@ def resolve_model(model: str = "", base: str | None = None) -> str:
 
 def completions_url(model: str, base: str | None = None) -> str:
     eff_base = (base or endpoint()[1]).rstrip("/")
-    if "api.kie.ai" in eff_base.lower():
+    if _kie_mode_for_base(eff_base):
         origin = _kie_root_origin(eff_base)
         slug = (model or KIE_PRIMARY).strip() or KIE_PRIMARY
         return f"{origin}/{slug}/v1/chat/completions"
@@ -215,7 +248,7 @@ def chat(messages: list[dict], *, max_tokens: int = 400, temperature: float = 0.
     ctx = _ssl_context()
     last = "LLM failed"
     for model in chain():
-        req_model = resolve_model(model, base) if "api.kie.ai" in base.lower() else model
+        req_model = resolve_model(model, base) if _kie_mode_for_base(base) else model
         url = completions_url(req_model, base)
         body = json.dumps({
             "model": req_model,
@@ -232,20 +265,18 @@ def chat(messages: list[dict], *, max_tokens: int = 400, temperature: float = 0.
         try:
             with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode())
-            if isinstance(payload, dict) and not payload.get("choices") and isinstance(payload.get("code"), int):
-                err_code = int(payload["code"])
-                err_msg = str(payload.get("msg") or payload.get("message") or "")
-                last = f"{req_model} {err_code}"
-                if err_code >= 400 and note_failure(model, err_code, err_msg):
-                    continue
-                raise RuntimeError(f"{req_model} {err_code}: {err_msg[:200]}")
-            content = payload["choices"][0]["message"]["content"]
+            content = extract_completion_text(payload, model=req_model)
             if not (isinstance(content, str) and content.strip()):
                 last = f"{req_model} empty content"
                 if note_failure(model, 0, ""):
                     continue
                 raise RuntimeError(last)
             return content
+        except GatewayResponseError as exc:
+            last = f"{req_model} {exc.status_code}"
+            if note_failure(model, exc.status_code, exc.body):
+                continue
+            raise
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]
             last = f"{req_model} {exc.code}"
@@ -267,7 +298,7 @@ def probe_llm_health(timeout: int = 12) -> tuple[bool, str]:
         return False, "missing_llm_api_key"
     models = chain()
     raw_first = models[0] if models else (KIE_PRIMARY if is_kie_configured() else PRIMARY)
-    model = resolve_model(raw_first, base) if "api.kie.ai" in base.lower() else raw_first
+    model = resolve_model(raw_first, base) if _kie_mode_for_base(base) else raw_first
     url = completions_url(model, base)
     body = json.dumps({
         "model": model,

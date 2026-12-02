@@ -299,7 +299,7 @@ def test_sub_1c_phone_bridge_runs_below_icp_85_without_expensive_treg_phone() ->
                     "employee_phone_type": "mobile",
                 },
             }
-        if ep == "hlrlookup.people.phone.verify":
+        if ep == "hlrlookup.people.phone.validate":
             return {"status": "valid", "line_type": "MOBILE"}
         if ep in ("treg.people.phone.find", "contactout.people.contact.phone"):
             raise AssertionError(f"Expensive endpoint {ep} MUST NOT run for ICP 78")
@@ -372,9 +372,9 @@ def test_backfill_rescue_quarantine_and_phone_and_email_conversion(tmp_path: Pat
 
     seen_in_qualify: list[dict[str, Any]] = []
 
-    def fake_qualify(cands: list[dict[str, Any]], *, batch_size: int = 12, quarantine_out: Any = None) -> list[dict[str, Any]]:
+    def fake_qualify(cands: list[dict[str, Any]], *, batch_size: int = 12, quarantine_out: Any = None) -> tuple[list[dict[str, Any]], int]:
         seen_in_qualify.extend(cands)
-        return [{**c, "qualified": True, "icp_score": 86} for c in cands]
+        return ([{**c, "qualified": True, "icp_score": 86} for c in cands], 0)
 
     res_q = rescue_quarantined_leads(qfile, output_path=out_file, qualify_fn=fake_qualify)
     assert res_q["ok"] is True
@@ -399,6 +399,13 @@ def test_backfill_rescue_quarantine_and_phone_and_email_conversion(tmp_path: Pat
             """
             INSERT INTO leads (name, company, company_domain, phone, username, email, manual_action_url, status, lead_source, created_at, updated_at)
             VALUES ('Elena Cruz', 'VibeApp', 'vibeapp.io', '', '', 'elena@vibeapp.io', 'https://www.linkedin.com/in/elena-cruz', 'new', 'treg_apollo', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
+            """
+        )
+        # Duplicate phone lead sharing telegram_user_id=9001 verifies IntegrityError safety
+        conn.execute(
+            """
+            INSERT INTO leads (name, company, phone, username, email, status, lead_source, created_at, updated_at)
+            VALUES ('Omar Dup', 'ScentCo', '+971501234567', '', 'omar2@scentco.ae', 'new', 'meta_ads', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
             """
         )
         conn.commit()
@@ -426,21 +433,28 @@ def test_backfill_rescue_quarantine_and_phone_and_email_conversion(tmp_path: Pat
 
         # Dry-run first -> no DB mutation
         dry_ph = backfill_phones_to_tg(conn, apply=False, tg_checker_client=fake_checker_client)
-        assert dry_ph["tg_matched"] == 1
+        assert dry_ph["tg_matched"] == 2
         assert conn.execute("SELECT username FROM leads WHERE id = 1").fetchone()[0] == ""
 
-        # Apply -> updates username & telegram_user_id
+        # Apply -> updates both leads' usernames without crashing on telegram_user_id unique index
         app_ph = backfill_phones_to_tg(conn, apply=True, tg_checker_client=fake_checker_client)
-        assert app_ph["tg_matched"] == 1
+        assert app_ph["tg_matched"] == 2
         row1 = conn.execute("SELECT username, telegram_user_id FROM leads WHERE id = 1").fetchone()
+        row3 = conn.execute("SELECT username, telegram_user_id FROM leads WHERE id = 3").fetchone()
         assert row1[0] == "omar_scent"
-        assert row1[1] == 9001
+        assert row3[0] == "omar_scent"
+        assert sum(1 for r in (row1, row3) if r[1] == 9001) == 1
 
-        # Email-only lead -> blitzapi finds phone ($0.001) -> TG checker resolves @elena_vibe
+        # Email-only lead -> landline rejected by 3-tuple HLR, blitzapi mobile accepted -> TG resolves @elena_vibe + uid=9002
         def mock_treg_phone(ep: str, **kw: Any) -> tuple[int, dict[str, Any], float]:
+            if ep == "crawl4ai.people.phone.find":
+                return 200, {"phone": "+441134960000"}, 0.00095
             if ep == "blitzapi.people.phone.find":
                 return 200, {"found": True, "phone": "+447700900123"}, 0.001
-            if ep == "hlrlookup.people.phone.verify":
+            if ep == "hlrlookup.people.phone.validate":
+                tel = str((kw.get("data") or {}).get("telephone_number") or "")
+                if tel == "441134960000":
+                    return 200, {"status": "valid", "line_type": "LANDLINE"}, 0.0
                 return 200, {"status": "valid", "line_type": "MOBILE"}, 0.0
             return 200, {}, 0.0
 
@@ -456,7 +470,171 @@ def test_backfill_rescue_quarantine_and_phone_and_email_conversion(tmp_path: Pat
         )
         assert res_em["paid_phone_hits"] == 1
         assert res_em["tg_via_phone_hits"] == 1
-        assert res_em["spent_usd"] == 0.001
-        row2 = conn.execute("SELECT phone, username FROM leads WHERE id = 2").fetchone()
+        assert round(res_em["spent_usd"], 6) == 0.00195
+        row2 = conn.execute("SELECT phone, username, telegram_user_id FROM leads WHERE id = 2").fetchone()
         assert row2[0] == "+447700900123"
         assert row2[1] == "elena_vibe"
+        assert row2[2] == 9002
+
+        # Stage A website scrape actually receives site_url: str and resolves TG handle at $0
+        conn.execute(
+            """
+            INSERT INTO leads (name, company, company_domain, phone, username, email, status, lead_source, created_at, updated_at)
+            VALUES ('Ann Site', 'AcmeIO', 'acme.invalid', '', '', 'ann@acme.invalid', 'new', 'meta_ads', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
+            """
+        )
+        conn.commit()
+        fetched_urls: list[str] = []
+
+        def fake_site_get(url: str, **_kw: Any) -> str:
+            fetched_urls.append(url)
+            if "acme.invalid" in url:
+                return '<html><body>Contact: <a href="https://t.me/ann_acme">TG</a></body></html>'
+            return ""
+
+        res_stage_a = backfill_email_to_messenger(
+            conn,
+            apply=True,
+            allow_paid=False,
+            http_get_fn=fake_site_get,
+            bridge_fn=lambda *a, **kw: {},
+        )
+        assert any("acme.invalid" in u for u in fetched_urls)
+        assert res_stage_a["free_site_or_bridge_hits"] == 1
+        row4 = conn.execute("SELECT username FROM leads WHERE id = 4").fetchone()
+        assert row4[0] == "ann_acme"
+
+
+def test_real_rescue_tuple_and_legacy_llm_base_url_and_http200_error_envelopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leadgen import followup_agent, ofm_and_groups, outreach_copy, relay_route, tg_llm_qualify, yc_ph_leads
+    from leadgen.backfill_email_to_messenger import rescue_quarantined_leads
+
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("KIE_AI_API", "kie-secret-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://relay.fast/v1")
+    relay_route.reset(loaded=False)
+
+    # 1. Leftover LLM_BASE_URL=relay.fast MUST NOT hijack Kie.ai key
+    key, base = relay_route.endpoint()
+    assert key == "kie-secret-key"
+    assert base.startswith("https://api.kie.ai/gemini-3-8-flash-openai/v1")
+    assert "claude-sonnet-5" not in relay_route.KIE_FALLBACKS
+
+    called_urls_auth: list[tuple[str, str]] = []
+
+    class _MockResp:
+        def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
+            self._payload = payload
+            self.status_code = status_code
+            self.text = json.dumps(payload)
+
+        def read(self) -> bytes:
+            return self.text.encode("utf-8")
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise requests.HTTPError(response=self)
+
+        def __enter__(self) -> "_MockResp":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    def fake_urlopen_200_quota(req: Any, **_kw: Any) -> _MockResp:
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        called_urls_auth.append((req.full_url, hdrs.get("authorization", "")))
+        return _MockResp({"code": 402, "msg": "insufficient credit wallet quota", "data": None})
+
+    def fake_requests_post_200_quota(url: str, **kw: Any) -> _MockResp:
+        hdrs = kw.get("headers") or {}
+        called_urls_auth.append((url, hdrs.get("Authorization", "")))
+        return _MockResp({"code": 402, "msg": "insufficient credit wallet quota", "data": None})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_200_quota)
+    monkeypatch.setattr("requests.post", fake_requests_post_200_quota)
+
+    # 2. HTTP-200 code=402 stops on 1 call without KeyError or multi-model retry waste
+    with pytest.raises(relay_route.GatewayResponseError):
+        relay_route.chat([{"role": "user", "content": "hi"}])
+    assert len(called_urls_auth) == 1
+    assert called_urls_auth[0] == ("https://api.kie.ai/gemini-3-8-flash-openai/v1/chat/completions", "Bearer kie-secret-key")
+
+    called_urls_auth.clear()
+    assert followup_agent._post_relay_json("sys", [{"id": 1, "name": "A"}]) == []
+    assert len(called_urls_auth) == 1 and called_urls_auth[0][0].startswith("https://api.kie.ai/")
+
+    called_urls_auth.clear()
+    with pytest.raises(relay_route.GatewayResponseError):
+        yc_ph_leads.llm_chat([{"role": "user", "content": "hi"}])
+    assert len(called_urls_auth) == 1 and called_urls_auth[0][0].startswith("https://api.kie.ai/")
+
+    called_urls_auth.clear()
+    with pytest.raises(relay_route.GatewayResponseError):
+        outreach_copy._post_chat_completions(
+            system_prompt="sys", user_items=[{"i": 0}], model="claude-sonnet-5", timeout=10
+        )
+    assert len(called_urls_auth) == 1 and called_urls_auth[0][0].startswith("https://api.kie.ai/")
+
+    called_urls_auth.clear()
+    passthrough = ofm_and_groups.refine_ofm_buyers_with_llm([{"name": "A", "ofm_tier": "agency_owner"}])
+    assert len(passthrough) == 1
+    assert len(called_urls_auth) == 1
+    assert called_urls_auth[0] == ("https://api.kie.ai/gemini-3-8-flash-openai/v1/chat/completions", "Bearer kie-secret-key")
+
+    # 3. Real tg_llm_qualify.qualify_loaded() 2-tuple unpacking inside rescue_quarantined_leads
+    monkeypatch.setenv("TYPESAFE_ENABLED", "0")
+    qfile = tmp_path / "q.jsonl"
+    out_file = tmp_path / "rescued_real.jsonl"
+    qfile.write_text(
+        json.dumps(
+            {
+                "id": "q1",
+                "name": "Alice Founder",
+                "company": "GlowApp",
+                "website": "https://glowapp.io",
+                "bio": "D2C skincare ecommerce brand running paid Meta video ads daily",
+                "email": "ceo@glowapp.io",
+                "lead_source": "meta_ads",
+                "quarantine_reason": "llm_batch_error:HTTPError",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "requests.post",
+        lambda url, **_kw: _MockResp(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                [
+                                    {
+                                        "is_lead": True,
+                                        "category": "E-com / D2C",
+                                        "icp_score": 88,
+                                        "role": "founder",
+                                        "what_they_do": "Skincare D2C skincare ecommerce brand",
+                                        "project_url": "https://glowapp.io",
+                                    }
+                                ]
+                            )
+                        }
+                    }
+                ]
+            }
+        ),
+    )
+    res_real = rescue_quarantined_leads(qfile, output_path=out_file, qualify_fn=None)
+    assert res_real["ok"] is True
+    assert res_real["rescued"] == 1
+    written = [json.loads(ln) for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(written) == 1 and written[0]["company"] == "GlowApp"
