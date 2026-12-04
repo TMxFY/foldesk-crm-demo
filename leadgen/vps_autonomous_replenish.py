@@ -76,6 +76,7 @@ from leadgen.language_router import (
     QUEUE_MANUAL_SOCIAL,
     detect_lead_language,
     detect_lead_segment,
+    find_existing_vacancy_lead_by_company,
     resolve_target_campaign,
     route_lead,
 )
@@ -1732,7 +1733,7 @@ def _emit_critical_low_water_alert(
         reason_labels.append("нет SCRAPER_TG_SESSION")
     if not has_llm_key:
         reasons.append("missing_llm_api_key")
-        reason_labels.append("нет KIE_API_KEY / RELAYFAST_API_KEY")
+        reason_labels.append("нет RELAYFAST_API_KEY / LLM_API_KEY")
     if missing_treg_cli:
         reasons.append("missing_treg_cli")
         reason_labels.append("нет treg CLI / TREG_API_KEY")
@@ -4385,6 +4386,8 @@ def _insert_manual_queue_lead(conn: sqlite3.Connection, row: Mapping[str, Any]) 
         "SELECT id FROM leads WHERE manual_action_url = ? LIMIT 1",
         (manual_url,),
     ).fetchone()
+    if dup is None and seg == "vacancy_assisted":
+        dup = find_existing_vacancy_lead_by_company(conn, row.get("company") or row.get("project"))
     if dup is not None:
         dup_id = int(dup["id"])
         dup_phone = normalize_e164(str(row.get("phone") or "")) or None
@@ -5543,14 +5546,34 @@ def _run_autonomous_replenish_locked(
             if reason_tag not in replenish_reasons:
                 replenish_reasons.append(reason_tag)
         elif _run_real_llm_preflight:
-            from leadgen.budget_guard import _dispatch_alert
+            from leadgen.budget_guard import _dispatch_alert, persist_budget_guard_state
             from leadgen.relay_route import probe_llm_health
 
             llm_ok, llm_reason = (llm_preflight_fn or probe_llm_health)()
+            now_llm_ts = utc_now()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO kv_settings (key, value, updated_at)
+                VALUES ('leadgen_llm_health_state', ?, ?)
+                """,
+                (
+                    json.dumps(
+                        {
+                            "ok": bool(llm_ok),
+                            "reason": str(llm_reason or ""),
+                            "updated_at": now_llm_ts,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now_llm_ts,
+                ),
+            )
+            conn.commit()
             if not llm_ok:
                 llm_preflight_failed = True
                 budget_state.paid_allowed = False
                 budget_state.stop_reason = llm_reason
+                persist_budget_guard_state(conn, budget_state)
                 reason_tag = f"llm_preflight_blocked:{llm_reason}"
                 if reason_tag not in replenish_reasons:
                     replenish_reasons.append(reason_tag)
@@ -5561,7 +5584,7 @@ def _run_autonomous_replenish_locked(
                     text=(
                         "🛑 LLM Pre-Flight STOP (платный сбор Treg остановлен)\n"
                         f"Причина: {llm_reason}\n"
-                        "Квалификатор не работает — сначала пополните/почините LLM-ключ (KIE_API_KEY / KIE_AI_API)."
+                        "Квалификатор не работает — проверьте баланс/ключ RelayFast (RELAYFAST_API_KEY)."
                     ),
                     notify_fn=budget_notify_fn,
                     cfg=eff_cfg,

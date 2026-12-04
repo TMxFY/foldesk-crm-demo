@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
@@ -329,14 +330,23 @@ def _post_relay_json(system_prompt: str, user_payload: list[dict], temperature: 
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
     ]
-    for model in chain():
+    deadline = time.monotonic() + 120.0
+    for idx, model in enumerate(chain()):
+        rem = deadline - time.monotonic()
+        if idx > 0 and rem <= 2.0:
+            break
+        req_timeout = max(5.0, min(45.0, float(TIMEOUT), rem))
         req_model = resolve_model(model, base) if is_kie_configured() else model
         try:
             resp = requests.post(
                 completions_url(req_model, base),
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "SoftUGC-Leadgen/1.0",
+                },
                 json={"model": req_model, "messages": messages, "temperature": temperature, "max_tokens": 2500},
-                timeout=TIMEOUT,
+                timeout=req_timeout,
             )
         except requests.RequestException:
             if note_failure(model, 0, ""):

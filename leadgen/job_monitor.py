@@ -410,8 +410,10 @@ def ask_llm(prompt: str, timeout: int = 240) -> str:
                 temperature=0.3,
                 timeout=min(timeout, 90),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            is_billing_fn = getattr(relay_route, "is_billing_exception", None)
+            if callable(is_billing_fn) and is_billing_fn(exc):
+                raise
     try:
         return _opencode_ask(prompt, timeout=timeout)
     except Exception:

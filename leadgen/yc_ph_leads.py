@@ -946,17 +946,26 @@ def html_to_text(html):
 def llm_chat(messages, max_tokens=2000):
     key, base = relay_endpoint()
     if not key:
-        raise RuntimeError("LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not set")
+        raise RuntimeError("LLM API key (RELAYFAST_API_KEY / LLM_API_KEY) not set")
     last = "LLM failed"
-    for model in chain():
+    deadline = time.monotonic() + 120.0
+    for idx, model in enumerate(chain()):
+        rem = deadline - time.monotonic()
+        if idx > 0 and rem <= 2.0:
+            break
+        req_timeout = max(5.0, min(45.0, rem))
         req_model = resolve_model(model, base) if is_kie_configured() else model
         try:
             r = requests.post(
                 completions_url(req_model, base),
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "SoftUGC-Leadgen/1.0",
+                },
                 json={"model": req_model, "messages": messages, "max_tokens": max_tokens,
                       "temperature": 0.4},
-                timeout=90)
+                timeout=req_timeout)
         except requests.RequestException as exc:
             last = str(exc)
             if note_failure(model, 0, ""):
@@ -975,6 +984,12 @@ def llm_chat(messages, max_tokens=2000):
             last = f"{req_model} {exc.status_code}"
             if note_failure(model, exc.status_code, exc.body):
                 log(f"  {model} gateway error ({exc.status_code}), next model")
+                continue
+            raise
+        except (ValueError, json.JSONDecodeError) as exc:
+            last = f"{req_model} invalid_json:{exc.__class__.__name__}"
+            if note_failure(model, 0, ""):
+                log(f"  {model} invalid JSON, next model")
                 continue
             raise
         if isinstance(content, str) and content.strip():

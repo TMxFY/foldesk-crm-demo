@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -1201,8 +1202,9 @@ def test_spambot_active_restriction_freezes_warm_only_then_auto_heals_when_lifte
     )
     conn.commit()
 
+    future_until = (datetime.now(timezone.utc) + timedelta(days=20)).strftime("%d %b %Y, %H:%M UTC")
     spambot_state = {
-        "reply": "The moderators have confirmed the report and your account is now limited until 3 Dec 2026, 11:04 UTC.",
+        "reply": f"The moderators have confirmed the report and your account is now limited until {future_until}.",
         "limited": True,
     }
 

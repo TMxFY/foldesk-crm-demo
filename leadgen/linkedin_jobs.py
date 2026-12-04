@@ -256,7 +256,11 @@ def _lead(card: dict) -> dict | None:
     }
 
 
-def rows_from_payload(payload, seen: set[str] | None = None) -> list[dict]:
+def rows_from_payload(
+    payload,
+    seen: set[str] | None = None,
+    seen_companies: set[str] | dict[str, dict] | None = None,
+) -> list[dict]:
     """Lead rows from one jobs payload. No network."""
     if not isinstance(payload, dict):
         return []
@@ -265,13 +269,37 @@ def rows_from_payload(payload, seen: set[str] | None = None) -> list[dict]:
         return []
     leads = []
     seen = set() if seen is None else seen
+    if seen_companies is None:
+        seen_companies = {}
     for card in cards:
         if not isinstance(card, dict):
             continue
         lead = _lead(card)
         if lead is None or lead["id"] in seen:
             continue
+        comp_key = " ".join(str(lead.get("company") or "").split()).casefold()
+        if comp_key in {"confidential", "anonymous", "n/a", "none", "unknown"}:
+            comp_key = ""
+        if comp_key and comp_key in seen_companies:
+            if isinstance(seen_companies, dict):
+                kept = seen_companies[comp_key]
+                if not kept.get("company_domain") and lead.get("company_domain"):
+                    kept["company_domain"] = lead["company_domain"]
+                if not kept.get("project_url") and lead.get("project_url"):
+                    kept["project_url"] = lead["project_url"]
+                kept_links = list(kept.get("links") or [])
+                for extra_url in lead.get("links") or []:
+                    if extra_url and extra_url not in kept_links:
+                        kept_links.append(extra_url)
+                if kept_links:
+                    kept["links"] = kept_links
+            continue
         seen.add(lead["id"])
+        if comp_key:
+            if isinstance(seen_companies, dict):
+                seen_companies[comp_key] = lead
+            else:
+                seen_companies.add(comp_key)
         leads.append(lead)
         if len(seen) >= CAP:
             break
@@ -287,10 +315,11 @@ def _payload_from_status(endpoint, *, method=None, data=None, **_ignored):
 
 
 def collect(call=None) -> list[dict]:
-    """Run all searches, deduplicate by job id, and enforce one total cap."""
+    """Run all searches, deduplicate by job id and company, and enforce one total cap."""
     caller = _payload_from_status if call is None else call
     leads = []
     seen: set[str] = set()
+    seen_companies: dict[str, dict] = {}
     for search in SEARCHES:
         if len(seen) >= CAP:
             break
@@ -298,7 +327,7 @@ def collect(call=None) -> list[dict]:
             payload = caller(ENDPOINT, method="POST", data=dict(search))
         except Exception:
             continue
-        leads.extend(rows_from_payload(payload, seen))
+        leads.extend(rows_from_payload(payload, seen, seen_companies))
     return leads
 
 

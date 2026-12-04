@@ -2616,7 +2616,26 @@ def _post_chat_completions(
     timeout: int,
     llm_post_fn: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
+    import http.client
+    import time
+    import urllib.error
     import urllib.request
+
+    if not user_items:
+        return []
+
+    def _parse_json_items(raw_text: str, active_model: str) -> list[dict[str, Any]]:
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.MULTILINE).strip()
+        m = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
+        if not m:
+            raise ValueError(f"{active_model} returned non-JSON: {cleaned[:200]}")
+        parsed = json.loads(m.group(0))
+        if not isinstance(parsed, list):
+            raise ValueError(f"{active_model} returned non-list JSON")
+        objs = [obj for obj in parsed if isinstance(obj, dict)]
+        if not objs:
+            raise ValueError(f"{active_model} returned empty JSON array")
+        return objs
 
     if llm_post_fn is not None:
         raw_res = llm_post_fn(system_prompt=system_prompt, items=user_items, model=model, timeout=timeout)
@@ -2624,29 +2643,53 @@ def _post_chat_completions(
             return [obj for obj in raw_res if isinstance(obj, dict)]
         if isinstance(raw_res, str):
             content = raw_res.strip()
-        else:
-            raise RuntimeError(f"Unsupported llm_post_fn return type: {type(raw_res).__name__}")
-    else:
-        try:
-            from leadgen.relay_route import (
-                completions_url,
-                endpoint as relay_endpoint,
-                extract_completion_text,
-                is_kie_configured,
-                resolve_model,
-            )
-        except ImportError:
-            from relay_route import (  # type: ignore[no-redef]
-                completions_url,
-                endpoint as relay_endpoint,
-                extract_completion_text,
-                is_kie_configured,
-                resolve_model,
-            )
-        key, base = relay_endpoint()
-        if not key:
-            raise RuntimeError("LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not set")
-        req_model = resolve_model(model, base) if is_kie_configured() else model
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.MULTILINE).strip()
+            m = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
+            if not m:
+                raise RuntimeError(f"{model} returned non-JSON: {content[:200]}")
+            parsed = json.loads(m.group(0))
+            return [obj for obj in parsed if isinstance(obj, dict)]
+        raise RuntimeError(f"Unsupported llm_post_fn return type: {type(raw_res).__name__}")
+
+    try:
+        from leadgen.relay_route import (
+            GatewayResponseError,
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            extract_completion_text,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
+    except ImportError:
+        from relay_route import (  # type: ignore[no-redef]
+            GatewayResponseError,
+            chain,
+            completions_url,
+            endpoint as relay_endpoint,
+            extract_completion_text,
+            is_kie_configured,
+            note_failure,
+            resolve_model,
+        )
+
+    key, base = relay_endpoint()
+    if not key:
+        raise RuntimeError("LLM API key (RELAYFAST_API_KEY / LLM_API_KEY) not set")
+
+    models = chain(preferred_model=model) or [model]
+    deadline = time.monotonic() + max(float(timeout), 30.0)
+    last_exc: Exception | None = None
+    ctx = _ssl_context()
+    kie_mode = is_kie_configured()
+
+    for idx, cand_model in enumerate(models):
+        rem = deadline - time.monotonic()
+        if idx > 0 and rem <= 1.5:
+            break
+        req_timeout = max(3.0, min(float(timeout), rem))
+        req_model = resolve_model(cand_model, base) if kie_mode else cand_model
         req_url = completions_url(req_model, base)
         body = json.dumps(
             {
@@ -2663,19 +2706,41 @@ def _post_chat_completions(
         req = urllib.request.Request(
             req_url,
             data=body,
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "User-Agent": "SoftUGC-Leadgen/1.0",
+            },
             method="POST",
         )
-        with urllib.request.urlopen(req, context=_ssl_context(), timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        content = extract_completion_text(payload, model=req_model).strip()
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=req_timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            content = extract_completion_text(payload, model=req_model).strip()
+            if not content:
+                raise ValueError(f"{req_model} returned empty content")
+            return _parse_json_items(content, req_model)
+        except GatewayResponseError as exc:
+            last_exc = exc
+            if note_failure(cand_model, exc.status_code, exc.body):
+                continue
+            raise
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:400]
+            setattr(exc, "_cached_body", detail)
+            last_exc = exc
+            if note_failure(cand_model, exc.code, detail):
+                continue
+            raise
+        except (OSError, http.client.HTTPException, TimeoutError, ValueError, KeyError, IndexError) as exc:
+            last_exc = exc
+            if note_failure(cand_model, 0, ""):
+                continue
+            raise
 
-    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.MULTILINE).strip()
-    m = re.search(r"\[.*\]", content, flags=re.DOTALL)
-    if not m:
-        raise RuntimeError(f"{model} returned non-JSON: {content[:200]}")
-    parsed = json.loads(m.group(0))
-    return [obj for obj in parsed if isinstance(obj, dict)]
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No LLM models available in chain")
 
 
 WHALE_EGOBREAK_SYSTEM_PROMPT = (
