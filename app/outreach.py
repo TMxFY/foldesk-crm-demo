@@ -172,33 +172,51 @@ def _guard_classify_account_sim_geo(phone: str | None) -> str:
     return "OTHER"
 
 
-def _campaign_allows_cis_sim_override(conn, camp: Mapping[str, Any]) -> bool:
-    if camp.get("allow_cis_sim_for_en"):
+def _campaign_has_kv_or_json_flag(
+    conn, camp: Mapping[str, Any], *, field_name: str, kv_prefix: str
+) -> bool:
+    if camp.get(field_name):
         return True
-    raw_custom = camp.get("custom_step_templates_json")
-    if raw_custom:
+    for raw_key in ("custom_step_templates_json", "extra_json", "settings"):
+        raw_val = camp.get(raw_key)
+        if not raw_val:
+            continue
         try:
-            parsed = json.loads(raw_custom) if isinstance(raw_custom, str) else raw_custom
-            if isinstance(parsed, Mapping) and parsed.get("allow_cis_sim_for_en"):
+            parsed = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+            if isinstance(parsed, Mapping) and parsed.get(field_name):
                 return True
         except (TypeError, ValueError):
-            logger.debug("Invalid custom_step_templates_json while checking allow_cis_sim_for_en")
+            logger.debug("Invalid %s while checking %s", raw_key, field_name)
     cid = safe_int(camp.get("id"))
     if cid is not None and conn is not None:
         try:
             row = conn.execute(
                 "SELECT value FROM kv_settings WHERE key = ?",
-                (f"campaign_allow_cis_sim:{cid}",),
+                (f"{kv_prefix}:{cid}",),
             ).fetchone()
             if row is not None and str(row["value"] or "").strip().lower() in ("1", "true", "yes"):
                 return True
         except sqlite3.Error as exc:
-            logger.debug("Failed reading campaign_allow_cis_sim kv for %s: %s", cid, exc)
+            logger.debug("Failed reading %s kv for %s: %s", kv_prefix, cid, exc)
     return False
 
 
+def _campaign_allows_cis_sim_override(conn, camp: Mapping[str, Any]) -> bool:
+    return _campaign_has_kv_or_json_flag(
+        conn, camp, field_name="allow_cis_sim_for_en", kv_prefix="campaign_allow_cis_sim"
+    )
+
+
+def _campaign_blocks_cis_sim(conn, camp: Mapping[str, Any]) -> bool:
+    return _campaign_has_kv_or_json_flag(
+        conn, camp, field_name="block_cis_sim_for_en", kv_prefix="campaign_block_cis_sim"
+    )
+
+
 def _is_cis_geo_restricted_campaign(conn, camp: Mapping[str, Any]) -> bool:
-    """Return True for Whales EN / GCC / MENA / AR campaigns where +7 CIS SIMs are excluded unless opted in."""
+    """Return True only when an EN / GCC / MENA campaign explicitly opts into blocking +7 CIS SIMs."""
+    if not _campaign_blocks_cis_sim(conn, camp):
+        return False
     if _campaign_allows_cis_sim_override(conn, camp):
         return False
     seg = str(camp.get("segment") or "").strip().lower()
@@ -207,7 +225,7 @@ def _is_cis_geo_restricted_campaign(conn, camp: Mapping[str, Any]) -> bool:
     name = str(camp.get("name") or "").strip().lower()
     if seg in ("whale", "gcc_mena"):
         return True
-    if lang == "ar":
+    if lang == "ar" or lang == "en" or lang.startswith(("en-", "en_", "ar-", "ar_")):
         return True
     if prof in ("whale_mass", "whale_egobreak", "whale_ab", "gcc_mena_ar", "gcc_mena_en"):
         return True
@@ -229,6 +247,8 @@ def _guard_is_account_geo_allowed_for_campaign(
         return True, "ok"
     if campaign.get("allow_cis_sim_for_en"):
         return True, "cis_override"
+    if not campaign.get("block_cis_sim_for_en"):
+        return True, "ok"
     seg = str(campaign.get("segment") or "").strip().lower()
     lang = str(campaign.get("language") or "").strip().lower()
     name = str(campaign.get("name") or "").strip().lower()
@@ -398,7 +418,8 @@ def _guard_failover_dead_account_pending(
                 if not ok_el:
                     continue
                 if geo_restricted and str(acc_row.get("provider") or "telegram").lower() == "telegram":
-                    geo_ok, _ = _guard_is_account_geo_allowed_for_campaign(acc_row, camp_obj)
+                    camp_for_geo = camp_obj if camp_obj.get("block_cis_sim_for_en") else {**camp_obj, "block_cis_sim_for_en": True}
+                    geo_ok, _ = _guard_is_account_geo_allowed_for_campaign(acc_row, camp_for_geo)
                     if not geo_ok:
                         continue
                 lim = _coerce_outreach_daily_limit(acc_row.get("daily_limit"), 20)
@@ -7050,7 +7071,8 @@ async def run_campaign_batch(
             cis_geo_blocked = False
             acc_prov_init = str(acc_pub.get("provider") or "telegram").strip().lower()
             if acc_prov_init == "telegram" and _is_cis_geo_restricted_campaign(conn, camp):
-                geo_ok_init, _geo_reason_init = _guard_is_account_geo_allowed_for_campaign(acc_raw, camp)
+                camp_for_geo_init = camp if camp.get("block_cis_sim_for_en") else {**camp, "block_cis_sim_for_en": True}
+                geo_ok_init, _geo_reason_init = _guard_is_account_geo_allowed_for_campaign(acc_raw, camp_for_geo_init)
                 if not geo_ok_init:
                     cis_geo_blocked = True
             if acc_prov_init == "whatsapp":
@@ -8296,7 +8318,10 @@ async def run_campaign_batch(
                     step_idx == 0
                     and str(live_acc.get("provider") or "telegram").strip().lower() == "telegram"
                     and _is_cis_geo_restricted_campaign(conn, camp)
-                    and not _guard_is_account_geo_allowed_for_campaign(live_acc, camp)[0]
+                    and not _guard_is_account_geo_allowed_for_campaign(
+                        live_acc,
+                        camp if camp.get("block_cis_sim_for_en") else {**camp, "block_cis_sim_for_en": True},
+                    )[0]
                 ):
                     chosen_state["cis_geo_blocked"] = True
                     continue

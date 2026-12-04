@@ -299,7 +299,7 @@ def is_account_geo_allowed_for_campaign(
     account: Mapping[str, Any] | dict[str, Any] | None,
     campaign: Mapping[str, Any] | dict[str, Any] | None,
 ) -> tuple[bool, str]:
-    """Block CIS (+7/+375) SIM accounts on EN / GCC / MENA campaigns unless explicitly opted in."""
+    """Allow CIS (+7/+375) SIM accounts by default unless the campaign opts into block_cis_sim_for_en."""
     if not isinstance(account, Mapping):
         return False, "missing_account"
     explicit_geo = str(account.get("sim_geo") or "").strip().upper()
@@ -308,11 +308,18 @@ def is_account_geo_allowed_for_campaign(
         return True, f"geo_ok:{sim_geo}"
 
     camp = campaign if isinstance(campaign, Mapping) else {}
-    if _as_bool_flag(camp.get("allow_cis_sim_for_en")):
+    extra = (
+        _parse_json_obj(camp.get("extra_json"))
+        or _parse_json_obj(camp.get("settings"))
+        or _parse_json_obj(camp.get("custom_step_templates_json"))
+    )
+    if _as_bool_flag(camp.get("allow_cis_sim_for_en")) or _as_bool_flag(extra.get("allow_cis_sim_for_en")):
         return True, "cis_override_allowed"
-    extra = _parse_json_obj(camp.get("extra_json")) or _parse_json_obj(camp.get("settings"))
-    if _as_bool_flag(extra.get("allow_cis_sim_for_en")):
-        return True, "cis_override_allowed"
+    if not (
+        _as_bool_flag(camp.get("block_cis_sim_for_en"))
+        or _as_bool_flag(extra.get("block_cis_sim_for_en"))
+    ):
+        return True, "geo_ok:CIS"
 
     lang = str(camp.get("language") or "").strip().lower()
     name = str(camp.get("name") or "").strip()
@@ -323,7 +330,7 @@ def is_account_geo_allowed_for_campaign(
         or lang.startswith(("en-", "en_", "ar-", "ar_"))
     )
     is_en_gcc_name = bool(_EN_GCC_CAMPAIGN_NAME_RE.search(name))
-    is_en_gcc_segment = segment in ("gcc", "mena", "gcc_mena", "whales_en")
+    is_en_gcc_segment = segment in ("gcc", "mena", "gcc_mena", "whales_en", "whale")
 
     if is_en_or_ar or is_en_gcc_name or is_en_gcc_segment:
         return False, "cis_sim_blocked_for_en_gcc"
@@ -669,6 +676,17 @@ def failover_dead_account_pending(
                 return eligible_by_campaign[cid]
             crow = conn.execute("SELECT * FROM campaigns WHERE id = ?", (cid,)).fetchone()
             camp = as_dict(crow) if crow is not None else {}
+            kv_rows = conn.execute(
+                "SELECT key, value FROM kv_settings WHERE key IN (?, ?)",
+                (f"campaign_block_cis_sim:{cid}", f"campaign_allow_cis_sim:{cid}"),
+            ).fetchall()
+            for kv_r in kv_rows:
+                kv_k = str(kv_r[0] or "")
+                kv_v = str(kv_r[1] or "").strip().lower() in ("1", "true", "yes")
+                if kv_k.startswith("campaign_block_cis_sim:") and kv_v:
+                    camp["block_cis_sim_for_en"] = True
+                elif kv_k.startswith("campaign_allow_cis_sim:") and kv_v:
+                    camp["allow_cis_sim_for_en"] = True
             camp_cache[cid] = camp
             pool: list[int] = []
             for aid in _campaign_account_ids(camp):

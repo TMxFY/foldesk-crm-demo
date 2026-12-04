@@ -174,24 +174,36 @@ def test_cis_geo_guard_blocks_en_gcc_unless_explicit_override() -> None:
 
     en_camp = {"name": "Whales EN", "language": "en"}
     gcc_camp = {"name": "GCC / MENA Brands", "language": "ar"}
-    en_by_name_only = {"name": "Whales EN Sprint", "language": ""}
-    ru_camp = {"name": "RU Founders", "language": "ru"}
-    en_override = {"name": "Whales EN", "language": "en", "allow_cis_sim_for_en": True}
+    en_blocked = {"name": "Whales EN", "language": "en", "block_cis_sim_for_en": True}
+    gcc_blocked = {"name": "GCC / MENA Brands", "language": "ar", "block_cis_sim_for_en": True}
+    en_by_name_blocked = {"name": "Whales EN Sprint", "language": "", "block_cis_sim_for_en": True}
+    ru_camp = {"name": "RU Founders", "language": "ru", "block_cis_sim_for_en": True}
+    en_override = {
+        "name": "Whales EN",
+        "language": "en",
+        "block_cis_sim_for_en": True,
+        "allow_cis_sim_for_en": True,
+    }
 
-    ok, reason = is_account_geo_allowed_for_campaign(ru_acc, en_camp)
+    # +7 / +375 CIS SIMs are allowed by default across EN & GCC campaigns
+    assert is_account_geo_allowed_for_campaign(ru_acc, en_camp) == (True, "geo_ok:CIS")
+    assert is_account_geo_allowed_for_campaign(by_acc, gcc_camp) == (True, "geo_ok:CIS")
+
+    # Explicit opt-in block_cis_sim_for_en blocks EN/GCC unless allow_cis_sim_for_en overrides
+    ok, reason = is_account_geo_allowed_for_campaign(ru_acc, en_blocked)
     assert ok is False
     assert "cis" in reason
 
-    ok_by, _ = is_account_geo_allowed_for_campaign(by_acc, gcc_camp)
+    ok_by, _ = is_account_geo_allowed_for_campaign(by_acc, gcc_blocked)
     assert ok_by is False
 
-    ok_name, _ = is_account_geo_allowed_for_campaign(ru_acc, en_by_name_only)
+    ok_name, _ = is_account_geo_allowed_for_campaign(ru_acc, en_by_name_blocked)
     assert ok_name is False
 
     assert is_account_geo_allowed_for_campaign(ru_acc, ru_camp)[0] is True
     assert is_account_geo_allowed_for_campaign(ru_acc, en_override)[0] is True
-    assert is_account_geo_allowed_for_campaign(tr_acc, en_camp)[0] is True
-    assert is_account_geo_allowed_for_campaign(eu_acc, gcc_camp)[0] is True
+    assert is_account_geo_allowed_for_campaign(tr_acc, en_blocked)[0] is True
+    assert is_account_geo_allowed_for_campaign(eu_acc, gcc_blocked)[0] is True
 
 
 def test_is_private_human_tg_target_hard_gate() -> None:
@@ -304,9 +316,13 @@ def test_failover_dead_account_pending_atomic_geo_and_daily_limits(db_conn) -> N
         language="en",
     )
 
-    # Insert 4 step-0 pending recipients assigned to dead_acc:
+    # With explicit opt-in CIS block on EN campaign:
     # tr_ok has remaining=2, eu_ok has remaining=1 -> total healthy geo-eligible capacity = 3!
     # 4th pending recipient must stay unassigned on dead_acc (respecting daily limits).
+    db_conn.execute(
+        "INSERT OR REPLACE INTO kv_settings (key, value, updated_at) VALUES (?, '1', ?)",
+        (f"campaign_block_cis_sim:{cid}", now),
+    )
     pending_ids = []
     for idx in range(1, 5):
         cur = db_conn.execute(
@@ -357,6 +373,21 @@ def test_failover_dead_account_pending_atomic_geo_and_daily_limits(db_conn) -> N
         (dead_acc,),
     ).fetchone()[0]
     assert still_on_dead == 1
+
+    # Removing opt-in block restores default-allow behavior so +7 CIS account picks up the 4th pending recipient
+    db_conn.execute("DELETE FROM kv_settings WHERE key = ?", (f"campaign_block_cis_sim:{cid}",))
+    db_conn.commit()
+    res_default = failover_dead_account_pending(db_conn, dead_acc, now_iso=now)
+    assert res_default["ok"] is True
+    assert res_default["reassigned"] == 1
+    assert res_default["by_target_account"][cis_blocked] == 1
+    assert (
+        db_conn.execute(
+            "SELECT COUNT(*) FROM campaign_recipients WHERE assigned_account_id = ? AND current_step = 0",
+            (dead_acc,),
+        ).fetchone()[0]
+        == 0
+    )
 
 
 def test_health_matrix_and_unread_drop_detector_sets_72h_cooldown(db_conn) -> None:
