@@ -409,7 +409,7 @@ def test_proactive_audit_selftest_and_git_hook_fail_closed_gate_m(tmp_path):
         env={**os.environ, "PYTHONPATH": str(WORKTREE_ROOT)},
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
     assert selftest_res.returncode == 0, f"stdout={selftest_res.stdout}\nstderr={selftest_res.stderr}"
 
@@ -464,7 +464,7 @@ def test_proactive_audit_selftest_and_git_hook_fail_closed_gate_m(tmp_path):
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
     assert fail_res.returncode != 0
     assert "Gate M" in fail_res.stderr

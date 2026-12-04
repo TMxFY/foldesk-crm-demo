@@ -141,18 +141,30 @@ def test_georgia_995_sim_geo_classification_and_en_gcc_routing() -> None:
     assert ok_gcc_geo is True
     assert reason_gcc_geo == "geo_ok:GE"
 
-    # CIS (+7 / +375) remains strictly blocked on EN and GCC campaigns
+    # CIS (+7 / +375) allowed by default on EN and GCC campaigns unless block_cis_sim_for_en is opted in
     ok_cis_en, reason_cis_en = is_account_geo_allowed_for_campaign(
         {"phone": "+79161234567"}, en_campaign
     )
-    assert ok_cis_en is False
-    assert reason_cis_en == "cis_sim_blocked_for_en_gcc"
+    assert ok_cis_en is True
+    assert reason_cis_en == "geo_ok:CIS"
 
     ok_cis_gcc, reason_cis_gcc = is_account_geo_allowed_for_campaign(
         {"phone": "+79161234567"}, gcc_campaign
     )
-    assert ok_cis_gcc is False
-    assert reason_cis_gcc == "cis_sim_blocked_for_en_gcc"
+    assert ok_cis_gcc is True
+    assert reason_cis_gcc == "geo_ok:CIS"
+
+    ok_cis_en_blk, reason_cis_en_blk = is_account_geo_allowed_for_campaign(
+        {"phone": "+79161234567"}, {**en_campaign, "block_cis_sim_for_en": True}
+    )
+    assert ok_cis_en_blk is False
+    assert reason_cis_en_blk == "cis_sim_blocked_for_en_gcc"
+
+    ok_cis_gcc_blk, reason_cis_gcc_blk = is_account_geo_allowed_for_campaign(
+        {"phone": "+79161234567"}, {**gcc_campaign, "block_cis_sim_for_en": True}
+    )
+    assert ok_cis_gcc_blk is False
+    assert reason_cis_gcc_blk == "cis_sim_blocked_for_en_gcc"
 
 
 # ---------------------------------------------------------------------------

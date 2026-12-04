@@ -814,20 +814,27 @@ def test_proactive_audit_wave_c_hygiene_flags_all_three_classes(tmp_path: Path) 
         )
         conn.commit()
 
+        rep_default = proactive_audit.audit_wave_c_hygiene(conn)
+        assert rep_default["ok"] is False
+        assert rep_default["channel_or_bot_recipient_count"] == 2
+        assert rep_default["cis_account_on_en_gcc_count"] == 0
+        assert rep_default["hot_sla_breach_count"] == 1
+        assert rep_default["hot_sla_breaches"][0]["username"] == "hot_whale"
+
+        # Opt-in CIS block flags CIS account on EN/GCC campaign
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value, updated_at) VALUES (?, '1', ?)",
+            (f"campaign_block_cis_sim:{en_camp}", now),
+        )
+        conn.commit()
         rep = proactive_audit.audit_wave_c_hygiene(conn)
         assert rep["ok"] is False
-        assert rep["channel_or_bot_recipient_count"] == 2
         assert rep["cis_account_on_en_gcc_count"] == 1
         assert rep["cis_accounts_on_en_gcc"][0]["campaign_id"] == en_camp
-        assert rep["hot_sla_breach_count"] == 1
-        assert rep["hot_sla_breaches"][0]["username"] == "hot_whale"
 
-        # Fix all 3 violations -> clean pass (CIS account on RU campaign remains allowed!)
+        # Clean up violations -> clean pass (default +7 CIS on EN remains allowed)
+        conn.execute("DELETE FROM kv_settings WHERE key = ?", (f"campaign_block_cis_sim:{en_camp}",))
         conn.execute("DELETE FROM campaign_recipients WHERE campaign_id = ?", (en_camp,))
-        conn.execute(
-            "UPDATE campaigns SET account_id = ?, account_ids_json = ? WHERE id = ?",
-            (tr_acc, json.dumps([tr_acc]), en_camp),
-        )
         conn.execute("UPDATE dialogs SET last_from_peer = 0 WHERE peer_id = 55001")
         conn.commit()
 

@@ -1594,8 +1594,8 @@ if gw_file_y.is_file():
 timer_file_y = root / "deploy" / "systemd" / "crmtg-leadgen.timer"
 if timer_file_y.is_file():
     timer_src_y = timer_file_y.read_text(encoding="utf-8")
-    if "00,03,06,09,12,15,18,21:15:00 UTC" not in timer_src_y:
-        errors.append("Gate Y violation in deploy/systemd/crmtg-leadgen.timer: must use 3h schedule 00,03,06,09,12,15,18,21:15:00 UTC")
+    if "*:15:00 UTC" not in timer_src_y and "00,03,06,09,12,15,18,21:15:00 UTC" not in timer_src_y:
+        errors.append("Gate Y violation in deploy/systemd/crmtg-leadgen.timer: must use 1h (*:15:00 UTC) or 3h (00,03,06,09,12,15,18,21:15:00 UTC) schedule")
 
 mcp_file_y = root / "app" / "mcp_server.py"
 if mcp_file_y.is_file():

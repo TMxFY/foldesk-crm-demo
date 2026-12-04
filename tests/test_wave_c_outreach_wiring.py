@@ -494,12 +494,12 @@ def test_cis_geo_guard_excludes_plus7_on_whales_en_and_gcc_unless_opted_in(
             )
 
         gw = FakeGateway()
+        # +7 CIS SIM is allowed by default on Whales EN — TG
         res_en = asyncio.run(run_campaign_batch(conn, camp_en["id"], gateway=gw, max_send=10))
         assert res_en["sent"] == 3
-        assert str(acc_cis) not in res_en["sent_by_account"]
-        assert res_en["sent_by_account"] == {str(acc_tr): 3}
+        assert res_en["sent_by_account"] == {str(acc_cis): 3}
 
-        # GCC campaign with ONLY +7 CIS account -> 0 sends until explicitly opted in
+        # GCC campaign with ONLY +7 CIS account sends by default; opt-in block prevents sending until allow_cis_sim overrides
         camp_gcc = create_campaign(
             conn,
             name="GCC / MENA Whales — TG",
@@ -512,10 +512,20 @@ def test_cis_geo_guard_excludes_plus7_on_whales_en_and_gcc_unless_opted_in(
             steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
         )
         _seed_whale_recipient(conn, camp_gcc["id"], username="dubai_founder", company="DubaiGlow")
+        res_gcc_default = asyncio.run(run_campaign_batch(conn, camp_gcc["id"], gateway=gw, max_send=5))
+        assert res_gcc_default["sent"] == 1
+        assert res_gcc_default["sent_by_account"] == {str(acc_cis): 1}
+
+        _seed_whale_recipient(conn, camp_gcc["id"], username="dubai_founder2", company="DubaiGlow2")
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES (?, '1', ?)",
+            (f"campaign_block_cis_sim:{camp_gcc['id']}", utc_now()),
+        )
+        conn.commit()
         res_gcc_blocked = asyncio.run(run_campaign_batch(conn, camp_gcc["id"], gateway=gw, max_send=5))
         assert res_gcc_blocked["sent"] == 0
 
-        # Explicit opt-in override allows +7 SIM
+        # Explicit opt-in override allows +7 SIM again
         conn.execute(
             "INSERT INTO kv_settings (key, value, updated_at) VALUES (?, '1', ?)",
             (f"campaign_allow_cis_sim:{camp_gcc['id']}", utc_now()),

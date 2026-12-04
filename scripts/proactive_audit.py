@@ -1500,7 +1500,7 @@ def _is_cis_sim_phone(phone: str | None) -> bool:
     return False
 
 
-def _is_wave_c_en_or_gcc_campaign(camp_row: dict) -> bool:
+def _is_wave_c_en_or_gcc_campaign(camp_row: dict, *, cis_blocked: bool = False) -> bool:
     lang = str(camp_row.get("language") or "").strip().lower()
     seg = str(camp_row.get("segment") or "").strip().lower()
     cname_low = str(camp_row.get("name") or "").strip().lower()
@@ -1510,7 +1510,19 @@ def _is_wave_c_en_or_gcc_campaign(camp_row: dict) -> bool:
         return False
     if camp_row.get("allow_cis_sim_for_en"):
         return False
-    if seg in ("whale", "gcc_mena") or lang == "ar":
+    explicit_block = bool(cis_blocked or camp_row.get("block_cis_sim_for_en"))
+    if not explicit_block:
+        raw_custom = camp_row.get("custom_step_templates_json")
+        if raw_custom:
+            try:
+                parsed = json.loads(str(raw_custom)) if isinstance(raw_custom, str) else raw_custom
+                if isinstance(parsed, dict) and parsed.get("block_cis_sim_for_en"):
+                    explicit_block = True
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+    if not explicit_block:
+        return False
+    if seg in ("whale", "gcc_mena") or lang in ("en", "ar"):
         return True
     if any(
         tok in cname_low
@@ -1667,6 +1679,29 @@ def audit_wave_c_hygiene(
         ]
         if "allow_cis_sim_for_en" in camp_cols:
             c_sel_parts.append("allow_cis_sim_for_en")
+        if "block_cis_sim_for_en" in camp_cols:
+            c_sel_parts.append("block_cis_sim_for_en")
+        if "custom_step_templates_json" in camp_cols:
+            c_sel_parts.append("custom_step_templates_json")
+
+        cis_blocked_cids: set[int] = set()
+        cis_allowed_cids: set[int] = set()
+        if {"key", "value"}.issubset(_table_columns(conn, "kv_settings")):
+            for kvr in conn.execute(
+                "SELECT key, value FROM kv_settings WHERE key LIKE 'campaign_block_cis_sim:%' OR key LIKE 'campaign_allow_cis_sim:%'"
+            ).fetchall():
+                k = str(kvr["key"] or "").strip()
+                v = str(kvr["value"] or "").strip().lower()
+                if v not in ("1", "true", "yes"):
+                    continue
+                try:
+                    kv_cid = int(k.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    continue
+                if k.startswith("campaign_block_cis_sim:"):
+                    cis_blocked_cids.add(kv_cid)
+                elif k.startswith("campaign_allow_cis_sim:"):
+                    cis_allowed_cids.add(kv_cid)
 
         rec_assigned_by_camp: dict[int, set[int]] = {}
         if {"campaign_id", "assigned_account_id", "current_step", "status"}.issubset(rec_cols):
@@ -1685,9 +1720,11 @@ def audit_wave_c_hygiene(
             camp_d = dict(crw)
             if str(camp_d.get("status") or "").strip().lower() in ("completed", "archived", "deleted"):
                 continue
-            if not _is_wave_c_en_or_gcc_campaign(camp_d):
-                continue
             cid = int(camp_d["id"])
+            if cid in cis_allowed_cids:
+                continue
+            if not _is_wave_c_en_or_gcc_campaign(camp_d, cis_blocked=(cid in cis_blocked_cids)):
+                continue
             acc_ids: set[int] = set(rec_assigned_by_camp.get(cid, ()))
             if camp_d.get("account_id") is not None:
                 try:
@@ -2863,7 +2900,8 @@ def _run_self_test() -> int:
                 )
                 v2_conn.commit()
 
-                #     (m2) +7 CIS account assigned to EN/GCC campaign -> exit 1
+                #     (m2) +7 CIS account assigned to EN/GCC campaign:
+                #          allowed by default, blocked -> exit 1 when campaign_block_cis_sim:<id>=1 is set
                 cis_acc_id = int(
                     v2_conn.execute(
                         "INSERT INTO accounts (phone, session_path, status, health, telegram_user_id, telegram_username, created_at, updated_at) "
@@ -2883,17 +2921,27 @@ def _run_self_test() -> int:
                     (cis_acc_id, json.dumps([cis_acc_id]), en_camp_id),
                 )
                 v2_conn.commit()
+                wc_cis_default = audit_wave_c_hygiene(v2_conn)
+                if wc_cis_default.get("ok") is not True or wc_cis_default.get("cis_account_on_en_gcc_count", 0) != 0:
+                    print(f"SELFTEST FAILED: audit_wave_c_hygiene should allow +7 CIS account by default: {wc_cis_default}", file=sys.stderr)
+                    return 1
+                v2_conn.execute(
+                    "INSERT OR REPLACE INTO kv_settings (key, value, updated_at) VALUES (?, '1', ?)",
+                    (f"campaign_block_cis_sim:{en_camp_id}", now),
+                )
+                v2_conn.commit()
                 wc_cis = audit_wave_c_hygiene(v2_conn)
                 if wc_cis.get("ok") is not False or wc_cis.get("cis_account_on_en_gcc_count", 0) < 1:
-                    print(f"SELFTEST FAILED: audit_wave_c_hygiene missed +7 CIS account on EN campaign: {wc_cis}", file=sys.stderr)
+                    print(f"SELFTEST FAILED: audit_wave_c_hygiene missed opted-in CIS block on EN campaign: {wc_cis}", file=sys.stderr)
                     return 1
                 rc_wc_cis, err_wc_cis = _run_v2_db_audit()
                 if rc_wc_cis != 1 or "wave_c_hygiene" not in err_wc_cis:
                     print(
-                        f"SELFTEST FAILED: _audit_local_db missed Wave C CIS account on EN campaign: rc={rc_wc_cis} err={err_wc_cis!r}",
+                        f"SELFTEST FAILED: _audit_local_db missed Wave C CIS opt-in block on EN campaign: rc={rc_wc_cis} err={err_wc_cis!r}",
                         file=sys.stderr,
                     )
                     return 1
+                v2_conn.execute("DELETE FROM kv_settings WHERE key = ?", (f"campaign_block_cis_sim:{en_camp_id}",))
                 v2_conn.execute(
                     "UPDATE campaigns SET account_id = ?, account_ids_json = ? WHERE id = ?",
                     (tr_acc_id, json.dumps([tr_acc_id]), en_camp_id),
