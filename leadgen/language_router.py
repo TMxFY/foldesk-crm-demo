@@ -22,6 +22,60 @@ CAMPAIGN_GCC_MENA_WA = "GCC / MENA — WA"
 QUEUE_MANUAL_SOCIAL = "Manual Social Queue"
 QUEUE_ASSISTED_JOB = "Assisted Job Queue"
 
+GENERIC_VACANCY_COMPANY_PLACEHOLDERS: frozenset[str] = frozenset(
+    {
+        "kwork",
+        "upwork",
+        "profi_ru",
+        "profi",
+        "hh_ru",
+        "hh",
+        "freelance",
+        "linkedin_jobs",
+        "linkedin",
+        "manual",
+        "vacancy",
+        "vacancy_assisted",
+        "unknown",
+        "n/a",
+        "none",
+        "confidential",
+        "anonymous",
+    }
+)
+
+
+def norm_vacancy_company_key(raw: Any) -> str:
+    """Normalize a real company name (ASCII + Cyrillic casefold, collapsed whitespace); '' for placeholders."""
+    cleaned = " ".join(str(raw or "").split()).casefold()
+    if not cleaned or cleaned in GENERIC_VACANCY_COMPANY_PLACEHOLDERS:
+        return ""
+    return cleaned
+
+
+def find_existing_vacancy_lead_by_company(conn: Any, raw_company: Any) -> Any:
+    """Find an existing vacancy/vacancy_assisted lead matching a real company name (Cyrillic-safe)."""
+    target_key = norm_vacancy_company_key(raw_company)
+    if not target_key:
+        return None
+    rows = conn.execute(
+        """
+        SELECT * FROM leads
+        WHERE lower(trim(COALESCE(segment, ''))) IN ('vacancy', 'vacancy_assisted')
+          AND company IS NOT NULL
+          AND trim(company) != ''
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    for row in rows:
+        try:
+            comp_val = row["company"]
+        except (TypeError, KeyError, IndexError):
+            comp_val = row[0] if row else ""
+        if norm_vacancy_company_key(comp_val) == target_key:
+            return row
+    return None
+
 EXPLICIT_SEGMENTS: frozenset[str] = frozenset(
     {
         "whale",

@@ -73,6 +73,7 @@ try:
         chain,
         completions_url,
         endpoint as relay_endpoint,
+        extract_gateway_error,
         is_billing_or_quota_error,
         is_kie_configured,
         note_failure,
@@ -84,6 +85,7 @@ except ImportError:
             chain,
             completions_url,
             endpoint as relay_endpoint,
+            extract_gateway_error,
             is_billing_or_quota_error,
             is_kie_configured,
             note_failure,
@@ -94,6 +96,7 @@ except ImportError:
             chain,
             completions_url,
             endpoint as relay_endpoint,
+            extract_gateway_error,
             is_billing_or_quota_error,
             is_kie_configured,
             note_failure,
@@ -238,16 +241,15 @@ def lead_view(i, r):
 
 
 def call_llm(batch, model, timeout=None):
-    """Send one batch to active LLM gateway (Kie.ai or Relay Fast); return parsed list or raise."""
-    if is_kie_configured():
-        api_key, eff_base = relay_endpoint()
-        req_model = resolve_model(model, eff_base)
-    else:
-        api_key = (os.getenv("RELAYFAST_API_KEY") or os.getenv("LLM_API_KEY") or API_KEY or "").strip()
-        eff_base = (os.getenv("LLM_BASE_URL") or BASE_URL or "https://relay.fast/v1").rstrip("/")
-        req_model = model
+    """Send one batch to active LLM gateway (Relay Fast by default); return parsed list or raise."""
+    api_key, eff_base = relay_endpoint()
+    if not api_key and not is_kie_configured():
+        api_key = (API_KEY or "").strip()
+        if not eff_base:
+            eff_base = (BASE_URL or "https://relay.fast/v1").rstrip("/")
+    req_model = resolve_model(model, eff_base) if is_kie_configured() else model
     if not api_key:
-        raise RuntimeError("LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not configured")
+        raise RuntimeError("LLM API key (RELAYFAST_API_KEY / LLM_API_KEY) not configured")
     eff_timeout = TIMEOUT if timeout is None else max(3.0, float(timeout))
     payload = {
         "model": req_model,
@@ -260,8 +262,11 @@ def call_llm(batch, model, timeout=None):
     }
     resp = requests.post(
         completions_url(req_model, eff_base),
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "SoftUGC-Leadgen/1.0",
+        },
         json=payload,
         timeout=(min(5.0, eff_timeout), eff_timeout),
     )
@@ -269,9 +274,9 @@ def call_llm(batch, model, timeout=None):
     data = resp.json()
     if not isinstance(data, dict):
         raise ValueError(f"non-dict response: {str(data)[:200]}")
-    if not data.get("choices") and isinstance(data.get("code"), int) and data["code"] >= 400:
-        err_code = int(data["code"])
-        err_msg = str(data.get("msg") or data.get("message") or "")
+    gw_err = extract_gateway_error(data)
+    if gw_err is not None:
+        err_code, err_msg = gw_err
         syn_resp = requests.Response()
         syn_resp.status_code = err_code
         syn_resp._content = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -297,6 +302,7 @@ def call_llm_retry(batch, *, deadline_mono: float | None = None):
     last = None
     models = chain()
     supports_timeout = "timeout" in inspect.signature(call_llm).parameters
+    per_model_cap = min(float(TIMEOUT), 35.0) if len(models) > 1 else float(TIMEOUT)
     for index, model in enumerate(models):
         clamped_by_deadline = False
         if deadline_mono is not None:
@@ -308,9 +314,11 @@ def call_llm_retry(batch, *, deadline_mono: float | None = None):
                 print(f"    using model {model}", file=sys.stderr)
             if deadline_mono is not None and supports_timeout:
                 rem_budget = max(3.0, deadline_mono - time.monotonic() - 0.5)
-                req_timeout = min(float(TIMEOUT), rem_budget)
-                clamped_by_deadline = req_timeout < float(TIMEOUT) - 0.5
+                req_timeout = min(per_model_cap, rem_budget)
+                clamped_by_deadline = req_timeout < per_model_cap - 0.5
                 return call_llm(batch, model, timeout=req_timeout)
+            if supports_timeout:
+                return call_llm(batch, model, timeout=per_model_cap)
             return call_llm(batch, model)
         except requests.HTTPError as exc:
             last = exc
@@ -669,16 +677,9 @@ def qualify_loaded(
 
     rows = routed
     total = len(rows)
-    api_key = (
-        os.getenv("KIE_API_KEY")
-        or os.getenv("KIE_AI_API")
-        or os.getenv("RELAYFAST_API_KEY")
-        or os.getenv("LLM_API_KEY")
-        or API_KEY
-        or ""
-    ).strip()
+    api_key = (relay_endpoint()[0] or API_KEY or "").strip()
     if total and not api_key:
-        print("ERROR: LLM API key (KIE_API_KEY / KIE_AI_API / RELAYFAST_API_KEY) not set; fail-closed quarantining uncertain rows", file=sys.stderr)
+        print("ERROR: LLM API key (RELAYFAST_API_KEY / LLM_API_KEY) not set; fail-closed quarantining uncertain rows", file=sys.stderr)
         for r in rows:
             dropped += 1
             _quarantine_row(r, "missing_llm_api_key", quarantine)

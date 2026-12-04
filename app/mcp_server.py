@@ -56,6 +56,7 @@ from leadgen.language_router import (
     CAMPAIGN_WHALES_EN_WA,
     detect_lead_language,
     detect_lead_segment,
+    find_existing_vacancy_lead_by_company,
     resolve_target_campaign,
 )
 from leadgen.outreach_copy import (
@@ -2805,6 +2806,10 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
             ).fetchone()
             if row is not None:
                 existing = as_dict(row)
+        if existing is None and is_queue_only_segment and effective_segment == "vacancy_assisted":
+            row = find_existing_vacancy_lead_by_company(conn, company or item.get("project"))
+            if row is not None:
+                existing = as_dict(row)
         if existing is None and is_b2b_camp and person_key and comp_key:
             existing = global_dedup["leads_by_person_company"].get((person_key, comp_key))
         if existing is None and is_b2b_camp and domain_key:
@@ -2956,21 +2961,36 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                 except sqlite3.IntegrityError as exc:
                     logger.debug("Skipping duplicate synthetic telegram_user_id update for lead %s: %s", lid, exc)
             tg_id = int(existing_tg_id) if existing_tg_id is not None else None
+            v2_explicit = set(explicit_v2_keys)
+            persist_segment = effective_segment
+            persist_manual_url = manual_action_url
+            persist_manual_draft = resolved_manual_draft
+            if effective_segment == "vacancy_assisted":
+                existing_seg = str(existing.get("segment") or "").strip().lower()
+                if existing_seg and existing_seg != "vacancy_assisted":
+                    v2_explicit.discard("segment")
+                    persist_segment = existing_seg
+                if str(existing.get("manual_action_url") or "").strip():
+                    v2_explicit.discard("manual_action_url")
+                    persist_manual_url = str(existing.get("manual_action_url") or "").strip()
+                if str(existing.get("manual_draft_text") or "").strip():
+                    v2_explicit.discard("manual_draft_text")
+                    persist_manual_draft = str(existing.get("manual_draft_text") or "").strip()
             v2_updated = _persist_lead_v2_fields(
                 conn,
                 lid,
-                segment=effective_segment,
+                segment=persist_segment,
                 language=effective_language,
                 exclude_from_airtable=exclude_from_airtable_val,
                 company_domain=company_domain,
                 pool_usd=pool_usd,
                 secondary_contact_json=secondary_contact_json,
-                manual_action_url=manual_action_url,
-                manual_draft_text=resolved_manual_draft,
+                manual_action_url=persist_manual_url,
+                manual_draft_text=persist_manual_draft,
                 now=now,
                 is_new=False,
                 existing=existing,
-                explicit_keys=explicit_v2_keys,
+                explicit_keys=v2_explicit,
             )
             had_lead_changes = bool(upd_fields) or v2_updated
             if not is_global_dup or had_lead_changes or (uname_low and uname_low == (_clean_handle(existing.get("username")) or "").lower()):

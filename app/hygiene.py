@@ -1598,6 +1598,99 @@ def _count_stage_timeouts_or_errors(conn: sqlite3.Connection) -> int:
     return cnt
 
 
+_LLM_PREFLIGHT_BLOCK_TTL_SECONDS = 24 * 3600
+_LLM_BLOCK_PREFIXES = (
+    "llm_quota_or_auth",
+    "llm_all_models_failed",
+    "missing_llm_api_key",
+)
+
+
+def _read_llm_preflight_block_reason(conn: sqlite3.Connection) -> str:
+    """Return active LLM preflight/quota block reason within 24h TTL, else ''."""
+    now_dt = datetime.now(timezone.utc)
+
+    # 1. Dedicated LLM health state key (immune to Treg/Monid overwrites of budget_guard_last_state)
+    try:
+        llm_row = conn.execute(
+            "SELECT value, updated_at FROM kv_settings WHERE key = 'leadgen_llm_health_state'"
+        ).fetchone()
+    except sqlite3.Error:
+        llm_row = None
+
+    if llm_row and llm_row["value"]:
+        try:
+            llm_obj = json.loads(str(llm_row["value"]))
+        except json.JSONDecodeError:
+            llm_obj = None
+        if isinstance(llm_obj, dict) and "ok" in llm_obj:
+            llm_dt = _parse_iso_ts_utc(llm_obj.get("updated_at")) or _parse_iso_ts_utc(llm_row["updated_at"])
+            if llm_dt is None or (now_dt - llm_dt).total_seconds() <= _LLM_PREFLIGHT_BLOCK_TTL_SECONDS:
+                if bool(llm_obj.get("ok")):
+                    return ""
+                return str(llm_obj.get("reason") or "llm_quota_or_auth").strip() or "llm_quota_or_auth"
+
+    # 2. Fallback to budget_guard_last_state or fresh last_run_summary.json
+    kv_dt = None
+    kv_parsed: dict[str, Any] | None = None
+    try:
+        row = conn.execute(
+            "SELECT value, updated_at FROM kv_settings WHERE key = 'budget_guard_last_state'"
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+
+    if row and row["value"]:
+        try:
+            raw_obj = json.loads(str(row["value"]))
+            if isinstance(raw_obj, dict):
+                kv_parsed = raw_obj
+                kv_dt = _parse_iso_ts_utc(raw_obj.get("updated_at")) or _parse_iso_ts_utc(row["updated_at"])
+        except json.JSONDecodeError:
+            kv_parsed = None
+
+    kv_fresh = bool(
+        kv_parsed is not None
+        and (kv_dt is None or (now_dt - kv_dt).total_seconds() <= _LLM_PREFLIGHT_BLOCK_TTL_SECONDS)
+    )
+
+    summary = _read_last_run_summary_safe(_resolve_leadgen_state_dir())
+    summary_dt = _parse_iso_ts_utc(summary.get("timestamp") or summary.get("ts")) if summary else None
+    summary_fresh = bool(
+        summary
+        and summary_dt is not None
+        and (now_dt - summary_dt).total_seconds() <= _LLM_PREFLIGHT_BLOCK_TTL_SECONDS
+    )
+
+    use_summary = bool(
+        summary_fresh
+        and (
+            not kv_fresh
+            or (summary_dt is not None and (kv_dt is None or summary_dt > kv_dt))
+        )
+    )
+    if not use_summary and kv_fresh and kv_parsed is not None:
+        if kv_parsed.get("paid_allowed") is False:
+            stop_reason = str(kv_parsed.get("stop_reason") or "").strip()
+            if stop_reason.startswith(_LLM_BLOCK_PREFIXES):
+                return stop_reason
+        return ""
+
+    if use_summary:
+        bstate = summary.get("budget_state")
+        if isinstance(bstate, dict) and bstate.get("paid_allowed") is False:
+            stop_reason = str(bstate.get("stop_reason") or "").strip()
+            if stop_reason.startswith(_LLM_BLOCK_PREFIXES):
+                return stop_reason
+        for raw_reason in summary.get("reasons") or []:
+            rs = str(raw_reason or "").strip()
+            if rs.startswith("llm_preflight_blocked:"):
+                return rs.split("llm_preflight_blocked:", 1)[1].strip() or rs
+            if rs.startswith(_LLM_BLOCK_PREFIXES):
+                return rs
+    return ""
+
+
 def audit_server_leadgen_readiness(
     conn: sqlite3.Connection,
     *,
@@ -1616,6 +1709,8 @@ def audit_server_leadgen_readiness(
     from leadgen.relay_route import has_llm_api_key
 
     llm_key_ready = has_llm_api_key()
+    llm_stop_reason = _read_llm_preflight_block_reason(conn)
+    llm_quota_ready = llm_stop_reason == ""
     typesafe_ready = bool(os.environ.get("TYPESAFE_API_KEY", "").strip())
     treg_ready = _check_treg_ready()
     monid_ready = _check_monid_ready()
@@ -1676,6 +1771,8 @@ def audit_server_leadgen_readiness(
             "enforced": enforced,
             "leadgen_enabled": False,
             "llm_key_ready": llm_key_ready,
+            "llm_quota_ready": llm_quota_ready,
+            "llm_stop_reason": llm_stop_reason,
             "scraper_session_required": False,
             "scraper_session_ready": scraper_session_ready,
             "treg_required": False,
@@ -1696,6 +1793,8 @@ def audit_server_leadgen_readiness(
     missing_components: list[str] = []
     if not llm_key_ready:
         missing_components.append("llm_api_key")
+    if not llm_quota_ready:
+        missing_components.append("llm_quota_or_auth")
     if scraper_session_required and not scraper_session_ready:
         missing_components.append("isolated_scraper_tg_session")
     if treg_required and not treg_ready:
@@ -1708,6 +1807,7 @@ def audit_server_leadgen_readiness(
     if enforced:
         ok = bool(
             llm_key_ready
+            and llm_quota_ready
             and (not scraper_session_required or scraper_session_ready)
             and (not treg_required or treg_ready)
             and stage_timeout_count == 0
@@ -1721,6 +1821,8 @@ def audit_server_leadgen_readiness(
         "enforced": enforced,
         "leadgen_enabled": True,
         "llm_key_ready": llm_key_ready,
+        "llm_quota_ready": llm_quota_ready,
+        "llm_stop_reason": llm_stop_reason,
         "scraper_session_required": scraper_session_required,
         "scraper_session_ready": scraper_session_ready,
         "treg_required": treg_required,

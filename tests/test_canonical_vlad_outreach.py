@@ -512,6 +512,18 @@ def test_generate_vlad_sonnet_batch_calls_claude_sonnet_5_and_enforces_vlad_form
             ).encode("utf-8")
 
     def _fake_urlopen(req, context=None, timeout=90):
+        if req.data is None or req.full_url.rstrip("/").endswith("/models"):
+            class _CatResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return json.dumps({"data": [{"id": "claude-sonnet-5"}]}).encode("utf-8")
+
+            return _CatResp()
         captured["url"] = req.full_url
         captured["body"] = json.loads(req.data.decode("utf-8"))
         return _FakeResp()

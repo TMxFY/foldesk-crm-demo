@@ -661,6 +661,32 @@ def _dispatch_alert(
     return True
 
 
+def persist_budget_guard_state(
+    conn: sqlite3.Connection | None,
+    state: EnrichmentBudgetState,
+) -> None:
+    """Persist budget guard state snapshot to kv_settings['budget_guard_last_state']."""
+    if conn is None:
+        return
+    _kv_set(
+        conn,
+        "budget_guard_last_state",
+        json.dumps(
+            {
+                "day": state.day,
+                "spent_usd": state.spent_usd,
+                "daily_cap_usd": state.daily_cap_usd,
+                "treg_balance_usd": state.treg_balance_usd,
+                "monid_balance_usd": state.monid_balance_usd,
+                "paid_allowed": state.paid_allowed,
+                "stop_reason": state.stop_reason,
+                "updated_at": utc_now(),
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+
 def check_balances_and_alert(
     conn: sqlite3.Connection | None,
     *,
@@ -778,25 +804,7 @@ def check_balances_and_alert(
                 cfg=cfg,
             )
 
-        _kv_set(
-            conn,
-            "budget_guard_last_state",
-            json.dumps(
-                {
-                    "day": eff_day,
-                    "spent_usd": spent_usd,
-                    "daily_cap_usd": thresholds.daily_cap_usd,
-                    "treg_balance_usd": treg_bal,
-                    "monid_balance_usd": monid_bal,
-                    "paid_allowed": paid_allowed,
-                    "stop_reason": stop_reason,
-                    "updated_at": utc_now(),
-                },
-                ensure_ascii=False,
-            ),
-        )
-
-    return EnrichmentBudgetState(
+    state = EnrichmentBudgetState(
         day=eff_day,
         spent_usd=spent_usd,
         daily_cap_usd=thresholds.daily_cap_usd,
@@ -806,3 +814,7 @@ def check_balances_and_alert(
         alert_sent=alert_sent,
         stop_reason=stop_reason,
     )
+    if conn is not None:
+        persist_budget_guard_state(conn, state)
+
+    return state

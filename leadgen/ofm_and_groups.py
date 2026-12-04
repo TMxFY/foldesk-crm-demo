@@ -755,8 +755,6 @@ def refine_ofm_buyers_with_llm(
     eff_key = (
         api_key
         or r_key
-        or os.environ.get("KIE_API_KEY")
-        or os.environ.get("KIE_AI_API")
         or os.environ.get("RELAYFAST_API_KEY")
         or os.environ.get("LLM_API_KEY")
         or ""
@@ -772,18 +770,23 @@ def refine_ofm_buyers_with_llm(
     ).strip().rstrip("/")
 
     try:
-        from leadgen.relay_route import GatewayResponseError, note_failure
+        from leadgen.relay_route import GatewayResponseError, is_billing_or_quota_error, note_failure
     except Exception:
         GatewayResponseError = None  # type: ignore[assignment,misc]
+        is_billing_or_quota_error = None
         note_failure = None
 
     batch_size = 12
     verified: list[dict[str, Any]] = []
-    models = _llm_model_chain()[:2]
+    models = _llm_model_chain()
     deadline = time.monotonic() + 45.0
+    billing_blocked = False
 
     for start in range(0, len(candidates), batch_size):
         chunk = candidates[start : start + batch_size]
+        if billing_blocked:
+            verified.extend(dict(c) for c in chunk)
+            continue
         compact = [
             {
                 "index": idx,
@@ -832,11 +835,17 @@ def refine_ofm_buyers_with_llm(
                 break
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", "replace")[:300]
+                if is_billing_or_quota_error and is_billing_or_quota_error(exc.code, body):
+                    billing_blocked = True
+                    break
                 if note_failure and note_failure(model, exc.code, body):
                     continue
                 break
             except Exception as exc:
                 if GatewayResponseError is not None and isinstance(exc, GatewayResponseError):
+                    if is_billing_or_quota_error and is_billing_or_quota_error(exc.status_code, exc.body):
+                        billing_blocked = True
+                        break
                     if note_failure and note_failure(model, exc.status_code, exc.body):
                         continue
                     break
@@ -2133,7 +2142,7 @@ def main(argv: list[str] | None = None) -> int:
         from leadgen.relay_route import has_llm_api_key
     except Exception:
         has_llm_api_key = lambda: bool(
-            (os.environ.get("KIE_API_KEY") or os.environ.get("KIE_AI_API") or os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
+            (os.environ.get("RELAYFAST_API_KEY") or os.environ.get("LLM_API_KEY") or "").strip()
         )
     eff_llm_verify = (
         False
