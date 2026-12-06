@@ -2224,10 +2224,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 conn.execute("PRAGMA busy_timeout = 30000")
                 conn.execute("PRAGMA journal_mode = WAL")
             try:
-                from app.leadgen_settings import load_leadgen_config
+                from app.leadgen_settings import get_leadgen_config
 
-                db_cfg = load_leadgen_config(conn)
-            except Exception:
+                db_cfg = get_leadgen_config(conn)
+            except Exception as exc:
+                print(f"follower_graph: failed to load leadgen_config ({exc})", file=sys.stderr)
                 db_cfg = None
         leads, new_state, stats = collect_follower_leads(
             state=state,

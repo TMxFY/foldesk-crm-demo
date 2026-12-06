@@ -969,3 +969,242 @@ def sanitize_person_and_company(
 
     return clean_name, clean_comp
 
+
+_NON_ICP_OFM_RE = re.compile(
+    r"(?:\bofm\b|\bonlyfans\b|\bfanvue\b|\bfansly\b|"
+    r"\badult\s+(?:model|creator|agenc\w*|management|chatter)\b|"
+    r"\bofm_tg\b|\bofm_groups\b)",
+    re.I,
+)
+_NON_ICP_AGENCY_COMPANIES = frozenset(
+    {
+        "razorfish",
+        "publicis",
+        "publicis groupe",
+        "ogilvy",
+        "wpp",
+        "vaynermedia",
+        "vayner",
+        "translation",
+        "translation llc",
+        "brand knew",
+        "prowess consulting",
+        "7seventy",
+        "7seventy recruiting",
+        "times10",
+        "dentsu",
+        "havas",
+        "omnicom",
+        "interpublic",
+        "accenture",
+        "deloitte",
+        "kpmg",
+        "pwc",
+        "mckinsey",
+        "bain",
+        "bcg",
+        "starter story",
+        "setters",
+    }
+)
+_NON_ICP_AGENCY_DOMAINS = frozenset(
+    {
+        "publicis.com",
+        "razorfish.com",
+        "ogilvy.com",
+        "wpp.com",
+        "vaynermedia.com",
+        "dentsu.com",
+        "havas.com",
+        "omnicomgroup.com",
+        "accenture.com",
+        "deloitte.com",
+        "kpmg.com",
+        "pwc.com",
+        "mckinsey.com",
+        "setters.media",
+        "starterstory.com",
+    }
+)
+_NON_ICP_AGENCY_COMPANY_RE = re.compile(
+    r"(?:\brecruiting\b|\bstaffing\b|\btalent\s+(?:acquisition|agency|partners?)\b|"
+    r"\bheadhunt\w*\b|\bconsulting\b|\bconsultanc\w*\b|"
+    r"\b(?:ad|advertising|creative|marketing|media|pr|digital|branding|social\s+media|ugc|influencer|growth|performance)\s+"
+    r"(?:agenc(?:y|ies)|consultanc(?:y|ies)|consultants?|partners?)\b)",
+    re.I,
+)
+_NON_ICP_MEGACORP_COMPANIES = frozenset(
+    {
+        "google",
+        "bbc",
+        "meta",
+        "facebook",
+        "instagram",
+        "amazon",
+        "apple",
+        "microsoft",
+        "netflix",
+        "disney",
+        "nike",
+        "adidas",
+        "walmart",
+        "target",
+        "victoria's secret",
+        "victorias secret",
+        "glade",
+        "sc johnson",
+        "unilever",
+        "l'oreal",
+        "loreal",
+        "metamask",
+        "okx",
+        "trust wallet",
+        "procter & gamble",
+        "procter and gamble",
+        "nestle",
+        "coca-cola",
+        "coca cola",
+        "pepsico",
+        "pepsi",
+        "samsung",
+        "sony",
+        "uber",
+        "airbnb",
+        "stripe",
+        "shopify",
+        "openai",
+        "anthropic",
+    }
+)
+_NON_ICP_MEGACORP_DOMAINS = frozenset(
+    {
+        "google.com",
+        "bbc.com",
+        "bbc.co.uk",
+        "meta.com",
+        "facebook.com",
+        "amazon.com",
+        "apple.com",
+        "microsoft.com",
+        "netflix.com",
+        "disney.com",
+        "nike.com",
+        "adidas.com",
+        "walmart.com",
+        "target.com",
+        "victoriassecret.com",
+        "glade.com",
+        "scjohnson.com",
+        "unilever.com",
+        "loreal.com",
+        "metamask.io",
+        "okx.com",
+        "trustwallet.com",
+        "pg.com",
+        "nestle.com",
+        "coca-cola.com",
+        "pepsico.com",
+        "samsung.com",
+        "sony.com",
+        "uber.com",
+        "airbnb.com",
+        "stripe.com",
+        "shopify.com",
+        "openai.com",
+        "anthropic.com",
+    }
+)
+_NON_ICP_COMPETITOR_COMPANIES = frozenset(
+    {
+        "lightricks",
+        "arcads",
+        "creatify",
+        "heygen",
+        "synthesia",
+        "makeugc",
+        "billo",
+        "insense",
+        "argil",
+    }
+)
+_NON_ICP_COMPETITOR_DOMAINS = frozenset(
+    {
+        "lightricks.com",
+        "arcads.ai",
+        "creatify.ai",
+        "heygen.com",
+        "synthesia.io",
+        "makeugc.ai",
+        "captions.ai",
+        "billo.app",
+        "insense.pro",
+        "argil.ai",
+    }
+)
+
+
+def _norm_host_token(raw_url_or_dom: str) -> str:
+    raw = str(raw_url_or_dom or "").strip()
+    if not raw:
+        return ""
+    if "@" in raw and "://" not in raw:
+        raw = raw.split("@", 1)[1].strip()
+    if "://" not in raw and "/" not in raw and " " not in raw:
+        return raw.lower().removeprefix("www.").rstrip("/")
+    try:
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+        return (parsed.hostname or "").lower().removeprefix("www.")
+    except ValueError:
+        return ""
+
+
+def is_non_icp_agency_or_megacorp(
+    *,
+    company: str = "",
+    domain: str = "",
+    url: str = "",
+    email: str = "",
+    text: str = "",
+    source: str = "",
+) -> str:
+    """Return a non-empty reject reason when a lead is OFM/adult, agency/recruiter, megacorp, or AI-UGC competitor."""
+    comp_clean = " ".join(re.sub(r"@[A-Za-z0-9_]+", " ", str(company or "")).split()).strip()
+    comp_low = comp_clean.casefold()
+    text_clean = " ".join(re.sub(r"@[A-Za-z0-9_]+", " ", str(text or "")).split()).strip()
+
+    hosts = {
+        h
+        for h in (
+            _norm_host_token(domain),
+            _norm_host_token(url),
+            _norm_host_token(email),
+        )
+        if h
+    }
+
+    blob_no_handles = "\n".join(p for p in (comp_clean, text_clean, str(source or "").strip()) if p)
+    if blob_no_handles and _NON_ICP_OFM_RE.search(blob_no_handles):
+        return "ofm_or_adult"
+
+    for h in hosts:
+        if any(h == d or h.endswith("." + d) for d in _NON_ICP_COMPETITOR_DOMAINS):
+            return f"ai_ugc_competitor:{h}"
+        if any(h == d or h.endswith("." + d) for d in _NON_ICP_AGENCY_DOMAINS):
+            return f"agency_or_recruiter:{h}"
+        if any(h == d or h.endswith("." + d) for d in _NON_ICP_MEGACORP_DOMAINS):
+            return f"megacorp:{h}"
+
+    if comp_low:
+        if comp_low in _NON_ICP_COMPETITOR_COMPANIES:
+            return f"ai_ugc_competitor:{comp_clean}"
+        if comp_low in _NON_ICP_AGENCY_COMPANIES or _NON_ICP_AGENCY_COMPANY_RE.search(comp_clean):
+            return f"agency_or_recruiter:{comp_clean}"
+        if comp_low in _NON_ICP_MEGACORP_COMPANIES:
+            return f"megacorp:{comp_clean}"
+
+    if text_clean and _NON_ICP_AGENCY_COMPANY_RE.search(text_clean):
+        return "agency_or_recruiter:text"
+
+    return ""
+
+

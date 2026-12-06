@@ -144,8 +144,10 @@ _BACK_FROM_VACATION_RE = re.compile(
 )
 
 _DEMO_REQUEST_RE = re.compile(
-    r"(?:\b(?:send|show|share|see|drop|link)\b.{0,35}\b(?:demo|demos|examples?|samples?|reels?|videos?|portfolio|cases?|case\s+stud(?:y|ies)|deck|work|proofs?)\b|"
+    r"(?:\b(?:send|show|share|see|drop|link|give)\b.{0,35}\b(?:demo|demos|examples?|samples?|reels?|videos?|portfolio|cases?|case\s+stud(?:y|ies)|deck|work|proofs?)\b|"
     r"\b(?:send|show|share)\s+proofs?\b|"
+    r"\byou\s+can\s+share\b|\bshare\s+(?:it|them|those)\b|"
+    r"\b(?:send|give)\s+(?:me\s+)?a\s+look\b|"
     r"\b(?:examples?|demos?|samples?|videos?|reels?|proofs?)\s*\?|"
     r"\b(?:demo\s+reels?|3\s+demos?|video\s+examples?|case\s+studies|show\s+me|send\s+(?:it|them|over|the\s+examples?|demo|reels?))\b|"
     r"\b(?:want|would\s+like|can\s+i)\s+to\s+see\b|"
@@ -157,7 +159,8 @@ _DEMO_REQUEST_RE = re.compile(
 
 _PRICING_QUESTION_RE = re.compile(
     r"(?:\bhow\s+much\b|\bwhat(?:'s|s|\s+is|\s+are)\s+(?:the\s+|your\s+)?(?:price|pricing|cost|rates?|fees?|packages?|retainer|budget)\b|"
-    r"\bpricing\b|\bprice\s+(?:list|range|sheet|tier|per)?\b|\bwhat\s+do\s+you\s+charge\b|"
+    r"\bpricing\b|\bprice\s+(?:list|range|sheet|tier|per)?\b|^\s*prices?\s*[?.!]*\s*$|\bprices\b|\bwhat\s+do\s+you\s+charge\b|"
+    r"\bhow\s+much\s+(?:will|would|do)\s+i\s+pay\b|"
     r"\bcost\s+per\s+(?:video|reel|month)\b|\bballpark\b|"
     r"\b(?:rates?|cost|budget|fee|packages?)\b[^.!?\n]{0,30}\?|"
     r"сколько\s+стоит|скок\s+стоит|поч[её]м|какая\s+(?:цена|стоимость)|"
@@ -167,11 +170,15 @@ _PRICING_QUESTION_RE = re.compile(
 )
 
 _HOT_POSITIVE_RE = re.compile(
-    r"(?:\blet'?s\s+(?:talk|chat|hop\s+on|jump\s+on|book|schedule|connect|do\s+a\s+call|set\s+up|run\s+a\s+test|try)\b|"
+    r"(?:\blet'?s\s+(?:talk|chat|hop\s+on|jump\s+on|book|schedule|connect|do\s+a\s+call|set\s+up|run\s+a\s+test|try|go)\b|"
     r"\b(?:book|schedule)\s+(?:a\s+)?(?:call|meeting|chat|15|demo)\b|"
     r"\bquick\s+(?:call|15|chat)\b|\b15\s*min(?:ute)?s?\b|\bcal\.com\b|\bcalendly\b|"
     r"\binterested\b|\bsounds\s+(?:good|great|interesting|awesome|solid|fire)\b|"
-    r"\byes[\s,!.]*(?:please|sure|definitely|let'?s|send|tell\s+me|we\s+are|i\s+am)\b|"
+    r"\byes[\s,!.]*(?:please|sure|definitely|let'?s(?:\s+go)?|go\s+ahead|send|tell\s+me|we\s+are|i\s+am|could\s+you)\b|"
+    r"^\s*(?:yes|yeah|yep|yup|sure|oui|да|давай|давайте|конечно)[\s!.,?]*$|"
+    r"\bwhy\s+not\b|\bgo\s+ahead\b|"
+    r"\bhow\s+does\s+(?:it|this)\s+work\b|\bhow\s+(?:it|this)\s+works\b|"
+    r"\bwhat\s+(?:will|do)\s+you\s+do\b|\bexplain\s+(?:better|more|how)\b|^\s*how\s*\??\s*$|"
     r"\btell\s+me\s+more\b|\bmore\s+(?:info|details)\b|\bwe(?:'re|\s+are)\s+looking\s+for\b|"
     r"\bopen\s+to\b|\bdown\s+to\b|\bcount\s+me\s+in\b|\bsend\s+your\s+link\b|"
     r"\bwhen\s+are\s+you\s+(?:free|available)\b|\bworks\s+for\s+me\b|"
@@ -486,7 +493,7 @@ def ensure_ai_inbox_columns(conn: sqlite3.Connection | None) -> None:
 
 
 def _classify_deterministic(text: str) -> dict[str, Any]:
-    raw = str(text or "").strip()
+    raw = str(text or "").replace("\u2019", "'").replace("\u2018", "'").strip()
     if not raw:
         return {
             "intent": "noise",
@@ -1866,3 +1873,110 @@ def find_hot_sla_breaches(
 
     breaches.sort(key=lambda b: (-float(b["sla_wait_minutes"]), int(b["dialog_id"])))
     return breaches
+
+
+def reclassify_recent_noise_dialogs(
+    conn: sqlite3.Connection,
+    *,
+    days: int = 30,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Re-triage recent peer-awaiting dialogs stuck with NULL/noise ai_intent without mutating DNC/OOO."""
+    ensure_ai_inbox_columns(conn)
+    if not _table_exists(conn, "dialogs"):
+        return {"ok": False, "error": "missing_dialogs_table", "checked": 0, "updated": 0}
+
+    dlg_cols = {r[1] for r in conn.execute("PRAGMA table_info(dialogs)").fetchall()}
+    if "ai_intent" not in dlg_cols:
+        return {"ok": False, "error": "missing_ai_intent_column", "checked": 0, "updated": 0}
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat()
+    has_is_group = "is_group" in dlg_cols
+    has_is_bot = "is_bot" in dlg_cols
+    group_clause = "AND COALESCE(d.is_group, 0) = 0" if has_is_group else ""
+    bot_clause = "AND COALESCE(d.is_bot, 0) = 0" if has_is_bot else ""
+
+    rows = conn.execute(
+        f"""
+        SELECT d.id, d.ai_intent, d.last_message_preview, d.last_message_at
+        FROM dialogs d
+        WHERE COALESCE(d.last_from_peer, 0) = 1
+          {group_clause}
+          {bot_clause}
+          AND d.last_message_at IS NOT NULL
+          AND TRIM(d.last_message_at) != ''
+          AND d.last_message_at >= ?
+          AND (d.ai_intent IS NULL OR TRIM(d.ai_intent) = '' OR LOWER(TRIM(d.ai_intent)) = 'noise')
+        ORDER BY d.last_message_at DESC
+        """,
+        (cutoff,),
+    ).fetchall()
+
+    has_messages = _table_exists(conn, "messages")
+    now = utc_now()
+    checked = 0
+    updated = 0
+    upgraded_by_intent: dict[str, int] = {}
+    sample_updates: list[dict[str, Any]] = []
+
+    for row in rows:
+        did = int(row["id"])
+        checked += 1
+        text = ""
+        if has_messages:
+            m_row = conn.execute(
+                """
+                SELECT text, transcript_text
+                FROM messages
+                WHERE dialog_id = ? AND LOWER(COALESCE(direction, '')) = 'in'
+                ORDER BY sent_at DESC, id DESC
+                LIMIT 1
+                """,
+                (did,),
+            ).fetchone()
+            if m_row is not None:
+                text = str(m_row["text"] or m_row["transcript_text"] or "").strip()
+        if not text:
+            text = str(row["last_message_preview"] or "").strip()
+        if not text:
+            continue
+
+        res = classify_incoming_intent(text)
+        new_intent = str(res.get("intent") or "noise").strip().lower()
+        if new_intent in ("noise", "not_interested", "later_ooo") or new_intent not in VALID_INTENTS:
+            continue
+
+        upgraded_by_intent[new_intent] = upgraded_by_intent.get(new_intent, 0) + 1
+        updated += 1
+        if len(sample_updates) < 25:
+            sample_updates.append(
+                {
+                    "dialog_id": did,
+                    "old_intent": row["ai_intent"] or "noise",
+                    "new_intent": new_intent,
+                    "text": text[:100],
+                }
+            )
+        if not dry_run and not _is_readonly_sqlite(conn):
+            conn.execute(
+                """
+                UPDATE dialogs
+                SET ai_intent = ?,
+                    ai_intent_confidence = ?,
+                    ai_intent_updated_at = ?
+                WHERE id = ?
+                """,
+                (new_intent, float(res.get("confidence") or 0.85), now, did),
+            )
+
+    if not dry_run and updated > 0 and not _is_readonly_sqlite(conn):
+        conn.commit()
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "checked": checked,
+        "updated": updated,
+        "upgraded_by_intent": upgraded_by_intent,
+        "samples": sample_updates,
+    }

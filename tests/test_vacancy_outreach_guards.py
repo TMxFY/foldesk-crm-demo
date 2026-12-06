@@ -625,3 +625,62 @@ def test_skeptic_closures_no_auto_wakeup_no_qa_bypass_linkedin_jobs_safe_and_lim
     monkeypatch.setattr(sys, "argv", ["job_reply.py", str(mon_file), "--no-crm"])
     assert job_reply.main() == 0
     conn.close()
+
+
+def test_linkedin_jobs_and_hygiene_block_agencies_and_megacorps() -> None:
+    from leadgen import linkedin_jobs
+    from app.hygiene import sniper_lead_violation_reason
+
+    cards = {
+        "rows": [
+            {
+                "job_id": "101",
+                "title": "Senior Brand Strategist",
+                "company": "Razorfish",
+                "location": "Chicago, IL",
+                "url": "https://www.linkedin.com/jobs/view/101",
+                "email": "hr@publicis.com",
+            },
+            {
+                "job_id": "102",
+                "title": "Creative Strategist",
+                "company": "Google",
+                "location": "Remote US",
+                "url": "https://www.linkedin.com/jobs/view/102",
+            },
+            {
+                "job_id": "103",
+                "title": "Content Creator",
+                "company": "7Seventy Recruiting",
+                "location": "New York, NY",
+                "url": "https://www.linkedin.com/jobs/view/103",
+            },
+            {
+                "job_id": "104",
+                "title": "TikTok Content Creator",
+                "company": "Gorgias",
+                "location": "Remote",
+                "url": "https://www.linkedin.com/jobs/view/104",
+                "website": "https://gorgias.com",
+            },
+        ]
+    }
+    rows = linkedin_jobs.rows_from_payload(cards)
+    assert [r["company"] for r in rows] == ["Gorgias"]
+
+    assert sniper_lead_violation_reason(
+        name="Razorfish",
+        company="Razorfish",
+        url="https://publicis.com",
+        lead_source="linkedin_jobs",
+        vacancies_enabled=True,
+        segment="vacancy",
+    )
+    assert sniper_lead_violation_reason(
+        name="Gorgias",
+        company="Gorgias",
+        url="https://gorgias.com",
+        lead_source="linkedin_jobs",
+        vacancies_enabled=True,
+        segment="vacancy",
+    ) == ""

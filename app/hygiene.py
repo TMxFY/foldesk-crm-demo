@@ -20,6 +20,7 @@ try:
     from leadgen.supply_side import (
         PLATFORM_AGGREGATOR_HOSTS as _SS_PLATFORM_HOSTS,
         PLATFORM_GARBAGE_COMPANY_NAMES as _SS_GARBAGE_COMPANIES,
+        is_non_icp_agency_or_megacorp as _ss_non_icp_agency_or_megacorp,
         is_platform_or_social_url as _ss_is_platform_url,
         is_rejected_buyer_category as _ss_is_rejected_cat,
         is_supply_side as _ss_is_supply_side,
@@ -95,6 +96,9 @@ except ImportError:  # pragma: no cover
         return False
 
     def _ss_supply_reason(text: str) -> str:
+        return ""
+
+    def _ss_non_icp_agency_or_megacorp(**_kwargs: Any) -> str:
         return ""
 
 
@@ -493,6 +497,21 @@ def sniper_lead_violation_reason(
         m_spam = _BANNED_CASINO_OR_SPAM_RE.search(blob)
         if m_spam:
             return f"запрещённый спам/казино паттерн ({m_spam.group(0).strip()})"
+        if seg_norm in ("vacancy", "vacancy_assisted"):
+            src_low = src_s.strip().lower()
+            vac_text = (
+                f"{name_s}\n{desc_s}\n{note_s}"
+                if src_low in ("linkedin_jobs", "vacancies_en", "ats_hiring")
+                else ""
+            )
+            non_icp_vac = _ss_non_icp_agency_or_megacorp(
+                company=company_s,
+                url=url_s,
+                text=vac_text,
+                source=src_s,
+            )
+            if non_icp_vac:
+                return f"нецелевой найм ({non_icp_vac})"
     else:
         m_agency = _FALLBACK_SUPPLY_OR_AGENCY_RE.search(blob)
         if m_agency:

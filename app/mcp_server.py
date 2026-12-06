@@ -1678,7 +1678,16 @@ def _campaign_v2_defaults_for_name(
         or "gcc_mena" in low
         or item_segment == "gcc_mena"
     ):
-        gcc_lang = "en" if ("gcc_mena_en" in low or item_lang == "en" and "gcc / mena" not in low) else "ar"
+        gcc_lang = (
+            "en"
+            if (
+                "gcc_mena_en" in low
+                or "— en" in low
+                or low.endswith(" en")
+                or (item_lang == "en" and "gcc / mena" not in low)
+            )
+            else "ar"
+        )
         gcc_prof = "gcc_mena_en" if gcc_lang == "en" else "gcc_mena_ar"
         return {
             "segment": "gcc_mena",

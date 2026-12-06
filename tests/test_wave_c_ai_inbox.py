@@ -16,6 +16,7 @@ from app.ai_inbox import (
     generate_grounded_reply_draft_async,
     has_needy_language,
     maybe_auto_transcribe_message,
+    reclassify_recent_noise_dialogs,
 )
 from app.db import connect, init_db, utc_now
 from app.digest import send_sla_breach_alerts
@@ -1029,4 +1030,61 @@ def test_async_copilot_relayfast_integration_and_guardrail_fallback(tmp_path: Pa
     assert res_err["model"] is None
     assert "SoftUGC" in res_err["draft"]
     assert "llm_error:RuntimeError" in res_err["warnings"]
+    conn.close()
+
+
+def test_classify_short_affirmatives_prices_examples_and_reclassify_noise(tmp_path: Path):
+    # Real prod replies that previously misclassified as 'noise'
+    assert classify_incoming_intent("prices")["intent"] == "pricing_question"
+    assert classify_incoming_intent("Yes")["intent"] == "hot_positive"
+    assert classify_incoming_intent("Yes let’s go")["intent"] == "hot_positive"
+    assert classify_incoming_intent("Oui")["intent"] == "hot_positive"
+    assert classify_incoming_intent("Yeah you can share")["intent"] == "demo_request"
+    assert (
+        classify_incoming_intent("Yes, could you give me the three examples so I can take a look?")["intent"]
+        == "demo_request"
+    )
+    assert classify_incoming_intent("What will you do exactly for me")["intent"] == "hot_positive"
+    assert (
+        classify_incoming_intent(
+            "Okay, but how does it work? Do I send you the template and then you create the video—is that right?"
+        )["intent"]
+        == "hot_positive"
+    )
+    # Guard: soft rejection stays not_interested
+    assert classify_incoming_intent("No thanks")["intent"] == "not_interested"
+    assert classify_incoming_intent("👍")["intent"] == "noise"
+
+    conn = connect(tmp_path / "reclass.db")
+    init_db(conn)
+    ensure_ai_inbox_columns(conn)
+    acc_id = _seed_account(conn)
+    now = utc_now()
+    l1 = _seed_lead(conn, acc_id, tg_uid=9701, username="lead_yes", name="Gab", status="talking")
+    l2 = _seed_lead(conn, acc_id, tg_uid=9702, username="lead_no", name="Nope", status="lost")
+    d1 = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, ai_intent, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9701, 'lead_yes', 'Gab', ?, 1, 'noise', ?, 'Yes let’s go', ?, ?)
+        """,
+        (acc_id, l1, now, now, now),
+    ).lastrowid
+    d2 = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, ai_intent, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9702, 'lead_no', 'Nope', ?, 1, 'not_interested', ?, 'No thanks', ?, ?)
+        """,
+        (acc_id, l2, now, now, now),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at) VALUES (?, 1, 'in', 'Yes let’s go', ?, ?, ?)",
+        (d1, now, now, now),
+    )
+    conn.commit()
+
+    res = reclassify_recent_noise_dialogs(conn, days=30)
+    assert res["ok"] is True
+    assert res["updated"] == 1
+    assert conn.execute("SELECT ai_intent FROM dialogs WHERE id = ?", (d1,)).fetchone()[0] == "hot_positive"
+    assert conn.execute("SELECT ai_intent FROM dialogs WHERE id = ?", (d2,)).fetchone()[0] == "not_interested"
     conn.close()
