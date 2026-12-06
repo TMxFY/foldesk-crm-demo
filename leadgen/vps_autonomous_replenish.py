@@ -4074,8 +4074,35 @@ def run_wave2_vacancies_pipeline(
         raw_candidates = routed_phones
 
     routed_vac_rows: list[dict[str, Any]] = []
+    from leadgen.supply_side import is_non_icp_agency_or_megacorp, is_supply_side
+
     for item in raw_candidates:
         row = dict(item)
+        non_icp_reason = is_non_icp_agency_or_megacorp(
+            company=str(row.get("company") or row.get("project") or ""),
+            domain=str(row.get("company_domain") or ""),
+            url=str(row.get("project_url") or row.get("url") or ""),
+            email=str(row.get("work_email") or row.get("email") or ""),
+            text=str(row.get("what_they_do") or row.get("description") or row.get("note") or ""),
+            source=str(row.get("source") or row.get("lead_source") or ""),
+        )
+        vac_source = str(row.get("source") or row.get("lead_source") or "").strip().lower()
+        supply_blob = (
+            "\n".join(p for p in (str(row.get("company") or ""), str(row.get("company_description") or "")) if p)
+            if vac_source == "linkedin_jobs"
+            else "\n".join(
+                p
+                for p in (
+                    str(row.get("company") or ""),
+                    str(row.get("company_description") or ""),
+                    str(row.get("description") or ""),
+                    str(row.get("note") or ""),
+                )
+                if p
+            )
+        )
+        if non_icp_reason or (supply_blob and is_supply_side(supply_blob)):
+            continue
         lang = str(row.get("language") or "").strip().lower() or detect_lead_language(row)
         lang = "ru" if lang == "ru" else "en"
         row["language"] = lang

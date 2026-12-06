@@ -1091,8 +1091,36 @@ def _distinctive_tokens(row: dict[str, Any], domain: str) -> list[str]:
     return tokens
 
 
+_IMPOSTOR_TME_BIO_RE = re.compile(
+    r"(?:\bparticipation\s+fees?\b|\bdm\s+for\s+promo\b|\bpaid\s+(?:promo|collab)\b|"
+    r"\busername\s+(?:stock|lists?|shop|store)\b|\b(?:buy|sell|selling)\s+usernames?\b|"
+    r"\bescrow\b|\bfake\s+account\b)",
+    re.I,
+)
+_REAL_BUSINESS_OR_LOC_BIO_RE = re.compile(
+    r"(?:\bfounder\b|\bco-?founder\b|\bceo\b|\bcto\b|\bcmo\b|\bcoo\b|\bcpo\b|\bowner\b|"
+    r"\bpartner\b|\bdirector\b|\bhead\s+of\b|\blead\b|\bvp\b|\bgrowth\b|\bmarketing\b|"
+    r"\bbuilding\b|\bbuild\b|\bmaker\b|\bcreator\b|\bentrepreneur\b|\bbrand\b|"
+    r"\bd2c\b|\bdtc\b|\becom\w*\b|\bshopify\b|\bapp\b|\bsaas\b|\bai\b|\bweb3\b|\bcrypto\b|"
+    r"\bdefi\b|\btrading\b|\bwellness\b|\bbeauty\b|\bskincare\b|\bfitness\b|\bhealth\b|"
+    r"\bstudio\b|\bstartup\b|\bproduct\b|\btech\b|\bmedia\b|\bsoftware\b|\bfintech\b|"
+    r"\bfinance\b|\bcommerce\b|\bventure\w*\b|\binvest\w*\b|\bretail\b|\bfashion\b|"
+    r"\bvideo\b|\bcontent\b|\bdesign\b|\bsales\b|\bb2b\b|\bdeveloper\b|\bengineer\b|"
+    r"\bparis\b|\bberlin\b|\blondon\b|\bdubai\b|\bsan\s+francisco\b|\bnyc\b|"
+    r"\bnew\s+york\b|\blos\s+angeles\b|\baustin\b|\bmiami\b|\btoronto\b|\bsingapore\b|"
+    r"\btokyo\b|\bamsterdam\b|\bzurich\b|\briyadh\b|\babu\s+dhabi\b|\blisbon\b|\bwarsaw\b|"
+    r"\bprague\b|\bstockholm\b|\bmunich\b|\bbarcelona\b|\bmadrid\b|\bsydney\b|\bmelbourne\b|"
+    r"@[A-Za-z0-9_]{2,}|\b[a-z0-9-]+\.(?:com|io|ai|co|app|dev|ae|sa|nl|uk)\b)",
+    re.I,
+)
+
+
 def _identity_confirmed_on_tme(title: str, bio: str, row: dict[str, Any], domain: str) -> bool:
     tme_blob = f"{title} {bio}".casefold()
+    bio_clean = str(bio or "").strip()
+    if bio_clean and _IMPOSTOR_TME_BIO_RE.search(bio_clean):
+        return False
+
     # 1) Distinctive brand or domain token (>= 4 chars, whole-word match for word tokens)
     for tok in _distinctive_tokens(row, domain):
         if "." in tok:
@@ -1100,7 +1128,11 @@ def _identity_confirmed_on_tme(title: str, bio: str, row: dict[str, Any], domain
                 return True
         elif re.search(rf"\b{re.escape(tok)}\b", tme_blob):
             return True
-    # 2) Full founder name (2+ alphabetic words, each >= 2 chars)
+
+    # 2) Full founder name (2+ alphabetic words, each >= 2 chars): require non-empty bio with real business/location context
+    if len(bio_clean) < 4 or not _REAL_BUSINESS_OR_LOC_BIO_RE.search(bio_clean):
+        return False
+
     brand = str(row.get("company") or row.get("project") or "").strip()
     if not brand:
         brand = str(row.get("name") or "").strip()
@@ -1223,6 +1255,8 @@ def bridge_lead_to_telegram(
                 resp = ""
             ok, title, bio = _parse_tme_response(resp, nick)
             if not ok:
+                continue
+            if bio and _IMPOSTOR_TME_BIO_RE.search(bio):
                 continue
             if require_confirm and not _identity_confirmed_on_tme(title, bio, out, domain):
                 continue

@@ -31,6 +31,14 @@ except ImportError:
         _treg_domain_of = None
         _treg_infer_company_domain = None
 
+try:
+    from supply_side import is_non_icp_agency_or_megacorp, is_supply_side
+except ImportError:
+    try:
+        from leadgen.supply_side import is_non_icp_agency_or_megacorp, is_supply_side
+    except ImportError:
+        from scripts.supply_side import is_non_icp_agency_or_megacorp, is_supply_side
+
 ENDPOINT = "crawl4ai.linkedin.search.jobs"
 SEARCHES = (
     {"query": "UGC Creator", "posted": "week", "limit": 15},
@@ -232,6 +240,20 @@ def _lead(card: dict) -> dict | None:
     if _banned_niche(title, company):
         return None
     company_domain, project_url = extract_company_domain_hint(card)
+    desc = _text(card.get("description") or card.get("company_description") or card.get("summary"))
+    em = _text(card.get("email") or card.get("contact_email") or card.get("work_email"))
+    if is_non_icp_agency_or_megacorp(
+        company=company,
+        domain=company_domain,
+        url=project_url,
+        email=em,
+        text=f"{title}\n{desc}",
+        source="linkedin_jobs",
+    ):
+        return None
+    company_bio = "\n".join(p for p in (company, _text(card.get("company_description"))) if p)
+    if company_bio and is_supply_side(company_bio):
+        return None
     links = [url]
     if project_url and project_url != url:
         links.append(project_url)

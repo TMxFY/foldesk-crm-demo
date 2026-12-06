@@ -4,6 +4,9 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+import pytest
+
+from app.db import connect, init_db
 from leadgen import follower_graph_leads as fg
 from leadgen.budget_guard import ensure_enrichment_ledger_table
 
@@ -613,3 +616,38 @@ def test_canary_calibration_mega_ig_vape_inactive_and_contact_signals(tmp_path: 
     assert leads[0]["id"] == "follower_graph:x:active_founder"
     assert leads[0]["founder_name"] == "active_founder"
     assert leads[0]["company"] == "Corp_active_founder"
+
+
+def test_follower_graph_main_loads_db_cfg_via_get_leadgen_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.leadgen_settings import save_leadgen_config
+
+    db_path = tmp_path / "fg_cfg.db"
+    conn = connect(db_path)
+    init_db(conn)
+    save_leadgen_config(conn, {"enrichment": {"daily_budget_cap_usd": 12.0}})
+    conn.close()
+
+    captured: dict = {}
+
+    def fake_collect(**kwargs):
+        captured["cfg"] = kwargs.get("cfg")
+        return [], kwargs.get("state") or {}, {"leads_found": 0, "stop_reason": "test_done"}
+
+    monkeypatch.setattr(fg, "collect_follower_leads", fake_collect)
+    rc = fg.main(
+        [
+            "--output",
+            str(tmp_path / "out.jsonl"),
+            "--state",
+            str(tmp_path / "state.json"),
+            "--summary-out",
+            str(tmp_path / "summary.json"),
+            "--db",
+            str(db_path),
+            "--dry-run",
+        ]
+    )
+    assert rc is None
+    assert (tmp_path / "summary.json").is_file()
+    assert isinstance(captured.get("cfg"), dict)
+    assert float(captured["cfg"]["enrichment"]["daily_budget_cap_usd"]) == pytest.approx(12.0)

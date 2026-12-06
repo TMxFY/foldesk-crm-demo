@@ -327,6 +327,39 @@ def test_bridge_stage4_linkedin_variants_and_x_founder_inferred_fallback() -> No
     )
     assert res_fn_only["username"] == "theo_champion"
 
+    # Blank-bio namesake (@paul_tran "Paul Tran", bio="") for MANSCAPED must be REJECTED
+    res_blank_bio = tg_identity_bridge.bridge_lead_to_telegram(
+        {
+            "name": "Paul Tran",
+            "company": "MANSCAPED",
+            "project_url": "https://manscaped.com",
+            "work_email": "paul_tran@manscaped.com",
+        },
+        x_profile_fn=lambda _h: None,
+        search_fn=lambda _q: {"results": []},
+        fetch_site_fn=lambda _d: "",
+        tme_fetch_fn=lambda nick: _personal_tme_html("paul_tran", "Paul Tran", "") if nick == "paul_tran" else "",
+    )
+    assert not res_blank_bio.get("username")
+
+    # Scam/impostor bio even when brand token appears must be REJECTED
+    res_scam_bio = tg_identity_bridge.bridge_lead_to_telegram(
+        {
+            "name": "Kopari Beauty",
+            "company": "Kopari Beauty",
+            "project_url": "https://koparibeauty.com",
+        },
+        x_profile_fn=lambda _h: None,
+        search_fn=lambda _q: {"results": [{"url": "https://t.me/KopariBeauty", "snippet": "koparibeauty.com"}]},
+        fetch_site_fn=lambda _d: "",
+        tme_fetch_fn=lambda nick: _personal_tme_html(
+            "KopariBeauty",
+            "Kopari Beauty",
+            "DM for promo and participation fees",
+        ),
+    )
+    assert not res_scam_bio.get("username")
+
 
 def test_bridge_strict_anti_namesake_blocks_single_word_and_unconfirmed_hits() -> None:
     # Single-word TG title ("Nadia") without surname or brand MUST be rejected even when Stage 3b snippet looks good
