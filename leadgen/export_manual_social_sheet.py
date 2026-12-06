@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -593,6 +594,7 @@ def deterministic_icp_filter(
 
 
 def _extract_json_array(raw: str) -> list[dict[str, Any]]:
+    """Parse JSON array of verdict objects, salvaging complete objects if truncated at the tail."""
     text = str(raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
@@ -600,20 +602,42 @@ def _extract_json_array(raw: str) -> list[dict[str, Any]]:
     start = text.find("[")
     end = text.rfind("]")
     if start >= 0 and end > start:
-        text = text[start : end + 1]
-    parsed = json.loads(text)
-    if not isinstance(parsed, list):
-        raise ValueError("LLM verifier did not return a JSON array")
-    return [x for x in parsed if isinstance(x, dict)]
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, list):
+                return [x for x in parsed if isinstance(x, dict)]
+        except json.JSONDecodeError as exc:
+            logger.debug("Falling back to incremental JSON object salvage: %s", exc)
+
+    scan_from = text[start:] if start >= 0 else text
+    decoder = json.JSONDecoder()
+    salvaged: list[dict[str, Any]] = []
+    pos = 0
+    while pos < len(scan_from):
+        brace = scan_from.find("{", pos)
+        if brace < 0:
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(scan_from, brace)
+        except json.JSONDecodeError:
+            pos = brace + 1
+            continue
+        if isinstance(obj, dict) and "cand_id" in obj:
+            salvaged.append(obj)
+        pos = end_pos
+    if salvaged:
+        return salvaged
+    raise ValueError("unparseable_llm_json")
 
 
 def verify_candidates_with_llm(
     candidates: Sequence[Mapping[str, Any]],
     *,
-    batch_size: int = 16,
+    batch_size: int = 8,
+    max_workers: int = 3,
     llm_chat_fn: Callable[..., tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Verify every candidate with LLM for strict SoftUGC ICP fit and generate humanized DM copy."""
+    """Verify every candidate with LLM for strict SoftUGC ICP fit, with salvage and split-retry."""
     if not candidates:
         return [], []
 
@@ -642,17 +666,16 @@ def verify_candidates_with_llm(
         '  "reject_reason": "<short reason if false, else empty>",\n'
         '  "tier": "Tier-1" | "Tier-2",\n'
         '  "category": "D2C / E-com" | "GCC D2C" | "Consumer App / SaaS" | "Prop / Trading / Fintech" | "Web3 / Crypto",\n'
-        '  "why_icp": "<crisp 1-line Russian explanation of what they sell and why they need AI UGC distribution>",\n'
-        '  "first_touch": "<3-4 line English cold DM for manual X/WA/IG outreach: mention something real about their brand, '
+        '  "why_icp": "<crisp 1-line Russian explanation of what they sell and why they need AI UGC>",\n'
+        '  "first_touch": "<concise 2-3 sentence English cold DM for manual X/WA/IG outreach: mention something specific about their brand, '
         'use SoftUGC owned account network + 183.5M views in 90 days + zero shoots + 13-40x cheaper than clippers, '
         'CTA: Want to see 3 demo reels for {company}? NEVER use em-dash —, en-dash –, double-hyphen --, any legacy brand name, or needy phrases like just checking in / would love to / no worries>"\n'
         "}\n"
+        "For rejected items (`is_real_icp: false`), leave `tier`, `category`, `why_icp`, and `first_touch` as empty strings \"\" to keep JSON compact.\n"
         "Return ONLY valid JSON array, no markdown commentary."
     )
 
-    step = max(1, int(batch_size))
-    for i in range(0, len(candidates), step):
-        chunk = list(candidates[i : i + step])
+    def _verify_chunk(subchunk: Sequence[Mapping[str, Any]], *, allow_single_retry: bool = True) -> dict[str, dict[str, Any]]:
         payload_items = [
             {
                 "cand_id": c["cand_id"],
@@ -665,48 +688,86 @@ def verify_candidates_with_llm(
                 "niche": c["niche"],
                 "description": c["description"],
             }
-            for c in chunk
+            for c in subchunk
         ]
         user_prompt = "Verify these candidates:\n" + json.dumps(payload_items, ensure_ascii=False)
-        raw_reply, model_used = caller(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            max_tokens=3200,
-            temperature=0.1,
-            timeout=60,
-        )
-        verdicts_list = _extract_json_array(raw_reply)
-        verdicts_by_id = {str(v.get("cand_id") or ""): v for v in verdicts_list}
-        logger.info("LLM ICP batch %d..%d verified via %s (%d verdicts)", i, i + len(chunk), model_used, len(verdicts_by_id))
-
-        for c in chunk:
-            v = verdicts_by_id.get(str(c["cand_id"]))
-            if v is None:
-                rejected.append({**c, "reject_reason": "missing_llm_verdict"})
-                continue
-            if not bool(v.get("is_real_icp")):
-                rejected.append({**c, "reject_reason": _clean_str(v.get("reject_reason")) or "llm_rejected_non_icp"})
-                continue
-
-            cat = _clean_str(v.get("category"))
-            if cat not in _VALID_LLM_CATEGORIES:
-                cat = "GCC D2C" if c["geo"] == "GCC" else "D2C / E-com"
-            tier_raw = _clean_str(v.get("tier"))
-            tier = "🟢 Tier-1" if "1" in tier_raw else "🟡 Tier-2"
-            why_icp = _clean_str(v.get("why_icp")) or f"{cat}: {c['description'][:100]}"
-            first_touch = _clean_llm_first_touch(str(v.get("first_touch") or ""), c["company"], cat)
-            verified.append(
-                {
-                    **c,
-                    "tier": tier,
-                    "tier_rank": 0 if "Tier-1" in tier else 1,
-                    "category": cat,
-                    "why_icp": why_icp,
-                    "first_touch": first_touch,
-                }
+        parsed_by_id: dict[str, dict[str, Any]] = {}
+        try:
+            raw_reply, model_used = caller(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                max_tokens=4096,
+                temperature=0.1,
+                timeout=90,
             )
+            verdicts_list = _extract_json_array(raw_reply)
+            parsed_by_id = {
+                str(v.get("cand_id") or ""): v for v in verdicts_list if str(v.get("cand_id") or "")
+            }
+            logger.info(
+                "LLM ICP chunk size=%d verified via %s (%d verdicts)",
+                len(subchunk),
+                model_used,
+                len(parsed_by_id),
+            )
+        except Exception as exc:
+            logger.warning("LLM ICP chunk size=%d failed (%s)", len(subchunk), exc)
+
+        missing = [c for c in subchunk if str(c["cand_id"]) not in parsed_by_id]
+        if missing:
+            if len(subchunk) == 1:
+                if allow_single_retry:
+                    parsed_by_id.update(_verify_chunk(subchunk, allow_single_retry=False))
+            elif len(missing) < len(subchunk):
+                parsed_by_id.update(_verify_chunk(missing, allow_single_retry=allow_single_retry))
+            else:
+                mid = max(1, len(missing) // 2)
+                parsed_by_id.update(_verify_chunk(missing[:mid], allow_single_retry=allow_single_retry))
+                parsed_by_id.update(_verify_chunk(missing[mid:], allow_single_retry=allow_single_retry))
+        return parsed_by_id
+
+    step = max(1, int(batch_size))
+    chunks = [list(candidates[i : i + step]) for i in range(0, len(candidates), step)]
+    effective_workers = 1 if llm_chat_fn is not None else max(1, min(int(max_workers), 4))
+
+    if effective_workers == 1:
+        chunk_results = [_verify_chunk(ch) for ch in chunks]
+    else:
+        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+            chunk_results = list(pool.map(_verify_chunk, chunks))
+
+    all_verdicts: dict[str, dict[str, Any]] = {}
+    for res_map in chunk_results:
+        all_verdicts.update(res_map)
+
+    for c in candidates:
+        v = all_verdicts.get(str(c["cand_id"]))
+        if v is None:
+            rejected.append({**c, "reject_reason": "llm_parse_error"})
+            continue
+        if not bool(v.get("is_real_icp")):
+            rejected.append({**c, "reject_reason": _clean_str(v.get("reject_reason")) or "llm_rejected_non_icp"})
+            continue
+
+        cat = _clean_str(v.get("category"))
+        if cat not in _VALID_LLM_CATEGORIES:
+            cat = "GCC D2C" if c["geo"] == "GCC" else "D2C / E-com"
+        tier_raw = _clean_str(v.get("tier"))
+        tier = "🟢 Tier-1" if "1" in tier_raw else "🟡 Tier-2"
+        why_icp = _clean_str(v.get("why_icp")) or f"{cat}: {c['description'][:100]}"
+        first_touch = _clean_llm_first_touch(str(v.get("first_touch") or ""), c["company"], cat)
+        verified.append(
+            {
+                **c,
+                "tier": tier,
+                "tier_rank": 0 if "Tier-1" in tier else 1,
+                "category": cat,
+                "why_icp": why_icp,
+                "first_touch": first_touch,
+            }
+        )
 
     verified.sort(key=lambda r: (r["tier_rank"], r["channel_rank"], r["role_rank"], r["company"].lower()))
     return verified, rejected
@@ -1266,6 +1327,8 @@ def run_export(
     dry_run: bool = False,
     json_out: str | Path | None = None,
     from_verified_json: str | Path | None = None,
+    batch_size: int = 8,
+    max_workers: int = 3,
     llm_chat_fn: Callable[..., tuple[str, str]] | None = None,
     http_fn: Callable[[str, str, str, dict[str, Any] | None], dict[str, Any]] | None = None,
     token: str | None = None,
@@ -1284,13 +1347,19 @@ def run_export(
         exclude_keys = load_already_contacted_keys(db_path)
         jsonl_rows = load_direct_x_jsonl_rows(direct_x_jsonl) if direct_x_jsonl else []
         det_rows, det_stats = deterministic_icp_filter(db_rows, jsonl_rows, exclude_keys=exclude_keys)
-        verified, llm_rejected = verify_candidates_with_llm(det_rows, llm_chat_fn=llm_chat_fn)
+        verified, llm_rejected = verify_candidates_with_llm(
+            det_rows,
+            batch_size=batch_size,
+            max_workers=max_workers,
+            llm_chat_fn=llm_chat_fn,
+        )
         by_channel = Counter(r["channel"] for r in verified)
         by_tier = Counter(r["tier"] for r in verified)
         stats_dict = {
             **det_stats,
             "llm_verified": len(verified),
             "llm_rejected": len(llm_rejected),
+            "llm_parse_errors": sum(1 for r in llm_rejected if r.get("reject_reason") == "llm_parse_error"),
             "by_channel": dict(by_channel),
             "by_tier": dict(by_tier),
         }
@@ -1353,6 +1422,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--create-spreadsheet-title", default="", help="Create a brand-new standalone spreadsheet with this title")
     parser.add_argument("--json-out", default="", help="Optional path to write full verified/rejected JSON")
     parser.add_argument("--from-verified-json", default="", help="Skip DB+LLM and export directly from verified JSON")
+    parser.add_argument("--batch-size", type=int, default=8, help="LLM verification batch size")
+    parser.add_argument("--max-workers", type=int, default=3, help="Concurrent LLM workers")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if not args.from_verified_json and not args.db:
@@ -1368,6 +1439,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=args.dry_run,
         json_out=args.json_out or None,
         from_verified_json=args.from_verified_json or None,
+        batch_size=args.batch_size,
+        max_workers=args.max_workers,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
