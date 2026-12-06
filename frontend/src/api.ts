@@ -674,3 +674,110 @@ export async function triggerAccountFailover(
 export async function fetchAbRp100Analytics(): Promise<AbRp100AnalyticsResponse> {
   return apiFetch<AbRp100AnalyticsResponse>("/api/analytics/ab-rp100");
 }
+
+export interface LeadgenDailyProviderSpend {
+  provider: string;
+  calls: number;
+  hits: number;
+  cost_usd: number;
+}
+
+export interface LeadgenDailyEndpointSpend {
+  provider: string;
+  endpoint: string;
+  calls: number;
+  hits: number;
+  cost_usd: number;
+  cost_per_call_usd: number;
+  share_pct: number;
+}
+
+export interface LeadgenDailySeriesPoint {
+  date: string;
+  label: string;
+  spend_usd: number;
+  spend_treg_usd?: number;
+  spend_monid_usd?: number;
+  search_calls?: number;
+  search_hits?: number;
+  leads_found: number;
+  leads_tg_ready: number;
+  cpl_usd?: number | null;
+  replies_received: number;
+}
+
+export interface LeadgenLastActiveDay {
+  date: string;
+  label: string;
+  spend_usd: number;
+  search_calls: number;
+  leads_found: number;
+  leads_tg_ready: number;
+}
+
+export interface LeadgenDailyAnalyticsPayload {
+  period: string;
+  today: string;
+  spend_today_usd: number;
+  spend_period_usd: number;
+  daily_cap_usd: number;
+  active_spend_days_period?: number;
+  avg_spend_per_active_day_usd?: number;
+  avg_spend_per_day_usd?: number;
+  by_provider_today: LeadgenDailyProviderSpend[];
+  by_provider_period: LeadgenDailyProviderSpend[];
+  by_endpoint_today?: LeadgenDailyEndpointSpend[];
+  by_endpoint_period?: LeadgenDailyEndpointSpend[];
+  search_calls_today?: number;
+  search_hits_today?: number;
+  search_calls_period?: number;
+  search_hits_period?: number;
+  balances: {
+    treg_usd: number | null;
+    monid_usd: number | null;
+    paid_allowed: boolean | null;
+    stop_reason: string | null;
+    updated_at: string | null;
+  };
+  leads_today: number;
+  leads_today_tg_ready: number;
+  leads_period: number;
+  leads_period_tg_ready: number;
+  active_lead_days_period?: number;
+  avg_leads_per_active_day?: number;
+  last_active_day?: LeadgenLastActiveDay | null;
+  total_leads_crm: number;
+  cpl_today_usd: number | null;
+  cpl_period_usd: number | null;
+  replies_today: number;
+  replies_period: number;
+  unread_waiting_count: number;
+  all_waiting_count: number;
+  daily_series: LeadgenDailySeriesPoint[];
+}
+
+export interface EnrichmentBudgetSnapshot {
+  spent_usd?: number;
+  daily_cap_usd?: number;
+  treg_balance_usd?: number | null;
+  monid_balance_usd?: number | null;
+  paid_allowed?: boolean;
+  low_balance_warning?: boolean;
+  stop_reason?: string;
+}
+
+export async function fetchLeadgenDailyAnalytics(
+  period: string,
+): Promise<LeadgenDailyAnalyticsPayload> {
+  return apiFetch<LeadgenDailyAnalyticsPayload>(
+    `/api/analytics/leadgen-daily?period=${encodeURIComponent(period)}`,
+  );
+}
+
+export async function fetchEnrichmentBudgetSnapshot(
+  refresh = false,
+): Promise<EnrichmentBudgetSnapshot> {
+  return apiFetch<EnrichmentBudgetSnapshot>(
+    refresh ? "/api/leadgen/enrichment-budget?refresh=1" : "/api/leadgen/enrichment-budget",
+  );
+}

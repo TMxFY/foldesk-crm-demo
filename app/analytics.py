@@ -10,6 +10,7 @@ from app.db import (
     STATUSES,
     as_dict,
     clean_tg_username_lookup,
+    ensure_enrichment_ledger_table,
     is_newer_dialog_snapshot_unbacked,
     is_recipient_contacted_outreach,
     is_vacancy_campaign_meta,
@@ -2749,3 +2750,403 @@ def get_analytics_summary(conn: sqlite3.Connection, period: str = "30d") -> dict
         "reply_rate_pct": outreach["reply_rate_pct"],
     }
     return _enforce_summary_payload_budget(payload, deep_outreach_full)
+
+
+def _safe_float_or_none(val) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num == num and abs(num) != float("inf") else None
+
+
+def get_leadgen_daily_analytics(conn: sqlite3.Connection, period: str = "30d") -> dict:
+    """Compact daily leadgen spend, balances, discovered leads, and reply pulse metrics."""
+    from app.leadgen_settings import get_leadgen_config
+
+    clean_period = str(period or "30d").strip().lower()
+    if clean_period not in VALID_PERIODS:
+        clean_period = "30d"
+
+    today = utc_today()
+    dates, cutoff_date = _resolve_date_list_and_cutoff(conn, clean_period)
+    series_dates = dates[-90:]
+    if today not in series_dates:
+        series_dates = [*series_dates[-(89):], today]
+    series_set = set(series_dates)
+    series_start = series_dates[0]
+
+    ensure_enrichment_ledger_table(conn)
+
+    def _query_provider_breakdown(where_sql: str, params: tuple) -> tuple[float, list[dict]]:
+        rows = conn.execute(
+            f"""
+            SELECT
+                LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'unknown')) AS provider,
+                COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN hit != 0 THEN 1 ELSE 0 END), 0) AS hits,
+                COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM enrichment_ledger
+            {where_sql}
+            GROUP BY LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'unknown'))
+            ORDER BY cost_usd DESC, provider ASC
+            """,
+            params,
+        ).fetchall()
+        total = 0.0
+        items: list[dict] = []
+        for r in rows:
+            c = round(float(r["cost_usd"] or 0.0), 4)
+            total += c
+            items.append(
+                {
+                    "provider": str(r["provider"]),
+                    "calls": int(r["calls"] or 0),
+                    "hits": int(r["hits"] or 0),
+                    "cost_usd": c,
+                }
+            )
+        return round(total, 4), items
+
+    spend_today_usd, by_provider_today = _query_provider_breakdown("WHERE day = ?", (today,))
+    if cutoff_date is not None:
+        spend_period_usd, by_provider_period = _query_provider_breakdown(
+            "WHERE day >= ? AND day <= ?", (cutoff_date, today)
+        )
+    else:
+        spend_period_usd, by_provider_period = _query_provider_breakdown("", ())
+
+    def _query_endpoint_breakdown(
+        where_sql: str, params: tuple, total_spend: float
+    ) -> list[dict]:
+        rows = conn.execute(
+            f"""
+            SELECT
+                LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'unknown')) AS provider,
+                COALESCE(NULLIF(TRIM(endpoint), ''), 'unknown') AS endpoint,
+                COUNT(*) AS calls,
+                COALESCE(SUM(CASE WHEN hit != 0 THEN 1 ELSE 0 END), 0) AS hits,
+                COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+            FROM enrichment_ledger
+            {where_sql}
+            GROUP BY
+                LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'unknown')),
+                COALESCE(NULLIF(TRIM(endpoint), ''), 'unknown')
+            ORDER BY cost_usd DESC, calls DESC, endpoint ASC
+            LIMIT 12
+            """,
+            params,
+        ).fetchall()
+        items: list[dict] = []
+        for r in rows:
+            calls = int(r["calls"] or 0)
+            hits = int(r["hits"] or 0)
+            c = round(float(r["cost_usd"] or 0.0), 4)
+            items.append(
+                {
+                    "provider": str(r["provider"]),
+                    "endpoint": str(r["endpoint"]),
+                    "calls": calls,
+                    "hits": hits,
+                    "cost_usd": c,
+                    "cost_per_call_usd": round(c / calls, 5) if calls > 0 else 0.0,
+                    "share_pct": (
+                        round((c / total_spend) * 100, 1) if total_spend > 0 else 0.0
+                    ),
+                }
+            )
+        return items
+
+    by_endpoint_today = _query_endpoint_breakdown(
+        "WHERE day = ?", (today,), spend_today_usd
+    )
+    if cutoff_date is not None:
+        by_endpoint_period = _query_endpoint_breakdown(
+            "WHERE day >= ? AND day <= ?", (cutoff_date, today), spend_period_usd
+        )
+    else:
+        by_endpoint_period = _query_endpoint_breakdown("", (), spend_period_usd)
+
+    search_calls_today = sum(int(p["calls"]) for p in by_provider_today)
+    search_hits_today = sum(int(p["hits"]) for p in by_provider_today)
+    search_calls_period = sum(int(p["calls"]) for p in by_provider_period)
+    search_hits_period = sum(int(p["hits"]) for p in by_provider_period)
+
+    spend_by_day: dict[str, float] = {d: 0.0 for d in series_dates}
+    spend_treg_by_day: dict[str, float] = {d: 0.0 for d in series_dates}
+    spend_monid_by_day: dict[str, float] = {d: 0.0 for d in series_dates}
+    calls_by_day: dict[str, int] = {d: 0 for d in series_dates}
+    hits_by_day: dict[str, int] = {d: 0 for d in series_dates}
+    for row in conn.execute(
+        """
+        SELECT
+            day,
+            LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'unknown')) AS provider,
+            COUNT(*) AS calls,
+            COALESCE(SUM(CASE WHEN hit != 0 THEN 1 ELSE 0 END), 0) AS hits,
+            COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+        FROM enrichment_ledger
+        WHERE day >= ?
+        GROUP BY day, LOWER(COALESCE(NULLIF(TRIM(provider), ''), 'unknown'))
+        """,
+        (series_start,),
+    ).fetchall():
+        d_key = str(row["day"] or "")[:10]
+        if d_key not in spend_by_day:
+            continue
+        prov = str(row["provider"] or "unknown")
+        cost_val = float(row["cost_usd"] or 0.0)
+        calls_val = int(row["calls"] or 0)
+        hits_val = int(row["hits"] or 0)
+        spend_by_day[d_key] = round(spend_by_day[d_key] + cost_val, 4)
+        calls_by_day[d_key] += calls_val
+        hits_by_day[d_key] += hits_val
+        if prov == "treg":
+            spend_treg_by_day[d_key] = round(spend_treg_by_day[d_key] + cost_val, 4)
+        elif prov == "monid":
+            spend_monid_by_day[d_key] = round(spend_monid_by_day[d_key] + cost_val, 4)
+
+    cfg = get_leadgen_config(conn)
+    enr_cfg = cfg.get("enrichment") if isinstance(cfg, dict) else {}
+    if not isinstance(enr_cfg, dict):
+        enr_cfg = {}
+    raw_cap = _safe_float_or_none(enr_cfg.get("daily_budget_cap_usd"))
+    daily_cap_usd = round(raw_cap if raw_cap is not None and raw_cap >= 0 else 5.0, 2)
+
+    last_state: dict = {}
+    kv_stop_reason = ""
+    try:
+        row_state = conn.execute(
+            "SELECT value FROM kv_settings WHERE key = 'budget_guard_last_state'"
+        ).fetchone()
+        if row_state and row_state["value"]:
+            parsed = json.loads(str(row_state["value"]))
+            if isinstance(parsed, dict):
+                last_state = parsed
+        row_stop = conn.execute(
+            "SELECT value FROM kv_settings WHERE key = ?",
+            (f"budget_guard_low_balance_stop:{today}",),
+        ).fetchone()
+        if row_stop and row_stop["value"] is not None:
+            kv_stop_reason = str(row_stop["value"]).strip()
+    except Exception:
+        pass
+
+    treg_usd = _safe_float_or_none(last_state.get("treg_balance_usd"))
+    monid_usd = _safe_float_or_none(last_state.get("monid_balance_usd"))
+    raw_paid_allowed = last_state.get("paid_allowed")
+    paid_allowed = bool(raw_paid_allowed) if raw_paid_allowed is not None else None
+    stop_reason = str(last_state.get("stop_reason") or kv_stop_reason or "").strip() or None
+    balances_updated_at = str(last_state.get("updated_at") or "").strip() or None
+
+    leads_by_day: dict[str, int] = {d: 0 for d in series_dates}
+    leads_tg_by_day: dict[str, int] = {d: 0 for d in series_dates}
+    leads_today = 0
+    leads_today_tg_ready = 0
+    leads_period = 0
+    leads_period_tg_ready = 0
+    lead_rows = conn.execute(
+        """
+        SELECT
+            substr(COALESCE(created_at, ''), 1, 10) AS cday,
+            CASE WHEN COALESCE(TRIM(username), '') != '' OR telegram_user_id IS NOT NULL THEN 1 ELSE 0 END AS tg_ready
+        FROM leads
+        """
+    ).fetchall()
+    total_leads_crm = len(lead_rows)
+    for row in lead_rows:
+        cday = str(row["cday"] or "")
+        tg_ready = int(row["tg_ready"] or 0) == 1
+        if cday == today:
+            leads_today += 1
+            if tg_ready:
+                leads_today_tg_ready += 1
+        if cutoff_date is None or (cday and cutoff_date <= cday <= today):
+            leads_period += 1
+            if tg_ready:
+                leads_period_tg_ready += 1
+        if cday in series_set:
+            leads_by_day[cday] += 1
+            if tg_ready:
+                leads_tg_by_day[cday] += 1
+
+    ctx = _load_ssot_crm_context(conn)
+    all_waiting_count = len(ctx["live_waiting_dialogs"])
+    unread_waiting_count = sum(
+        1
+        for w in ctx["live_waiting_dialogs"]
+        if int(w.get("unread_count") or 0) > 0
+        and int((ctx["dialogs_by_id"].get(w["dialog_id"]) or {}).get("archived") or 0) == 0
+    )
+
+    eligible_ids = sorted(ctx["eligible_crm_dialog_ids"])
+    reply_dlgs_by_day: dict[str, set[int]] = {d: set() for d in series_dates}
+    reply_dlgs_today: set[int] = set()
+    reply_dlgs_period: set[int] = set()
+
+    for start in range(0, len(eligible_ids), 400):
+        chunk_ids = eligible_ids[start : start + 400]
+        ph_elig = ",".join("?" for _ in chunk_ids)
+        for m in conn.execute(
+            f"""
+            SELECT dialog_id, substr(COALESCE(NULLIF(sent_at, ''), created_at, ''), 1, 10) AS sday
+            FROM messages
+            WHERE dialog_id IN ({ph_elig}) AND direction = 'in'
+            """,
+            chunk_ids,
+        ).fetchall():
+            did = int(m["dialog_id"])
+            sday = str(m["sday"] or "")
+            if sday == today:
+                reply_dlgs_today.add(did)
+            if cutoff_date is None or (sday and cutoff_date <= sday <= today):
+                reply_dlgs_period.add(did)
+            if sday in series_set:
+                reply_dlgs_by_day[sday].add(did)
+
+    msg_summary_map = ctx.get("msg_in_summary_by_dlg", {})
+    for did in eligible_ids:
+        dlg = ctx["dialogs_by_id"].get(did)
+        if not dlg or int(dlg.get("last_from_peer") or 0) != 1:
+            continue
+        raw_last_at = dlg.get("last_message_at")
+        if not raw_last_at:
+            continue
+        msum = msg_summary_map.get(did)
+        dlg_prev = str(dlg.get("last_message_preview") or "").strip()
+        if is_newer_dialog_snapshot_unbacked(
+            dlg_prev,
+            raw_last_at,
+            dlg.get("last_from_peer"),
+            (msum or {}).get("last_any_text"),
+            (msum or {}).get("max_any_ts"),
+            (msum or {}).get("last_any_dir"),
+        ):
+            dt = _parse_iso_dt(raw_last_at)
+            if dt is not None:
+                snap_day = dt.strftime("%Y-%m-%d")
+                if snap_day == today:
+                    reply_dlgs_today.add(did)
+                if cutoff_date is None or (cutoff_date <= snap_day <= today):
+                    reply_dlgs_period.add(did)
+                if snap_day in series_set:
+                    reply_dlgs_by_day[snap_day].add(did)
+
+    cpl_today_usd = (
+        round(spend_today_usd / leads_today, 4)
+        if leads_today > 0 and spend_today_usd > 0
+        else None
+    )
+    cpl_period_usd = (
+        round(spend_period_usd / leads_period, 4)
+        if leads_period > 0 and spend_period_usd > 0
+        else None
+    )
+
+    daily_series = []
+    for d in series_dates:
+        day_spend = round(float(spend_by_day.get(d, 0.0)), 4)
+        day_leads = int(leads_by_day.get(d, 0))
+        daily_series.append(
+            {
+                "date": d,
+                "label": f"{d[8:10]}.{d[5:7]}",
+                "spend_usd": day_spend,
+                "spend_treg_usd": round(float(spend_treg_by_day.get(d, 0.0)), 4),
+                "spend_monid_usd": round(float(spend_monid_by_day.get(d, 0.0)), 4),
+                "search_calls": int(calls_by_day.get(d, 0)),
+                "search_hits": int(hits_by_day.get(d, 0)),
+                "leads_found": day_leads,
+                "leads_tg_ready": int(leads_tg_by_day.get(d, 0)),
+                "cpl_usd": (
+                    round(day_spend / day_leads, 4)
+                    if day_leads > 0 and day_spend > 0
+                    else None
+                ),
+                "replies_received": len(reply_dlgs_by_day.get(d, ())),
+            }
+        )
+
+    period_series = [
+        pt
+        for pt in daily_series
+        if cutoff_date is None or str(pt["date"]) >= cutoff_date
+    ]
+    active_spend_days_period = sum(
+        1 for pt in period_series if float(pt["spend_usd"]) > 0
+    )
+    avg_spend_per_active_day_usd = (
+        round(spend_period_usd / active_spend_days_period, 4)
+        if active_spend_days_period > 0
+        else 0.0
+    )
+    avg_spend_per_day_usd = round(
+        spend_period_usd / max(1, len(period_series)), 4
+    )
+    active_lead_days_period = sum(
+        1 for pt in period_series if int(pt["leads_found"]) > 0
+    )
+    avg_leads_per_active_day = (
+        round(leads_period / active_lead_days_period, 1)
+        if active_lead_days_period > 0
+        else 0.0
+    )
+    last_active_day = None
+    for pt in reversed(daily_series):
+        if (
+            float(pt["spend_usd"]) > 0
+            or int(pt["leads_found"]) > 0
+            or int(pt["search_calls"]) > 0
+        ):
+            last_active_day = {
+                "date": pt["date"],
+                "label": pt["label"],
+                "spend_usd": pt["spend_usd"],
+                "search_calls": pt["search_calls"],
+                "leads_found": pt["leads_found"],
+                "leads_tg_ready": pt["leads_tg_ready"],
+            }
+            break
+
+    return {
+        "period": clean_period,
+        "today": today,
+        "spend_today_usd": spend_today_usd,
+        "spend_period_usd": spend_period_usd,
+        "daily_cap_usd": daily_cap_usd,
+        "active_spend_days_period": active_spend_days_period,
+        "avg_spend_per_active_day_usd": avg_spend_per_active_day_usd,
+        "avg_spend_per_day_usd": avg_spend_per_day_usd,
+        "by_provider_today": by_provider_today,
+        "by_provider_period": by_provider_period,
+        "by_endpoint_today": by_endpoint_today,
+        "by_endpoint_period": by_endpoint_period,
+        "search_calls_today": search_calls_today,
+        "search_hits_today": search_hits_today,
+        "search_calls_period": search_calls_period,
+        "search_hits_period": search_hits_period,
+        "balances": {
+            "treg_usd": treg_usd,
+            "monid_usd": monid_usd,
+            "paid_allowed": paid_allowed,
+            "stop_reason": stop_reason,
+            "updated_at": balances_updated_at,
+        },
+        "leads_today": leads_today,
+        "leads_today_tg_ready": leads_today_tg_ready,
+        "leads_period": leads_period,
+        "leads_period_tg_ready": leads_period_tg_ready,
+        "active_lead_days_period": active_lead_days_period,
+        "avg_leads_per_active_day": avg_leads_per_active_day,
+        "last_active_day": last_active_day,
+        "total_leads_crm": total_leads_crm,
+        "cpl_today_usd": cpl_today_usd,
+        "cpl_period_usd": cpl_period_usd,
+        "replies_today": len(reply_dlgs_today),
+        "replies_period": len(reply_dlgs_period),
+        "unread_waiting_count": unread_waiting_count,
+        "all_waiting_count": all_waiting_count,
+        "daily_series": daily_series,
+    }

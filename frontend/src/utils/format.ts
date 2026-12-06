@@ -365,6 +365,23 @@ export function renderSnippetTemplate(
     .replace(/\{company\}/gi, () => finalCompany);
 }
 
+export function resolveDialogAvatarSrc(
+  dialog?: { id?: number | null; avatar_url?: string | null; avatar_cached?: boolean } | null,
+): string | undefined {
+  if (!dialog) return undefined;
+  const base =
+    typeof dialog.avatar_url === "string" && dialog.avatar_url.trim()
+      ? dialog.avatar_url.trim()
+      : dialog.id != null
+        ? `/api/dialogs/${dialog.id}/avatar`
+        : "";
+  if (!base) return undefined;
+  if (dialog.avatar_cached && base.includes("/api/dialogs/") && !base.includes("v=jpg")) {
+    return `${base}${base.includes("?") ? "&" : "?"}v=jpg`;
+  }
+  return base;
+}
+
 export function messageIdentityKey(msg: MessageItem): string {
   if (msg.clientTempId) return `tmp:${msg.clientTempId}`;
   if (msg.telegram_message_id != null && Number(msg.telegram_message_id) > 0) {

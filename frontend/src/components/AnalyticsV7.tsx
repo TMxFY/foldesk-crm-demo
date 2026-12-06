@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { apiFetch, fetchAccountsApi, fetchLeadsApi } from "../api";
+import {
+  apiFetch,
+  fetchAccountsApi,
+  fetchEnrichmentBudgetSnapshot,
+  fetchLeadgenDailyAnalytics,
+  fetchLeadsApi,
+  type EnrichmentBudgetSnapshot,
+  type LeadgenDailyAnalyticsPayload,
+} from "../api";
 import type { AccountItem, LeadItem } from "../types";
 import { accountDisplayHandle, formatMoney, isAccountDead } from "../utils/format";
 import {
@@ -8,6 +16,7 @@ import {
   ChannelsSourcesCard,
   DynamicsFlowCard,
   FunnelConversionCard,
+  LeadgenDailyBreakdownSection,
   ReplyHeatmapCard,
   type ChannelsAndSourcesData,
   type DailyFlowPoint,
@@ -135,42 +144,95 @@ function campaignStatusMeta(status: string): { label: string; cls: string } {
   return { label: "Черновик", cls: "" };
 }
 
+function formatUsd(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return "—";
+  return `$${Number(val).toFixed(2)}`;
+}
+
 export function AnalyticsV7() {
   const [period, setPeriod] = useState<AnalyticsPeriod>("30d");
   const [summary, setSummary] = useState<AnalyticsSummaryPayload | null>(null);
+  const [leadgenDaily, setLeadgenDaily] = useState<LeadgenDailyAnalyticsPayload | null>(null);
+  const [liveBudget, setLiveBudget] = useState<EnrichmentBudgetSnapshot | null>(null);
   const [leads, setLeads] = useState<LeadItem[]>([]);
   const [accounts, setAccounts] = useState<AccountItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const reqSeqRef = useRef<number>(0);
+  const liveBudgetInFlightRef = useRef<boolean>(false);
+  const lastLiveBudgetTsRef = useRef<number>(0);
 
-  const loadData = useCallback(async (targetPeriod: AnalyticsPeriod, isManual = false) => {
-    const seq = ++reqSeqRef.current;
-    if (isManual) setRefreshing(true);
-    else setLoading(true);
+  const refreshLiveBudget = useCallback(async (force = false) => {
+    const isAnalyticsActive =
+      document.querySelector(".workspace")?.getAttribute("data-active-sheet") === "analytics";
+    if (!force && !isAnalyticsActive) return;
+    if (liveBudgetInFlightRef.current) return;
+    if (!force && Date.now() - lastLiveBudgetTsRef.current < 60_000) return;
+
+    liveBudgetInFlightRef.current = true;
     try {
-      const [sumRes, leadsRes, accsRes] = await Promise.all([
-        apiFetch<AnalyticsSummaryPayload>(`/api/analytics/summary?period=${targetPeriod}`),
-        fetchLeadsApi().catch(() => []),
-        fetchAccountsApi().catch(() => []),
-      ]);
-      if (seq !== reqSeqRef.current) return;
-      setSummary(sumRes || null);
-      setLeads(Array.isArray(leadsRes) ? leadsRes : []);
-      setAccounts(Array.isArray(accsRes) ? accsRes : []);
-    } catch {
-      /* keep prior state on transient error */
-    } finally {
-      if (seq === reqSeqRef.current) {
-        setLoading(false);
-        setRefreshing(false);
+      const budgetRes = await fetchEnrichmentBudgetSnapshot(force);
+      if (budgetRes) {
+        setLiveBudget(budgetRes);
+        lastLiveBudgetTsRef.current = Date.now();
       }
+    } catch {
+      /* keep SQLite balance snapshot on transient error */
+    } finally {
+      liveBudgetInFlightRef.current = false;
     }
   }, []);
+
+  const loadData = useCallback(
+    async (targetPeriod: AnalyticsPeriod, isManual = false) => {
+      const seq = ++reqSeqRef.current;
+      if (isManual) setRefreshing(true);
+      else setLoading(true);
+      try {
+        // Live Treg/Monid balance check runs non-blocking and only while Analytics sheet is active
+        void refreshLiveBudget(isManual);
+
+        const [sumRes, dailyRes, leadsRes, accsRes] = await Promise.all([
+          apiFetch<AnalyticsSummaryPayload>(`/api/analytics/summary?period=${targetPeriod}`),
+          fetchLeadgenDailyAnalytics(targetPeriod).catch(() => null),
+          fetchLeadsApi().catch(() => []),
+          fetchAccountsApi().catch(() => []),
+        ]);
+        if (seq !== reqSeqRef.current) return;
+        setSummary(sumRes || null);
+        setLeadgenDaily(dailyRes || null);
+        setLeads(Array.isArray(leadsRes) ? leadsRes : []);
+        setAccounts(Array.isArray(accsRes) ? accsRes : []);
+      } catch {
+        /* keep prior state on transient error */
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [refreshLiveBudget],
+  );
 
   useEffect(() => {
     void loadData(period);
   }, [loadData, period]);
+
+  useEffect(() => {
+    const ws = document.querySelector(".workspace");
+    if (!ws) return;
+    if (ws.getAttribute("data-active-sheet") === "analytics") {
+      void refreshLiveBudget(false);
+    }
+    const obs = new MutationObserver(() => {
+      if (ws.getAttribute("data-active-sheet") === "analytics") {
+        void refreshLiveBudget(false);
+      }
+    });
+    obs.observe(ws, { attributes: true, attributeFilter: ["data-active-sheet"] });
+    return () => obs.disconnect();
+  }, [refreshLiveBudget]);
 
   useEffect(() => {
     const onRefresh = () => {
@@ -193,7 +255,6 @@ export function AnalyticsV7() {
 
   const pipelineVal = Number(funnel.pipeline_value ?? 0);
   const wonVal = Number(funnel.won_value ?? 0);
-  const totalVal = Math.max(1, Number(funnel.total_value ?? pipelineVal + wonVal));
   const monthlyVal = Number(funnel.monthly_value ?? summary?.monthly_value ?? 0);
   const activeLeadsCount = Number(
     funnel.active_leads ?? leads.filter((l) => l.status !== "won" && l.status !== "lost").length,
@@ -202,12 +263,62 @@ export function AnalyticsV7() {
     funnel.won_leads ?? leads.filter((l) => l.status === "won").length,
   );
   const winRatePct = Math.round(Number(funnel.win_rate_pct ?? summary?.win_rate_pct ?? 0) * 10) / 10;
-  const avgCheck = wonLeadsCount > 0 ? Math.round(wonVal / wonLeadsCount) : 0;
 
   const sentCount = Math.max(0, Number(outreach.sent ?? 0));
   const repliedCount = Math.max(0, Number(outreach.replied ?? 0));
   const replyRatePct = Math.round(Number(outreach.reply_rate_pct ?? 0) * 10) / 10;
-  const openRatePct = Math.round(Number(outreach.open_rate_pct ?? 0) * 10) / 10;
+
+  // Daily Leadgen Spend, Leads Found, and Unread Replies
+  const spendToday = Number(liveBudget?.spent_usd ?? leadgenDaily?.spend_today_usd ?? 0);
+  const spendPeriod = Number(leadgenDaily?.spend_period_usd ?? spendToday);
+  const dailyCap = Math.max(
+    0,
+    Number(liveBudget?.daily_cap_usd ?? leadgenDaily?.daily_cap_usd ?? 5),
+  );
+  const capPct = dailyCap > 0 ? Math.min(100, Math.round((spendToday / dailyCap) * 100)) : 0;
+  const tregBal = liveBudget?.treg_balance_usd ?? leadgenDaily?.balances?.treg_usd ?? null;
+  const monidBal = liveBudget?.monid_balance_usd ?? leadgenDaily?.balances?.monid_usd ?? null;
+  const paidAllowed =
+    liveBudget?.paid_allowed ?? leadgenDaily?.balances?.paid_allowed ?? true;
+  const stopReason =
+    String(liveBudget?.stop_reason || leadgenDaily?.balances?.stop_reason || "").trim();
+  const cplPeriod = leadgenDaily?.cpl_period_usd ?? null;
+  const byProviderPeriod = leadgenDaily?.by_provider_period ?? [];
+  const byEndpointPeriod = leadgenDaily?.by_endpoint_period ?? [];
+  const tregSpendPeriod = Number(
+    byProviderPeriod.find((p) => p.provider === "treg")?.cost_usd ?? 0,
+  );
+  const monidSpendPeriod = Number(
+    byProviderPeriod.find((p) => p.provider === "monid")?.cost_usd ?? 0,
+  );
+  const searchCallsPeriod = Number(leadgenDaily?.search_calls_period ?? 0);
+  const searchHitsPeriod = Number(leadgenDaily?.search_hits_period ?? 0);
+  const avgSpendPerActiveDay = Number(leadgenDaily?.avg_spend_per_active_day_usd ?? 0);
+  const activeSpendDays = Number(leadgenDaily?.active_spend_days_period ?? 0);
+  const avgLeadsPerActiveDay = Number(leadgenDaily?.avg_leads_per_active_day ?? 0);
+  const lastActiveDay = leadgenDaily?.last_active_day ?? null;
+  const leadsToday = Number(leadgenDaily?.leads_today ?? 0);
+  const leadsTodayTg = Number(leadgenDaily?.leads_today_tg_ready ?? 0);
+  const leadsPeriod = Number(leadgenDaily?.leads_period ?? 0);
+  const leadsPeriodTg = Number(leadgenDaily?.leads_period_tg_ready ?? 0);
+  const totalLeadsCrm = Number(
+    leadgenDaily?.total_leads_crm ?? funnel.total_leads ?? leads.length,
+  );
+  const repliesToday = Number(leadgenDaily?.replies_today ?? 0);
+  const repliesPeriod = Number(leadgenDaily?.replies_period ?? repliedCount);
+  const unreadWaitingCount = Number(leadgenDaily?.unread_waiting_count ?? 0);
+
+  const openUnreadWaitingInbox = useCallback(() => {
+    window.__CRM_BRIDGE__?.switchSheet?.("inbox");
+    window.requestAnimationFrame(() => {
+      const waitingTab = document.querySelector<HTMLButtonElement>(
+        '#s04 [data-filter="awaiting_reply"]',
+      );
+      if (waitingTab && waitingTab.getAttribute("aria-selected") !== "true") {
+        waitingTab.click();
+      }
+    });
+  }, []);
 
   const totalAccountsCount = Number(accSummary.total_accounts ?? accounts.length);
   const healthyAccountsCount = Number(
@@ -229,13 +340,7 @@ export function AnalyticsV7() {
         ? Math.min(100, Math.round((poolSentToday / poolDailyLimit) * 1000) / 10)
         : 0;
 
-  const periodDealsCount = useMemo(() => {
-    const dropoff = charts?.funnel_dropoff;
-    if (Array.isArray(dropoff) && dropoff.length > 0) {
-      return Number(dropoff[0]?.reached_count ?? 0) + Number(dropoff.find((d) => d.key === "lost")?.count ?? 0);
-    }
-    return Number(funnel.total_leads ?? leads.length);
-  }, [charts?.funnel_dropoff, funnel.total_leads, leads.length]);
+  const periodDealsCount = totalLeadsCrm;
 
   // Monotonic 5-step conversion funnel grounded in real backend counts
   const funnelRows: FunnelStepBar[] = useMemo(() => {
@@ -376,9 +481,9 @@ export function AnalyticsV7() {
 
       <header className="subview-header">
         <div className="subview-title-group">
-          <h2 className="subview-title">Статистика и конверсии SoftUGC</h2>
+          <h2 className="subview-title">Статистика и экономика SoftUGC</h2>
           <div className="subview-subtitle">
-            Воронка выручки, динамика Step 1 рассылок, источники лидов и активность TG-пула
+            Ежедневные траты на поиск лидов, приток в базу, отклики и воронка сделок ({periodOption.caption})
           </div>
         </div>
         <div className="subview-controls">
@@ -414,7 +519,7 @@ export function AnalyticsV7() {
           </button>
           <button
             type="button"
-            className="btn-primary v7-btn-primary"
+            className="btn-subtle"
             onClick={() => window.__CRM_BRIDGE__?.switchSheet?.("inbox")}
           >
             Во Входящие
@@ -423,91 +528,144 @@ export function AnalyticsV7() {
       </header>
 
       <div className="subview-scroll">
-        {/* Row 1: 4 Rich KPI Cards */}
+        {/* Row 1: Founder Daily Pulse — Spend, Leads Today, Unread Replies, Pipeline & Money */}
         <div className="kpi-grid-4">
           <div className="kpi-card">
-            <span className="kpi-label">Объём воронки</span>
-            <span className="kpi-val">{formatMoney(pipelineVal)}</span>
-            <div className="v7-kpi-micro-track">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kpi-label">Расход на поиск лидов</span>
+              {!paidAllowed || tregBal === 0 ? (
+                <span className="status-chip-sm danger" title={stopReason || "Пополните баланс Treg/Monid"}>
+                  Пауза по балансу
+                </span>
+              ) : avgSpendPerActiveDay > 0 ? (
+                <span
+                  className="status-chip-sm"
+                  style={{ fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}
+                  title={`Средний расход в активный день (${activeSpendDays} дн. за период)`}
+                >
+                  Ср. {formatUsd(avgSpendPerActiveDay)}/д
+                </span>
+              ) : null}
+            </div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              <span className="kpi-val">{formatUsd(spendToday)}</span>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>
+                сегодня
+              </span>
+            </div>
+            <div className="v7-kpi-micro-track" title={`Суточный лимит: $${dailyCap.toFixed(0)}`}>
               <div
                 className="v7-kpi-micro-fill"
                 style={{
-                  width: `${Math.min(100, Math.max(pipelineVal > 0 ? 8 : 0, Math.round((pipelineVal / totalVal) * 100)))}%`,
-                  background: "var(--accent)",
+                  width: `${capPct}%`,
+                  background: capPct >= 100 ? "var(--red)" : capPct >= 80 ? "var(--amber)" : "var(--accent)",
                 }}
               />
             </div>
             <span className="kpi-sub">
-              {activeLeadsCount} активных сделок · Win Rate {winRatePct}%
+              {periodOption.label}: {formatUsd(spendPeriod)} (Treg {formatUsd(tregSpendPeriod)} · Monid {formatUsd(monidSpendPeriod)})
+            </span>
+            <span className="kpi-sub">
+              Лимит ${dailyCap.toFixed(0)}/д{cplPeriod != null ? ` · CPL ${formatUsd(cplPeriod)}` : ""}
+              {spendToday === 0 && lastActiveDay
+                ? ` · Посл. ${lastActiveDay.label}: ${formatUsd(lastActiveDay.spend_usd)}`
+                : ""}
+            </span>
+            <span className="kpi-sub" style={{ fontFamily: "var(--font-mono)" }}>
+              Остаток на балансах: Treg {formatUsd(tregBal)} · Monid {formatUsd(monidBal)}
             </span>
           </div>
 
           <div className="kpi-card">
-            <span className="kpi-label">Выиграно (Revenue)</span>
-            <span className="kpi-val" style={{ color: "var(--green)" }}>
-              {formatMoney(wonVal)}
-            </span>
-            <div className="v7-kpi-micro-track">
-              <div
-                className="v7-kpi-micro-fill"
-                style={{
-                  width: `${Math.min(100, Math.max(wonVal > 0 ? 8 : 0, Math.round((wonVal / totalVal) * 100)))}%`,
-                  background: "var(--green)",
-                }}
-              />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kpi-label">Поиск и приток лидов</span>
+              {avgLeadsPerActiveDay > 0 ? (
+                <span
+                  className="status-chip-sm"
+                  style={{ fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}
+                  title="Среднее число найденных лидов в активный день"
+                >
+                  Ср. {avgLeadsPerActiveDay}/д
+                </span>
+              ) : null}
+            </div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              <span className="kpi-val">+{leadsToday}</span>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>
+                сегодня · TG-готовых: {leadsTodayTg}
+              </span>
             </div>
             <span className="kpi-sub">
-              {wonLeadsCount > 0
-                ? `Средний чек ${formatMoney(avgCheck)} · MRR ${formatMoney(monthlyVal)}/мес`
-                : `Закрытых сделок нет · MRR ${formatMoney(monthlyVal)}/мес`}
+              {periodOption.label}: {leadsPeriod} лидов (TG: {leadsPeriodTg} · {pctLabel(leadsPeriodTg, leadsPeriod)})
+            </span>
+            <span className="kpi-sub">
+              Запросов поиска: {searchCallsPeriod.toLocaleString("ru-RU")} (хитов:{" "}
+              {searchHitsPeriod.toLocaleString("ru-RU")}) · База: {totalLeadsCrm}
             </span>
           </div>
 
           <div className="kpi-card">
-            <span className="kpi-label">Reply Rate (Step 1)</span>
-            <span
-              id="v7-analytics-kpi-reply-rate"
-              data-testid="v7-analytics-kpi-reply-rate"
-              className="kpi-val"
-              style={{ color: "var(--accent)" }}
-            >
-              {replyRatePct}%
-            </span>
-            <div className="v7-kpi-micro-track">
-              <div
-                className="v7-kpi-micro-fill"
-                style={{
-                  width: `${Math.min(100, Math.max(replyRatePct > 0 ? 6 : 0, replyRatePct))}%`,
-                  background: "var(--accent)",
-                }}
-              />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kpi-label">Отписали тебе</span>
+              <span
+                id="v7-analytics-kpi-reply-rate"
+                data-testid="v7-analytics-kpi-reply-rate"
+                className="status-chip-sm ok"
+                style={{ fontFamily: "var(--font-mono)" }}
+                title="Общий Reply Rate по отправленным рассылкам"
+              >
+                Reply {replyRatePct}%
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              <span className="kpi-val" style={{ color: "var(--green)" }}>
+                +{repliesToday}
+              </span>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>
+                сегодня
+              </span>
             </div>
             <span className="kpi-sub">
-              Open Rate {openRatePct}% · {repliedCount} из {sentCount} отпр.
+              {periodOption.label}: {repliesPeriod} уник. диалогов · Всего в рассылках: {repliedCount} из {sentCount}
             </span>
+            <div>
+              <button
+                type="button"
+                className={`status-chip-sm ${unreadWaitingCount > 0 ? "ok" : ""}`}
+                style={{ cursor: "pointer", border: "1px solid var(--hairline-strong)" }}
+                onClick={openUnreadWaitingInbox}
+                title="Открыть непрочитанные диалоги во Входящих"
+              >
+                Непрочитано: {unreadWaitingCount} →
+              </button>
+            </div>
           </div>
 
           <div className="kpi-card">
-            <span className="kpi-label">Пул TG-аккаунтов</span>
+            <span className="kpi-label">Воронка и деньги (CRM)</span>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              <span className="kpi-val" style={{ whiteSpace: "nowrap" }}>
+                {formatMoney(pipelineVal)}
+              </span>
+              <span style={{ fontSize: 12, color: "var(--text-secondary)", fontWeight: 500 }}>
+                в работе
+              </span>
+              {wonVal > 0 ? (
+                <span className="status-chip-sm ok" style={{ whiteSpace: "nowrap" }}>
+                  Won {formatMoney(wonVal)}
+                </span>
+              ) : null}
+            </div>
+            <span className="kpi-sub">
+              MRR: {formatMoney(monthlyVal)}/мес · Активных: {activeLeadsCount} · Win {winRatePct}%
+            </span>
             <span
               id="v7-analytics-kpi-pool"
               data-testid="v7-analytics-kpi-pool"
-              className="kpi-val"
+              className="kpi-sub"
             >
-              {healthyAccountsCount} / {totalAccountsCount}
-            </span>
-            <div className="v7-kpi-micro-track">
-              <div
-                className="v7-kpi-micro-fill"
-                style={{
-                  width: `${Math.min(100, Math.max(poolSentToday > 0 ? 5 : 0, poolUtilPct))}%`,
-                  background: poolUtilPct >= 90 ? "var(--amber)" : "var(--green)",
-                }}
-              />
-            </div>
-            <span className="kpi-sub">
-              Квота: {poolSentToday} / {poolDailyLimit} ({poolUtilPct}%)
-              {droppedAccountsCount > 0 ? ` · отвалов: ${droppedAccountsCount}` : ""}
+              TG-пул: {healthyAccountsCount} / {totalAccountsCount} · квота {poolSentToday}/{poolDailyLimit} ({poolUtilPct}%)
+              {droppedAccountsCount > 0 ? ` · отключено: ${droppedAccountsCount}` : ""}
             </span>
           </div>
         </div>
@@ -517,17 +675,40 @@ export function AnalyticsV7() {
           <DynamicsFlowCard
             dailyFlow={charts?.daily_flow ?? []}
             revenueTimeline={charts?.revenue_timeline ?? []}
+            leadgenSeries={leadgenDaily?.daily_series ?? []}
+            repliesPeriodUnique={repliesPeriod}
             periodLabel={periodOption.caption}
             loading={loading}
           />
           <FunnelConversionCard
             funnelRows={funnelRows}
-            periodLabel={periodOption.caption}
+            periodLabel="Вся история кампаний"
             loading={loading}
             periodDealsCount={periodDealsCount}
             winRatePct={winRatePct}
           />
         </div>
+
+        {/* Row 2.5: Daily Spend/Search Ledger & Endpoint Breakdown */}
+        <LeadgenDailyBreakdownSection
+          dailySeries={leadgenDaily?.daily_series ?? []}
+          byProviderPeriod={byProviderPeriod}
+          byEndpointPeriod={byEndpointPeriod}
+          spendPeriodUsd={spendPeriod}
+          leadsPeriod={leadsPeriod}
+          leadsPeriodTg={leadsPeriodTg}
+          searchCallsPeriod={searchCallsPeriod}
+          searchHitsPeriod={searchHitsPeriod}
+          repliesPeriod={repliesPeriod}
+          cplPeriodUsd={cplPeriod}
+          dailyCapUsd={dailyCap}
+          avgSpendPerActiveDayUsd={avgSpendPerActiveDay}
+          avgLeadsPerActiveDay={avgLeadsPerActiveDay}
+          tregBalanceUsd={tregBal}
+          monidBalanceUsd={monidBal}
+          periodLabel={periodOption.caption}
+          loading={loading}
+        />
 
         {/* Row 3: Channels & Sources + Reply Heatmap */}
         <div className="v7-analytics-grid-2">

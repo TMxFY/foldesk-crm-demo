@@ -263,6 +263,8 @@ export function CalendarApp() {
     return Array.isArray(bootLeads) ? (bootLeads as ExtLeadItem[]) : [];
   });
   const [loading, setLoading] = useState(false);
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
+  const calLoadSeqRef = useRef(0);
 
   const [selectedEvent, setSelectedEvent] = useState<CalendarApiItem | null>(null);
 
@@ -324,7 +326,13 @@ export function CalendarApp() {
   }, [cursorDate, monday, viewMode]);
 
   const loadCalendarData = useCallback(async () => {
+    const seq = ++calLoadSeqRef.current;
     setLoading(true);
+    const hintTimer = window.setTimeout(() => {
+      if (calLoadSeqRef.current === seq) {
+        setShowLoadingHint(true);
+      }
+    }, 300);
     try {
       const startIso =
         viewMode === "month" || viewMode === "agenda"
@@ -341,13 +349,18 @@ export function CalendarApp() {
         apiFetch<FocusTodayResponse>("/api/focus/today").catch(() => null),
         fetchLeadsApi().catch(() => [] as LeadItem[]),
       ]);
+      if (calLoadSeqRef.current !== seq) return;
       if (Array.isArray(calRes?.items)) setItems(calRes.items);
       if (focusRes) setFocusData(focusRes);
       if (Array.isArray(leadsRes) && leadsRes.length > 0) {
         setLeads(leadsRes as ExtLeadItem[]);
       }
     } finally {
-      setLoading(false);
+      window.clearTimeout(hintTimer);
+      if (calLoadSeqRef.current === seq) {
+        setLoading(false);
+        setShowLoadingHint(false);
+      }
     }
   }, [monthGridDates, viewMode, weekDates]);
 
@@ -631,7 +644,7 @@ export function CalendarApp() {
               <span className="tag-pill" style={{ fontFamily: "var(--font-mono, monospace)" }}>
                 {rangeLabel} · MSK
               </span>
-              {loading ? (
+              {loading && showLoadingHint ? (
                 <span style={{ fontSize: "11.5px", color: "var(--text-muted, #6C727F)" }}>
                   Обновление...
                 </span>
@@ -1335,7 +1348,7 @@ export function CalendarApp() {
                               color: "var(--text-muted, #6C727F)",
                             }}
                           >
-                            {formatMoney(l.amount, l.currency || "USD")}
+                            {Number(l.amount) > 0 ? formatMoney(l.amount, l.currency || "USD") : "—"}
                           </span>
                         </div>
                         <div style={{ display: "flex", gap: "6px" }}>

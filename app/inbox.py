@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import hashlib
 import html
 import inspect
@@ -14,9 +15,19 @@ import sqlite3
 import struct
 import subprocess
 import time
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 import wave
 import weakref
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover
+    certifi = None
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover
+    httpx = None
 
 from app.db import (
     INBOX_MEDIA_DIR,
@@ -3154,6 +3165,7 @@ def _query_inbox_rows(
         found = _filter_crm_only_rows(conn, found)
     _attach_last_message_is_read(conn, found)
     _attach_ai_inbox_signals(conn, found)
+    _attach_avatar_cache_flags(found)
 
     raw_status = (status or "").strip()
     if raw_status:
@@ -3732,6 +3744,7 @@ def _load_dialog_public(conn, dialog_id: int) -> dict:
     _resolve_missing_lead_status_by_phone(conn, [out])
     _attach_last_message_is_read(conn, [out])
     _attach_ai_inbox_signals(conn, [out])
+    _attach_avatar_cache_flags([out])
     return out
 
 
@@ -5280,12 +5293,9 @@ def _build_dialog_avatar_svg(
 ) -> bytes:
     raw_title = (title or username or f"#{dialog_id}").strip()
     person_part = raw_title
-    company_part = (company or "").strip()
     if "·" in raw_title:
-        parts = [p.strip() for p in raw_title.split("·", 1)]
-        person_part = parts[0] or raw_title
-        if not company_part and len(parts) > 1:
-            company_part = parts[1]
+        person_part = raw_title.split("·", 1)[0].strip() or raw_title
+    _ = (company, provider)
 
     words = [w for w in re.split(r"[\s@._-]+", person_part) if w and any(ch.isalnum() for ch in w)]
     if len(words) >= 2:
@@ -5299,9 +5309,7 @@ def _build_dialog_avatar_svg(
     idx = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest()[:8], 16) % len(_AVATAR_GRADIENTS)
     c_start, c_end, c_accent = _AVATAR_GRADIENTS[idx]
 
-    badge_label = (company_part[:10] if company_part else ("WA" if provider == "whatsapp" else "TG")).upper()
     safe_initials = html.escape(initials)
-    safe_badge = html.escape(badge_label)
 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80" role="img" aria-label="{safe_initials}">
   <defs>
@@ -5313,9 +5321,7 @@ def _build_dialog_avatar_svg(
   <rect width="80" height="80" rx="22" fill="url(#g{dialog_id})"/>
   <circle cx="64" cy="16" r="24" fill="{c_accent}" fill-opacity="0.14"/>
   <rect x="2" y="2" width="76" height="76" rx="20" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
-  <text x="40" y="45" text-anchor="middle" fill="#FFFFFF" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="27" font-weight="700" letter-spacing="0.5">{safe_initials}</text>
-  <rect x="14" y="57" width="52" height="15" rx="7.5" fill="#090D16" fill-opacity="0.48"/>
-  <text x="40" y="67.5" text-anchor="middle" fill="{c_accent}" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="8.5" font-weight="700" letter-spacing="0.6">{safe_badge}</text>
+  <text x="40" y="50" text-anchor="middle" fill="#FFFFFF" font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="30" font-weight="700" letter-spacing="0.4">{safe_initials}</text>
 </svg>"""
     return svg.encode("utf-8")
 
@@ -5333,10 +5339,143 @@ _AVATAR_ACQUIRE_TIMEOUT = float(
 _AVATAR_DOWNLOAD_TIMEOUT = float(
     os.getenv("CRM_AVATAR_TIMEOUT", "4.5") or "4.5"
 )
+_AVATAR_WARM_QUEUE_MAX = 150
 _AVATAR_LOOP_SEMAPHORES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _AVATAR_LOOP_PENDING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _AVATAR_LOOP_INFLIGHT: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_AVATAR_LOOP_WARM_QUEUES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_AVATAR_LOOP_WARM_SEEN: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_AVATAR_LOOP_WARM_TASKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _AVATAR_ERROR_COOLDOWN_UNTIL: dict[tuple[str, int], float] = {}
+
+_PUBLIC_AVATAR_MAX_CONCURRENT = 6
+_PUBLIC_AVATAR_ACQUIRE_TIMEOUT = 1.5
+_PUBLIC_AVATAR_DOWNLOAD_TIMEOUT = 4.5
+_PUBLIC_AVATAR_LIVE_MAX_CONCURRENT = 2
+_PUBLIC_AVATAR_LIVE_ACQUIRE_TIMEOUT = 0.05
+_PUBLIC_AVATAR_LIVE_DOWNLOAD_TIMEOUT = 2.0
+_PUBLIC_AVATAR_MISS_TTL_SECONDS = 600.0
+_PUBLIC_AVATAR_MAX_BYTES = 2 * 1024 * 1024
+_PUBLIC_AVATAR_LOOP_SEMAPHORES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PUBLIC_AVATAR_LOOP_PENDING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PUBLIC_AVATAR_LIVE_SEMAPHORES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PUBLIC_AVATAR_LIVE_PENDING: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PUBLIC_AVATAR_LOOP_INFLIGHT: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PUBLIC_AVATAR_MISS_UNTIL: dict[tuple[str, int], float] = {}
+_TME_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_TME_IMG_CLASS_RE = re.compile(r"""class\s*=\s*["'][^"']*\btgme_page_photo_image\b[^"']*["']""", re.IGNORECASE)
+_TME_IMG_SRC_RE = re.compile(r"""src\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_TME_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
+
+
+def is_public_avatar_fetch_enabled() -> bool:
+    """Return True when public t.me/<username> avatar fallback/warmer may run."""
+    raw = os.environ.get("CRMTG_PUBLIC_AVATAR_FETCH", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return httpx is not None
+
+
+def _extract_tme_photo_url(html_text: str) -> str | None:
+    """Extract and validate real Telegram profile photo URL from a t.me HTML page."""
+    if not html_text:
+        return None
+    for tag_match in _TME_IMG_TAG_RE.finditer(html_text):
+        tag = tag_match.group(0)
+        if not _TME_IMG_CLASS_RE.search(tag):
+            continue
+        src_match = _TME_IMG_SRC_RE.search(tag)
+        if not src_match:
+            continue
+        candidate = html.unescape(src_match.group(1)).strip()
+        if not candidate:
+            continue
+        parsed = urlparse(candidate)
+        if parsed.scheme != "https":
+            continue
+        host = (parsed.hostname or "").lower().rstrip(".")
+        allowed = (
+            host == "telesco.pe"
+            or host.endswith(".telesco.pe")
+            or host == "cdn-telegram.org"
+            or host.endswith(".cdn-telegram.org")
+            or (host.endswith(".telegram.org") and host != "telegram.org")
+        )
+        if not allowed or "t_logo" in (parsed.path or "").lower():
+            continue
+        return candidate
+    return None
+
+
+def _sniff_avatar_mime(data: bytes | None) -> str | None:
+    """Identify JPEG/PNG/WebP image MIME from magic bytes (>64B)."""
+    if not data or len(data) <= 64:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _set_public_avatar_miss(cd_key: tuple[str, int], seconds: float) -> None:
+    now = time.monotonic()
+    if len(_PUBLIC_AVATAR_MISS_UNTIL) > 4096:
+        expired = [k for k, exp in _PUBLIC_AVATAR_MISS_UNTIL.items() if exp <= now]
+        for k in expired:
+            _PUBLIC_AVATAR_MISS_UNTIL.pop(k, None)
+        if len(_PUBLIC_AVATAR_MISS_UNTIL) > 4096:
+            _PUBLIC_AVATAR_MISS_UNTIL.clear()
+    _PUBLIC_AVATAR_MISS_UNTIL[cd_key] = now + max(1.0, float(seconds))
+
+
+def _scan_avatar_cache_sets() -> tuple[set[int], set[int]]:
+    """Return (cached_jpg_dialog_ids, fresh_none_dialog_ids) from the disk cache."""
+    avatars_dir = INBOX_MEDIA_DIR / "avatars"
+    cached_jpg_ids: set[int] = set()
+    fresh_none_ids: set[int] = set()
+    if not avatars_dir.is_dir():
+        return cached_jpg_ids, fresh_none_ids
+    now_ts = time.time()
+    try:
+        with os.scandir(avatars_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.startswith("dialog_"):
+                    continue
+                if name.endswith(".jpg"):
+                    did = safe_int(name[7:-4])
+                    if did is None:
+                        continue
+                    try:
+                        if entry.is_file() and entry.stat().st_size > 64:
+                            cached_jpg_ids.add(did)
+                    except OSError as exc:
+                        logger.debug("avatar jpg stat skipped %s: %s", name, exc)
+                elif name.endswith(".none"):
+                    did = safe_int(name[7:-5])
+                    if did is None:
+                        continue
+                    try:
+                        if entry.is_file() and (now_ts - entry.stat().st_mtime) < _AVATAR_MISS_TTL_SECONDS:
+                            fresh_none_ids.add(did)
+                    except OSError as exc:
+                        logger.debug("avatar miss stat skipped %s: %s", name, exc)
+    except OSError:
+        return cached_jpg_ids, fresh_none_ids
+    return cached_jpg_ids, fresh_none_ids
+
+
+def _attach_avatar_cache_flags(rows: list[dict]) -> None:
+    if not rows:
+        return
+    cached_jpg_ids, fresh_none_ids = _scan_avatar_cache_sets()
+    for row in rows:
+        did = safe_int(row.get("id") if row.get("id") is not None else row.get("dialog_id"))
+        row["avatar_cached"] = bool(did is not None and did in cached_jpg_ids)
+        row["avatar_missing"] = bool(did is not None and did in fresh_none_ids)
 
 
 def _avatar_cache_scope(conn, gateway) -> str:
@@ -5371,6 +5510,296 @@ def _is_fresh_miss_marker(miss_marker: Path) -> bool:
         return True
 
 
+async def _drain_avatar_warm_queue(loop: asyncio.AbstractEventLoop) -> None:
+    queue = _AVATAR_LOOP_WARM_QUEUES.get(loop)
+    seen = _AVATAR_LOOP_WARM_SEEN.get(loop)
+    try:
+        while queue:
+            conn_ref, did, gw_ref, cd_key = queue.popleft()
+            if seen is not None:
+                seen.discard(cd_key)
+            await asyncio.sleep(0.08)
+            try:
+                await get_dialog_avatar_with_cache(
+                    conn_ref, did, gateway=gw_ref, _allow_bg_warm=False
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("avatar warm queue item skipped dialog_id=%s: %s", did, exc)
+    except asyncio.CancelledError:
+        return
+    finally:
+        cur = _AVATAR_LOOP_WARM_TASKS.get(loop)
+        if cur is asyncio.current_task():
+            _AVATAR_LOOP_WARM_TASKS.pop(loop, None)
+
+
+async def stop_avatar_warm_tasks() -> None:
+    """Cancel queued/running per-loop avatar warmer tasks before gateway teardown."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    queue = _AVATAR_LOOP_WARM_QUEUES.get(loop)
+    if queue is not None:
+        queue.clear()
+    seen = _AVATAR_LOOP_WARM_SEEN.get(loop)
+    if seen is not None:
+        seen.clear()
+    task = _AVATAR_LOOP_WARM_TASKS.pop(loop, None)
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            logger.debug("avatar warm queue task cancelled cleanly")
+        except Exception as exc:
+            logger.debug("avatar warm queue task shutdown error: %s", exc)
+
+
+def _enqueue_avatar_warm(conn, dialog_id: int | None, gateway, cd_key: tuple[str, int]) -> None:
+    if conn is None or dialog_id is None:
+        return
+    if gateway is None and not is_public_avatar_fetch_enabled():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    queue = _AVATAR_LOOP_WARM_QUEUES.get(loop)
+    if queue is None:
+        queue = deque()
+        _AVATAR_LOOP_WARM_QUEUES[loop] = queue
+    seen = _AVATAR_LOOP_WARM_SEEN.get(loop)
+    if seen is None:
+        seen = set()
+        _AVATAR_LOOP_WARM_SEEN[loop] = seen
+    if cd_key in seen or len(queue) >= _AVATAR_WARM_QUEUE_MAX:
+        return
+    seen.add(cd_key)
+    queue.append((conn, int(dialog_id), gateway, cd_key))
+    task = _AVATAR_LOOP_WARM_TASKS.get(loop)
+    if task is None or task.done():
+        _AVATAR_LOOP_WARM_TASKS[loop] = loop.create_task(_drain_avatar_warm_queue(loop))
+
+
+async def warm_recent_dialog_avatars(
+    conn,
+    gateway=None,
+    limit: int = 120,
+    delay_sec: float = 0.08,
+) -> int:
+    """Warm real Telegram profile photos sequentially for recent uncached CRM dialogs."""
+    has_gateway = gateway is not None and hasattr(gateway, "download_profile_photo")
+    public_enabled = is_public_avatar_fetch_enabled()
+    if conn is None or (not has_gateway and not public_enabled):
+        return 0
+    cap = max(1, int(limit or 120))
+    cached_jpg_ids, fresh_none_ids = _scan_avatar_cache_sets()
+    try:
+        with locked_conn(conn):
+            rows = conn.execute(
+                """
+                SELECT d.id, d.peer_id
+                FROM dialogs d
+                JOIN accounts a ON a.id = d.account_id
+                WHERE lower(COALESCE(d.provider, a.provider, 'telegram')) = 'telegram'
+                  AND COALESCE(a.session_path, '') != ''
+                  AND COALESCE(a.session_path, '') NOT LIKE 'data/sessions/demo%'
+                  AND d.peer_type = 'user'
+                  AND COALESCE(d.is_group, 0) = 0
+                  AND COALESCE(d.archived, 0) = 0
+                  AND d.peer_id IS NOT NULL
+                  AND (
+                      (? = 1 AND a.status = 'connected' AND COALESCE(a.health, 'active') NOT IN ('unauthorized', 'banned'))
+                      OR (? = 1 AND TRIM(COALESCE(d.username, '')) != '')
+                  )
+                ORDER BY (COALESCE(d.unread_count, 0) > 0) DESC,
+                         COALESCE(d.last_message_at, '') DESC,
+                         d.id DESC
+                """,
+                (1 if has_gateway else 0, 1 if public_enabled else 0),
+            ).fetchall()
+    except Exception as exc:
+        logger.debug("warm_recent_dialog_avatars query failed: %s", exc)
+        return 0
+
+    targets: list[int] = []
+    for row in rows:
+        did = safe_int(row["id"])
+        if did is None or _is_synthetic_peer_id(row["peer_id"]):
+            continue
+        if did in cached_jpg_ids or did in fresh_none_ids:
+            continue
+        targets.append(did)
+        if len(targets) >= cap:
+            break
+
+    warmed = 0
+    for idx, did in enumerate(targets):
+        try:
+            _bytes, mime, _cc = await get_dialog_avatar_with_cache(
+                conn, did, gateway=gateway, _allow_bg_warm=False
+            )
+            if mime.startswith("image/") and mime != "image/svg+xml":
+                warmed += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("warm_recent_dialog_avatars item failed dialog_id=%s: %s", did, exc)
+        if delay_sec > 0 and idx + 1 < len(targets):
+            await asyncio.sleep(delay_sec)
+    return warmed
+
+
+async def _fetch_dialog_avatar_from_public_tme(
+    username: str | None,
+    cached_jpg: Path,
+    cd_key: tuple[str, int],
+    *,
+    conn=None,
+    dialog_id: int | None = None,
+    gateway=None,
+    _allow_bg_warm: bool = True,
+) -> tuple[bytes | None, bool]:
+    """Fetch public Telegram avatar from https://t.me/<username> into cached_jpg."""
+    if httpx is None:
+        return (None, False)
+    clean_un = clean_tg_username(username)
+    if not clean_un or not _TME_USERNAME_RE.fullmatch(clean_un):
+        return (None, False)
+    now_mono = time.monotonic()
+    if _PUBLIC_AVATAR_MISS_UNTIL.get(cd_key, 0.0) > now_mono:
+        return (None, False)
+    if _AVATAR_ERROR_COOLDOWN_UNTIL.get(cd_key, 0.0) > now_mono:
+        return (None, True)
+
+    loop = asyncio.get_running_loop()
+    inflight_map = _PUBLIC_AVATAR_LOOP_INFLIGHT.get(loop)
+    if inflight_map is None:
+        inflight_map = {}
+        _PUBLIC_AVATAR_LOOP_INFLIGHT[loop] = inflight_map
+
+    existing_fut = inflight_map.get(cd_key)
+    if existing_fut is not None:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(existing_fut),
+                timeout=_PUBLIC_AVATAR_DOWNLOAD_TIMEOUT + _PUBLIC_AVATAR_ACQUIRE_TIMEOUT,
+            )
+        except Exception as exc:
+            logger.debug("public avatar inflight wait failed %s: %s", clean_un, exc)
+        if cached_jpg.exists() and cached_jpg.is_file() and cached_jpg.stat().st_size > 64:
+            raw = cached_jpg.read_bytes()
+            if _sniff_avatar_mime(raw):
+                return (raw, False)
+        if _PUBLIC_AVATAR_MISS_UNTIL.get(cd_key, 0.0) > time.monotonic():
+            return (None, False)
+        return (None, True)
+
+    sem_map = _PUBLIC_AVATAR_LIVE_SEMAPHORES if _allow_bg_warm else _PUBLIC_AVATAR_LOOP_SEMAPHORES
+    pend_map = _PUBLIC_AVATAR_LIVE_PENDING if _allow_bg_warm else _PUBLIC_AVATAR_LOOP_PENDING
+    sem_cap = _PUBLIC_AVATAR_LIVE_MAX_CONCURRENT if _allow_bg_warm else _PUBLIC_AVATAR_MAX_CONCURRENT
+    acquire_timeout = (
+        _PUBLIC_AVATAR_LIVE_ACQUIRE_TIMEOUT if _allow_bg_warm else _PUBLIC_AVATAR_ACQUIRE_TIMEOUT
+    )
+    download_timeout = (
+        _PUBLIC_AVATAR_LIVE_DOWNLOAD_TIMEOUT if _allow_bg_warm else _PUBLIC_AVATAR_DOWNLOAD_TIMEOUT
+    )
+    connect_timeout = 1.0 if _allow_bg_warm else 2.5
+
+    sem = sem_map.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(sem_cap)
+        sem_map[loop] = sem
+
+    pending_count = int(pend_map.get(loop, 0) or 0)
+    max_pending = sem_cap if _allow_bg_warm else _PUBLIC_AVATAR_MAX_CONCURRENT * 2
+    if pending_count >= max_pending:
+        if _allow_bg_warm:
+            _enqueue_avatar_warm(conn, dialog_id, gateway, cd_key)
+        return (None, True)
+
+    pend_map[loop] = pending_count + 1
+    fut = loop.create_future()
+    inflight_map[cd_key] = fut
+    sem_acquired = False
+    tmp_jpg = cached_jpg.parent / f".tmp_pub_{cached_jpg.stem}_{os.getpid()}_{time.monotonic_ns()}.jpg"
+    try:
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=acquire_timeout)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            if _allow_bg_warm:
+                _enqueue_avatar_warm(conn, dialog_id, gateway, cd_key)
+            return (None, True)
+
+        if cached_jpg.exists() and cached_jpg.is_file() and cached_jpg.stat().st_size > 64:
+            raw = cached_jpg.read_bytes()
+            if _sniff_avatar_mime(raw):
+                return (raw, False)
+
+        verify_ctx = certifi.where() if certifi is not None else True
+        timeout_cfg = httpx.Timeout(download_timeout, connect=connect_timeout)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
+        }
+        async with httpx.AsyncClient(
+            verify=verify_ctx,
+            follow_redirects=True,
+            timeout=timeout_cfg,
+            headers=headers,
+        ) as client:
+            page_resp = await client.get(f"https://t.me/{clean_un}")
+            if page_resp.status_code == 404:
+                _set_public_avatar_miss(cd_key, _PUBLIC_AVATAR_MISS_TTL_SECONDS)
+                return (None, False)
+            if page_resp.status_code != 200:
+                _set_avatar_error_cooldown(cd_key, _AVATAR_ERROR_COOLDOWN_SECONDS)
+                return (None, True)
+
+            photo_url = _extract_tme_photo_url(page_resp.text)
+            if not photo_url:
+                _set_public_avatar_miss(cd_key, _PUBLIC_AVATAR_MISS_TTL_SECONDS)
+                return (None, False)
+
+            img_resp = await client.get(photo_url)
+            if img_resp.status_code != 200:
+                _set_avatar_error_cooldown(cd_key, _AVATAR_ERROR_COOLDOWN_SECONDS)
+                return (None, True)
+
+            img_bytes = img_resp.content
+            if len(img_bytes) > _PUBLIC_AVATAR_MAX_BYTES or _sniff_avatar_mime(img_bytes) is None:
+                _set_avatar_error_cooldown(cd_key, _AVATAR_ERROR_COOLDOWN_SECONDS)
+                return (None, True)
+
+            cached_jpg.parent.mkdir(parents=True, exist_ok=True)
+            tmp_jpg.write_bytes(img_bytes)
+            os.replace(tmp_jpg, cached_jpg)
+            _AVATAR_ERROR_COOLDOWN_UNTIL.pop(cd_key, None)
+            _PUBLIC_AVATAR_MISS_UNTIL.pop(cd_key, None)
+            return (img_bytes, False)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("public t.me avatar fetch error username=%s: %s", clean_un, exc)
+        _set_avatar_error_cooldown(cd_key, _AVATAR_ERROR_COOLDOWN_SECONDS)
+        return (None, True)
+    finally:
+        try:
+            tmp_jpg.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("public avatar tmp unlink skipped: %s", exc)
+        if sem_acquired:
+            sem.release()
+        cur_pending = int(pend_map.get(loop, 0) or 0)
+        pend_map[loop] = max(0, cur_pending - 1)
+        inflight_map.pop(cd_key, None)
+        if not fut.done():
+            fut.set_result(None)
+
+
 async def _fetch_dialog_avatar_from_gateway(
     gateway,
     session_path: str,
@@ -5379,6 +5808,10 @@ async def _fetch_dialog_avatar_from_gateway(
     cached_jpg: Path,
     miss_marker: Path,
     cd_key: tuple[str, int],
+    *,
+    conn=None,
+    dialog_id: int | None = None,
+    _allow_bg_warm: bool = True,
 ) -> tuple[bytes | None, bool]:
     numeric_peer = safe_int(peer_id)
     tg_target: int | str = numeric_peer if numeric_peer is not None else str(peer_id or "").strip()
@@ -5417,6 +5850,8 @@ async def _fetch_dialog_avatar_from_gateway(
     pending_count = int(_AVATAR_LOOP_PENDING.get(loop, 0) or 0)
     max_pending = _AVATAR_MAX_CONCURRENT + 2
     if pending_count >= max_pending:
+        if _allow_bg_warm:
+            _enqueue_avatar_warm(conn, dialog_id, gateway, cd_key)
         return (None, True)
 
     _AVATAR_LOOP_PENDING[loop] = pending_count + 1
@@ -5429,6 +5864,8 @@ async def _fetch_dialog_avatar_from_gateway(
             await asyncio.wait_for(sem.acquire(), timeout=_AVATAR_ACQUIRE_TIMEOUT)
             sem_acquired = True
         except asyncio.TimeoutError:
+            if _allow_bg_warm:
+                _enqueue_avatar_warm(conn, dialog_id, gateway, cd_key)
             return (None, True)
 
         if getattr(gateway, "_supports_avatar_username", False):
@@ -5461,6 +5898,8 @@ async def _fetch_dialog_avatar_from_gateway(
             else None
         )
         if outcome == "busy":
+            if _allow_bg_warm:
+                _enqueue_avatar_warm(conn, dialog_id, gateway, cd_key)
             return (None, True)
         if outcome == "transient" or (
             callable(getattr(gateway, "was_avatar_transient_miss", None))
@@ -5496,6 +5935,8 @@ async def get_dialog_avatar_with_cache(
     conn,
     dialog_id: int,
     gateway=None,
+    *,
+    _allow_bg_warm: bool = True,
 ) -> tuple[bytes, str, str]:
     row = conn.execute(
         """
@@ -5519,13 +5960,19 @@ async def get_dialog_avatar_with_cache(
     avatars_dir.mkdir(parents=True, exist_ok=True)
     cached_jpg = avatars_dir / f"dialog_{int(dialog_id)}.jpg"
     if cached_jpg.exists() and cached_jpg.is_file() and cached_jpg.stat().st_size > 64:
-        return (cached_jpg.read_bytes(), "image/jpeg", "private, max-age=3600")
+        cached_bytes = cached_jpg.read_bytes()
+        return (
+            cached_bytes,
+            _sniff_avatar_mime(cached_bytes) or "image/jpeg",
+            "private, max-age=3600",
+        )
 
     session_path = str(data.get("session_path") or "").strip()
     provider = str(data.get("provider") or data.get("account_provider") or "telegram").strip().lower()
     account_health = str(data.get("account_health") or "active").strip().lower()
     peer_id = data.get("peer_id")
     miss_marker = avatars_dir / f"dialog_{int(dialog_id)}.none"
+    cd_key = (_avatar_cache_scope(conn, gateway), int(dialog_id))
 
     can_fetch_tg = (
         gateway is not None
@@ -5541,7 +5988,6 @@ async def get_dialog_avatar_with_cache(
     )
     is_transient = False
     if can_fetch_tg:
-        cd_key = (_avatar_cache_scope(conn, gateway), int(dialog_id))
         jpg_bytes, is_transient = await _fetch_dialog_avatar_from_gateway(
             gateway=gateway,
             session_path=session_path,
@@ -5550,9 +5996,42 @@ async def get_dialog_avatar_with_cache(
             cached_jpg=cached_jpg,
             miss_marker=miss_marker,
             cd_key=cd_key,
+            conn=conn,
+            dialog_id=int(dialog_id),
+            _allow_bg_warm=_allow_bg_warm,
         )
         if jpg_bytes:
-            return (jpg_bytes, "image/jpeg", "private, max-age=3600")
+            return (
+                jpg_bytes,
+                _sniff_avatar_mime(jpg_bytes) or "image/jpeg",
+                "private, max-age=3600",
+            )
+
+    can_fetch_public = (
+        is_public_avatar_fetch_enabled()
+        and provider == "telegram"
+        and not session_path.startswith("data/sessions/demo")
+        and not _is_synthetic_peer_id(peer_id)
+        and not _is_fresh_miss_marker(miss_marker)
+        and bool(str(data.get("username") or "").strip())
+    )
+    if can_fetch_public:
+        pub_bytes, pub_transient = await _fetch_dialog_avatar_from_public_tme(
+            username=data.get("username"),
+            cached_jpg=cached_jpg,
+            cd_key=cd_key,
+            conn=conn,
+            dialog_id=int(dialog_id),
+            gateway=gateway,
+            _allow_bg_warm=_allow_bg_warm,
+        )
+        if pub_bytes:
+            return (
+                pub_bytes,
+                _sniff_avatar_mime(pub_bytes) or "image/jpeg",
+                "private, max-age=3600",
+            )
+        is_transient = bool(is_transient or pub_transient)
 
     svg_bytes = _build_dialog_avatar_svg(
         dialog_id=int(dialog_id),

@@ -1,4 +1,8 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LeadgenDailyEndpointSpend,
+  LeadgenDailyProviderSpend,
+} from "../api";
 import { formatMoney } from "../utils/format";
 
 export interface DailyFlowPoint {
@@ -9,6 +13,20 @@ export interface DailyFlowPoint {
   messages_sent: number;
   replies_received: number;
   lead_replies_unique: number;
+}
+
+export interface LeadgenDailyPoint {
+  date: string;
+  label: string;
+  spend_usd: number;
+  spend_treg_usd?: number;
+  spend_monid_usd?: number;
+  search_calls?: number;
+  search_hits?: number;
+  leads_found: number;
+  leads_tg_ready: number;
+  cpl_usd?: number | null;
+  replies_received: number;
 }
 
 export interface RevenueTimelinePoint {
@@ -261,13 +279,13 @@ export function AnalyticsChartsStyles() {
       .v7-chart-stage {
         position: relative;
         width: 100%;
-        min-height: 218px;
+        min-height: 224px;
         user-select: none;
       }
       .v7-chart-svg {
         display: block;
         width: 100%;
-        height: 218px;
+        height: 224px;
         overflow: visible;
       }
       .v7-chart-tooltip {
@@ -348,6 +366,78 @@ export function AnalyticsChartsStyles() {
         border-radius: 99px;
         transition: width 240ms ease;
       }
+      .v7-analytics-ledger-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
+        gap: 14px;
+        margin-bottom: 16px;
+      }
+      @media (max-width: 1120px) {
+        .v7-analytics-ledger-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .v7-ledger-scroll {
+        overflow: auto;
+        max-height: 360px;
+        border: 1px solid var(--hairline);
+        border-radius: 10px;
+        background: var(--bg-surface);
+      }
+      .v7-ledger-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      .v7-ledger-table th,
+      .v7-ledger-table td {
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--hairline);
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        text-align: right;
+        white-space: nowrap;
+      }
+      .v7-ledger-table th:first-child,
+      .v7-ledger-table td:first-child {
+        text-align: left;
+      }
+      .v7-ledger-table thead th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: var(--bg-surface);
+        font-family: inherit;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text-muted);
+      }
+      .v7-ledger-table tbody tr:hover td {
+        background: var(--bg-surface-hover);
+      }
+      .v7-ledger-table tfoot td {
+        position: sticky;
+        bottom: 0;
+        z-index: 2;
+        background: var(--bg-list);
+        border-top: 1px solid var(--hairline-strong);
+        border-bottom: none;
+        font-weight: 600;
+      }
+      .v7-provider-split-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .v7-provider-stat-box {
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--bg-surface);
+        border: 1px solid var(--hairline);
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
       @keyframes v7-spin {
         from { transform: rotate(0deg); }
         to { transform: rotate(360deg); }
@@ -356,9 +446,16 @@ export function AnalyticsChartsStyles() {
   );
 }
 
+function formatUsdCompact2(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "$0";
+  if (val < 10) return `$${val.toFixed(2)}`;
+  if (val < 100) return `$${val.toFixed(1).replace(/\.0$/, "")}`;
+  return formatCompactMoney(val);
+}
+
 /* ==================== 1. INTERACTIVE DYNAMICS / REVENUE SVG CHART ==================== */
 
-type DynamicsTab = "flow" | "revenue";
+type DynamicsTab = "flow" | "leadgen" | "revenue";
 
 interface DynamicsSeriesDef {
   key: string;
@@ -373,39 +470,79 @@ const FLOW_SERIES: DynamicsSeriesDef[] = [
   { key: "replies_received", label: "Ответы", color: "#30D158", gradId: "v7-grad-replies" },
 ];
 
+const LEADGEN_SERIES: DynamicsSeriesDef[] = [
+  { key: "leads_found", label: "Найдено лидов", color: "#38BDF8", gradId: "v7-grad-lg-leads" },
+  { key: "replies_received", label: "Отписали", color: "#30D158", gradId: "v7-grad-lg-replies" },
+  { key: "spend_usd", label: "Расход", color: "#E5B842", gradId: "v7-grad-lg-spend" },
+];
+
 const REVENUE_SERIES: DynamicsSeriesDef[] = [
   { key: "pipeline_amount", label: "Pipeline $", color: "#1E7CF5", gradId: "v7-grad-pipeline" },
   { key: "cumulative_won", label: "Won $", color: "#30D158", gradId: "v7-grad-won" },
   { key: "monthly_value", label: "MRR $", color: "#E5B842", gradId: "v7-grad-mrr" },
 ];
 
+function formatUsdAxisTick(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "$0";
+  if (Math.abs(val - Math.round(val)) < 0.05) return `$${Math.round(val)}`;
+  if (val < 10) return `$${val.toFixed(1)}`;
+  return formatCompactMoney(val);
+}
+
 export function DynamicsFlowCard({
   dailyFlow,
   revenueTimeline,
+  leadgenSeries = [],
+  repliesPeriodUnique,
   periodLabel,
   loading,
 }: {
   dailyFlow: DailyFlowPoint[];
   revenueTimeline: RevenueTimelinePoint[];
+  leadgenSeries?: LeadgenDailyPoint[];
+  repliesPeriodUnique?: number;
   periodLabel: string;
   loading: boolean;
 }) {
-  const [tab, setTab] = useState<DynamicsTab>("flow");
+  const [tab, setTab] = useState<DynamicsTab>("leadgen");
   const [enabledFlow, setEnabledFlow] = useState<Record<string, boolean>>({
     new_leads: true,
     messages_sent: true,
     replies_received: true,
   });
+  const [enabledLeadgen, setEnabledLeadgen] = useState<Record<string, boolean>>({
+    leads_found: true,
+    replies_received: true,
+    spend_usd: true,
+  });
   const [enabledRev, setEnabledRev] = useState<Record<string, boolean>>({
     pipeline_amount: true,
     cumulative_won: true,
-    monthly_value: false,
+    monthly_value: true,
   });
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [stageWidth, setStageWidth] = useState<number>(820);
   const stageRef = useRef<HTMLDivElement | null>(null);
 
-  const seriesDefs = tab === "flow" ? FLOW_SERIES : REVENUE_SERIES;
-  const enabledMap = tab === "flow" ? enabledFlow : enabledRev;
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 120) {
+        setStageWidth(Math.max(460, Math.round(rect.width)));
+      }
+    };
+    measure();
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  const seriesDefs =
+    tab === "flow" ? FLOW_SERIES : tab === "leadgen" ? LEADGEN_SERIES : REVENUE_SERIES;
+  const enabledMap =
+    tab === "flow" ? enabledFlow : tab === "leadgen" ? enabledLeadgen : enabledRev;
 
   const toggleSeries = (key: string) => {
     const updater = (prev: Record<string, boolean>) => {
@@ -414,49 +551,74 @@ export function DynamicsFlowCard({
       return { ...prev, [key]: !prev[key] };
     };
     if (tab === "flow") setEnabledFlow(updater);
+    else if (tab === "leadgen") setEnabledLeadgen(updater);
     else setEnabledRev(updater);
   };
 
-  const pointsCount = tab === "flow" ? dailyFlow.length : revenueTimeline.length;
+  const rowsData =
+    tab === "flow" ? dailyFlow : tab === "leadgen" ? leadgenSeries : revenueTimeline;
+  const pointsCount = rowsData.length;
 
   const totals = useMemo<Record<string, number>>(() => {
     if (tab === "flow") {
-      const flowTotals: Record<string, number> = {
+      const out: Record<string, number> = {
         new_leads: dailyFlow.reduce((s, d) => s + Number(d.new_leads || 0), 0),
         messages_sent: dailyFlow.reduce((s, d) => s + Number(d.messages_sent || 0), 0),
         replies_received: dailyFlow.reduce((s, d) => s + Number(d.replies_received || 0), 0),
       };
-      return flowTotals;
+      return out;
+    }
+    if (tab === "leadgen") {
+      const sumReplies = leadgenSeries.reduce((s, d) => s + Number(d.replies_received || 0), 0);
+      const out: Record<string, number> = {
+        leads_found: leadgenSeries.reduce((s, d) => s + Number(d.leads_found || 0), 0),
+        replies_received: repliesPeriodUnique ?? sumReplies,
+        spend_usd:
+          Math.round(
+            leadgenSeries.reduce((s, d) => s + Number(d.spend_usd || 0), 0) * 100,
+          ) / 100,
+      };
+      return out;
     }
     const lastRev = revenueTimeline[revenueTimeline.length - 1];
-    const revTotals: Record<string, number> = {
+    const out: Record<string, number> = {
       pipeline_amount: Number(lastRev?.pipeline_amount ?? 0),
       cumulative_won: Number(lastRev?.cumulative_won ?? 0),
       monthly_value: Number(lastRev?.monthly_value ?? 0),
     };
-    return revTotals;
-  }, [tab, dailyFlow, revenueTimeline]);
+    return out;
+  }, [tab, dailyFlow, leadgenSeries, repliesPeriodUnique, revenueTimeline]);
 
-  // SVG Geometry
-  const W = 620;
-  const H = 218;
+  // Responsive SVG Geometry matching container width cleanly without aspect letterboxing
+  const W = stageWidth;
+  const H = 224;
   const padL = 44;
-  const padR = 14;
-  const padT = 14;
+  const padR = tab === "leadgen" ? 48 : 16;
+  const padT = 18;
   const padB = 26;
-  const plotW = W - padL - padR;
+  const plotW = Math.max(200, W - padL - padR);
   const plotH = H - padT - padB;
   const baselineY = padT + plotH;
 
   const chartModel = useMemo(() => {
-    const activeSeries = seriesDefs.filter((s) => enabledMap[s.key]);
-    const rows = tab === "flow" ? dailyFlow : revenueTimeline;
-    if (!rows.length) {
-      return { maxY: 4, yTicks: [0, 1, 2, 3, 4], xCoords: [] as number[], paths: [], xTicks: [] as number[] };
+    const activeSeries = seriesDefs.filter((s) =>
+      tab === "leadgen" ? enabledMap[s.key] && s.key !== "spend_usd" : enabledMap[s.key],
+    );
+    if (!rowsData.length) {
+      return {
+        maxY: 4,
+        maxSpend: 4,
+        yTicks: [0, 1, 2, 3, 4],
+        spendTicks: [0, 1, 2, 3, 4],
+        xCoords: [] as number[],
+        paths: [],
+        xTicks: [] as number[],
+      };
     }
 
     let rawMax = 0;
-    for (const row of rows) {
+    let rawMaxSpend = 0;
+    for (const row of rowsData) {
       const rec = row as unknown as Record<string, number>;
       for (const s of activeSeries) {
         const v = Number(rec[s.key] || 0);
@@ -466,15 +628,28 @@ export function DynamicsFlowCard({
         const wonDay = Number((row as RevenueTimelinePoint).won_amount || 0);
         if (wonDay > rawMax) rawMax = wonDay;
       }
+      if (tab === "leadgen") {
+        const sp = Number((row as LeadgenDailyPoint).spend_usd || 0);
+        if (sp > rawMaxSpend) rawMaxSpend = sp;
+      }
     }
 
     const maxY = tab === "revenue" ? Math.max(100, niceMax(rawMax)) : niceMax(rawMax);
+    let maxSpend = 4;
+    if (rawMaxSpend > 0 && rawMaxSpend <= 2) {
+      maxSpend = Math.max(0.5, Math.ceil(rawMaxSpend * 4) / 4);
+    } else if (rawMaxSpend > 2) {
+      maxSpend = niceMax(rawMaxSpend);
+    }
     const yTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(maxY * f));
-    const n = rows.length;
-    const xCoords = rows.map((_, i) => (n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW));
+    const spendTicks = [0, 0.25, 0.5, 0.75, 1].map((f) => maxSpend * f);
+    const n = rowsData.length;
+    const xCoords = rowsData.map((_, i) =>
+      n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW,
+    );
 
     const paths = activeSeries.map((s) => {
-      const pts: Point2D[] = rows.map((row, i) => {
+      const pts: Point2D[] = rowsData.map((row, i) => {
         const rec = row as unknown as Record<string, number>;
         const val = Math.max(0, Number(rec[s.key] || 0));
         const y = baselineY - (val / maxY) * plotH;
@@ -487,12 +662,35 @@ export function DynamicsFlowCard({
 
     return {
       maxY,
+      maxSpend,
       yTicks,
+      spendTicks,
       xCoords,
       paths,
-      xTicks: pickTickIndices(n, 7),
+      xTicks: pickTickIndices(n, Math.min(8, Math.max(5, Math.floor(plotW / 76)))),
     };
-  }, [tab, dailyFlow, revenueTimeline, seriesDefs, enabledMap, plotW, plotH, baselineY]);
+  }, [tab, rowsData, seriesDefs, enabledMap, plotW, plotH, baselineY]);
+
+  const leadgenBarLabelIndices = useMemo(() => {
+    if (tab !== "leadgen" || !enabledMap.spend_usd || !leadgenSeries.length) {
+      return new Set<number>();
+    }
+    const eligible = leadgenSeries
+      .map((pt, i) => ({ i, spend: Number(pt.spend_usd || 0) }))
+      .filter((x) => x.spend > 0 && (pointsCount <= 14 || x.spend >= chartModel.maxSpend * 0.14))
+      .sort((a, b) => b.spend - a.spend);
+    const chosen = new Set<number>();
+    const keptX: number[] = [];
+    for (const cand of eligible) {
+      const cx = chartModel.xCoords[cand.i];
+      if (cx == null) continue;
+      if (keptX.every((kx) => Math.abs(kx - cx) >= 28)) {
+        chosen.add(cand.i);
+        keptX.push(cx);
+      }
+    }
+    return chosen;
+  }, [tab, enabledMap.spend_usd, leadgenSeries, pointsCount, chartModel.maxSpend, chartModel.xCoords]);
 
   const safeHoverIdx =
     hoverIdx != null && hoverIdx >= 0 && hoverIdx < pointsCount ? hoverIdx : null;
@@ -515,7 +713,10 @@ export function DynamicsFlowCard({
   };
 
   const hoveredFlow = safeHoverIdx != null && tab === "flow" ? dailyFlow[safeHoverIdx] : null;
-  const hoveredRev = safeHoverIdx != null && tab === "revenue" ? revenueTimeline[safeHoverIdx] : null;
+  const hoveredLeadgen =
+    safeHoverIdx != null && tab === "leadgen" ? leadgenSeries[safeHoverIdx] : null;
+  const hoveredRev =
+    safeHoverIdx != null && tab === "revenue" ? revenueTimeline[safeHoverIdx] : null;
   const hoverXFrac =
     safeHoverIdx != null && chartModel.xCoords[safeHoverIdx] != null
       ? chartModel.xCoords[safeHoverIdx] / W
@@ -527,13 +728,34 @@ export function DynamicsFlowCard({
       <div className="v7-chart-card-head">
         <div style={{ minWidth: 0 }}>
           <div className="v7-chart-title">
-            {tab === "flow" ? "Динамика потока по дням" : "Деньги и MRR по дням"}
+            {tab === "flow"
+              ? "Динамика потока по дням"
+              : tab === "leadgen"
+                ? "Поиск лидов и расход по дням"
+                : "Деньги и MRR по дням"}
           </div>
           <div className="v7-chart-sub">
-            {periodLabel} · {tab === "flow" ? "CRM лиды, отправки и входящие ответы" : "Объём воронки, закрытый Won и MRR"}
+            {periodLabel} ·{" "}
+            {tab === "flow"
+              ? "Новые лиды, отправки и входящие ответы"
+              : tab === "leadgen"
+                ? "Найденные лиды, ответы и суточный расход обогащения ($)"
+                : "Объём воронки, закрытый Won и MRR"}
           </div>
         </div>
         <div className="v7-period-switch seg-control" role="tablist" aria-label="Режим графика">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "leadgen"}
+            className={`seg-btn ${tab === "leadgen" ? "active" : ""}`}
+            onClick={() => {
+              setTab("leadgen");
+              setHoverIdx(null);
+            }}
+          >
+            Поиск и расход
+          </button>
           <button
             type="button"
             role="tab"
@@ -592,7 +814,11 @@ export function DynamicsFlowCard({
                   color: active ? "var(--text-primary)" : "var(--text-muted)",
                 }}
               >
-                {tab === "revenue" ? formatCompactMoney(val) : val}
+                {s.key === "spend_usd"
+                  ? `$${val.toFixed(2)}`
+                  : tab === "revenue"
+                    ? formatCompactMoney(val)
+                    : val}
               </span>
             </button>
           );
@@ -613,7 +839,13 @@ export function DynamicsFlowCard({
               onPointerMove={handlePointerMove}
               onPointerLeave={() => setHoverIdx(null)}
               role="img"
-              aria-label={tab === "flow" ? "График потока лидов, отправок и ответов" : "График выручки и воронки"}
+              aria-label={
+                tab === "flow"
+                  ? "График потока лидов, отправок и ответов"
+                  : tab === "leadgen"
+                    ? "График найденных лидов и расходов на поиск"
+                    : "График выручки и воронки"
+              }
             >
               <defs>
                 {seriesDefs.map((s) => (
@@ -624,9 +856,10 @@ export function DynamicsFlowCard({
                 ))}
               </defs>
 
-              {/* Horizontal Gridlines + Y-axis labels */}
+              {/* Horizontal Gridlines + Left Y-axis + Right USD Y-axis */}
               {chartModel.yTicks.map((tick, idx) => {
                 const y = baselineY - (tick / chartModel.maxY) * plotH;
+                const spendTick = chartModel.spendTicks[idx] ?? 0;
                 return (
                   <g key={`yt-${idx}`}>
                     <line
@@ -648,9 +881,65 @@ export function DynamicsFlowCard({
                     >
                       {tab === "revenue" ? formatCompactMoney(tick) : formatCompactInt(tick)}
                     </text>
+                    {tab === "leadgen" && enabledMap.spend_usd ? (
+                      <text
+                        x={W - padR + 8}
+                        y={y + 3.5}
+                        textAnchor="start"
+                        fill="#E5B842"
+                        fontSize={10}
+                        fontFamily="var(--font-mono)"
+                      >
+                        {formatUsdAxisTick(spendTick)}
+                      </text>
+                    ) : null}
                   </g>
                 );
               })}
+
+              {/* Daily spend bars in leadgen mode (scaled cleanly to Right USD Axis) */}
+              {tab === "leadgen" &&
+                enabledMap.spend_usd &&
+                leadgenSeries.map((pt, i) => {
+                  const spend = Number(pt.spend_usd || 0);
+                  if (spend <= 0) return null;
+                  const barH = Math.max(4, (spend / chartModel.maxSpend) * (plotH * 0.88));
+                  const barW = Math.max(6, Math.min(18, plotW / Math.max(8, pointsCount * 1.55)));
+                  const cx = chartModel.xCoords[i];
+                  const showBarLabel = leadgenBarLabelIndices.has(i);
+                  const barLabelText = `$${spend >= 10 ? spend.toFixed(1).replace(/\.0$/, "") : spend.toFixed(2)}`;
+                  return (
+                    <g key={`sbar-${pt.date}`}>
+                      <rect
+                        x={cx - barW / 2}
+                        y={baselineY - barH}
+                        width={barW}
+                        height={barH}
+                        rx={3}
+                        fill="#E5B842"
+                        fillOpacity={0.48}
+                        stroke="#E5B842"
+                        strokeOpacity={0.75}
+                        strokeWidth={0.8}
+                      >
+                        <title>{`${pt.label}: $${spend.toFixed(2)} · Запросов: ${pt.search_calls ?? 0} · Найдено: ${pt.leads_found}`}</title>
+                      </rect>
+                      {showBarLabel ? (
+                        <text
+                          x={cx}
+                          y={Math.max(padT + 9, baselineY - barH - 4)}
+                          textAnchor="middle"
+                          fill="#E5B842"
+                          fontSize={9.5}
+                          fontWeight={600}
+                          fontFamily="var(--font-mono)"
+                        >
+                          {barLabelText}
+                        </text>
+                      ) : null}
+                    </g>
+                  );
+                })}
 
               {/* Daily won bars in revenue mode */}
               {tab === "revenue" &&
@@ -697,7 +986,7 @@ export function DynamicsFlowCard({
 
               {/* X-axis labels */}
               {chartModel.xTicks.map((idx) => {
-                const item = tab === "flow" ? dailyFlow[idx] : revenueTimeline[idx];
+                const item = rowsData[idx] as { label?: string } | undefined;
                 const cx = chartModel.xCoords[idx];
                 if (!item || cx == null) return null;
                 return (
@@ -748,8 +1037,8 @@ export function DynamicsFlowCard({
               ) : null}
             </svg>
 
-            {/* Floating Apple-style Hover Tooltip */}
-            {(hoveredFlow || hoveredRev) && (
+            {/* Floating Hover Tooltip */}
+            {(hoveredFlow || hoveredLeadgen || hoveredRev) && (
               <div
                 className="v7-chart-tooltip"
                 style={{
@@ -766,7 +1055,11 @@ export function DynamicsFlowCard({
                     color: "var(--text-primary)",
                   }}
                 >
-                  {hoveredFlow ? `${hoveredFlow.label} (${hoveredFlow.date})` : `${hoveredRev!.label} (${hoveredRev!.date})`}
+                  {hoveredFlow
+                    ? `${hoveredFlow.label} (${hoveredFlow.date})`
+                    : hoveredLeadgen
+                      ? `${hoveredLeadgen.label} (${hoveredLeadgen.date})`
+                      : `${hoveredRev!.label} (${hoveredRev!.date})`}
                 </div>
                 {hoveredFlow ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -776,6 +1069,56 @@ export function DynamicsFlowCard({
                       color="#30D158"
                       label="Ответы"
                       value={`${hoveredFlow.replies_received} (${hoveredFlow.lead_replies_unique} уник.)`}
+                    />
+                  </div>
+                ) : hoveredLeadgen ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    <TooltipRow
+                      color="#38BDF8"
+                      label="Найдено"
+                      value={`${hoveredLeadgen.leads_found} (TG: ${hoveredLeadgen.leads_tg_ready})`}
+                    />
+                    <TooltipRow
+                      color="#818CF8"
+                      label="Запросов поиска"
+                      value={`${(hoveredLeadgen.search_calls ?? 0).toLocaleString("ru-RU")} (хит: ${(hoveredLeadgen.search_hits ?? 0).toLocaleString("ru-RU")})`}
+                    />
+                    <TooltipRow
+                      color="#E5B842"
+                      label="Расход"
+                      value={
+                        hoveredLeadgen.spend_usd > 0
+                          ? `$${hoveredLeadgen.spend_usd.toFixed(2)}`
+                          : formatUsdCompact2(hoveredLeadgen.spend_usd)
+                      }
+                    />
+                    {(hoveredLeadgen.spend_treg_usd ?? 0) > 0 ||
+                    (hoveredLeadgen.spend_monid_usd ?? 0) > 0 ? (
+                      <div
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--text-muted)",
+                          fontFamily: "var(--font-mono)",
+                          paddingLeft: 12,
+                        }}
+                      >
+                        Treg ${(hoveredLeadgen.spend_treg_usd ?? 0).toFixed(2)} · Monid $
+                        {(hoveredLeadgen.spend_monid_usd ?? 0).toFixed(2)}
+                      </div>
+                    ) : null}
+                    <TooltipRow
+                      color="#E5B842"
+                      label="CPL"
+                      value={
+                        hoveredLeadgen.cpl_usd != null
+                          ? `$${hoveredLeadgen.cpl_usd.toFixed(2)}`
+                          : "—"
+                      }
+                    />
+                    <TooltipRow
+                      color="#30D158"
+                      label="Отписали"
+                      value={String(hoveredLeadgen.replies_received)}
                     />
                   </div>
                 ) : hoveredRev ? (
@@ -1070,19 +1413,21 @@ export function ChannelsSourcesCard({
                   </div>
                   <div
                     style={{
-                      display: "inline-flex",
+                      display: "grid",
+                      gridTemplateColumns: "62px 54px 66px",
                       alignItems: "center",
-                      gap: 8,
+                      justifyItems: "end",
+                      gap: 6,
                       flexShrink: 0,
                       fontFamily: "var(--font-mono)",
                       fontVariantNumeric: "tabular-nums",
                       fontSize: 11.5,
                     }}
                   >
-                    <span style={{ color: "var(--text-secondary)" }}>{src.count} лид.</span>
-                    {src.amount > 0 ? (
-                      <span style={{ color: "var(--text-muted)" }}>{formatCompactMoney(src.amount)}</span>
-                    ) : null}
+                    <span style={{ color: "var(--text-secondary)", whiteSpace: "nowrap" }}>{src.count} лид.</span>
+                    <span style={{ color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                      {src.amount > 0 ? formatCompactMoney(src.amount) : "$0"}
+                    </span>
                     <span className={`status-chip-sm ${src.win_rate_pct > 0 ? "ok" : ""}`}>
                       Win {src.win_rate_pct}%
                     </span>
@@ -1140,28 +1485,28 @@ export function ReplyHeatmapCard({
     const ratio = val / maxVal;
     if (ratio >= 0.85) {
       return {
-        background: "var(--accent)",
-        border: "1px solid var(--accent)",
+        background: "#1668D6",
+        border: "1px solid #1668D6",
         color: "#FFFFFF",
       };
     }
     if (ratio >= 0.55) {
       return {
-        background: "rgba(30, 124, 245, 0.64)",
-        border: "1px solid rgba(30, 124, 245, 0.72)",
+        background: "#1D70DF",
+        border: "1px solid rgba(29, 112, 223, 0.85)",
         color: "#FFFFFF",
       };
     }
     if (ratio >= 0.25) {
       return {
-        background: "rgba(30, 124, 245, 0.36)",
-        border: "1px solid rgba(30, 124, 245, 0.45)",
+        background: "rgba(30, 124, 245, 0.28)",
+        border: "1px solid rgba(30, 124, 245, 0.42)",
         color: "var(--text-primary)",
       };
     }
     return {
-      background: "rgba(30, 124, 245, 0.18)",
-      border: "1px solid rgba(30, 124, 245, 0.28)",
+      background: "rgba(30, 124, 245, 0.14)",
+      border: "1px solid rgba(30, 124, 245, 0.24)",
       color: "var(--text-primary)",
     };
   };
@@ -1302,6 +1647,378 @@ export function ReplyHeatmapCard({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/* ==================== 5. DAILY SPEND/SEARCH LEDGER & SPEND BREAKDOWN ==================== */
+
+const ENDPOINT_LABELS: Record<string, string> = {
+  "apollo.people.bulk_enrich": "Apollo · обогащение контактов",
+  "contactout.people.contact.phone": "ContactOut · телефоны",
+  "apollo.companies.search": "Apollo · поиск компаний",
+  "leadmagic.x.employee-finder": "LeadMagic · сотрудники",
+  "crawl4ai.web.search": "Crawl4AI · веб-поиск",
+  "treg.instagram.user.profile": "Instagram · профили",
+  "tikhub.x.instagram-v2-fetch-user-followers": "TikHub · подписчики IG",
+  "tikhub.x.twitter-web-fetch-user-followers": "TikHub · подписчики X",
+  "findymail.search.name": "Findymail · поиск email",
+  "findymail.search.business-profile": "Findymail · бизнес-профили",
+  "treg.x.user.profile": "X/Twitter · профили",
+  "treg.x.user.posts": "X/Twitter · посты",
+  "scrapecreators.x.user.profile": "ScrapeCreators · X профили",
+  "treg.people.phone.find": "Treg · поиск телефонов",
+  "twitterdata.io:/users": "Monid X · профили",
+};
+
+function friendlyEndpointName(rawEndpoint: string): string {
+  const key = String(rawEndpoint || "").trim();
+  return ENDPOINT_LABELS[key] || key || "unknown";
+}
+
+function formatUsdOrDash(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return "—";
+  return `$${Number(val).toFixed(2)}`;
+}
+
+export function LeadgenDailyBreakdownSection({
+  dailySeries,
+  byProviderPeriod,
+  byEndpointPeriod,
+  spendPeriodUsd,
+  leadsPeriod,
+  leadsPeriodTg,
+  searchCallsPeriod,
+  searchHitsPeriod,
+  repliesPeriod,
+  cplPeriodUsd,
+  dailyCapUsd,
+  avgSpendPerActiveDayUsd,
+  avgLeadsPerActiveDay,
+  tregBalanceUsd,
+  monidBalanceUsd,
+  periodLabel,
+  loading,
+}: {
+  dailySeries: LeadgenDailyPoint[];
+  byProviderPeriod: LeadgenDailyProviderSpend[];
+  byEndpointPeriod: LeadgenDailyEndpointSpend[];
+  spendPeriodUsd: number;
+  leadsPeriod: number;
+  leadsPeriodTg: number;
+  searchCallsPeriod: number;
+  searchHitsPeriod: number;
+  repliesPeriod: number;
+  cplPeriodUsd: number | null;
+  dailyCapUsd: number;
+  avgSpendPerActiveDayUsd: number;
+  avgLeadsPerActiveDay: number;
+  tregBalanceUsd: number | null;
+  monidBalanceUsd: number | null;
+  periodLabel: string;
+  loading: boolean;
+}) {
+  const [showEmptyDays, setShowEmptyDays] = useState(false);
+
+  const rowsDesc = useMemo(() => [...dailySeries].reverse(), [dailySeries]);
+  const activeRows = useMemo(
+    () =>
+      rowsDesc.filter(
+        (pt) =>
+          Number(pt.spend_usd || 0) > 0 ||
+          Number(pt.leads_found || 0) > 0 ||
+          Number(pt.search_calls || 0) > 0 ||
+          Number(pt.replies_received || 0) > 0,
+      ),
+    [rowsDesc],
+  );
+  const visibleRows = showEmptyDays || activeRows.length === 0 ? rowsDesc : activeRows;
+
+  const tregProv = byProviderPeriod.find((p) => p.provider === "treg");
+  const monidProv = byProviderPeriod.find((p) => p.provider === "monid");
+  const tregSpendTotal = Number(tregProv?.cost_usd ?? 0);
+  const monidSpendTotal = Number(monidProv?.cost_usd ?? 0);
+  const topEndpoints = byEndpointPeriod.slice(0, 8);
+  const maxEndpointSpend = Math.max(0.01, ...topEndpoints.map((e) => Number(e.cost_usd || 0)));
+
+  return (
+    <div className="v7-analytics-ledger-grid">
+      {/* Left Card: Daily Spend & Lead Search Table */}
+      <div className="v7-chart-card" id="stats-daily-spend-table">
+        <div className="v7-chart-card-head">
+          <div style={{ minWidth: 0 }}>
+            <div className="v7-chart-title">Расход и поиск лидов по дням</div>
+            <div className="v7-chart-sub">
+              {periodLabel} · Ср. ${avgSpendPerActiveDayUsd.toFixed(2)}/акт. день ·{" "}
+              {avgLeadsPerActiveDay} лидов/акт. день
+            </div>
+          </div>
+          {rowsDesc.length > activeRows.length && activeRows.length > 0 ? (
+            <button
+              type="button"
+              className="btn-subtle"
+              style={{ height: 24, fontSize: 11.5, padding: "0 9px" }}
+              onClick={() => setShowEmptyDays((v) => !v)}
+            >
+              {showEmptyDays
+                ? `Активные дни (${activeRows.length})`
+                : `Все дни (${rowsDesc.length})`}
+            </button>
+          ) : null}
+        </div>
+
+        {loading && dailySeries.length === 0 ? (
+          <div className="v7-empty-hint">Загрузка разбивки по дням…</div>
+        ) : visibleRows.length === 0 ? (
+          <div className="v7-empty-hint">Нет событий поиска и расходов за период</div>
+        ) : (
+          <div className="v7-ledger-scroll">
+            <table className="v7-ledger-table">
+              <thead>
+                <tr>
+                  <th>Дата</th>
+                  <th>Расход</th>
+                  <th>Treg / Monid</th>
+                  <th>Запросов</th>
+                  <th>Найдено (TG)</th>
+                  <th>CPL</th>
+                  <th>Отписали</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleRows.map((pt) => {
+                  const spend = Number(pt.spend_usd || 0);
+                  const treg = Number(pt.spend_treg_usd ?? 0);
+                  const monid = Number(pt.spend_monid_usd ?? 0);
+                  const calls = Number(pt.search_calls ?? 0);
+                  const hits = Number(pt.search_hits ?? 0);
+                  const found = Number(pt.leads_found || 0);
+                  const tg = Number(pt.leads_tg_ready || 0);
+                  const replies = Number(pt.replies_received || 0);
+                  const capPct =
+                    dailyCapUsd > 0 ? Math.min(100, Math.round((spend / dailyCapUsd) * 100)) : 0;
+
+                  return (
+                    <tr key={pt.date}>
+                      <td title={pt.date} style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                        {pt.label}
+                      </td>
+                      <td>
+                        <div style={{ color: spend > 0 ? "#E5B842" : "var(--text-muted)", fontWeight: spend > 0 ? 600 : 400 }}>
+                          ${spend.toFixed(2)}
+                        </div>
+                        {dailyCapUsd > 0 && spend > 0 ? (
+                          <div className="v7-kpi-micro-track" style={{ width: 64, marginLeft: "auto" }}>
+                            <div
+                              className="v7-kpi-micro-fill"
+                              style={{
+                                width: `${capPct}%`,
+                                background:
+                                  capPct >= 100
+                                    ? "var(--red)"
+                                    : capPct >= 80
+                                      ? "var(--amber)"
+                                      : "#E5B842",
+                              }}
+                            />
+                          </div>
+                        ) : null}
+                      </td>
+                      <td style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                        ${treg.toFixed(2)} / ${monid.toFixed(2)}
+                      </td>
+                      <td>
+                        <span style={{ color: "var(--text-primary)" }}>
+                          {calls.toLocaleString("ru-RU")}
+                        </span>
+                        {calls > 0 ? (
+                          <span style={{ color: "var(--text-muted)", fontSize: 10.5, marginLeft: 4 }}>
+                            (хит: {hits.toLocaleString("ru-RU")})
+                          </span>
+                        ) : null}
+                      </td>
+                      <td>
+                        <strong style={{ color: found > 0 ? "var(--text-primary)" : "var(--text-muted)" }}>
+                          {found}
+                        </strong>
+                        {found > 0 ? (
+                          <span style={{ color: "var(--text-muted)", fontSize: 10.5, marginLeft: 4 }}>
+                            (+{tg} TG)
+                          </span>
+                        ) : null}
+                      </td>
+                      <td style={{ color: "var(--text-secondary)" }}>
+                        {pt.cpl_usd != null ? `$${Number(pt.cpl_usd).toFixed(2)}` : "—"}
+                      </td>
+                      <td style={{ color: replies > 0 ? "var(--green)" : "var(--text-muted)", fontWeight: replies > 0 ? 600 : 400 }}>
+                        {replies}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td>Итого</td>
+                  <td style={{ color: "#E5B842" }}>${spendPeriodUsd.toFixed(2)}</td>
+                  <td style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                    ${tregSpendTotal.toFixed(2)} / ${monidSpendTotal.toFixed(2)}
+                  </td>
+                  <td>
+                    {searchCallsPeriod.toLocaleString("ru-RU")}
+                    <span style={{ color: "var(--text-muted)", fontSize: 10.5, marginLeft: 4, fontWeight: 400 }}>
+                      (хит: {searchHitsPeriod.toLocaleString("ru-RU")})
+                    </span>
+                  </td>
+                  <td>
+                    {leadsPeriod}
+                    <span style={{ color: "var(--text-muted)", fontSize: 10.5, marginLeft: 4, fontWeight: 400 }}>
+                      (+{leadsPeriodTg} TG)
+                    </span>
+                  </td>
+                  <td>{cplPeriodUsd != null ? `$${Number(cplPeriodUsd).toFixed(2)}` : "—"}</td>
+                  <td style={{ color: "var(--green)" }}>{repliesPeriod} уник.</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Right Card: Spend Breakdown by Provider & Endpoint */}
+      <div className="v7-chart-card" id="stats-spend-breakdown">
+        <div className="v7-chart-card-head">
+          <div style={{ minWidth: 0 }}>
+            <div className="v7-chart-title">Куда уходят деньги</div>
+            <div className="v7-chart-sub">{periodLabel} · Списания по провайдерам и API</div>
+          </div>
+          <span
+            className="status-chip-sm"
+            style={{ fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums", color: "#E5B842" }}
+          >
+            ${spendPeriodUsd.toFixed(2)}
+          </span>
+        </div>
+
+        <div className="v7-provider-split-grid">
+          <div className="v7-provider-stat-box">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
+              <span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>Treg (траты)</span>
+              <strong style={{ fontFamily: "var(--font-mono)", color: "#E5B842" }}>
+                ${tregSpendTotal.toFixed(2)}
+              </strong>
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+              {(tregProv?.calls ?? 0).toLocaleString("ru-RU")} вызовов ·{" "}
+              {(tregProv?.hits ?? 0).toLocaleString("ru-RU")} хитов
+            </div>
+          </div>
+          <div className="v7-provider-stat-box">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
+              <span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>Monid (траты)</span>
+              <strong style={{ fontFamily: "var(--font-mono)", color: "#E5B842" }}>
+                ${monidSpendTotal.toFixed(2)}
+              </strong>
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+              {(monidProv?.calls ?? 0).toLocaleString("ru-RU")} вызовов ·{" "}
+              {(monidProv?.hits ?? 0).toLocaleString("ru-RU")} хитов
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
+            fontSize: 11.5,
+            color: "var(--text-secondary)",
+            padding: "6px 10px",
+            borderRadius: 8,
+            background: "var(--bg-surface)",
+            border: "1px solid var(--hairline)",
+            fontFamily: "var(--font-mono)",
+            fontVariantNumeric: "tabular-nums",
+          }}
+        >
+          Остаток на балансах: Treg {formatUsdOrDash(tregBalanceUsd)} · Monid{" "}
+          {formatUsdOrDash(monidBalanceUsd)}
+        </div>
+
+        {topEndpoints.length === 0 || spendPeriodUsd <= 0 ? (
+          <div className="v7-empty-hint" style={{ padding: "24px 12px" }}>
+            Платных запросов за период не было
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+            {topEndpoints.map((ep) => {
+              const barPct = Math.max(
+                4,
+                Math.min(100, Math.round((Number(ep.cost_usd || 0) / maxEndpointSpend) * 100)),
+              );
+              return (
+                <div
+                  key={`${ep.provider}:${ep.endpoint}`}
+                  style={{ display: "flex", flexDirection: "column", gap: 3 }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      fontSize: 12,
+                    }}
+                  >
+                    <span
+                      title={ep.endpoint}
+                      style={{
+                        fontWeight: 500,
+                        color: "var(--text-primary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {friendlyEndpointName(ep.endpoint)}
+                    </span>
+                    <span
+                      style={{
+                        flexShrink: 0,
+                        fontFamily: "var(--font-mono)",
+                        fontVariantNumeric: "tabular-nums",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <strong style={{ color: "#E5B842" }}>${ep.cost_usd.toFixed(2)}</strong>
+                      <span style={{ color: "var(--text-muted)", marginLeft: 5 }}>
+                        {ep.share_pct}%
+                      </span>
+                    </span>
+                  </div>
+                  <div className="prog-track" style={{ height: 5 }}>
+                    <div
+                      className="prog-fill"
+                      style={{
+                        width: `${barPct}%`,
+                        background: "#E5B842",
+                      }}
+                    />
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--text-muted)",
+                      fontFamily: "var(--font-mono)",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {ep.calls.toLocaleString("ru-RU")} вызовов · ${ep.cost_per_call_usd.toFixed(4)}/вызов
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

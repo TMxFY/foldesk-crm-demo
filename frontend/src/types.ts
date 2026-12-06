@@ -185,6 +185,8 @@ export interface DialogItem {
   lead_airtable_status?: string | null;
   lead_airtable_url?: string | null;
   avatar_url?: string | null;
+  avatar_cached?: boolean;
+  avatar_missing?: boolean;
   peer_dialogs?: PeerDialogSummary[];
   ai_intent?: string | null;
   ai_intent_confidence?: number | null;
@@ -413,6 +415,7 @@ export interface AiReplyDraftResponse {
   mode?: AiDraftMode | string;
   intent?: string | null;
   used_llm?: boolean;
+  model?: string | null;
   warnings?: string[];
 }
 

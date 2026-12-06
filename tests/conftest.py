@@ -18,6 +18,8 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ.setdefault("CRMTG_SKIP_DOTENV", "1")
     os.environ.setdefault("CRMTG_EPHEMERAL_RUNTIME", "1")
     os.environ.setdefault("AIRTABLE_BG_SYNC", "0")
+    os.environ.setdefault("CRMTG_PUBLIC_AVATAR_FETCH", "0")
+    os.environ.setdefault("CRMTG_AI_COPILOT_LLM", "0")
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +27,8 @@ def _crmtg_ephemeral_runtime_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("CRMTG_SKIP_DOTENV", "1")
     monkeypatch.setenv("CRMTG_EPHEMERAL_RUNTIME", "1")
     monkeypatch.setenv("AIRTABLE_BG_SYNC", "0")
+    monkeypatch.setenv("CRMTG_PUBLIC_AVATAR_FETCH", "0")
+    monkeypatch.setenv("CRMTG_AI_COPILOT_LLM", "0")
     monkeypatch.setenv("LEADGEN_STATE_DIR", str(tmp_path / "_default_leadgen_state"))
     monkeypatch.setenv("LEADGEN_CONFIG_PATH", str(tmp_path / "_default_leadgen_config.json"))
 

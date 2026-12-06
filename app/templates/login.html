@@ -49,59 +49,22 @@
       </div>
 
       <div id="pane-login" class="auth-tab-pane stack">
-        <form id="login-page-form" class="stack">
-          <label class="auth-field-label" for="login-password">Пароль или быстрый PIN
-            <input id="login-password" class="auth-input" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль или PIN доступа" value="" required autofocus>
+        <form id="login-page-form" class="crm-auth-form stack">
+          <label class="auth-field-label" for="login-username">Логин
+            <input id="login-username" class="auth-input" name="username" type="text" autocomplete="username" placeholder="Введите логин" value="" required autofocus>
+          </label>
+          <label class="auth-field-label" for="login-password">Пароль
+            <input id="login-password" class="auth-input" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль" value="" required>
           </label>
 
           <div class="row auth-submit-row">
-            <button type="submit" id="login-submit-btn" class="btn primary auth-submit-btn">Войти в SoftUGC</button>
+            <button type="submit" id="login-submit-btn" class="btn primary auth-submit-btn">Войти</button>
             <button type="button" id="login-logout-btn" class="btn ghost sm" hidden>Выйти</button>
           </div>
-
-          <details class="login-advanced-toggle">
-            <summary>Войти по логину сотрудника</summary>
-            <div class="stack auth-advanced-body">
-              <label class="auth-field-label" for="login-username">Логин сотрудника
-                <input id="login-username" class="auth-input" name="username" type="text" autocomplete="username" placeholder="tim, vlad или operator (необязательно)" value="">
-              </label>
-              <div class="auth-presets-grid">
-                <button type="button" class="auth-preset-card" data-preset-user="tim">
-                  <div class="auth-preset-top">
-                    <strong>Тимофей</strong>
-                    <span class="badge b-won">Admin</span>
-                  </div>
-                  <code>@tim</code>
-                </button>
-                <button type="button" class="auth-preset-card" data-preset-user="vlad">
-                  <div class="auth-preset-top">
-                    <strong>Влад</strong>
-                    <span class="badge b-talk">Sales</span>
-                  </div>
-                  <code>@vlad</code>
-                </button>
-                <button type="button" class="auth-preset-card" data-preset-user="operator">
-                  <div class="auth-preset-top">
-                    <strong>Оператор</strong>
-                    <span class="badge b-new">Outreach</span>
-                  </div>
-                  <code>@operator</code>
-                </button>
-              </div>
-            </div>
-          </details>
         </form>
       </div>
 
       <p id="auth-status-msg" class="msg auth-status-msg" role="status" hidden></p>
-
-      <div id="auth-users-card" class="surface-subcard stack" hidden>
-        <div class="subcard-head">
-          <span class="steps-caption">АКТИВНЫЕ ПРОФИЛИ ВОРКСПЕЙСА:</span>
-          <span id="auth-users-count" class="badge b-ok">0 акк.</span>
-        </div>
-        <div id="auth-users-list" class="auth-users-list"></div>
-      </div>
     </section>
   </main>
 
@@ -198,28 +161,14 @@
         }
       }
 
-      document.querySelectorAll("[data-preset-user]").forEach((card) => {
-        card.addEventListener("click", () => {
-          const u = card.getAttribute("data-preset-user") || "";
-          const uInput = document.getElementById("login-username");
-          const pInput = document.getElementById("login-password");
-          if (uInput) uInput.value = u;
-          if (pInput) {
-            pInput.value = "";
-            pInput.focus();
-          }
-          showMsg("", false);
-        });
-      });
-
       const loginForm = document.querySelector("#login-page-form");
       if (loginForm) {
         loginForm.addEventListener("submit", (e) => {
           e.preventDefault();
           const u = document.getElementById("login-username")?.value.trim() || "";
           const p = document.getElementById("login-password")?.value || "";
-          if (!p) {
-            showMsg("Введите пароль или PIN доступа", true);
+          if (!u || !p) {
+            showMsg("Введите логин и пароль", true);
             return;
           }
           doLogin(u, p);

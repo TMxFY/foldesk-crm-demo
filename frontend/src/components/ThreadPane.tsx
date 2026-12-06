@@ -59,6 +59,7 @@ import {
   normalizeDialogStamp,
   normalizeProvider,
   renderSnippetTemplate,
+  resolveDialogAvatarSrc,
   resolveSenderAccountMeta,
 } from "../utils/format";
 import { readDraft, writeDraft } from "../utils/drafts";
@@ -200,7 +201,7 @@ export interface ThreadPaneProps {
 }
 
 const VIDEO_STATUS_OPTIONS = [
-  { key: "none", label: "Не задано", color: "#6C727F" },
+  { key: "none", label: "Видосы: —", color: "#6C727F" },
   { key: "waiting_videos", label: "Ждёт видосы", color: "#E5B842" },
   { key: "videos_sent", label: "Видосы отпр.", color: "#30D158" },
   { key: "videos_silent_24h", label: "Тишина >24ч", color: "#FF453A" },
@@ -1718,7 +1719,7 @@ export function ThreadPane({
                   onClick={onOpenFullProfile}
                 >
                   <PeerAvatar
-                    src={selectedDialog.avatar_url || `/api/dialogs/${selectedDialog.id}/avatar`}
+                    src={resolveDialogAvatarSrc(selectedDialog)}
                     name={contactName}
                     online={Boolean(extDialog?.online)}
                   />

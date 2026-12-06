@@ -415,17 +415,29 @@ def completions_url(model: str, base: str | None = None) -> str:
     return f"{eff_base}/chat/completions"
 
 
-def chat(messages: list[dict], *, max_tokens: int = 400, temperature: float = 0.4,
-         timeout: int = 45) -> str:
-    """One completion. Walks the model ladder when the current model is down."""
+def chat_with_model(
+    messages: list[dict],
+    *,
+    max_tokens: int = 400,
+    temperature: float = 0.4,
+    timeout: int = 45,
+    preferred_model: str | None = None,
+    deadline_cap: float | None = None,
+) -> tuple[str, str]:
+    """One completion returning `(content, model_used)` across the model ladder."""
     key, base = endpoint()
     if not key:
         raise RuntimeError("LLM API key (RELAYFAST_API_KEY / LLM_API_KEY) not set")
     ctx = _ssl_context()
     last = "LLM failed"
-    deadline = time.monotonic() + max(float(timeout), 90.0)
+    total_cap = (
+        max(float(timeout), 90.0)
+        if deadline_cap is None
+        else max(float(timeout), float(deadline_cap))
+    )
+    deadline = time.monotonic() + total_cap
     kie_mode = _kie_mode_for_base(base)
-    for idx, model in enumerate(chain()):
+    for idx, model in enumerate(chain(preferred_model)):
         rem = deadline - time.monotonic()
         if idx > 0 and rem <= 1.5:
             break
@@ -457,7 +469,7 @@ def chat(messages: list[dict], *, max_tokens: int = 400, temperature: float = 0.
                 if note_failure(model, 0, ""):
                     continue
                 raise RuntimeError(last)
-            return content
+            return content, req_model
         except GatewayResponseError as exc:
             last = f"{req_model} {exc.status_code}"
             if note_failure(model, exc.status_code, exc.body):
@@ -476,6 +488,18 @@ def chat(messages: list[dict], *, max_tokens: int = 400, temperature: float = 0.
                 continue
             raise
     raise RuntimeError(last)
+
+
+def chat(messages: list[dict], *, max_tokens: int = 400, temperature: float = 0.4,
+         timeout: int = 45) -> str:
+    """One completion. Walks the model ladder when the current model is down."""
+    content, _model = chat_with_model(
+        messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        timeout=timeout,
+    )
+    return content
 
 
 def probe_llm_health(timeout: int = 12, *, max_models: int = 8) -> tuple[bool, str]:
