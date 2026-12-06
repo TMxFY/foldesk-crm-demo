@@ -332,3 +332,64 @@ def test_standalone_outreacher_spreadsheet_checkboxes_dropdowns_and_json_roundtr
     assert has_dropdown
     assert "=$A2=TRUE" in cf_formulas
     assert '=OR($B2="Отказ",$B2="Не ЦА")' in cf_formulas
+
+
+def test_verify_candidates_salvages_truncated_json_and_splits_failed_batch() -> None:
+    cands = [
+        {
+            "cand_id": f"c{i}",
+            "channel": "X",
+            "channel_rank": 1,
+            "role_rank": 0,
+            "geo": "Global",
+            "company": f"Brand{i}",
+            "domain": f"brand{i}.com",
+            "website": f"https://brand{i}.com",
+            "person_name": "Alex Founder",
+            "role": "Founder",
+            "email": "",
+            "contact_url": f"https://x.com/brand{i}",
+            "source": "meta_ads",
+            "niche": "D2C",
+            "description": "Consumer skincare brand",
+        }
+        for i in range(1, 5)
+    ]
+
+    calls: list[list[str]] = []
+
+    def flaky_llm(messages, **_kw):
+        items = json.loads(messages[1]["content"].split("Verify these candidates:\n", 1)[1])
+        ids = [it["cand_id"] for it in items]
+        calls.append(ids)
+        if ids == ["c1", "c2", "c3", "c4"]:
+            # Truncated JSON array containing complete c1 + c2 and a cut-off c3 tail
+            truncated = (
+                '[{"cand_id":"c1","is_real_icp":true,"tier":"Tier-1","category":"D2C / E-com","why_icp":"Skincare D2C","first_touch":"Hey, saw Brand1. SoftUGC runs AI short-form on our owned account network (183.5M views in 90 days, zero shoots, 13-40x cheaper than clippers). Want to see 3 demo reels for Brand1?"},'
+                '{"cand_id":"c2","is_real_icp":false,"reject_reason":"Not consumer ICP","tier":"","category":"","why_icp":"","first_touch":""},'
+                '{"cand_id":"c3","is_real_icp":true,"first_touch":"unterminated string cut off'
+            )
+            return truncated, "mock-trunc"
+        # Retry on missing subset ['c3', 'c4'] succeeds cleanly
+        return (
+            json.dumps(
+                [
+                    {
+                        "cand_id": cid,
+                        "is_real_icp": True,
+                        "tier": "Tier-2",
+                        "category": "D2C / E-com",
+                        "why_icp": "D2C бренд",
+                        "first_touch": f"Hey, saw {cid}. SoftUGC runs AI short-form on our owned account network (183.5M views in 90 days, zero shoots, 13-40x cheaper than clippers). Want to see 3 demo reels for {cid}?",
+                    }
+                    for cid in ids
+                ]
+            ),
+            "mock-ok",
+        )
+
+    verified, rejected = exp.verify_candidates_with_llm(cands, batch_size=4, llm_chat_fn=flaky_llm)
+    assert calls == [["c1", "c2", "c3", "c4"], ["c3", "c4"]]
+    assert [v["cand_id"] for v in verified] == ["c1", "c3", "c4"]
+    assert len(rejected) == 1
+    assert rejected[0]["cand_id"] == "c2"
