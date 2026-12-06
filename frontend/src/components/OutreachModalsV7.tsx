@@ -197,7 +197,7 @@ export function hasLegacyBrand(text: string): boolean {
 }
 
 export function stepLabel(order: number, delayHours: number): string {
-  if (order <= 1) return "Step 1 (сразу, step == 0)";
+  if (order <= 1) return "Step 1 (сразу)";
   const days =
     delayHours >= 24 && delayHours % 24 === 0 ? `${delayHours / 24} дн.` : `${delayHours}ч`;
   return `Follow-up ${order - 1} (+${days} при тишине)`;
@@ -215,7 +215,7 @@ export function resolveCampaignSteps(
       {
         stepOrder: 1,
         delayHours: 0,
-        label: "Step 1 (сразу, step == 0)",
+        label: "Step 1 (сразу)",
         text: String(custom.step1 || custom.step1_text || ""),
       },
     ];
@@ -1416,7 +1416,7 @@ export function CampaignStudioModal({
               {loadingDetail ? <span className="status-chip-sm">Обновление…</span> : null}
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              Step 1 строго до Follow-up · Только свежие лиды (step == 0) · Бренд SoftUGC
+              Step 1 строго до Follow-up · Только свежие лиды · Бренд SoftUGC
             </div>
           </div>
           <button
@@ -1967,7 +1967,7 @@ export function RecipientImportModal({
               + Получатели · {campaign.name}
             </div>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              Добавление свежих лидов (current_step == 0) из CRM или CSV-таблицы
+              Добавление свежих лидов из CRM или CSV-таблицы
             </div>
           </div>
           <button type="button" className="btn-subtle" onClick={onClose} aria-label="Закрыть">

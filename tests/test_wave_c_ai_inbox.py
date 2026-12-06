@@ -8,10 +8,12 @@ import pytest
 
 from app.ai_inbox import (
     apply_intent_side_effects,
+    backfill_waiting_videos_from_inbox,
     classify_incoming_intent,
     ensure_ai_inbox_columns,
     find_hot_sla_breaches,
     generate_grounded_reply_draft,
+    generate_grounded_reply_draft_async,
     has_needy_language,
     maybe_auto_transcribe_message,
 )
@@ -880,4 +882,151 @@ def test_apply_incoming_auto_stt_local_media_url_fallback_and_live_cache(tmp_pat
     assert nokey_payload is not None
     assert dl_called_no_key is False
     assert "media_bytes" not in nokey_payload
+    conn.close()
+
+
+def test_demo_request_auto_marks_waiting_videos_and_backfill(tmp_path: Path):
+    conn = connect(tmp_path / "waiting_videos.db")
+    init_db(conn)
+    ensure_ai_inbox_columns(conn)
+    acc_id = _seed_account(conn)
+    now = utc_now()
+
+    assert classify_incoming_intent("SEND proof pls")["intent"] == "demo_request"
+    assert classify_incoming_intent("скинь примеры видео")["intent"] == "demo_request"
+
+    # 1. Open lead with video_status='none' -> auto-marked 'waiting_videos'
+    lead_open = _seed_lead(conn, acc_id, tg_uid=9501, username="vid_open", name="Open Lead", status="talking")
+    d_open = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9501, 'vid_open', 'Open Lead', ?, 1, ?, 'SEND proof pls', ?, ?)
+        """,
+        (acc_id, lead_open, now, now, now),
+    ).lastrowid
+
+    # 2. Lead already at 'videos_sent' -> MUST NOT revert to 'waiting_videos'
+    lead_sent = _seed_lead(conn, acc_id, tg_uid=9502, username="vid_sent", name="Sent Lead", status="talking")
+    conn.execute("UPDATE leads SET video_status = 'videos_sent' WHERE id = ?", (lead_sent,))
+    d_sent = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9502, 'vid_sent', 'Sent Lead', ?, 1, ?, 'send demo videos', ?, ?)
+        """,
+        (acc_id, lead_sent, now, now, now),
+    ).lastrowid
+
+    # 3. Closed won lead -> MUST NOT mark 'waiting_videos'
+    lead_won = _seed_lead(conn, acc_id, tg_uid=9503, username="vid_won", name="Won Lead", status="won")
+    d_won = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9503, 'vid_won', 'Won Lead', ?, 1, ?, 'send examples?', ?, ?)
+        """,
+        (acc_id, lead_won, now, now, now),
+    ).lastrowid
+
+    # 4. Backfill candidate (open dialog with unread/inbound full message in messages table)
+    lead_bf = _seed_lead(conn, acc_id, tg_uid=9504, username="vid_bf", name="Backfill Lead", status="waiting")
+    d_bf = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9504, 'vid_bf', 'Backfill Lead', ?, 1, ?, 'ok', ?, ?)
+        """,
+        (acc_id, lead_bf, now, now, now),
+    ).lastrowid
+    conn.execute(
+        """
+        INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
+        VALUES (?, 1, 'in', 'Could you скинь примеры видео по бьюти?', ?, ?, ?)
+        """,
+        (d_bf, now, now, now),
+    )
+    conn.commit()
+
+    r1 = apply_intent_side_effects(conn, int(d_open), classify_incoming_intent("SEND proof pls"))
+    assert r1["intent"] == "demo_request"
+    assert r1["waiting_videos_marked"] is True
+    assert conn.execute("SELECT video_status FROM leads WHERE id = ?", (lead_open,)).fetchone()[0] == "waiting_videos"
+
+    r2 = apply_intent_side_effects(conn, int(d_sent), classify_incoming_intent("send demo videos"))
+    assert r2["waiting_videos_marked"] is False
+    assert conn.execute("SELECT video_status FROM leads WHERE id = ?", (lead_sent,)).fetchone()[0] == "videos_sent"
+
+    r3 = apply_intent_side_effects(conn, int(d_won), classify_incoming_intent("send examples?"))
+    assert r3["waiting_videos_marked"] is False
+    assert (conn.execute("SELECT video_status FROM leads WHERE id = ?", (lead_won,)).fetchone()[0] or "none") == "none"
+
+    bf = backfill_waiting_videos_from_inbox(conn)
+    assert bf["marked"] == 1
+    assert conn.execute("SELECT video_status FROM leads WHERE id = ?", (lead_bf,)).fetchone()[0] == "waiting_videos"
+    conn.close()
+
+
+def test_async_copilot_relayfast_integration_and_guardrail_fallback(tmp_path: Path, monkeypatch):
+    import asyncio
+    from leadgen import relay_route
+
+    conn = connect(tmp_path / "async_copilot.db")
+    init_db(conn)
+    ensure_ai_inbox_columns(conn)
+    acc_id = _seed_account(conn)
+    lead_id = _seed_lead(conn, acc_id, tg_uid=9601, username="async_lead", name="Sarah", status="talking", company="LuminSkin")
+    now = utc_now()
+    dlg_id = conn.execute(
+        """
+        INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, lead_id, last_from_peer, ai_intent, last_message_at, last_message_preview, created_at, updated_at)
+        VALUES (?, 'user', 9601, 'async_lead', 'Sarah', ?, 1, 'demo_request', ?, 'SEND proof pls', ?, ?)
+        """,
+        (acc_id, lead_id, now, now, now),
+    ).lastrowid
+    conn.execute(
+        """
+        INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
+        VALUES (?, 1, 'in', 'SEND proof pls', ?, ?, ?)
+        """,
+        (dlg_id, now, now, now),
+    )
+    conn.commit()
+
+    captured_kwargs: list[dict] = []
+
+    def _fake_chat(msgs, **kw):
+        captured_kwargs.append(dict(kw))
+        used = kw.get("preferred_model") or "claude-sonnet-5"
+        return ("Here are 3 clean SoftUGC skincare demos — Thu or Fri for a quick 15?", used)
+
+    monkeypatch.setenv("CRMTG_AI_COPILOT_LLM", "1")
+    monkeypatch.delenv("CRMTG_AI_COPILOT_MODEL", raising=False)
+    monkeypatch.setattr(relay_route, "has_llm_api_key", lambda: True)
+    monkeypatch.setattr(relay_route, "chat_with_model", _fake_chat)
+
+    res_ok = asyncio.run(generate_grounded_reply_draft_async(conn, int(dlg_id), mode="the_go"))
+    assert res_ok["used_llm"] is True
+    assert res_ok["model"] == "claude-sonnet-5"
+    assert "SoftUGC" in res_ok["draft"]
+    assert "Thu or Fri" in res_ok["draft"]
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["timeout"] <= 8
+    assert captured_kwargs[0]["deadline_cap"] >= 24.0
+    assert captured_kwargs[0]["deadline_cap"] >= captured_kwargs[0]["timeout"] * 3
+    assert captured_kwargs[0]["preferred_model"] is None
+
+    monkeypatch.setenv("CRMTG_AI_COPILOT_MODEL", "claude-sonnet-5-5")
+    res_override = asyncio.run(generate_grounded_reply_draft_async(conn, int(dlg_id), mode="the_go"))
+    assert res_override["used_llm"] is True
+    assert res_override["model"] == "claude-sonnet-5-5"
+    assert captured_kwargs[-1]["preferred_model"] == "claude-sonnet-5-5"
+    monkeypatch.delenv("CRMTG_AI_COPILOT_MODEL", raising=False)
+
+    # If RelayFast raises, must fail-open to grounded SoftUGC template cleanly
+    def _boom(*_a, **_kw):
+        raise RuntimeError("relay_timeout")
+
+    monkeypatch.setattr(relay_route, "chat_with_model", _boom)
+    res_err = asyncio.run(generate_grounded_reply_draft_async(conn, int(dlg_id), mode="the_go"))
+    assert res_err["used_llm"] is False
+    assert res_err["model"] is None
+    assert "SoftUGC" in res_err["draft"]
+    assert "llm_error:RuntimeError" in res_err["warnings"]
     conn.close()

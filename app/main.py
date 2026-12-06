@@ -96,6 +96,7 @@ from app.inbox import (
     get_inbox_counts,
     get_thread,
     get_workspace_total_dialogs,
+    is_public_avatar_fetch_enabled,
     list_inbox,
     list_messages,
     list_unified_inbox,
@@ -109,8 +110,10 @@ from app.inbox import (
     send_dialog_media,
     send_reply,
     start_direct_dialog,
+    stop_avatar_warm_tasks,
     sync_inbox,
     transcribe_dialog_message_action,
+    warm_recent_dialog_avatars,
 )
 from app.folders import list_folders, pull_folders, sync_all_folders, sync_folder, update_folder
 from app.leads import (
@@ -180,7 +183,11 @@ from app.tg_interactions import (
 from app.views import list_views, save_view
 from app.snippets import create_snippet, delete_snippet, list_snippets
 from app.whatsapp_gateway import WhatsAppGateway
-from app.analytics import get_analytics_summary, get_deep_outreach_bucket
+from app.analytics import (
+    get_analytics_summary,
+    get_deep_outreach_bucket,
+    get_leadgen_daily_analytics,
+)
 
 from app.static_assets import compute_static_asset_version
 
@@ -2692,9 +2699,27 @@ async def start_connected_watches(app) -> None:
             _runtime_logger.exception(
                 "start_account_watch failed for account_id=%s during boot", row["id"]
             )
+    tg_gw = _resolve_app_gateway(app, "telegram")
+    if tg_gw is not None or is_public_avatar_fetch_enabled():
+        prev_warm = getattr(app.state, "avatar_warm_task", None)
+        if prev_warm is None or prev_warm.done():
+            app.state.avatar_warm_task = asyncio.create_task(
+                warm_recent_dialog_avatars(app.state.conn, tg_gw, limit=120, delay_sec=0.08)
+            )
 
 
 async def stop_inbox_watches(app) -> None:
+    warm_task = getattr(app.state, "avatar_warm_task", None)
+    if warm_task is not None and not warm_task.done():
+        warm_task.cancel()
+        try:
+            await warm_task
+        except asyncio.CancelledError:
+            _runtime_logger.debug("avatar_warm_task cancelled on shutdown")
+        except Exception as exc:
+            _runtime_logger.debug("avatar_warm_task stop failed: %s", exc)
+    app.state.avatar_warm_task = None
+    await stop_avatar_warm_tasks()
     tasks = list(app.state.inbox_tasks.values())
     for task in tasks:
         task.cancel()
@@ -3299,6 +3324,17 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
             schedule_cloud_backup(app, delay_seconds=3.0)
         await start_airtable_sync_loop(app)
+        if not ephemeral and is_public_avatar_fetch_enabled():
+            prev_warm = getattr(app.state, "avatar_warm_task", None)
+            if prev_warm is None or prev_warm.done():
+                app.state.avatar_warm_task = asyncio.create_task(
+                    warm_recent_dialog_avatars(
+                        app.state.conn,
+                        _resolve_app_gateway(app, "telegram"),
+                        limit=120,
+                        delay_sec=0.08,
+                    )
+                )
         try:
             yield
         finally:
@@ -5859,6 +5895,9 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             return _wave_c_module_unavailable(
                 "app.ai_inbox", "generate_grounded_reply_draft"
             )
+        async_draft_fn = getattr(ai_inbox_mod, "generate_grounded_reply_draft_async", None)
+        if callable(async_draft_fn):
+            return await _call_async(async_draft_fn, conn, int(dialog_id), mode=mode)
         draft_fn = getattr(ai_inbox_mod, "generate_grounded_reply_draft", None)
         if not callable(draft_fn):
             return _wave_c_module_unavailable(
@@ -6286,7 +6325,13 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         action = str(body.action if body is not None else "typing").strip().lower() or "typing"
         with locked_conn(conn):
             dialog, account, peer_target = _resolve_dialog_and_peer(conn, dialog_id)
-        gateway = _resolve_dialog_gateway(dialog_id, request)
+        try:
+            gateway = _resolve_dialog_gateway(dialog_id, request)
+        except HTTPException as exc:
+            if exc.status_code in (400, 409, 503):
+                gateway = None
+            else:
+                raise
         if gateway is not None and hasattr(gateway, "send_typing_action") and account.get("status") == "connected":
             try:
                 await gateway.send_typing_action(account["session_path"], peer_target, action=action)
@@ -6812,6 +6857,10 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             cache.pop(k, None)
         cache[cache_key] = (now_mono, payload)
         return payload
+
+    @app.get("/api/analytics/leadgen-daily")
+    def analytics_leadgen_daily(request: Request, period: str = "30d"):
+        return _call(get_leadgen_daily_analytics, request.app.state.conn, period=period)
 
     @app.get("/api/analytics/deep-outreach")
     def analytics_deep_outreach(

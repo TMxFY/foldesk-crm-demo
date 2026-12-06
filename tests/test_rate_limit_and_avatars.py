@@ -609,6 +609,100 @@ def test_avatar_atomic_temp_write_and_cache_control_tiers(tmp_path, monkeypatch)
     assert "alice_handle" in gw.seen_targets
 
 
+def test_warm_recent_dialog_avatars_skips_cached_and_respects_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(inbox_mod, "INBOX_MEDIA_DIR", tmp_path / "inbox_media")
+    avatars_dir = tmp_path / "inbox_media" / "avatars"
+    avatars_dir.mkdir(parents=True, exist_ok=True)
+    conn = connect(tmp_path / "avatars_warm.db")
+    init_db(conn)
+    acc_id = conn.execute(
+        """
+        INSERT INTO accounts (phone, session_path, status, created_at, provider, health)
+        VALUES ('+15553334444', 'data/sessions/real_warm.session', 'connected', '2026-01-01T00:00:00', 'telegram', 'active')
+        """
+    ).lastrowid
+
+    # Add 1 synthetic peer (900000..999999) to verify synthetic dialogs are skipped
+    dids = []
+    for idx in range(5):
+        did = conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_type, peer_id, username, title, is_group,
+                unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+                created_at, updated_at
+            ) VALUES (?, 'user', ?, ?, ?, 0, ?, ?, 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+            """,
+            (
+                acc_id,
+                8100000 + idx,
+                f"warm_user_{idx}",
+                f"Warm User {idx}",
+                1 if idx in (1, 2, 3, 4) else 0,
+                f"2026-12-0{idx + 1}T10:00:00",
+            ),
+        ).lastrowid
+        dids.append(did)
+    conn.execute(
+        """
+        INSERT INTO dialogs (
+            account_id, peer_type, peer_id, username, title, is_group,
+            unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+            created_at, updated_at
+        ) VALUES (?, 'user', 910555, 'synth_user', 'Synth User', 0, 1, '2026-12-09T10:00:00', 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+        """,
+        (acc_id,),
+    )
+    conn.commit()
+
+    # Pre-populate dialog 4 with cached .jpg and dialog 3 with fresh .none marker
+    (avatars_dir / f"dialog_{dids[4]}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"X" * 128)
+    (avatars_dir / f"dialog_{dids[3]}.none").write_bytes(b"0")
+
+    gw = _SlowAvatarGateway(delay=0.0, succeed=True)
+    gw_seen: list[int] = []
+    orig_dl = gw.download_profile_photo
+
+    async def _tracked_dl(session_path: str, peer_id, dest_path: str):
+        gw_seen.append(int(peer_id))
+        return await orig_dl(session_path, peer_id, dest_path)
+
+    gw.download_profile_photo = _tracked_dl
+
+    warmed = asyncio.run(
+        inbox_mod.warm_recent_dialog_avatars(conn, gw, limit=2, delay_sec=0.0)
+    )
+    assert warmed == 2
+    # Skipped synthetic 910555, cached[4] & miss-marked[3]; warmed top 2 uncached unread dialogs (idx 2, idx 1)
+    assert set(gw_seen) == {8100001, 8100002}
+    assert (avatars_dir / f"dialog_{dids[1]}.jpg").exists()
+    assert (avatars_dir / f"dialog_{dids[2]}.jpg").exists()
+    assert not (avatars_dir / f"dialog_{dids[0]}.jpg").exists()
+
+    # list_unified_inbox surfaces cached / missing avatar flags accurately
+    listed = inbox_mod.list_unified_inbox(conn, crm_only=False, limit=10)
+    by_id = {int(row["id"]): row for row in listed}
+    assert by_id[dids[4]]["avatar_cached"] is True and by_id[dids[4]]["avatar_missing"] is False
+    assert by_id[dids[3]]["avatar_cached"] is False and by_id[dids[3]]["avatar_missing"] is True
+    assert by_id[dids[1]]["avatar_cached"] is True
+
+    # stop_avatar_warm_tasks clears queued background warmers before gateway teardown
+    gw_stop = _SlowAvatarGateway(delay=0.0, succeed=True)
+
+    async def _run_stop_check():
+        loop = asyncio.get_running_loop()
+        cd_key = (inbox_mod._avatar_cache_scope(conn, gw_stop), int(dids[0]))
+        inbox_mod._enqueue_avatar_warm(conn, dids[0], gw_stop, cd_key)
+        assert inbox_mod._AVATAR_LOOP_WARM_QUEUES.get(loop)
+        await inbox_mod.stop_avatar_warm_tasks()
+        assert not inbox_mod._AVATAR_LOOP_WARM_QUEUES.get(loop)
+        assert loop not in inbox_mod._AVATAR_LOOP_WARM_TASKS
+        await asyncio.sleep(0.05)
+
+    asyncio.run(_run_stop_check())
+    assert gw_stop.calls == 0
+
+
 def test_telethon_gateway_open_cancellation_disconnects_and_drops_zombie_client(
     monkeypatch,
 ):
@@ -713,5 +807,259 @@ def test_file_db_wal_cloud_backup_toggle_and_auth_conn_shutdown(tmp_path, monkey
         assert client.get("/api/leads", headers=proxy_headers).status_code == 200
         assert getattr(app.state, "_auth_conn", None) is not None
     assert getattr(app.state, "_auth_conn", None) is None
+
+
+def test_extract_tme_photo_url_validation():
+    telesco = "https://cdn4.telesco.pe/file/AbCdEf123456.jpg"
+    html_ok = f'<div class="tgme_page_photo"><img class="tgme_page_photo_image" src="{telesco}"></div>'
+    html_rev = f'<img alt="x" src="{telesco}" class="other tgme_page_photo_image" />'
+    html_logo = '<img class="tgme_page_photo_image" src="https://telegram.org/img/t_logo_2x.png">'
+    html_evil = '<img class="tgme_page_photo_image" src="https://evil.example.com/pwn.jpg">'
+    html_http = '<img class="tgme_page_photo_image" src="http://cdn4.telesco.pe/file/x.jpg">'
+
+    assert inbox_mod._extract_tme_photo_url(html_ok) == telesco
+    assert inbox_mod._extract_tme_photo_url(html_rev) == telesco
+    assert inbox_mod._extract_tme_photo_url(html_logo) is None
+    assert inbox_mod._extract_tme_photo_url(html_evil) is None
+    assert inbox_mod._extract_tme_photo_url(html_http) is None
+
+
+def test_public_tme_avatar_fallback_and_busy_gateway_enqueue(tmp_path, monkeypatch):
+    monkeypatch.setattr(inbox_mod, "INBOX_MEDIA_DIR", tmp_path / "inbox_media")
+    inbox_mod._AVATAR_ERROR_COOLDOWN_UNTIL.clear()
+    inbox_mod._PUBLIC_AVATAR_MISS_UNTIL.clear()
+
+    conn = connect(tmp_path / "avatars_public.db")
+    init_db(conn)
+    acc_frozen = conn.execute(
+        """
+        INSERT INTO accounts (phone, session_path, status, created_at, provider, health)
+        VALUES ('+15550001111', 'data/sessions/frozen_pub.session', 'connected', '2026-01-01T00:00:00', 'telegram', 'frozen')
+        """
+    ).lastrowid
+    did_photo = conn.execute(
+        """
+        INSERT INTO dialogs (
+            account_id, peer_type, peer_id, username, title, is_group,
+            unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+            created_at, updated_at
+        ) VALUES (?, 'user', 9001001, 'laime_pub', 'Laime Pub', 0, 1, '2026-12-04T10:00:00', 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+        """,
+        (acc_frozen,),
+    ).lastrowid
+    did_empty = conn.execute(
+        """
+        INSERT INTO dialogs (
+            account_id, peer_type, peer_id, username, title, is_group,
+            unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+            created_at, updated_at
+        ) VALUES (?, 'user', 9001002, 'empty_pub', 'Empty Pub', 0, 1, '2026-12-04T09:00:00', 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+        """,
+        (acc_frozen,),
+    ).lastrowid
+    acc_active = conn.execute(
+        """
+        INSERT INTO accounts (phone, session_path, status, created_at, provider, health)
+        VALUES ('+15550002222', 'data/sessions/active_busy.session', 'connected', '2026-01-01T00:00:00', 'telegram', 'active')
+        """
+    ).lastrowid
+    did_busy = conn.execute(
+        """
+        INSERT INTO dialogs (
+            account_id, peer_type, peer_id, username, title, is_group,
+            unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+            created_at, updated_at
+        ) VALUES (?, 'user', 9001003, 'busy_fallback', 'Busy Fallback', 0, 1, '2026-12-04T08:00:00', 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+        """,
+        (acc_active,),
+    ).lastrowid
+    conn.commit()
+
+    fake_jpeg = b"\xff\xd8\xff\xe0MOCK_PUB_TG_PHOTO_" * 10
+    cdn_url = "https://cdn4.telesco.pe/file/mock_avatar_123.jpg"
+
+    class _FakeResp:
+        def __init__(self, status_code: int, *, text: str = "", content: bytes = b""):
+            self.status_code = status_code
+            self.text = text
+            self.content = content
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str):
+            if url == "https://t.me/laime_pub" or url == "https://t.me/busy_fallback":
+                return _FakeResp(
+                    200,
+                    text=f'<img class="tgme_page_photo_image" src="{cdn_url}">',
+                )
+            if url == "https://t.me/empty_pub":
+                return _FakeResp(200, text='<meta property="og:image" content="https://telegram.org/img/t_logo_2x.png">')
+            if url == cdn_url:
+                return _FakeResp(200, content=fake_jpeg)
+            return _FakeResp(404)
+
+    monkeypatch.setattr(inbox_mod.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setenv("CRMTG_PUBLIC_AVATAR_FETCH", "force")
+
+    async def _run_public():
+        # 1. gateway=None on frozen account -> downloads JPEG from t.me and caches on disk
+        body, mime, cc = await inbox_mod.get_dialog_avatar_with_cache(conn, did_photo, gateway=None)
+        assert mime == "image/jpeg"
+        assert cc == "private, max-age=3600"
+        assert body == fake_jpeg
+        cached_file = tmp_path / "inbox_media" / "avatars" / f"dialog_{did_photo}.jpg"
+        assert cached_file.exists() and cached_file.read_bytes() == fake_jpeg
+
+        # 2. Public t.me without photo -> SVG fallback WITHOUT creating .none on disk
+        body_e, mime_e, cc_e = await inbox_mod.get_dialog_avatar_with_cache(conn, did_empty, gateway=None)
+        assert mime_e == "image/svg+xml"
+        assert b"<svg" in body_e
+        assert not (tmp_path / "inbox_media" / "avatars" / f"dialog_{did_empty}.none").exists()
+
+        # 3. Busy gateway falls back to public t.me
+        class _BusyGateway(FakeGateway):
+            def get_avatar_outcome(self, session_path: str, peer_id: int | str) -> str:
+                return "busy"
+
+            async def download_profile_photo(self, session_path: str, peer_id: int | str, dest_path: str):
+                return None
+
+        busy_gw = _BusyGateway()
+        body_b, mime_b, _ = await inbox_mod.get_dialog_avatar_with_cache(conn, did_busy, gateway=busy_gw)
+        assert mime_b == "image/jpeg"
+        assert body_b == fake_jpeg
+
+        # 4. When public fetch is disabled and gateway returns outcome='busy', item is enqueued to warm queue
+        did_busy_only = conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_type, peer_id, username, title, is_group,
+                unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+                created_at, updated_at
+            ) VALUES (?, 'user', 9001004, 'busy_only', 'Busy Only', 0, 1, '2026-12-04T07:00:00', 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+            """,
+            (acc_active,),
+        ).lastrowid
+        conn.commit()
+        monkeypatch.setenv("CRMTG_PUBLIC_AVATAR_FETCH", "0")
+        loop = asyncio.get_running_loop()
+        q_before = list(inbox_mod._AVATAR_LOOP_WARM_QUEUES.get(loop) or [])
+        body_q, mime_q, cc_q = await inbox_mod.get_dialog_avatar_with_cache(conn, did_busy_only, gateway=busy_gw)
+        assert mime_q == "image/svg+xml"
+        assert cc_q == "private, no-store"
+        q_after = list(inbox_mod._AVATAR_LOOP_WARM_QUEUES.get(loop) or [])
+        assert len(q_after) == len(q_before) + 1
+        assert any(int(item[1]) == int(did_busy_only) for item in q_after)
+        await inbox_mod.stop_avatar_warm_tasks()
+
+    asyncio.run(_run_public())
+
+
+def test_public_live_avatar_overflow_enqueues_without_stalling_browser_sockets(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(inbox_mod, "INBOX_MEDIA_DIR", tmp_path / "inbox_media")
+    inbox_mod._AVATAR_ERROR_COOLDOWN_UNTIL.clear()
+    inbox_mod._PUBLIC_AVATAR_MISS_UNTIL.clear()
+
+    conn = connect(tmp_path / "avatars_live_overflow.db")
+    init_db(conn)
+    acc_id = conn.execute(
+        """
+        INSERT INTO accounts (phone, session_path, status, created_at, provider, health)
+        VALUES ('+15550003333', 'data/sessions/live_overflow.session', 'connected', '2026-01-01T00:00:00', 'telegram', 'frozen')
+        """
+    ).lastrowid
+    dids = []
+    for idx in range(6):
+        did = conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_type, peer_id, username, title, is_group,
+                unread_count, last_message_at, last_message_preview, last_from_peer, muted,
+                created_at, updated_at
+            ) VALUES (?, 'user', ?, ?, ?, 0, 1, '2026-12-04T10:00:00', 'hi', 1, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+            """,
+            (acc_id, 9002000 + idx, f"slow_pub_{idx}", f"Slow Pub {idx}"),
+        ).lastrowid
+        dids.append(did)
+    conn.commit()
+
+    active_gets = 0
+    max_active_gets = 0
+    cdn_url = "https://cdn4.telesco.pe/file/slow_ok.jpg"
+    fake_jpeg = b"\xff\xd8\xff\xe0SLOW_PUB_PHOTO_" * 10
+    enqueued_dids: list[int] = []
+    orig_enqueue = inbox_mod._enqueue_avatar_warm
+
+    def _spy_enqueue(conn_arg, did_arg, gw_arg, cd_key_arg):
+        if did_arg is not None:
+            enqueued_dids.append(int(did_arg))
+        return orig_enqueue(conn_arg, did_arg, gw_arg, cd_key_arg)
+
+    monkeypatch.setattr(inbox_mod, "_enqueue_avatar_warm", _spy_enqueue)
+
+    class _SlowResp:
+        def __init__(self, status_code: int, *, text: str = "", content: bytes = b""):
+            self.status_code = status_code
+            self.text = text
+            self.content = content
+
+    class _SlowAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url: str):
+            nonlocal active_gets, max_active_gets
+            if url.startswith("https://t.me/"):
+                active_gets += 1
+                max_active_gets = max(max_active_gets, active_gets)
+                try:
+                    await asyncio.sleep(0.22)
+                    return _SlowResp(200, text=f'<img class="tgme_page_photo_image" src="{cdn_url}">')
+                finally:
+                    active_gets -= 1
+            return _SlowResp(200, content=fake_jpeg)
+
+    monkeypatch.setattr(inbox_mod.httpx, "AsyncClient", _SlowAsyncClient)
+    monkeypatch.setenv("CRMTG_PUBLIC_AVATAR_FETCH", "force")
+
+    async def _run():
+        started = time.monotonic()
+        results = await asyncio.gather(
+            *(
+                inbox_mod.get_dialog_avatar_with_cache(
+                    conn, did, gateway=None, _allow_bg_warm=True
+                )
+                for did in dids
+            )
+        )
+        elapsed = time.monotonic() - started
+        await inbox_mod.stop_avatar_warm_tasks()
+        return results, elapsed
+
+    results, elapsed = asyncio.run(_run())
+    # Up to 2 live in-request fetches + at most 1 background warmer item in-flight after 0.08s
+    assert max_active_gets <= 3, f"Expected bounded concurrent fetches <= 3, got {max_active_gets}"
+    assert elapsed < 0.6, f"Live overflow burst took {elapsed:.2f}s (should fail-open fast)"
+    svg_overflow = [r for r in results if r[1] == "image/svg+xml" and r[2] == "private, no-store"]
+    assert len(svg_overflow) >= 4
+    assert len(set(enqueued_dids)) >= 4
+
+
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import calendar
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -16,6 +17,7 @@ from app.db import (
     _ensure_column,
     as_dict,
     clean_tg_username_lookup,
+    locked_conn,
     sql_norm_tg_username_expr,
     utc_now,
 )
@@ -142,10 +144,12 @@ _BACK_FROM_VACATION_RE = re.compile(
 )
 
 _DEMO_REQUEST_RE = re.compile(
-    r"(?:\b(?:send|show|share|see|drop|link)\b.{0,35}\b(?:demo|demos|examples?|samples?|reels?|videos?|portfolio|cases?|case\s+stud(?:y|ies)|deck|work)\b|"
+    r"(?:\b(?:send|show|share|see|drop|link)\b.{0,35}\b(?:demo|demos|examples?|samples?|reels?|videos?|portfolio|cases?|case\s+stud(?:y|ies)|deck|work|proofs?)\b|"
+    r"\b(?:send|show|share)\s+proofs?\b|"
+    r"\b(?:examples?|demos?|samples?|videos?|reels?|proofs?)\s*\?|"
     r"\b(?:demo\s+reels?|3\s+demos?|video\s+examples?|case\s+studies|show\s+me|send\s+(?:it|them|over|the\s+examples?|demo|reels?))\b|"
     r"\b(?:want|would\s+like|can\s+i)\s+to\s+see\b|"
-    r"(?:пришл(?:и|ите)|скин(?:ь|ьте)|покаж(?:и|ите)|кидай(?:те)?|вышл(?:и|ите)).{0,35}(?:пример|ролик|видео|видос|демо|кейс|портфолио|рилс|работ|презентац|материал)|"
+    r"(?:есть|пришл(?:и|ите)|скин(?:ь|ьте)|покаж(?:и|ите)|кидай(?:те)?|вышл(?:и|ите)).{0,35}(?:пример\w*|ролик\w*|видео|видос\w*|демо|кейс\w*|портфолио|рилс\w*|работ\w*|презентац\w*|материал\w*|пруф\w*)|"
     r"(?:хочу|можно|интересно)\s+посмотреть.{0,30}(?:пример|демо|ролик|видос|кейс|портфолио|рилс)|"
     r"\b(?:портфолио|кейсы|примеры\s+работ|демо\s*рилс)\b)",
     re.IGNORECASE,
@@ -456,6 +460,7 @@ def ensure_ai_inbox_columns(conn: sqlite3.Connection | None) -> None:
                 ("snooze_until", "TEXT"),
                 ("snooze_cancel_on_reply", "INTEGER DEFAULT 1"),
                 ("do_not_contact", "INTEGER DEFAULT 0"),
+                ("video_status", "TEXT DEFAULT 'none'"),
             ):
                 if col not in have_l:
                     _ensure_column(conn, "leads", col, ddl)
@@ -719,6 +724,7 @@ def apply_intent_side_effects(
             "dnc_marked": False,
             "stopped_recipients": 0,
             "snooze_until": None,
+            "waiting_videos_marked": False,
             "lead_ids": [],
         }
 
@@ -736,6 +742,7 @@ def apply_intent_side_effects(
             "dnc_marked": False,
             "stopped_recipients": 0,
             "snooze_until": None,
+            "waiting_videos_marked": False,
             "lead_ids": [],
         }
 
@@ -762,6 +769,7 @@ def apply_intent_side_effects(
     dnc_marked = False
     stopped_recipients = 0
     snooze_until_set: str | None = None
+    waiting_videos_marked = False
 
     if intent == "not_interested":
         # Auto-stop all active outreach recipients (pending / in_progress) for this lead/peer
@@ -879,6 +887,37 @@ def apply_intent_side_effects(
                     now,
                 )
 
+    elif intent == "demo_request" and lead_ids and _table_exists(conn, "leads"):
+        for lid in lead_ids:
+            lrow = conn.execute(
+                "SELECT id, status, airtable_status, video_status FROM leads WHERE id = ?",
+                (lid,),
+            ).fetchone()
+            if lrow is None:
+                continue
+            if is_closed_lead_status(lrow["status"], lrow["airtable_status"]):
+                continue
+            cur_vs = str(lrow["video_status"] or "none").strip().lower()
+            if cur_vs not in ("", "none"):
+                continue
+            conn.execute(
+                "UPDATE leads SET video_status = 'waiting_videos', updated_at = ? WHERE id = ?",
+                (now, lid),
+            )
+            waiting_videos_marked = True
+            _record_event_quiet(
+                conn,
+                lid,
+                "auto_waiting_videos",
+                "Авто-очередь: клиент запросил видео/примеры (demo_request)",
+                {
+                    "dialog_id": did,
+                    "intent": intent,
+                    "confidence": confidence,
+                },
+                now,
+            )
+
     if commit:
         conn.commit()
 
@@ -892,8 +931,71 @@ def apply_intent_side_effects(
         "dnc_marked": dnc_marked,
         "stopped_recipients": stopped_recipients,
         "snooze_until": snooze_until_set,
+        "waiting_videos_marked": waiting_videos_marked,
         "lead_ids": lead_ids,
     }
+
+
+def backfill_waiting_videos_from_inbox(
+    conn: sqlite3.Connection,
+    *,
+    commit: bool = True,
+) -> dict[str, int]:
+    """Scan open inbound dialogs whose lead has no video_status and mark demo requests as waiting_videos."""
+    if _is_readonly_sqlite(conn) or not _table_exists(conn, "dialogs") or not _table_exists(conn, "leads"):
+        return {"scanned": 0, "marked": 0}
+    ensure_ai_inbox_columns(conn)
+    has_archived = "archived" in {r[1] for r in conn.execute("PRAGMA table_info(dialogs)").fetchall()}
+    archived_clause = "AND COALESCE(d.archived, 0) = 0" if has_archived else ""
+    rows = conn.execute(
+        f"""
+        SELECT d.id, d.last_message_preview, l.status AS lead_status, l.airtable_status AS lead_airtable_status
+        FROM dialogs d
+        JOIN leads l ON l.id = d.lead_id
+        WHERE d.peer_type = 'user'
+          AND COALESCE(d.is_group, 0) = 0
+          {archived_clause}
+          AND COALESCE(d.last_from_peer, 0) = 1
+          AND COALESCE(NULLIF(TRIM(l.video_status), ''), 'none') = 'none'
+        ORDER BY COALESCE(d.last_message_at, '') DESC, d.id DESC
+        """
+    ).fetchall()
+    has_messages = _table_exists(conn, "messages")
+    scanned = 0
+    marked = 0
+    for row in rows:
+        if is_closed_lead_status(row["lead_status"], row["lead_airtable_status"]):
+            continue
+        scanned += 1
+        did = int(row["id"])
+        text = ""
+        if has_messages:
+            m_row = conn.execute(
+                """
+                SELECT text, transcript_text
+                FROM messages
+                WHERE dialog_id = ? AND direction = 'in'
+                  AND COALESCE(deleted_at, '') = ''
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (did,),
+            ).fetchone()
+            if m_row is not None:
+                text = str(m_row["text"] or m_row["transcript_text"] or "").strip()
+        if not text:
+            text = str(row["last_message_preview"] or "").strip()
+        if not text:
+            continue
+        res = classify_incoming_intent(text)
+        if res.get("intent") != "demo_request":
+            continue
+        side = apply_intent_side_effects(conn, did, res, commit=False)
+        if side.get("waiting_videos_marked"):
+            marked += 1
+    if commit and conn.in_transaction:
+        conn.commit()
+    return {"scanned": scanned, "marked": marked}
 
 
 def maybe_auto_transcribe_message(
@@ -1289,14 +1391,50 @@ def _sanitize_reply_draft(
     return text.strip(), warnings
 
 
-def generate_grounded_reply_draft(
+def is_ai_copilot_llm_enabled() -> bool:
+    """Return True when live RelayFast draft generation is enabled for Inbox Copilot."""
+    raw = os.environ.get("CRMTG_AI_COPILOT_LLM", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def call_copilot_relayfast(
+    prompt: str,
+    *,
+    timeout: int = 7,
+    deadline_cap: float = 26.0,
+) -> dict[str, str]:
+    """Call RelayFast (claude-sonnet-5 with fallback ladder) for a single Inbox Copilot draft."""
+    from leadgen.relay_route import chat_with_model, has_llm_api_key
+
+    if not has_llm_api_key():
+        return {}
+    preferred_model = os.environ.get("CRMTG_AI_COPILOT_MODEL", "").strip() or None
+    content, model_used = chat_with_model(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "You are a senior SoftUGC B2B sales setter. "
+                    "Reply concisely with ONLY the DM message text."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        max_tokens=320,
+        temperature=0.4,
+        timeout=timeout,
+        preferred_model=preferred_model,
+        deadline_cap=max(float(deadline_cap), float(timeout) + 4.0),
+    )
+    return {"draft": str(content or "").strip(), "model": str(model_used or "")}
+
+
+def _prepare_grounded_reply_draft(
     conn: sqlite3.Connection,
     dialog_id: int,
     *,
     mode: str = "draft",
-    llm_fn=None,
 ) -> dict[str, Any]:
-    """Generate a Human-in-the-Loop grounded SoftUGC reply draft. NEVER sends."""
     clean_mode = str(mode or "draft").strip().lower()
     if clean_mode not in VALID_DRAFT_MODES:
         raise ValueError(f"Unsupported draft mode: {mode!r}")
@@ -1307,7 +1445,6 @@ def generate_grounded_reply_draft(
         raise LookupError("dialog")
     dlg = as_dict(dlg_row)
 
-    # Load lead profile
     lead_meta: dict[str, Any] = {}
     lead_ids = _resolve_dialog_lead_ids(conn, dlg)
     if lead_ids and _table_exists(conn, "leads"):
@@ -1321,7 +1458,6 @@ def generate_grounded_reply_draft(
     website = str(lead_meta.get("url") or lead_meta.get("company_domain") or "").strip()
     lead_source = str(lead_meta.get("lead_source") or "").strip()
 
-    # Load last 10 messages (including voice/video_note transcript_text!)
     recent_messages: list[dict[str, Any]] = []
     if _table_exists(conn, "messages"):
         msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
@@ -1343,7 +1479,6 @@ def generate_grounded_reply_draft(
         ).fetchall()
         recent_messages = [as_dict(r) for r in reversed(rows)]
 
-    # Build normalized conversation log including voice transcripts
     convo_lines: list[str] = []
     last_in_text = ""
     for m in recent_messages:
@@ -1384,59 +1519,138 @@ def generate_grounded_reply_draft(
         niche=niche,
         last_in_text=last_in_text,
     )
+    prompt = (
+        "You are a senior SoftUGC B2B setter drafting ONE short DM reply for human approval.\n"
+        "STRICT RULES:\n"
+        "- Brand is strictly SoftUGC.\n"
+        "- Follow @Dre_Ghost_ Anti-Needy & Sell-the-Call rules: NEVER use 'just checking in', "
+        "'would love to', 'no worries if not', or apologetic filler.\n"
+        "- NEVER dump a full price list or internal production cost in DM; sell a quick 15-min call.\n"
+        "- For mode='the_go', close assumptively with 'Thu or Fri for a quick 15?' (or Russian equivalent).\n"
+        f"- Language: {lang.upper()}\n"
+        f"- Mode: {clean_mode} | Detected Intent: {intent}\n"
+        f"- Lead Profile: name={lead_name or 'N/A'}, company={company or 'N/A'}, "
+        f"niche={niche or 'N/A'}, website={website or 'N/A'}, source={lead_source or 'N/A'}\n"
+        "- SoftUGC Verified Cases:\n  - " + "\n  - ".join(cases_bullets[:4]) + "\n"
+        "- Last 10 Messages (including voice transcripts):\n"
+        + ("\n".join(convo_lines) if convo_lines else "(no prior messages)")
+        + "\n\nReturn ONLY the reply text."
+    )
+    return {
+        "mode": clean_mode,
+        "intent": intent,
+        "lang": lang,
+        "fallback_draft": fallback_draft,
+        "prompt": prompt,
+    }
 
-    used_llm = False
+
+def _finalize_grounded_reply_draft(
+    ctx: dict[str, Any],
+    *,
+    llm_out: Any = None,
+    llm_model: str | None = None,
+    llm_attempted: bool = False,
+    llm_error: BaseException | None = None,
+) -> dict[str, Any]:
     warnings: list[str] = []
-    candidate_draft = fallback_draft
+    candidate_draft = ctx["fallback_draft"]
+    used_llm = False
+    model_used: str | None = None
 
-    if llm_fn is not None:
-        prompt = (
-            "You are a senior SoftUGC B2B setter drafting ONE short DM reply for human approval.\n"
-            "STRICT RULES:\n"
-            "- Brand is strictly SoftUGC.\n"
-            "- Follow @Dre_Ghost_ Anti-Needy & Sell-the-Call rules: NEVER use 'just checking in', "
-            "'would love to', 'no worries if not', or apologetic filler.\n"
-            "- NEVER dump a full price list or internal production cost in DM; sell a quick 15-min call.\n"
-            "- For mode='the_go', close assumptively with 'Thu or Fri for a quick 15?' (or Russian equivalent).\n"
-            f"- Language: {lang.upper()}\n"
-            f"- Mode: {clean_mode} | Detected Intent: {intent}\n"
-            f"- Lead Profile: name={lead_name or 'N/A'}, company={company or 'N/A'}, "
-            f"niche={niche or 'N/A'}, website={website or 'N/A'}, source={lead_source or 'N/A'}\n"
-            "- SoftUGC Verified Cases:\n  - " + "\n  - ".join(cases_bullets[:4]) + "\n"
-            "- Last 10 Messages (including voice transcripts):\n"
-            + ("\n".join(convo_lines) if convo_lines else "(no prior messages)")
-            + "\n\nReturn ONLY the reply text."
-        )
-        try:
-            llm_out = llm_fn(prompt)
-            if isinstance(llm_out, dict):
-                llm_out = llm_out.get("draft") or llm_out.get("text") or ""
-            llm_str = str(llm_out or "").strip()
-            if llm_str:
-                candidate_draft = llm_str
-                used_llm = True
-            else:
-                warnings.append("empty_llm_response")
-        except Exception as exc:
-            logger.debug("generate_grounded_reply_draft llm_fn fallback: %s", exc)
-            warnings.append(f"llm_error:{type(exc).__name__}")
+    if llm_error is not None:
+        warnings.append(f"llm_error:{type(llm_error).__name__}")
+    elif llm_attempted:
+        extracted = llm_out
+        if isinstance(llm_out, dict):
+            extracted = llm_out.get("draft") or llm_out.get("text") or ""
+            llm_model = str(llm_out.get("model") or llm_model or "").strip() or None
+        llm_str = str(extracted or "").strip()
+        if llm_str:
+            candidate_draft = llm_str
+            used_llm = True
+            model_used = str(llm_model).strip() if llm_model else None
+        else:
+            warnings.append("empty_llm_response")
 
     final_draft, san_warnings = _sanitize_reply_draft(
         candidate_draft,
-        mode=clean_mode,
-        intent=intent,
-        lang=lang,
-        fallback_draft=fallback_draft,
+        mode=ctx["mode"],
+        intent=ctx["intent"],
+        lang=ctx["lang"],
+        fallback_draft=ctx["fallback_draft"],
     )
     warnings.extend(san_warnings)
-
     return {
         "draft": final_draft,
-        "mode": clean_mode,
-        "intent": intent,
+        "mode": ctx["mode"],
+        "intent": ctx["intent"],
         "used_llm": used_llm,
+        "model": model_used if used_llm else None,
         "warnings": warnings,
     }
+
+
+def generate_grounded_reply_draft(
+    conn: sqlite3.Connection,
+    dialog_id: int,
+    *,
+    mode: str = "draft",
+    llm_fn=None,
+) -> dict[str, Any]:
+    """Generate a Human-in-the-Loop grounded SoftUGC reply draft. NEVER sends."""
+    ctx = _prepare_grounded_reply_draft(conn, dialog_id, mode=mode)
+    llm_out = None
+    llm_error: BaseException | None = None
+    if llm_fn is not None:
+        try:
+            llm_out = llm_fn(ctx["prompt"])
+        except Exception as exc:
+            logger.debug("generate_grounded_reply_draft llm_fn fallback: %s", exc)
+            llm_error = exc
+    return _finalize_grounded_reply_draft(
+        ctx,
+        llm_out=llm_out,
+        llm_attempted=llm_fn is not None,
+        llm_error=llm_error,
+    )
+
+
+async def generate_grounded_reply_draft_async(
+    conn: sqlite3.Connection,
+    dialog_id: int,
+    *,
+    mode: str = "draft",
+    llm_fn=None,
+) -> dict[str, Any]:
+    """Async RelayFast-backed Inbox Copilot draft generator with safe template fallback."""
+    with locked_conn(conn):
+        ctx = _prepare_grounded_reply_draft(conn, dialog_id, mode=mode)
+
+    active_llm = llm_fn
+    if active_llm is None and is_ai_copilot_llm_enabled():
+        from leadgen.relay_route import has_llm_api_key
+
+        if has_llm_api_key():
+            active_llm = call_copilot_relayfast
+
+    llm_out = None
+    llm_error: BaseException | None = None
+    if active_llm is not None:
+        try:
+            llm_out = await asyncio.to_thread(active_llm, ctx["prompt"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("generate_grounded_reply_draft_async llm fallback: %s", exc)
+            llm_error = exc
+
+    return _finalize_grounded_reply_draft(
+        ctx,
+        llm_out=llm_out,
+        llm_attempted=active_llm is not None,
+        llm_error=llm_error,
+    )
 
 
 def compute_dialog_sla(

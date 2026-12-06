@@ -1,21 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Avatar } from "@astryxdesign/core/Avatar";
+import { createPortal } from "react-dom";
 import {
   Archive,
   BellOff,
   Check,
   CheckCheck,
+  Eye,
+  FileText,
   Filter,
   Folder,
+  Image,
+  Mic,
   Pin,
   RefreshCw,
   Search,
   SquarePen,
   User,
   UserPlus,
+  Video,
   X,
 } from "lucide-react";
-import { apiFetch } from "../api";
+import { apiFetch, fetchDialogMessages } from "../api";
 import type {
   AccountItem,
   ChipKey,
@@ -24,6 +29,7 @@ import type {
   InboxMode,
   InboxViewState,
   LeadItem,
+  MessageItem,
   SearchMode,
   StageItem,
 } from "../types";
@@ -31,12 +37,229 @@ import {
   accountDisplayHandle,
   formatBubbleTime,
   formatShortTime,
+  getInitials,
   isAccountDead,
   isDialogWaitingOurAnswer,
   normalizeDialogStamp,
   normalizeProvider,
+  resolveDialogAvatarSrc,
   resolveSenderAccountMeta,
 } from "../utils/format";
+
+const DIALOG_AVATAR_PALETTE = [
+  "#2D323E",
+  "#2A3342",
+  "#2B3835",
+  "#342E42",
+  "#3A312C",
+  "#263646",
+];
+
+function DialogAvatar({
+  src,
+  name,
+  seedId,
+  avatarCached,
+  avatarMissing,
+  size,
+}: {
+  src?: string | null;
+  name: string;
+  seedId: number;
+  avatarCached?: boolean;
+  avatarMissing?: boolean;
+  size?: number;
+}) {
+  const [broken, setBroken] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
+  const spanRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    setBroken(false);
+    setRetryNonce(0);
+  }, [src]);
+
+  useEffect(() => {
+    if (inView) return;
+    const node = spanRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "180px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [inView]);
+
+  useEffect(() => {
+    if (
+      !inView ||
+      avatarCached !== false ||
+      avatarMissing ||
+      retryNonce >= 2 ||
+      !src ||
+      !src.includes("/api/dialogs/")
+    ) {
+      return;
+    }
+    const delayMs = retryNonce === 0 ? 2500 : 4500;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState === "visible") {
+        setBroken(false);
+        setRetryNonce((prev) => prev + 1);
+      }
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [avatarCached, avatarMissing, inView, retryNonce, src]);
+
+  const versionedSrc =
+    avatarCached && src && src.includes("/api/dialogs/") && !src.includes("v=jpg")
+      ? `${src}${src.includes("?") ? "&" : "?"}v=jpg`
+      : src;
+  const effectiveSrc =
+    versionedSrc && retryNonce > 0
+      ? `${versionedSrc}${versionedSrc.includes("?") ? "&" : "?"}w=${retryNonce}`
+      : versionedSrc;
+  const showImg = Boolean(effectiveSrc) && !broken && !avatarMissing;
+  const bg = DIALOG_AVATAR_PALETTE[Math.abs(Number(seedId) || 0) % DIALOG_AVATAR_PALETTE.length];
+  return (
+    <span
+      ref={spanRef}
+      className={`avatar-fallback-circle${showImg ? " has-img" : " is-monogram"}`}
+      style={
+        showImg && inView
+          ? {
+              width: "100%",
+              height: "100%",
+              display: "block",
+              borderRadius: "50%",
+              overflow: "hidden",
+            }
+          : {
+              width: "100%",
+              height: "100%",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              borderRadius: "50%",
+              background: bg,
+              color: "#FFFFFF",
+              fontWeight: 600,
+              fontSize: size ? Math.max(11, Math.round(size * 0.36)) : 14,
+            }
+      }
+      aria-hidden="true"
+    >
+      {showImg && inView ? (
+        <img
+          src={effectiveSrc!}
+          alt=""
+          role="presentation"
+          loading="lazy"
+          onError={() => setBroken(true)}
+        />
+      ) : (
+        <span>{getInitials(name)}</span>
+      )}
+    </span>
+  );
+}
+
+function renderMediaToken(trimmed: string): React.ReactNode | null {
+  const lower = trimmed.toLowerCase();
+  if (/^(?:📷\s*)?(?:\[?фото\]?|photo)$/.test(lower)) {
+    return (
+      <span className="preview-media-tag">
+        <Image size={12} aria-hidden="true" />
+        <span>Фото</span>
+      </span>
+    );
+  }
+  if (/^(?:📹|🔵)\s*\[?видеосообщение\]?$/.test(lower)) {
+    return (
+      <span className="preview-media-tag">
+        <Video size={12} aria-hidden="true" />
+        <span>Видеосообщение</span>
+      </span>
+    );
+  }
+  if (/^(?:🎬\s*)?\[?видео\]?$/.test(lower)) {
+    return (
+      <span className="preview-media-tag">
+        <Video size={12} aria-hidden="true" />
+        <span>Видео</span>
+      </span>
+    );
+  }
+  if (/^(?:🎤\s*)?\[?голосовое(?:\s+сообщение)?\]?$/.test(lower)) {
+    return (
+      <span className="preview-media-tag">
+        <Mic size={12} aria-hidden="true" />
+        <span>Голосовое</span>
+      </span>
+    );
+  }
+  const fileMatch = trimmed.match(/^(?:\[(?:файл|документ):\s*(.+?)\]|📎\s*(.+))$/i);
+  if (fileMatch || /^(?:📎\s*)?\[?(?:файл|документ)\]?$/i.test(lower)) {
+    const label = (fileMatch?.[1] || fileMatch?.[2] || "").trim() || "Файл";
+    return (
+      <span className="preview-media-tag">
+        <FileText size={12} aria-hidden="true" />
+        <span>{label}</span>
+      </span>
+    );
+  }
+  return null;
+}
+
+function renderTelegramPreview(
+  previewRaw: string | null | undefined,
+  isFromUs: boolean,
+  isDraft: boolean,
+  fallbackHandle: string,
+): React.ReactNode {
+  const trimmed = String(previewRaw || "").replace(/\s+/g, " ").trim();
+  const body = trimmed ? renderMediaToken(trimmed) ?? trimmed : fallbackHandle;
+  if (isDraft) {
+    return (
+      <>
+        <span className="draft-inline-tag">Черновик: </span>
+        {body}
+      </>
+    );
+  }
+  if (isFromUs && trimmed) {
+    return (
+      <>
+        <span className="preview-you-tag">Вы: </span>
+        {body}
+      </>
+    );
+  }
+  return body;
+}
+
+function formatPeekMediaLabel(m: MessageItem): string {
+  const mt = String(m.media_type || "").trim().toLowerCase();
+  const fn = m.media_filename || m.media_meta?.filename || m.media_meta?.file_name;
+  if (mt === "photo" || mt === "image") return "📷 Фото";
+  if (mt === "video" || mt === "video_note" || mt === "round") {
+    return mt === "video_note" || mt === "round" ? "📹 Видеосообщение" : "🎬 Видео";
+  }
+  if (mt === "voice" || mt === "audio") return "🎤 Голосовое";
+  if (fn) return `📎 ${String(fn)}`;
+  if (mt) return "📎 Вложение";
+  return "";
+}
 
 export type ListTabKey = "all" | "awaiting_reply" | "waiting_videos" | "videos_silent_24h";
 
@@ -203,6 +426,7 @@ export function DialogListPane({
   onDialogCreated,
 }: DialogListPaneProps) {
   const [activeTab, setActiveTab] = useState<ListTabKey>("all");
+  const [includeReadWaiting, setIncludeReadWaiting] = useState(false);
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
   const [showArchived, setShowArchived] = useState(false);
@@ -229,9 +453,21 @@ export function DialogListPane({
     dialog: ExtDialogItem;
   } | null>(null);
 
+  const [peekState, setPeekState] = useState<{
+    dialog: ExtDialogItem;
+    x: number;
+    y: number;
+    loading: boolean;
+    messages: MessageItem[];
+    error: string;
+  } | null>(null);
+
   const accountBtnRef = useRef<HTMLButtonElement | null>(null);
   const accountPopRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const peekPopoverRef = useRef<HTMLDivElement | null>(null);
+  const peekMessagesRef = useRef<HTMLDivElement | null>(null);
+  const peekSeqRef = useRef<number>(0);
 
   const hasWhatsappAccount = useMemo(
     () => accounts.some((a) => normalizeProvider(a.provider) === "whatsapp"),
@@ -248,6 +484,7 @@ export function DialogListPane({
       setActiveTab("awaiting_reply");
     } else if (activeTab === "awaiting_reply") {
       setActiveTab("all");
+      setIncludeReadWaiting(false);
     }
   }, [activeChips]);
 
@@ -298,7 +535,7 @@ export function DialogListPane({
 
   // Close popovers on outside click / Escape
   useEffect(() => {
-    if (!accountPopOpen && !contextMenu) return;
+    if (!accountPopOpen && !contextMenu && !peekState) return;
     const onPointerDown = (ev: MouseEvent) => {
       const target = ev.target as HTMLElement | null;
       if (!target) return;
@@ -312,11 +549,20 @@ export function DialogListPane({
       if (contextMenu && !ctxMenuRef.current?.contains(target)) {
         setContextMenu(null);
       }
+      if (
+        peekState &&
+        !peekPopoverRef.current?.contains(target) &&
+        !target.closest(".dialog-peek-trigger") &&
+        !ctxMenuRef.current?.contains(target)
+      ) {
+        setPeekState(null);
+      }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setAccountPopOpen(false);
         setContextMenu(null);
+        setPeekState(null);
       }
     };
     window.addEventListener("mousedown", onPointerDown);
@@ -325,7 +571,62 @@ export function DialogListPane({
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [accountPopOpen, contextMenu]);
+  }, [accountPopOpen, contextMenu, peekState]);
+
+  useEffect(() => {
+    setPeekState(null);
+  }, [selectedDialogId]);
+
+  useEffect(() => {
+    if (!peekState || peekState.loading) return;
+    const el = peekMessagesRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [peekState?.dialog.id, peekState?.loading, peekState?.messages.length]);
+
+  const openPeekPreview = useCallback(
+    (
+      dialog: ExtDialogItem,
+      anchorRect?: { top: number; left: number; right: number; bottom: number } | null,
+    ) => {
+      const seq = ++peekSeqRef.current;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const boxW = Math.min(396, vw - 24);
+      const boxH = Math.min(460, vh - 32);
+      const baseRight = anchorRect?.right ?? 364;
+      const left = Math.min(Math.max(12, baseRight + 10), Math.max(12, vw - boxW - 12));
+      const top = Math.min(Math.max(16, (anchorRect?.top ?? 120) - 20), Math.max(16, vh - boxH - 16));
+      setContextMenu(null);
+      setPeekState({ dialog, x: left, y: top, loading: true, messages: [], error: "" });
+      void fetchDialogMessages(Number(dialog.id), { limit: 12, fast: true })
+        .then((rows) => {
+          if (seq !== peekSeqRef.current) return;
+          const visible = (Array.isArray(rows) ? rows : []).filter(
+            (m) => !m.deleted_at && m.direction !== "note",
+          );
+          setPeekState((prev) =>
+            prev && Number(prev.dialog.id) === Number(dialog.id)
+              ? { ...prev, loading: false, messages: visible, error: "" }
+              : prev,
+          );
+        })
+        .catch((err) => {
+          if (seq !== peekSeqRef.current) return;
+          setPeekState((prev) =>
+            prev && Number(prev.dialog.id) === Number(dialog.id)
+              ? {
+                  ...prev,
+                  loading: false,
+                  error: err instanceof Error ? err.message : "Не удалось загрузить превью",
+                }
+              : prev,
+          );
+        });
+    },
+    [],
+  );
 
   const leadLookup = useMemo(() => {
     const byId = new Map<number, ExtLeadItem>();
@@ -392,6 +693,54 @@ export function DialogListPane({
     [leadLookup],
   );
 
+  const getEffectiveUnread = useCallback(
+    (dlg: ExtDialogItem): number => {
+      const dlgId = Number(dlg.id);
+      const patch = localChatPatches[dlgId];
+      const rawUnread = Number(patch?.unread ?? dlg.unread_count ?? 0);
+      const clickedUnread = optimisticReadAtClick[dlgId];
+      if (
+        clickedUnread !== undefined &&
+        rawUnread === clickedUnread &&
+        patch?.unread === undefined
+      ) {
+        return 0;
+      }
+      return rawUnread;
+    },
+    [localChatPatches, optimisticReadAtClick],
+  );
+
+  const waitingStats = useMemo(() => {
+    const extDialogs = dialogs as ExtDialogItem[];
+    let unreadWaiting = 0;
+    let totalWaitingInLoaded = 0;
+    for (const d of extDialogs) {
+      const patch = localChatPatches[Number(d.id)];
+      const isArchived = patch?.archived ?? Boolean(d.archived);
+      if (isArchived && !showArchived) continue;
+      const lead = lookupLeadForDialog(d);
+      const waiting =
+        activeTab === "awaiting_reply" && activeChips.includes("waiting")
+          ? true
+          : isDialogWaitingOurAnswer(d, lead);
+      if (!waiting) continue;
+      totalWaitingInLoaded += 1;
+      if (getEffectiveUnread(d) > 0) {
+        unreadWaiting += 1;
+      }
+    }
+    return { unreadWaiting, totalWaitingInLoaded };
+  }, [
+    activeChips,
+    activeTab,
+    dialogs,
+    getEffectiveUnread,
+    localChatPatches,
+    lookupLeadForDialog,
+    showArchived,
+  ]);
+
   const visibleFilteredDialogs = useMemo(() => {
     const extDialogs = dialogs as ExtDialogItem[];
     const list = extDialogs.filter((rawDlg) => {
@@ -412,8 +761,17 @@ export function DialogListPane({
       }
 
       // Active 4-tab filter
-      if (activeTab === "awaiting_reply" && !activeChips.includes("waiting")) {
-        if (!isDialogWaitingOurAnswer(rawDlg, lead)) return false;
+      if (activeTab === "awaiting_reply") {
+        if (!activeChips.includes("waiting") && !isDialogWaitingOurAnswer(rawDlg, lead)) {
+          return false;
+        }
+        // By default, "Ждут ответ" focuses only on unread incoming messages (+ actively open chat while replying)
+        if (!includeReadWaiting) {
+          const effUnread = getEffectiveUnread(rawDlg);
+          if (effUnread <= 0 && Number(rawDlg.id) !== Number(selectedDialogId)) {
+            return false;
+          }
+        }
       } else if (activeTab === "waiting_videos") {
         if (getEffectiveVideoStatus(rawDlg, lead) !== "waiting_videos") return false;
       } else if (activeTab === "videos_silent_24h") {
@@ -429,8 +787,16 @@ export function DialogListPane({
       return true;
     });
 
-    // Sort pinned chats to top while preserving recency order within groups
+    // Sort unread incoming to top in awaiting_reply; otherwise pinned chats first while preserving recency
     return [...list].sort((a, b) => {
+      if (activeTab === "awaiting_reply") {
+        const aUnread = getEffectiveUnread(a) > 0 ? 1 : 0;
+        const bUnread = getEffectiveUnread(b) > 0 ? 1 : 0;
+        if (bUnread !== aUnread) return bUnread - aUnread;
+        const aMs = Date.parse(normalizeDialogStamp(a.last_message_at || "")) || 0;
+        const bMs = Date.parse(normalizeDialogStamp(b.last_message_at || "")) || 0;
+        if (bMs !== aMs) return bMs - aMs;
+      }
       const aPin =
         localChatPatches[Number(a.id)]?.pinned ?? Boolean(a.is_pinned_chat) ? 1 : 0;
       const bPin =
@@ -442,8 +808,11 @@ export function DialogListPane({
     activeQueue,
     activeTab,
     dialogs,
+    getEffectiveUnread,
+    includeReadWaiting,
     localChatPatches,
     lookupLeadForDialog,
+    selectedDialogId,
     selectedFolderId,
     showArchived,
   ]);
@@ -471,6 +840,9 @@ export function DialogListPane({
 
   const handleTabClick = (tab: ListTabKey) => {
     setActiveTab(tab);
+    if (tab !== "awaiting_reply") {
+      setIncludeReadWaiting(false);
+    }
     if (tab === "awaiting_reply") {
       if (!activeChips.includes("waiting")) onToggleChip("waiting");
     } else if (activeChips.includes("waiting")) {
@@ -629,7 +1001,7 @@ export function DialogListPane({
                 id="q"
                 name="q"
                 type="search"
-                placeholder="Поиск или ⌘K"
+                placeholder="Поиск..."
                 aria-label="Поиск по чатам и контактам"
                 autoComplete="off"
                 value={query}
@@ -990,9 +1362,17 @@ export function DialogListPane({
             data-chip="waiting"
             data-count={String(waitingCount)}
             aria-pressed={activeChips.includes("waiting") ? "true" : "false"}
+            title={`Непрочитанные входящие · всего без ответа: ${waitingCount}`}
             onClick={() => handleTabClick("awaiting_reply")}
           >
-            Ждут ответ
+            <span>Ждут ответ</span>
+            {(activeTab === "awaiting_reply" ? waitingStats.unreadWaiting : waitingStats.unreadWaiting || Number(counts.unread || 0)) > 0 ? (
+              <span className="tab-unread-pill">
+                {activeTab === "awaiting_reply"
+                  ? waitingStats.unreadWaiting
+                  : waitingStats.unreadWaiting || Number(counts.unread || 0)}
+              </span>
+            ) : null}
             <span className="sr-only chip-count" data-chip-count="waiting">
               {waitingCount}
             </span>
@@ -1059,6 +1439,28 @@ export function DialogListPane({
           </button>
         </div>
 
+        {/* Sub-bar in awaiting_reply: unread-only by default + toggle to inspect read backlog */}
+        {activeTab === "awaiting_reply" ? (
+          <div className="waiting-filter-subbar">
+            <span>
+              {includeReadWaiting
+                ? `Все без ответа (${waitingStats.totalWaitingInLoaded || waitingCount})`
+                : `Непрочитанные (${waitingStats.unreadWaiting})`}
+            </span>
+            {Math.max(waitingCount, waitingStats.totalWaitingInLoaded) > waitingStats.unreadWaiting ? (
+              <button
+                type="button"
+                className={`waiting-subbar-toggle${includeReadWaiting ? " active" : ""}`}
+                onClick={() => setIncludeReadWaiting((v) => !v)}
+              >
+                {includeReadWaiting
+                  ? "Только непрочитанные"
+                  : `Прочитанные (+${Math.max(waitingCount, waitingStats.totalWaitingInLoaded) - waitingStats.unreadWaiting})`}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {/* Active Vlad Queue or Folder banner ONLY when explicitly selected */}
         {activeQueue !== "all" || selectedFolderId != null ? (
           <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
@@ -1122,9 +1524,24 @@ export function DialogListPane({
         <p data-when="empty" className="hint empty-state" hidden={effectiveViewState !== "empty"}>
           Разговоров на столе нет
         </p>
-        <p data-when="none" className="hint empty-state" hidden={effectiveViewState !== "none"}>
-          Ничего не найдено
-        </p>
+        {effectiveViewState === "none" && activeTab === "awaiting_reply" && !includeReadWaiting ? (
+          <div className="waiting-empty-cta">
+            <div>Все входящие сообщения прочитаны</div>
+            {Math.max(waitingCount, waitingStats.totalWaitingInLoaded) > 0 ? (
+              <button
+                type="button"
+                className="btn-subtle"
+                onClick={() => setIncludeReadWaiting(true)}
+              >
+                Показать прочитанные без ответа ({Math.max(waitingCount, waitingStats.totalWaitingInLoaded)})
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <p data-when="none" className="hint empty-state" hidden={effectiveViewState !== "none"}>
+            Ничего не найдено
+          </p>
+        )}
         <p
           data-when="error"
           id="inbox-error"
@@ -1155,11 +1572,14 @@ export function DialogListPane({
                 : "без ника";
             const lead = lookupLeadForDialog(dialog);
             const isDraft = hasDraftForDialog(dialog);
-            const previewRaw = dialog.last_message_preview || userHandle;
-            const previewText =
-              Number(dialog.last_from_peer || 0) === 0 && dialog.last_message_preview
-                ? `Вы: ${dialog.last_message_preview}`
-                : previewRaw;
+            const isFromUs =
+              Number(dialog.last_from_peer || 0) === 0 && Boolean(dialog.last_message_preview);
+            const previewNode = renderTelegramPreview(
+              dialog.last_message_preview,
+              isFromUs,
+              isDraft,
+              userHandle,
+            );
             const isSelected = Number(selectedDialogId) === dlgId;
 
             const rawUnread = Number(patch?.unread ?? dialog.unread_count ?? 0);
@@ -1181,26 +1601,29 @@ export function DialogListPane({
               formatBubbleTime(dialog.last_message_at) || formatShortTime(dialog.last_message_at);
 
             return (
-              <li key={dialog.id} className="dialog-row-deferred">
+              <li key={dialog.id} className="dialog-row-deferred dialog-item-wrap">
                 <button
                   type="button"
                   className={`dialog chat-row dialog-row-deferred${isSelected ? " selected" : ""}`}
                   aria-current={isSelected ? "true" : "false"}
                   aria-label={unread ? `${name}, не прочитано, ${unread}` : `${name}, ${userHandle}`}
-                  onClick={() => handleRowClick(dialog)}
+                  onClick={() => {
+                    setPeekState(null);
+                    handleRowClick(dialog);
+                  }}
                   onContextMenu={(ev) => {
                     ev.preventDefault();
                     setContextMenu({ x: ev.clientX, y: ev.clientY, dialog });
                   }}
                 >
                   <span className="avatar dialog-avatar" aria-hidden="true">
-                    <Avatar
-                      src={dialog.avatar_url || `/api/dialogs/${dialog.id}/avatar`}
+                    <DialogAvatar
+                      src={resolveDialogAvatarSrc(dialog)}
                       name={name}
-                      size="md"
-                      tooltip={false}
-                      role="presentation"
-                      aria-hidden="true"
+                      seedId={dlgId}
+                      avatarCached={dialog.avatar_cached}
+                      avatarMissing={dialog.avatar_missing}
+                      size={48}
                     />
                     {online ? <span className="online-dot" /> : null}
                   </span>
@@ -1271,16 +1694,7 @@ export function DialogListPane({
                     </span>
 
                     <span className="chat-row-bottom">
-                      <span className="preview chat-preview">
-                        {isDraft ? (
-                          <>
-                            <span className="draft-inline-tag">Черновик: </span>
-                            {previewText}
-                          </>
-                        ) : (
-                          previewText
-                        )}
-                      </span>
+                      <span className="preview chat-preview">{previewNode}</span>
                       {unread > 0 ? <span className="count unread-badge">{unread}</span> : null}
                     </span>
 
@@ -1293,6 +1707,12 @@ export function DialogListPane({
                         slaRaw === "breach_15m" ? 15 : 5,
                         Math.round(Number(dialog.sla_wait_minutes ?? (slaRaw === "breach_15m" ? 15 : 5))),
                       );
+                      const slaLabel =
+                        slaMins >= 2880
+                          ? `${Math.round(slaMins / 1440)}д`
+                          : slaMins >= 60
+                            ? `${Math.round(slaMins / 60)}ч`
+                            : `${slaMins}м`;
                       const isGhost = Boolean(dialog.is_ghosting_rescue);
                       const senderAcc = resolveSenderAccountMeta({
                         username: dialog.account_username,
@@ -1348,7 +1768,7 @@ export function DialogListPane({
                                   : `SLA предупреждение (>5 мин): ждёт ответа ${slaMins} мин`
                               }
                             >
-                              {slaRaw === "breach_15m" ? `SLA ${slaMins}м` : `⏱ ${slaMins}м`}
+                              {slaRaw === "breach_15m" ? `SLA ${slaLabel}` : `⏱ ${slaLabel}`}
                             </span>
                           ) : null}
                           {isGhost && !hasSla ? (
@@ -1365,6 +1785,25 @@ export function DialogListPane({
                     })()}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  className={`dialog-peek-trigger${
+                    peekState && Number(peekState.dialog.id) === dlgId ? " is-active" : ""
+                  }`}
+                  title="Предпросмотр без прочтения"
+                  aria-label={`Предпросмотр чата ${name} без прочтения`}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    if (peekState && Number(peekState.dialog.id) === dlgId) {
+                      setPeekState(null);
+                      return;
+                    }
+                    const rowRect = ev.currentTarget.closest("li")?.getBoundingClientRect() || null;
+                    openPeekPreview(dialog, rowRect);
+                  }}
+                >
+                  <Eye size={13} aria-hidden="true" />
+                </button>
               </li>
             );
           })}
@@ -1372,75 +1811,255 @@ export function DialogListPane({
       </div>
 
       {/* Right-click Dialog Context Menu */}
-      {contextMenu ? (
-        <div
-          ref={ctxMenuRef}
-          className="floating-popover open"
-          role="menu"
-          aria-label="Действия с диалогом"
-          style={{
-            position: "fixed",
-            left: `${Math.min(contextMenu.x, window.innerWidth - 230)}px`,
-            top: `${Math.min(contextMenu.y, window.innerHeight - 190)}px`,
-            minWidth: "216px",
-            zIndex: 230,
-          }}
-        >
-          {(() => {
-            const dlg = contextMenu.dialog;
-            const patch = localChatPatches[Number(dlg.id)];
-            const isUnread = Number(patch?.unread ?? dlg.unread_count ?? 0) > 0;
-            const isPinned = patch?.pinned ?? Boolean(dlg.is_pinned_chat);
-            const isMuted = patch?.muted ?? Boolean(dlg.muted);
-            const isArchived = patch?.archived ?? Boolean(dlg.archived);
-            return (
-              <>
-                <button
-                  type="button"
-                  className="pop-item"
-                  onClick={() => handleCtxAction(dlg, isUnread ? "read" : "unread")}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                    <CheckCheck size={14} aria-hidden="true" />
-                    {isUnread ? "Отметить прочитанным" : "Пометить непрочитанным"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="pop-item"
-                  onClick={() => handleCtxAction(dlg, "pin")}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                    <Pin size={14} aria-hidden="true" />
-                    {isPinned ? "Открепить" : "Закрепить сверху"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="pop-item"
-                  onClick={() => handleCtxAction(dlg, "mute")}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                    <BellOff size={14} aria-hidden="true" />
-                    {isMuted ? "Включить уведомления" : "Без звука 8ч"}
-                  </span>
-                </button>
-                <div className="pop-sep" />
-                <button
-                  type="button"
-                  className="pop-item"
-                  onClick={() => handleCtxAction(dlg, "archive")}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                    <Archive size={14} aria-hidden="true" />
-                    {isArchived ? "Вернуть из архива" : "В архив"}
-                  </span>
-                </button>
-              </>
-            );
-          })()}
-        </div>
-      ) : null}
+      {contextMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={ctxMenuRef}
+              className="floating-popover open"
+              role="menu"
+              aria-label="Действия с диалогом"
+              style={{
+                position: "fixed",
+                left: `${Math.min(contextMenu.x, window.innerWidth - 230)}px`,
+                top: `${Math.min(contextMenu.y, window.innerHeight - 230)}px`,
+                minWidth: "226px",
+                zIndex: 230,
+              }}
+            >
+              {(() => {
+                const dlg = contextMenu.dialog;
+                const patch = localChatPatches[Number(dlg.id)];
+                const isUnread = Number(patch?.unread ?? dlg.unread_count ?? 0) > 0;
+                const isPinned = patch?.pinned ?? Boolean(dlg.is_pinned_chat);
+                const isMuted = patch?.muted ?? Boolean(dlg.muted);
+                const isArchived = patch?.archived ?? Boolean(dlg.archived);
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="pop-item"
+                      onClick={() =>
+                        openPeekPreview(dlg, {
+                          top: contextMenu.y,
+                          left: contextMenu.x,
+                          right: contextMenu.x,
+                          bottom: contextMenu.y,
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Eye size={14} aria-hidden="true" />
+                        Предпросмотр без прочтения
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-item"
+                      onClick={() => handleCtxAction(dlg, isUnread ? "read" : "unread")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <CheckCheck size={14} aria-hidden="true" />
+                        {isUnread ? "Отметить прочитанным" : "Пометить непрочитанным"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-item"
+                      onClick={() => handleCtxAction(dlg, "pin")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Pin size={14} aria-hidden="true" />
+                        {isPinned ? "Открепить" : "Закрепить сверху"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-item"
+                      onClick={() => handleCtxAction(dlg, "mute")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <BellOff size={14} aria-hidden="true" />
+                        {isMuted ? "Включить уведомления" : "Без звука 8ч"}
+                      </span>
+                    </button>
+                    <div className="pop-sep" />
+                    <button
+                      type="button"
+                      className="pop-item"
+                      onClick={() => handleCtxAction(dlg, "archive")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Archive size={14} aria-hidden="true" />
+                        {isArchived ? "Вернуть из архива" : "В архив"}
+                      </span>
+                    </button>
+                  </>
+                );
+              })()}
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {/* Read-only Telegram Peek Preview Popover (never triggers markRead) */}
+      {peekState && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={peekPopoverRef}
+              className="tg-peek-popover"
+              role="dialog"
+              aria-label={`Предпросмотр: ${peekState.dialog.name || peekState.dialog.title || "Чат"}`}
+              style={{
+                left: `${peekState.x}px`,
+                top: `${peekState.y}px`,
+              }}
+            >
+              {(() => {
+                const dlg = peekState.dialog;
+                const dlgId = Number(dlg.id);
+                const name = dlg.name || dlg.title || "Без имени";
+                const ownerAcc =
+                  accounts.find((a) => Number(a.id) === Number(dlg.account_id)) || null;
+                const prov = normalizeProvider(dlg.provider || ownerAcc?.provider);
+                const handleLabel = dlg.username
+                  ? `@${dlg.username.replace(/^@+/, "")}`
+                  : prov === "whatsapp" && dlg.phone
+                    ? dlg.phone
+                    : "без ника";
+                const senderMeta = resolveSenderAccountMeta({
+                  username: dlg.account_username,
+                  name: dlg.account_name,
+                  phone: dlg.account_phone,
+                  accountId: dlg.account_id,
+                  accounts,
+                });
+                const unread = getEffectiveUnread(dlg);
+                const byTgMsgId = new Map<number, MessageItem>();
+                for (const m of peekState.messages) {
+                  const tgId = Number(m.telegram_message_id || m.id || 0);
+                  if (tgId > 0) byTgMsgId.set(tgId, m);
+                }
+                return (
+                  <>
+                    <div className="tg-peek-head">
+                      <span className="avatar tg-peek-avatar" aria-hidden="true">
+                        <DialogAvatar
+                          src={resolveDialogAvatarSrc(dlg)}
+                          name={name}
+                          seedId={dlgId}
+                          avatarCached={dlg.avatar_cached}
+                          avatarMissing={dlg.avatar_missing}
+                          size={36}
+                        />
+                      </span>
+                      <div className="tg-peek-ident">
+                        <div className="tg-peek-title-row">
+                          <strong className="tg-peek-name">{name}</strong>
+                          {unread > 0 ? (
+                            <span className="tg-peek-unread-pill">Непрочитано: {unread}</span>
+                          ) : null}
+                        </div>
+                        <div className="tg-peek-sub">
+                          {handleLabel}
+                          {senderMeta.handle ? ` · с ${senderMeta.handle}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="comp-btn"
+                        aria-label="Закрыть предпросмотр"
+                        onClick={() => setPeekState(null)}
+                      >
+                        <X size={15} aria-hidden="true" />
+                      </button>
+                    </div>
+
+                    <div ref={peekMessagesRef} className="tg-peek-messages">
+                      {peekState.loading ? (
+                        <div className="tg-peek-empty">Загрузка сообщений…</div>
+                      ) : peekState.error ? (
+                        <div className="tg-peek-empty">{peekState.error}</div>
+                      ) : peekState.messages.length === 0 ? (
+                        <div className="tg-peek-empty">Сообщений в кэше пока нет</div>
+                      ) : (
+                        peekState.messages.map((m) => {
+                          const isOut = m.direction === "out";
+                          const replyTarget =
+                            m.reply_to_telegram_message_id != null
+                              ? byTgMsgId.get(Number(m.reply_to_telegram_message_id)) || null
+                              : null;
+                          const rawText = String(m.text || m.transcript_text || "").trim();
+                          const mediaFallback = !rawText ? formatPeekMediaLabel(m) : "";
+                          const msgTime = formatShortTime(m.sent_at);
+                          return (
+                            <div
+                              key={m.id}
+                              className={`tg-peek-msg ${isOut ? "out" : "in"}`}
+                            >
+                              <div className={`tg-peek-bubble ${isOut ? "out" : "in"}`}>
+                                {replyTarget ? (
+                                  <div className="tg-peek-quote">
+                                    <span className="tg-peek-quote-author">
+                                      {replyTarget.direction === "out" ? "Вы" : name}
+                                    </span>
+                                    <span className="tg-peek-quote-text">
+                                      {String(
+                                        replyTarget.text ||
+                                          formatPeekMediaLabel(replyTarget) ||
+                                          "Сообщение",
+                                      )}
+                                    </span>
+                                  </div>
+                                ) : null}
+                                <div className="tg-peek-text">
+                                  {rawText || mediaFallback || "Сообщение"}
+                                </div>
+                                {msgTime ? <span className="tg-peek-time">{msgTime}</span> : null}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    <div className="tg-peek-foot">
+                      <span className="tg-peek-hint">
+                        <Eye size={12} aria-hidden="true" />
+                        <span>Без прочтения</span>
+                      </span>
+                      <div className="tg-peek-actions">
+                        {unread > 0 ? (
+                          <button
+                            type="button"
+                            className="btn-subtle"
+                            onClick={() => {
+                              void handleCtxAction(dlg, "read");
+                              setPeekState(null);
+                            }}
+                          >
+                            Прочитано
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ height: "28px", padding: "0 11px", fontSize: "12px" }}
+                          onClick={() => {
+                            setPeekState(null);
+                            handleRowClick(dlg);
+                          }}
+                        >
+                          Открыть чат
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
+            </div>,
+            document.body,
+          )
+        : null}
 
       {/* New Chat Modal */}
       {newChatOpen ? (

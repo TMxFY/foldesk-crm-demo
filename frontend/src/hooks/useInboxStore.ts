@@ -1543,6 +1543,7 @@ export function useInboxStore() {
         setEditingMessage(null);
       }
       const loaded = await loadInboxList({ session: nextSession });
+      if (stateRef.current.sessionFilter !== nextSession) return;
       if (nextSession !== "all") {
         const firstMatch =
           loaded.find((d) => String(d.account_id) === String(nextSession)) || loaded[0] || null;

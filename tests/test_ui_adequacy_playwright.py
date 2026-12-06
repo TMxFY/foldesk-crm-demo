@@ -396,10 +396,52 @@ const {{ chromium }} = require('playwright');
     throw new Error(`#stat-dialogs must remain 4 after switching to 1 session, got ${{dialogsStatAfterSession}}`);
   }}
 
-  // Switch back to all sessions & open dialog to verify 1-click "Открыть в Telegram ↗" inside #inbox-account-picker-popover
+  // Switch back to all sessions & test read-only Telegram 2-line preview + Peek before opening dialog
   await page.locator('#inbox-account-filter-btn').click();
   await page.locator('#inbox-session-switcher [data-session-filter="all"]').click();
   await page.waitForTimeout(250);
+
+  const alexWrap = page.locator('#dialog-results .dialog-item-wrap').filter({{ hasText: 'Алексей SaaS' }}).first();
+  const tgPreviewStyle = await alexWrap.evaluate((el) => {{
+    const prev = el.querySelector('.chat-preview');
+    const av = el.querySelector('.dialog-avatar');
+    return {{
+      clamp: prev ? getComputedStyle(prev).webkitLineClamp : null,
+      avW: av ? Math.round(av.getBoundingClientRect().width) : 0,
+    }};
+  }});
+  if (tgPreviewStyle.clamp !== '2' || tgPreviewStyle.avW < 46) {{
+    throw new Error(`Expected Telegram 2-line preview and >=46px avatar, got ${{JSON.stringify(tgPreviewStyle)}}`);
+  }}
+
+  const peekReadRequests = [];
+  const onPeekReq = (req) => {{
+    if (req.method() === 'POST' && req.url().includes('/api/dialogs/') && req.url().endsWith('/read')) {{
+      peekReadRequests.push(req.url());
+    }}
+  }};
+  page.on('request', onPeekReq);
+  await alexWrap.hover();
+  await alexWrap.locator('.dialog-peek-trigger').click();
+  const peekPopover = page.locator('.tg-peek-popover');
+  await peekPopover.waitFor({{ state: 'visible' }});
+  await peekPopover.locator('.tg-peek-bubble').first().waitFor({{ state: 'visible' }});
+  const peekInfo = await peekPopover.evaluate((el) => ({{
+    text: el.textContent || '',
+    inBody: el.parentElement === document.body,
+  }}));
+  if (!peekInfo.inBody || !peekInfo.text.includes('Пришлите кейсы UGC') || !peekInfo.text.includes('Непрочитано: 2') || !peekInfo.text.includes('Без прочтения')) {{
+    throw new Error(`Peek popover assertion failed: ${{JSON.stringify(peekInfo)}}`);
+  }}
+  await page.keyboard.press('Escape');
+  await peekPopover.waitFor({{ state: 'hidden' }});
+  page.off('request', onPeekReq);
+  const unreadAfterPeek = (await alexWrap.locator('.unread-badge').textContent()).trim();
+  if (unreadAfterPeek !== '2' || peekReadRequests.length !== 0) {{
+    throw new Error(`Peek must NOT mark dialog read! unread=${{unreadAfterPeek}} reads=${{JSON.stringify(peekReadRequests)}}`);
+  }}
+
+  // Open dialog to verify 1-click "Открыть в Telegram ↗" inside #inbox-account-picker-popover
   await page.locator('#dialog-results .dialog').filter({{ hasText: 'Алексей SaaS' }}).first().click();
   await page.locator('#inbox-account-picker-btn').click();
   const openTgBtn = page.locator('#thread-open-tg-btn');

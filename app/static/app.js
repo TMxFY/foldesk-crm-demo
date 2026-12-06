@@ -2128,7 +2128,12 @@ function renderAccounts() {
       ]),
     ];
     if (errShort && !isAccountPoolActive(account)) {
-      rowChildren.push(el("p", { className: "hint account-row-error", title: errFull }, [errShort]));
+      const errNode = el("p", {
+        className: "hint account-row-error",
+        title: errFull,
+        onclick: () => errNode.classList.toggle("is-expanded"),
+      }, [errFull]);
+      rowChildren.push(errNode);
     }
     const row = el("li", { className: "account account-compact-row" }, rowChildren);
     list.append(row);
@@ -2137,6 +2142,7 @@ function renderAccounts() {
   const select = document.querySelector("#tg-account");
   if (accountsSection) {
     accountsSection.dataset.hasConnected = (connected.length > 0 && state.loginId == null) ? "true" : "false";
+    accountsSection.dataset.hasAccounts = (accounts.length > 0 && state.loginId == null) ? "true" : "false";
   }
   if (select && !isInboxV2Active()) {
     const previous = select.value;
@@ -12008,9 +12014,14 @@ async function loadMcpInfo() {
   try {
     const info = await api("/api/mcp/info");
     state.mcpInfo = info;
+    const count = info && (info.tools_count || (info.tools && info.tools.length)) || 16;
     const badge = document.querySelector("#mcp-status-badge");
     if (badge && info) {
-      badge.textContent = `Активен · ${info.tools_count || (info.tools && info.tools.length) || 13} инструментов · Без отправки в чаты`;
+      badge.textContent = `Активен · ${count} инструментов · Без отправки в чаты`;
+    }
+    const caption = document.querySelector("#mcp-tools-caption");
+    if (caption && info) {
+      caption.textContent = `ДОСТУПНЫЕ ИНСТРУМЕНТЫ MCP (${count}):`;
     }
     const stdioPre = document.querySelector("#mcp-config-stdio");
     if (stdioPre && info && info.configs) {
@@ -12923,9 +12934,13 @@ function bindV5Events() {
   const mcpModal = document.querySelector("#mcp-modal-box");
   if (openMcpBtn && mcpModal) {
     openMcpBtn.addEventListener("click", async () => {
-      await loadMcpInfo();
+      const authModal = document.querySelector("#crm-auth-modal");
+      if (authModal) authModal.hidden = true;
       mcpModal.hidden = false;
-      mcpModal.scrollIntoView({ block: "nearest" });
+      await loadMcpInfo();
+    });
+    mcpModal.addEventListener("click", (ev) => {
+      if (ev.target === mcpModal) mcpModal.hidden = true;
     });
   }
   const closeMcpBtn = document.querySelector("#close-mcp-modal-btn");
@@ -14059,11 +14074,10 @@ function bindLeadgenEvents() {
 function renderCrmAuthUI(authData) {
   const isAuthed = Boolean(authData?.authenticated && authData?.user);
   const user = authData?.user || null;
-  const users = Array.isArray(authData?.users) ? authData.users : [];
 
   const labelText = isAuthed
     ? `👤 ${user.display_name || user.username} (${user.username})`
-    : "👤 Войти / Регистрация";
+    : "Войти";
 
   ["#crm-user-btn", "#sidebar-user-btn"].forEach((sel) => {
     const btn = document.querySelector(sel);
@@ -14076,7 +14090,7 @@ function renderCrmAuthUI(authData) {
         const rawName = String((user && (user.display_name || user.username)) || "").trim();
         avNode.textContent = isAuthed && rawName ? rawName[0].toUpperCase() : "👤";
       }
-      btn.setAttribute("data-tip", isAuthed ? `${user.display_name || user.username} (@${user.username})` : "Войти / Регистрация");
+      btn.setAttribute("data-tip", isAuthed ? `${user.display_name || user.username} (@${user.username})` : "Войти");
     } else {
       btn.textContent = labelText;
     }
@@ -14085,29 +14099,14 @@ function renderCrmAuthUI(authData) {
   const badge = document.querySelector("#crm-auth-status-badge");
   if (badge) {
     badge.textContent = isAuthed
-      ? `Вы вошли: ${user.display_name || user.username} (${user.role || "admin"})`
-      : "Гость (без входа)";
+      ? `${user.display_name || user.username} (@${user.username})`
+      : "Гость";
     badge.className = `badge ${isAuthed ? "b-ok" : "b-wait"}`;
   }
 
   const logoutBtn = document.querySelector("#modal-logout-btn");
   if (logoutBtn) {
     logoutBtn.hidden = !isAuthed;
-  }
-
-  const usersHost = document.querySelector("#modal-users-list");
-  if (usersHost) {
-    usersHost.replaceChildren();
-    users.forEach((u) => {
-      const roleClass = u.role === "admin" ? "b-won" : u.role === "sales" ? "b-talk" : "b-new";
-      usersHost.append(
-        el("div", { className: "auth-user-pill", "data-auth-username": u.username }, [
-          el("strong", {}, [u.display_name || u.username]),
-          el("code", {}, [`@${u.username}`]),
-          el("span", { className: `badge ${roleClass}` }, [u.role || "operator"]),
-        ]),
-      );
-    });
   }
 }
 
@@ -14126,14 +14125,30 @@ function bindCrmAuthEvents() {
   const modal = document.querySelector("#crm-auth-modal");
   const openModal = async () => {
     if (!modal) return;
+    const mcpEl = document.querySelector("#mcp-modal-box");
+    if (mcpEl) mcpEl.hidden = true;
     modal.hidden = false;
     await loadCrmAuthStatus();
-    modal.scrollIntoView({ block: "nearest" });
+    const uInput = document.querySelector("#modal-login-username");
+    if (uInput) uInput.focus();
   };
 
   ["#crm-user-btn", "#sidebar-user-btn"].forEach((sel) => {
     const btn = document.querySelector(sel);
     if (btn) btn.addEventListener("click", openModal);
+  });
+
+  if (modal) {
+    modal.addEventListener("click", (ev) => {
+      if (ev.target === modal) modal.hidden = true;
+    });
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    if (modal && !modal.hidden) modal.hidden = true;
+    const mcpEl = document.querySelector("#mcp-modal-box");
+    if (mcpEl && !mcpEl.hidden) mcpEl.hidden = true;
   });
 
   const closeBtn = document.querySelector("#close-crm-auth-modal-btn");
@@ -14142,20 +14157,6 @@ function bindCrmAuthEvents() {
       modal.hidden = true;
     });
   }
-
-  const tabLogin = document.querySelector("#modal-tab-login");
-  const tabReg = document.querySelector("#modal-tab-register");
-  const paneLogin = document.querySelector("#modal-pane-login");
-  const paneReg = document.querySelector("#modal-pane-register");
-  const switchModalAuthTab = (mode) => {
-    const isLogin = mode !== "register";
-    if (tabLogin) tabLogin.setAttribute("aria-selected", isLogin ? "true" : "false");
-    if (tabReg) tabReg.setAttribute("aria-selected", !isLogin ? "true" : "false");
-    if (paneLogin) paneLogin.hidden = !isLogin;
-    if (paneReg) paneReg.hidden = isLogin;
-  };
-  if (tabLogin) tabLogin.addEventListener("click", () => switchModalAuthTab("login"));
-  if (tabReg) tabReg.addEventListener("click", () => switchModalAuthTab("register"));
 
   const performModalLogin = async (username, password) => {
     const submitBtn = document.querySelector("#modal-login-submit-btn");
@@ -14175,6 +14176,7 @@ function bindCrmAuthEvents() {
       const pInput = document.querySelector("#modal-login-password");
       if (pInput) pInput.value = "";
       await loadCrmAuthStatus();
+      if (modal) modal.hidden = true;
       toast(`Вход выполнен: ${res?.user?.display_name || username}`, "ok");
     } catch (error) {
       toast(error.message || "Ошибка входа", "error");
@@ -14183,19 +14185,6 @@ function bindCrmAuthEvents() {
     }
   };
 
-  document.querySelectorAll("[data-modal-preset-user]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const u = btn.getAttribute("data-modal-preset-user") || "";
-      const uInput = document.querySelector("#modal-login-username");
-      const pInput = document.querySelector("#modal-login-password");
-      if (uInput) uInput.value = u;
-      if (pInput) {
-        pInput.value = "";
-        pInput.focus();
-      }
-    });
-  });
-
   const loginForm = document.querySelector("#modal-login-form");
   if (loginForm) {
     loginForm.addEventListener("submit", (e) => {
@@ -14203,33 +14192,6 @@ function bindCrmAuthEvents() {
       const u = document.querySelector("#modal-login-username")?.value.trim() || "";
       const p = document.querySelector("#modal-login-password")?.value || "";
       performModalLogin(u, p);
-    });
-  }
-
-  const regForm = document.querySelector("#modal-register-form");
-  if (regForm) {
-    regForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const username = document.querySelector("#modal-reg-username")?.value.trim() || "";
-      const display_name = document.querySelector("#modal-reg-display-name")?.value.trim() || "";
-      const role = document.querySelector("#modal-reg-role")?.value || "operator";
-      const password = document.querySelector("#modal-reg-password")?.value || "";
-      const submitBtn = document.querySelector("#modal-reg-submit-btn");
-      if (submitBtn) submitBtn.disabled = true;
-      try {
-        const res = await api("/api/auth/register", {
-          method: "POST",
-          body: { username, display_name, role, password },
-        });
-        const regPassInput = document.querySelector("#modal-reg-password");
-        if (regPassInput) regPassInput.value = "";
-        await loadCrmAuthStatus();
-        toast(`Аккаунт «${res?.user?.display_name || username}» зарегистрирован и выполнен вход`, "ok");
-      } catch (error) {
-        toast(error.message || "Ошибка регистрации", "error");
-      } finally {
-        if (submitBtn) submitBtn.disabled = false;
-      }
     });
   }
 
@@ -15120,7 +15082,7 @@ function renderOutreachKpiGrid() {
   ]);
   host.replaceChildren(
     card("Отправлено сегодня", `${totalSentToday} / ${totalDailyLimit}`, `Лимит на ${healthyAccs.length || accs.length} акк.`),
-    card("Очередь свежих (Step 0)", String(totalQueued), "Только новые нетронутые лиды"),
+    card("Очередь свежих", String(totalQueued), "Только новые нетронутые лиды"),
     card("Средний Reply Rate", replyRate, `Ответили ${totalReplied} из ${totalSent}`),
     card("Аккаунты (TG + WA)", `${healthyAccs.length} / ${accs.length}`, "Активные сессии пула"),
   );

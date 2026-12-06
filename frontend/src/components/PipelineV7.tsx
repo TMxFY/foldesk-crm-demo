@@ -28,6 +28,8 @@ type PipeLead = LeadItem & {
   last_message_is_read?: boolean | null;
   read_at?: string | null;
   read_outbox_max_id?: number;
+  created_at?: string | null;
+  updated_at?: string | null;
 };
 
 type InboxMapEntry = {
@@ -119,6 +121,23 @@ function normalizeHandle(raw: string | null | undefined): string {
   return clean ? `@${clean}` : "";
 }
 
+const STAGE_SORT_PRIORITY: Record<string, number> = {
+  call_scheduled: 0,
+  talking: 1,
+  waiting: 2,
+  new: 3,
+  won: 4,
+  on_hold: 5,
+  lost: 6,
+};
+
+function cleanLeadPreviewText(raw: string): string {
+  return raw
+    .replace(/^Cold outreach\s*[—–-]\s*/i, "")
+    .replace(/^(?:\[[a-z0-9_ -]+\]\s*)+/i, "")
+    .trim();
+}
+
 function getLeadPreview(lead: PipeLead): string {
   const candidates = [
     lead.last_message_preview,
@@ -129,8 +148,8 @@ function getLeadPreview(lead: PipeLead): string {
     lead.description,
   ];
   for (const c of candidates) {
-    const t = String(c || "").trim();
-    if (t) return t;
+    const cleaned = cleanLeadPreviewText(String(c || "").trim());
+    if (cleaned) return cleaned;
   }
   return "Нет последних сообщений";
 }
@@ -253,6 +272,7 @@ export function PipelineV7() {
   const [mode, setMode] = useState<PipeMode>("kanban");
   const [filter, setFilter] = useState<PipeFilter>("all");
   const [query, setQuery] = useState<string>("");
+  const [tableLimit, setTableLimit] = useState<number>(50);
   const [dragLeadId, setDragLeadId] = useState<number | null>(null);
   const [dragOverStage, setDragOverStage] = useState<string | null>(null);
 
@@ -441,6 +461,49 @@ export function PipelineV7() {
   const totalPoolMoney = useMemo(
     () => leads.filter((l) => l.status !== "lost").reduce((s, l) => s + parseLeadAmount(l), 0),
     [leads],
+  );
+  const activeDealsCount = useMemo(
+    () => leads.filter((l) => l.status !== "won" && l.status !== "lost").length,
+    [leads],
+  );
+
+  useEffect(() => {
+    setTableLimit(50);
+  }, [filter, query, mode]);
+
+  const sortedTableLeads = useMemo(() => {
+    return [...filteredLeads].sort((a, b) => {
+      const pa = STAGE_SORT_PRIORITY[a.status || "new"] ?? 3;
+      const pb = STAGE_SORT_PRIORITY[b.status || "new"] ?? 3;
+      if (pa !== pb) return pa - pb;
+      const aa = parseLeadAmount(a);
+      const ab = parseLeadAmount(b);
+      if (aa !== ab) return ab - aa;
+      const ta = String(a.last_message_at || a.updated_at || a.created_at || "");
+      const tb = String(b.last_message_at || b.updated_at || b.created_at || "");
+      return tb.localeCompare(ta);
+    });
+  }, [filteredLeads]);
+
+  const visibleTableLeads = useMemo(
+    () => sortedTableLeads.slice(0, tableLimit),
+    [sortedTableLeads, tableLimit],
+  );
+
+  const showTableAccountCol = useMemo(
+    () =>
+      visibleTableLeads.some(
+        (lead) => Boolean(resolveLeadAccount(lead, inboxMap[Number(lead.id)]).handle),
+      ),
+    [visibleTableLeads, inboxMap],
+  );
+
+  const showTableVideoCol = useMemo(
+    () =>
+      visibleTableLeads.some(
+        (lead) => Boolean(lead.video_status && lead.video_status !== "none"),
+      ),
+    [visibleTableLeads],
   );
 
   const counts = useMemo(
@@ -713,7 +776,7 @@ export function PipelineV7() {
           <div className="subview-title-row">
             <h2 className="subview-title">Воронка сделок SoftUGC</h2>
             <span className="tag-pill" id="leads-summary-pill">
-              {leads.length} сделок · {formatMoney(totalPoolMoney)}/мес
+              {activeDealsCount} активных · {leads.length} всего · {formatMoney(totalPoolMoney)}/мес
             </span>
           </div>
           <div className="subview-subtitle">
@@ -815,14 +878,36 @@ export function PipelineV7() {
           <div className="v7-empty-hint">Загрузка воронки сделок…</div>
         ) : mode === "kanban" ? (
           <div
-            id="board"
-            className="kanban-grid-5"
             style={{
-              gridTemplateColumns: `repeat(${Math.max(5, columns.length)}, minmax(220px, 1fr))`,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
             }}
-            role="region"
-            aria-label="Доска воронки"
           >
+            {columns.length >= 5 ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  fontSize: 11,
+                  color: "var(--text-muted)",
+                  paddingInline: 2,
+                }}
+              >
+                <span>Колонки воронки ({columns.length})</span>
+                <span>Прокрутите по горизонтали →</span>
+              </div>
+            ) : null}
+            <div
+              id="board"
+              className="kanban-grid-5"
+              style={{
+                gridTemplateColumns: `repeat(${Math.max(5, columns.length)}, minmax(205px, 1fr))`,
+              }}
+              role="region"
+              aria-label="Доска воронки"
+            >
             {columns.map((col) => {
               const items = filteredLeads.filter((l) => (l.status || "new") === col.key);
               const colSum = items.reduce((s, l) => s + parseLeadAmount(l), 0);
@@ -963,6 +1048,7 @@ export function PipelineV7() {
                 </div>
               );
             })}
+            </div>
           </div>
         ) : (
           <div className="crm-table-wrap">
@@ -970,16 +1056,16 @@ export function PipelineV7() {
               <thead>
                 <tr>
                   <th>Лид и компания</th>
-                  <th>Аккаунт</th>
+                  {showTableAccountCol ? <th>Аккаунт</th> : null}
                   <th>Стадия (Airtable)</th>
-                  <th>Статус видосов</th>
+                  {showTableVideoCol ? <th>Статус видосов</th> : null}
                   <th>Бюджет</th>
                   <th>Созвон / Snooze</th>
                   <th>Источник</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredLeads.map((lead) => {
+                {visibleTableLeads.map((lead) => {
                   const st = stageLabelFor(lead.status || "new");
                   const amt = parseLeadAmount(lead);
                   const photo = resolveLeadAvatar(lead);
@@ -1003,21 +1089,23 @@ export function PipelineV7() {
                           </div>
                         </div>
                       </td>
-                      <td>
-                        {leadAcc.handle ? (
-                          <span
-                            className="account-handle-pill"
-                            data-account-handle={leadAcc.handle}
-                            title={leadAcc.title}
-                          >
-                            {leadAcc.handle}
-                          </span>
-                        ) : (
-                          <span style={{ color: "var(--text-muted)" }}>—</span>
-                        )}
-                      </td>
-                      <td>
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      {showTableAccountCol ? (
+                        <td>
+                          {leadAcc.handle ? (
+                            <span
+                              className="account-handle-pill"
+                              data-account-handle={leadAcc.handle}
+                              title={leadAcc.title}
+                            >
+                              {leadAcc.handle}
+                            </span>
+                          ) : (
+                            <span style={{ color: "var(--text-muted)" }}>—</span>
+                          )}
+                        </td>
+                      ) : null}
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "nowrap" }}>
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                             <span className="stage-dot" style={{ background: st.color }} />
                             {st.label}
@@ -1025,14 +1113,18 @@ export function PipelineV7() {
                           {renderLeadReadChip(lead, inboxMap[Number(lead.id)])}
                         </div>
                       </td>
-                      <td>{renderVideoChip(lead.video_status) || <span style={{ color: "var(--text-muted)" }}>—</span>}</td>
-                      <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600 }}>
-                        {formatMoney(amt, lead.currency || "USD")}
+                      {showTableVideoCol ? (
+                        <td style={{ whiteSpace: "nowrap" }}>
+                          {renderVideoChip(lead.video_status) || <span style={{ color: "var(--text-muted)" }}>—</span>}
+                        </td>
+                      ) : null}
+                      <td style={{ fontFamily: "var(--font-mono)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                        {amt > 0 ? formatMoney(amt, lead.currency || "USD") : "—"}
                       </td>
-                      <td style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      <td style={{ fontSize: 12.5, color: "var(--text-secondary)", whiteSpace: "nowrap" }}>
                         {lead.call_at ? formatShortTime(lead.call_at) : "Назначить созвон"}
                       </td>
-                      <td style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      <td style={{ fontSize: 12, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
                         {lead.lead_source || "Telegram CRM"}
                       </td>
                     </tr>
@@ -1040,6 +1132,30 @@ export function PipelineV7() {
                 })}
               </tbody>
             </table>
+            {sortedTableLeads.length > visibleTableLeads.length ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "12px 16px",
+                  borderTop: "1px solid var(--hairline)",
+                  fontSize: 12,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <span>
+                  Показано {visibleTableLeads.length} из {sortedTableLeads.length} сделок
+                </span>
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={() => setTableLimit((n) => n + 50)}
+                >
+                  Показать ещё {Math.min(50, sortedTableLeads.length - visibleTableLeads.length)}
+                </button>
+              </div>
+            ) : null}
           </div>
         )}
       </div>

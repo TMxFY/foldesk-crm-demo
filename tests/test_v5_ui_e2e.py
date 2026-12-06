@@ -169,19 +169,45 @@ const {{ chromium }} = require('playwright');
     throw new Error(`Expected 0 visible role=img elements, got ${{imgCount}}`);
   }}
 
-  // 1. Open MCP Modal and verify 13 tools + stdio & http configs
+  // 1. Open MCP centered popup (position: fixed) & verify 16 tools + stdio & http configs, then close via Escape
   await page.locator('#open-mcp-modal-btn').click();
   await page.locator('#mcp-modal-box').waitFor({{ state: 'visible' }});
+  await page.locator('#mcp-tools-list [data-mcp-tool]').first().waitFor({{ state: 'visible', timeout: 10000 }});
+  const mcpPos = await page.locator('#mcp-modal-box').evaluate((el) => getComputedStyle(el).position);
+  if (mcpPos !== 'fixed') {{
+    throw new Error(`Expected #mcp-modal-box position=fixed popup, got ${{mcpPos}}`);
+  }}
   const toolCount = await page.locator('#mcp-tools-list [data-mcp-tool]').count();
-  if (toolCount < 13) {{
-    throw new Error(`Expected at least 13 MCP tools, got ${{toolCount}}`);
+  if (toolCount < 16) {{
+    throw new Error(`Expected at least 16 MCP tools, got ${{toolCount}}`);
   }}
   const stdioText = await page.locator('#mcp-config-stdio').textContent();
   const httpText = await page.locator('#mcp-config-http').textContent();
   if (!stdioText.includes('mcpServers') || !httpText.includes('/mcp')) {{
     throw new Error(`Unexpected MCP configs: stdio=${{stdioText}} http=${{httpText}}`);
   }}
-  await page.locator('#close-mcp-modal-btn').click();
+  await page.keyboard.press('Escape');
+  await page.locator('#mcp-modal-box').waitFor({{ state: 'hidden' }});
+
+  // 1b. Open Auth centered popup -> clean Login + Password only (no registration or presets)
+  await page.locator('#crm-user-btn').click();
+  await page.locator('#crm-auth-modal').waitFor({{ state: 'visible' }});
+  const authPos = await page.locator('#crm-auth-modal').evaluate((el) => getComputedStyle(el).position);
+  if (authPos !== 'fixed') {{
+    throw new Error(`Expected #crm-auth-modal position=fixed popup, got ${{authPos}}`);
+  }}
+  const loginFieldsOk = await page.evaluate(() => Boolean(
+    document.querySelector('#modal-login-username') &&
+    document.querySelector('#modal-login-password') &&
+    !document.querySelector('#modal-tab-register') &&
+    !document.querySelector('[data-modal-preset-user]') &&
+    !document.querySelector('#modal-users-list')
+  ));
+  if (!loginFieldsOk) {{
+    throw new Error('Auth popup must show only username+password without registration/presets');
+  }}
+  await page.locator('#close-crm-auth-modal-btn').click();
+  await page.locator('#crm-auth-modal').waitFor({{ state: 'hidden' }});
 
   // 2. Test Airtable sync API & PipelineV7 Kanban/Table toggle + 7 SoftUGC stages
   await page.locator('#leads-view-table-btn').click();

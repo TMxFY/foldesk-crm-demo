@@ -1849,9 +1849,9 @@ section {
 
 .btn.sm { height: var(--size-sm); padding: 0 var(--space-3); font-size: var(--text-xs); }
 
-.btn.primary { background: var(--accent); color: var(--on-accent); }
+.btn.primary { background: var(--accent-btn, #1668D6); color: #FFFFFF; }
 
-.btn.primary:hover { background: var(--accent-hover); }
+.btn.primary:hover { background: var(--accent-btn-hover, #1D76EC); }
 
 .btn.secondary {
   background: var(--fill-muted);
@@ -4074,7 +4074,7 @@ tr.bulk-selected,
 
 .auth-page-wrap {
   width: 100%;
-  max-width: 720px;
+  max-width: 420px;
 }
 
 .auth-card {
@@ -8196,13 +8196,15 @@ html[data-theme="dark"] {
 
   --accent: #1E7CF5;
   --accent-hover: #358BF8;
+  --accent-btn: #1668D6;
+  --accent-btn-hover: #1D76EC;
   --accent-soft: rgba(30, 124, 245, 0.15);
   --accent-soft-2: rgba(30, 124, 245, 0.24);
   --on-accent: #FFFFFF;
 
   --text-primary: #F5F6FA;
   --text-secondary: #9A9FAA;
-  --text-muted: #6C727F;
+  --text-muted: #8C93A3;
 
   --hairline: rgba(255, 255, 255, 0.06);
   --hairline-strong: rgba(255, 255, 255, 0.11);
@@ -8252,19 +8254,21 @@ html[data-theme="light"] {
 
   --accent: #007AFF;
   --accent-hover: #0066D6;
+  --accent-btn: #0066D6;
+  --accent-btn-hover: #0055B8;
   --accent-soft: rgba(0, 122, 255, 0.11);
   --accent-soft-2: rgba(0, 122, 255, 0.18);
   --on-accent: #FFFFFF;
 
   --text-primary: #1D1D1F;
-  --text-secondary: #6E6E73;
-  --text-muted: #8E8E93;
+  --text-secondary: #58585E;
+  --text-muted: #68686E;
 
   --hairline: #ECECEF;
   --hairline-strong: rgba(0, 0, 0, 0.11);
 
-  --green: #28CD41;
-  --green-soft: rgba(40, 205, 65, 0.12);
+  --green: #15803D;
+  --green-soft: rgba(21, 128, 61, 0.11);
   --amber: #D97706;
   --amber-muted: #B45309;
   --amber-soft: rgba(217, 119, 6, 0.11);
@@ -8423,7 +8427,7 @@ html[data-theme="light"] {
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin-top: 2px;
+  margin-top: 0;
 }
 
 .rail-divider {
@@ -8467,6 +8471,32 @@ html[data-theme="light"] {
 .queue-btn.active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+/* Default "Все чаты" queue stays visually neutral so Inbox doesn't display two active blue icons */
+#rail-queues .queue-btn[data-vlad-queue="all"].active {
+  background: transparent;
+  color: var(--text-primary);
+}
+#rail-queues .queue-btn[data-vlad-queue="all"].active:hover {
+  background: var(--bg-surface-hover);
+}
+#rail-queues .queue-btn[data-vlad-queue="all"].active .queue-counter {
+  background: var(--rail-badge-bg);
+  color: var(--rail-badge-text);
+}
+/* Queue filter highlights apply only when Inbox sheet is active, avoiding dual active blue rail icons */
+.workspace[data-active-sheet]:not([data-active-sheet="inbox"]) #rail-queues .queue-btn.active,
+.app-frame:has(.workspace[data-active-sheet]:not([data-active-sheet="inbox"])) #rail-queues .queue-btn.active {
+  background: transparent;
+  color: var(--text-secondary);
+}
+.app-frame:has(.workspace[data-active-sheet]:not([data-active-sheet="inbox"])) #rail-queues .queue-btn.active:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.app-frame:has(.workspace[data-active-sheet]:not([data-active-sheet="inbox"])) #rail-queues .queue-btn.active .queue-counter {
+  background: var(--rail-badge-bg);
+  color: var(--rail-badge-text);
 }
 
 .queue-counter {
@@ -8922,7 +8952,7 @@ html[data-theme="dark"] .surface-box {
   gap: 12px;
   margin-bottom: 16px;
 }
-@media (max-width: 1020px) {
+@media (max-width: 1200px) {
   .kpi-grid-4 {
     grid-template-columns: repeat(2, minmax(160px, 1fr));
   }
@@ -9229,7 +9259,7 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   padding: 0 13px;
   border-radius: 8px;
   border: 0;
-  background: var(--accent);
+  background: var(--accent-btn, #1668D6);
   color: #FFFFFF;
   font-size: 12.5px;
   font-weight: 600;
@@ -9241,7 +9271,7 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
 }
 .btn-primary.v7-btn-primary:hover,
 .btn-primary.v7-btn-sm:hover {
-  background: var(--accent-hover);
+  background: var(--accent-btn-hover, #1D76EC);
 }
 .btn-primary.v7-btn-sm {
   height: 28px;
@@ -9269,15 +9299,15 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
 /* ==================== KANBAN & TABLE ==================== */
 .kanban-grid-5 {
   display: grid;
-  grid-template-columns: repeat(5, minmax(215px, 1fr));
+  grid-template-columns: repeat(5, minmax(205px, 1fr));
   gap: 12px;
-  align-items: start;
+  align-items: stretch;
   overflow-x: auto;
   padding-bottom: 6px;
 }
-@media (max-width: 1220px) {
+@media (max-width: 1120px) {
   .kanban-grid-5 {
-    grid-template-columns: repeat(3, minmax(215px, 1fr));
+    grid-template-columns: repeat(5, minmax(215px, 1fr));
   }
 }
 
@@ -10399,6 +10429,26 @@ html[data-theme="light"] .accounts-modal-status[data-kind="error"] {
   gap: 14px;
 }
 
+.workspace[data-view-mode="sheet"]:not([data-active-popup="login"]) #outreach-accounts-pane #accounts[data-has-accounts="true"]:not([data-auth-open="true"]) #account-auth-box,
+.workspace[data-view-mode="sheet"]:not([data-active-popup="login"]) #outreach-accounts-pane #accounts[data-has-connected="true"]:not([data-auth-open="true"]) #account-auth-box,
+#accounts[data-in-modal="true"][data-has-accounts="true"]:not([data-auth-open="true"]) #account-auth-box {
+  display: none !important;
+}
+
+#account-auth-box .popup-box-head,
+#accounts .popup-box-head.sheet-only-flex {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+#account-auth-box .popup-box-head .popup-close-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 #account-auth-box input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
 #account-auth-box select,
 dialog.accounts-modal input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
@@ -10563,11 +10613,28 @@ html[data-theme="light"] .accounts-summary-pill.is-ok {
   user-select: none;
 }
 
+.workspace[data-view-mode="sheet"] #outreach-accounts-pane,
+.workspace[data-view-mode="sheet"] #outreach-accounts-pane #accounts {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 #accounts #account-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 #accounts .account.account-compact-row,
 :root[data-theme="dark"] #accounts .account.account-compact-row {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 12px 14px;
   border-radius: 14px;
   background: var(--bg-list);
@@ -10581,16 +10648,63 @@ html[data-theme="light"] .accounts-summary-pill.is-ok {
 }
 #accounts .account-row-line {
   display: grid;
-  grid-template-columns: minmax(210px, 1.45fr) minmax(0, auto) max-content max-content;
+  width: 100%;
+  grid-template-columns: minmax(220px, 1fr) auto auto;
+  grid-template-areas:
+    "identity limit actions"
+    "badges   badges actions";
   align-items: center;
-  gap: 12px;
+  gap: 8px 14px;
 }
 #accounts .account-col-identity {
+  grid-area: identity;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+#accounts .account-col-badges {
+  grid-area: badges;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 44px;
+}
+#accounts .account-col-badges > * {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#accounts .account-col-limit.account-limit-bar {
+  grid-area: limit;
+  justify-self: end;
+}
+#accounts .account-col-actions {
+  grid-area: actions;
+  justify-self: end;
+}
+#accounts .account-row-error {
+  display: block;
+  margin: 6px 0 0 44px;
+  max-width: calc(100% - 44px);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--red);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+#accounts .account-row-error.is-expanded {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+html[data-theme="light"] #accounts .account-row-error {
+  color: #C92A2A;
 }
 .account-avatar-badge {
   width: 34px;
@@ -10702,16 +10816,30 @@ html[data-theme="light"] .account-avatar-badge.is-whatsapp {
   color: var(--text-primary);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   #accounts .account-row-line {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "identity"
+      "badges"
+      "limit"
+      "actions";
     gap: 10px;
+  }
+  #accounts .account-col-badges {
+    padding-left: 0;
   }
   #accounts .account-col-limit.account-limit-bar {
     flex-wrap: wrap !important;
+    justify-self: start;
   }
   #accounts .account-col-actions {
+    justify-self: start;
     justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+  #accounts .account-row-error {
+    margin-left: 0;
   }
 }
 
@@ -11224,10 +11352,12 @@ html[data-theme="light"] .auth-status-msg[data-kind="ok"] {
 }
 
 @media (max-width: 640px) {
-  .mcp-modal-box,
-  :root[data-theme="dark"] .mcp-modal-box {
-    margin: 10px 12px;
+  .crm-popup-overlay {
+    padding: 12px;
+  }
+  .crm-popup-dialog {
     padding: 14px;
+    max-height: calc(100vh - 24px);
   }
   .mcp-configs-grid,
   .lg-two-col-grid {
@@ -11237,4 +11367,90 @@ html[data-theme="light"] .auth-status-msg[data-kind="ok"] {
   .workspace[data-view-mode="sheet"] #crm-properties.tool-section {
     padding: 12px 14px 72px;
   }
+}
+
+/* Wave A: Centered overlay popups for #crm-auth-modal and #mcp-modal-box */
+.crm-popup-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  margin: 0;
+  background: rgba(6, 9, 15, 0.68);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  overflow-y: auto;
+}
+:root[data-theme="light"] .crm-popup-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+.crm-popup-overlay[hidden] {
+  display: none !important;
+}
+.crm-popup-dialog {
+  width: min(820px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 20px 22px;
+  border-radius: 18px;
+  background: var(--bg-modal);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+}
+.crm-popup-dialog.crm-auth-dialog {
+  width: min(400px, 100%);
+}
+.popup-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.popup-box-head .pipeline-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.popup-box-head .modal-close-circle {
+  flex-shrink: 0;
+}
+.crm-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.crm-auth-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+#crm-auth-modal .crm-auth-form input,
+.auth-card .crm-auth-form input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13.5px;
+}
+.crm-auth-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+}
+.crm-auth-actions #modal-login-submit-btn {
+  flex: 1;
 }

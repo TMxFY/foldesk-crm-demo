@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { Calendar, DollarSign, Hand, Loader2, Sparkles } from "lucide-react";
 import { ApiError, fetchAiReplyDraft } from "../api";
 import type { AiDraftMode } from "../types";
 
@@ -15,33 +15,33 @@ export interface AiCopilotBarProps {
 
 const COPILOT_BUTTONS: ReadonlyArray<{
   mode: AiDraftMode;
-  icon: string;
+  Icon: typeof Sparkles;
   label: string;
   title: string;
 }> = [
   {
     mode: "draft",
-    icon: "✨",
-    label: "Draft",
+    Icon: Sparkles,
+    label: "Черновик",
     title: "Собрать контекстный черновик ответа (только в поле ввода, без отправки)",
   },
   {
     mode: "the_go",
-    icon: "📅",
-    label: "The Go",
+    Icon: Calendar,
+    label: "Созвон",
     title: "Перевод на короткий созвон 15 мин без нуждаемости",
   },
   {
     mode: "price_deflect",
-    icon: "💰",
+    Icon: DollarSign,
     label: "Цена",
     title: "Ответ на вопрос про цену без слива прайса до созвона",
   },
   {
     mode: "calm_bump",
-    icon: "👋",
-    label: "Бамп",
-    title: "Спокойный Anti-Needy бамп / takeaway для молчащего лида",
+    Icon: Hand,
+    label: "Фоллоу-ап",
+    title: "Спокойный Anti-Needy фоллоу-ап для молчащего лида",
   },
 ];
 
@@ -85,6 +85,10 @@ export function AiCopilotBar({
       });
       if (Array.isArray(res?.warnings) && res.warnings.length > 0) {
         setStatusHint(res.warnings[0]);
+      } else if (res?.used_llm && res?.model) {
+        setStatusHint(String(res.model));
+      } else {
+        setStatusHint("шаблон");
       }
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
@@ -110,13 +114,14 @@ export function AiCopilotBar({
       id="ai-copilot-bar"
       className="ai-copilot-bar"
       role="toolbar"
-      aria-label="AI Co-Pilot черновики ответа"
+      aria-label="AI-помощник: черновики ответа"
     >
-      <span className="ai-copilot-eyebrow">Co-Pilot</span>
+      <span className="ai-copilot-eyebrow">AI-помощник</span>
       <div className="ai-copilot-actions">
         {COPILOT_BUTTONS.map((btn) => {
           const isBusy = loadingMode === btn.mode;
           const isLast = lastMode === btn.mode && loadingMode === null;
+          const BtnIcon = btn.Icon;
           return (
             <button
               key={btn.mode}
@@ -131,9 +136,7 @@ export function AiCopilotBar({
               {isBusy ? (
                 <Loader2 size={11} className="v7-spin" aria-hidden="true" />
               ) : (
-                <span className="ai-copilot-ico" aria-hidden="true">
-                  {btn.icon}
-                </span>
+                <BtnIcon size={11} className="ai-copilot-ico" aria-hidden="true" />
               )}
               <span>{btn.label}</span>
             </button>

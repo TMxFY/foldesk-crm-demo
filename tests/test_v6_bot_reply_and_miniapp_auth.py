@@ -317,6 +317,8 @@ def test_telegram_miniapp_init_data_auth_and_single_password_login(tmp_path, mon
     html = r_login_page.text
     assert "https://telegram.org/js/telegram-web-app.js" in html
     assert "/api/auth/webapp" in html
-    assert 'placeholder="Введите пароль или PIN доступа"' in html
-    assert 'class="login-advanced-toggle"' in html
-    assert "Войти по логину сотрудника" in html
+    assert 'id="login-username"' in html
+    assert 'id="login-password"' in html
+    assert 'placeholder="Введите пароль"' in html
+    assert "login-advanced-toggle" not in html
+    assert "Введите пароль или PIN доступа" not in html

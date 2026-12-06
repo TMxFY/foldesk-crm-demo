@@ -78,9 +78,18 @@ const CAMPAIGN_FILTERS: Array<{ key: CampaignStatusFilter; label: string }> = [
   { key: "completed", label: "Завершённые" },
 ];
 
+function pluralizeRu(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(Math.round(n)) % 100;
+  const n1 = abs % 10;
+  if (abs > 10 && abs < 20) return many;
+  if (n1 > 1 && n1 < 5) return few;
+  if (n1 === 1) return one;
+  return many;
+}
+
 const RECIPIENT_FILTERS: Array<{ key: RecipientFilter; label: string }> = [
   { key: "all", label: "Все" },
-  { key: "step0", label: "Очередь Step 0" },
+  { key: "step0", label: "Очередь свежих" },
   { key: "in_progress", label: "В работе" },
   { key: "replied", label: "Ответили" },
   { key: "failed", label: "Ошибки" },
@@ -496,12 +505,12 @@ export function OutreachV7() {
         const res = await triggerAccountFailover(accountId);
         const reassigned = Number(res?.reassigned ?? res?.reassigned_count ?? 0);
         if (reassigned > 0) {
-          showToast(`Переброшено pending (Step 0): ${reassigned}`, "ok");
+          showToast(`Переброшено свежих получателей: ${reassigned}`, "ok");
         } else {
           showToast(
             typeof res?.reason === "string" && res.reason
               ? res.reason
-              : "Нет pending-получателей (Step 0) для переброса",
+              : "Нет свежих получателей для переброса",
             "ok",
           );
         }
@@ -867,15 +876,18 @@ export function OutreachV7() {
           <span className="kpi-val">
             {kpis.sentToday} / {kpis.totalLimit}
           </span>
-          <span className="kpi-sub">Антифрод-лимит на {kpis.activeAccCount || 1} аккаунта</span>
+          <span className="kpi-sub">
+            Антифрод-лимит на {kpis.activeAccCount || 1}{" "}
+            {pluralizeRu(kpis.activeAccCount || 1, "аккаунт", "аккаунта", "аккаунтов")}
+          </span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Очередь свежих (Step 0)</span>
+          <span className="kpi-label">Очередь свежих</span>
           <span className="kpi-val">{kpis.queueStep0}</span>
           <span className="kpi-sub">Без отработанной старой базы</span>
         </div>
         <div className="kpi-card">
-          <span className="kpi-label">Средний Reply Rate (Step 1)</span>
+          <span className="kpi-label">Средний Reply Rate</span>
           <span className="kpi-val">{kpis.avgReply}%</span>
           <span className="kpi-sub">Цель по SoftUGC &ge; 15%</span>
         </div>
@@ -939,25 +951,20 @@ export function OutreachV7() {
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <button
             type="button"
+            id="outreach-leadgen-health-toggle"
+            className={`btn-subtle${showHealthStrip ? " active" : ""}`}
+            aria-expanded={showHealthStrip}
+            onClick={() => setShowHealthStrip((v) => !v)}
+          >
+            {showHealthStrip ? "Скрыть телеметрию" : "⋯ Телеметрия лидгена"}
+          </button>
+          <button
+            type="button"
             className="btn-subtle"
             onClick={() => setScheduleOpen(true)}
           >
             <CalendarClock size={14} />
             <span>Расписание</span>
-          </button>
-          <button
-            type="button"
-            className="btn-primary v7-btn-primary"
-            onClick={() =>
-              setStudioModal({
-                open: true,
-                mode: "create",
-                campaignId: null,
-                initialCampaign: null,
-              })
-            }
-          >
-            + Новая кампания
           </button>
         </div>
       </div>
@@ -1048,7 +1055,7 @@ export function OutreachV7() {
                   </div>
 
                   <div className="v7-campaign-metrics">
-                    <span>Step 0: {step0}</span>
+                    <span>В очереди: {step0}</span>
                     <span>
                       Сегодня: {sentToday}/{limit}
                     </span>
@@ -1074,7 +1081,7 @@ export function OutreachV7() {
                       </button>
                       <button
                         type="button"
-                        className="btn-primary v7-btn-sm"
+                        className="btn-subtle"
                         onClick={(ev) => {
                           ev.stopPropagation();
                           void handleOpenDryRun(camp);
@@ -1204,16 +1211,26 @@ export function OutreachV7() {
                   </div>
 
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {selectedSteps.map((st, idx) => (
-                      <div key={`${activeDetail.id}-step-${idx}`} className="step-box">
-                        <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--accent)" }}>
-                          {st.label}
+                    {selectedSteps.map((st, idx) => {
+                      const rawStepText = String(st.text || "").trim();
+                      const displayStepText = !rawStepText
+                        ? "Шаблон не задан"
+                        : rawStepText === "{step1_text}"
+                          ? "Персонализированный Step 1 (генерируется индивидуально под каждого лида)"
+                          : rawStepText.includes("{step1_text}")
+                            ? rawStepText.replace(/\{step1_text\}/g, "Персонализированный текст Step 1")
+                            : rawStepText;
+                      return (
+                        <div key={`${activeDetail.id}-step-${idx}`} className="step-box">
+                          <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--accent)" }}>
+                            {st.label}
+                          </div>
+                          <div style={{ fontSize: 12.5, lineHeight: 1.45, color: "var(--text-primary)", whiteSpace: "pre-wrap" }}>
+                            {displayStepText}
+                          </div>
                         </div>
-                        <div style={{ fontSize: 12.5, lineHeight: 1.45, color: "var(--text-primary)", whiteSpace: "pre-wrap" }}>
-                          {st.text || "Шаблон не задан"}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -1340,7 +1357,9 @@ export function OutreachV7() {
                                   className="status-chip-sm"
                                   style={{ fontFamily: "var(--font-mono)" }}
                                 >
-                                  step == {Number(rec.current_step ?? 0)}
+                                  {Number(rec.current_step ?? 0) === 0
+                                    ? "Свежий"
+                                    : `Шаг ${Number(rec.current_step ?? 0)}`}
                                 </span>
                                 {recipientStatusPill(rec.status)}
                                 {isSentRecipient ? (
@@ -1868,18 +1887,6 @@ export function OutreachV7() {
         ) : null}
       </section>
 
-      <div className="v7-health-toggle-row">
-        <button
-          type="button"
-          id="outreach-leadgen-health-toggle"
-          className="v7-health-toggle-btn"
-          aria-expanded={showHealthStrip}
-          onClick={() => setShowHealthStrip((v) => !v)}
-        >
-          {showHealthStrip ? "Скрыть телеметрию лидгена" : "⋯ Телеметрия лидгена"}
-        </button>
-      </div>
-
       {/* Rule 5 Dry-Run Modal */}
       {dryRun.open ? (
         <div
@@ -1913,7 +1920,7 @@ export function OutreachV7() {
             </div>
 
             {dryRun.loading ? (
-              <div className="v7-empty-hint">Проверка свежих лидов (step == 0) и текста Step 1…</div>
+              <div className="v7-empty-hint">Проверка свежих лидов и текста первого сообщения…</div>
             ) : dryRun.error ? (
               <div className="v7-dryrun-error">
                 <strong>Проверка Rule 5 не пройдена:</strong> {dryRun.error}
@@ -1923,7 +1930,7 @@ export function OutreachV7() {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
                   <span className="status-chip-sm ok">&#10003; Бренд строго SoftUGC (0 нарушений)</span>
                   <span className="status-chip-sm ok">
-                    &#10003; Все {dryRun.previews.length} лидов: current_step == 0
+                    &#10003; Все {dryRun.previews.length} лидов: свежие (до первого касания)
                   </span>
                   <span className="status-chip-sm ok">&#10003; Step 1 строго до follow-up</span>
                 </div>
@@ -1942,7 +1949,9 @@ export function OutreachV7() {
                           ) : null}
                         </strong>
                         <span style={{ fontFamily: "var(--font-mono)", color: "var(--green)" }}>
-                          step == {Number(dl.current_step ?? 0)}
+                          {Number(dl.current_step ?? 0) === 0
+                            ? "Свежий"
+                            : `Шаг ${Number(dl.current_step ?? 0)}`}
                         </span>
                       </div>
                       <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.42 }}>

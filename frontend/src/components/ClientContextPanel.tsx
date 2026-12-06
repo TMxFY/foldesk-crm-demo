@@ -28,6 +28,7 @@ import {
   formatShortTime,
   formatVoiceDuration,
   normalizeDialogStamp,
+  resolveDialogAvatarSrc,
   resolveSenderAccountMeta,
   safeHref,
 } from "../utils/format";
@@ -252,8 +253,7 @@ export function ClientContextPanel({
       : "$0";
   const avatarSrc =
     selectedProfile?.telegram_profile?.avatar_url ||
-    selectedDialog?.avatar_url ||
-    (selectedDialog?.id ? `/api/dialogs/${selectedDialog.id}/avatar` : undefined);
+    resolveDialogAvatarSrc(selectedDialog);
 
   const readSummary = useMemo(() => {
     const nonDeleted = (messages as ExtMessageItem[]).filter(
