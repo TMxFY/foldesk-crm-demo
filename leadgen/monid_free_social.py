@@ -1908,5 +1908,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+for _mc_name in ("leadgen.monid_client", "monid_client", "scripts.monid_client"):
+    _mc_mod = sys.modules.get(_mc_name)
+    if _mc_mod is not None:
+        if getattr(_mc_mod, "is_monid_free_enabled", None) is None:
+            _mc_mod.is_monid_free_enabled = is_monid_free_enabled  # type: ignore[attr-defined]
+        if getattr(_mc_mod, "run_monid_free_status", None) is None:
+            _mc_mod.run_monid_free_status = run_monid_free_status  # type: ignore[attr-defined]
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

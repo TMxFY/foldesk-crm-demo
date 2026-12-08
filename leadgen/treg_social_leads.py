@@ -219,10 +219,18 @@ COMMENT_ACCOUNTS = (
     "Creatify_AI",
     "makeugc",
     "FynCas",
+    "triplewhale",
+    "motionapp",
+    "foreplay_co",
+    "billo_app",
+    "insense_pro",
+    "revenuecat",
+    "superwall",
+    "kalodata_us",
 )
 BRAND_HANDLES = {handle.casefold() for handle in COMMENT_ACCOUNTS}
-X_QUERY_CAP = 20
-X_COMMENT_CAP = 30
+X_QUERY_CAP = 60
+X_COMMENT_CAP = 50
 COMMENT_LIMIT = 30
 # Nine accounts times three posts would blow the night. One newest post with replies.
 POSTS_PER_BRAND = 1

@@ -2067,7 +2067,7 @@ def collect_follower_leads(
                             else OPERATOR_DEFAULT_MAX_FOLLOWERS
                         )
                         eff_op_max_days = (
-                            min(max_post_age_days, OPERATOR_DEFAULT_MAX_LAST_POST_DAYS)
+                            int(max_post_age_days)
                             if max_post_age_days > 0
                             else OPERATOR_DEFAULT_MAX_LAST_POST_DAYS
                         )

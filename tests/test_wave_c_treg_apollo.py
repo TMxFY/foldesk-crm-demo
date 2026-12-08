@@ -984,3 +984,24 @@ def test_real_budget_guard_sqlite_integration_and_apollo_edge_cases(tmp_path: Pa
         assert res3["collected"] == 0
         assert res3["cost_usd"] == 0.0
 
+
+def test_apollo_paginates_past_page_five_modulo_50(tmp_path: Path) -> None:
+    pages_seen: list[int] = []
+
+    def mock_treg(endpoint: str, *, method: str = "POST", data=None, **kwargs):
+        if endpoint == ENDPOINT_COMPANIES_SEARCH:
+            pages_seen.append(int((data or {}).get("page") or 0))
+            return 200, {"organizations": [{"id": f"org_{len(pages_seen)}", "name": "BrandCo", "primary_domain": "brandco.io"}]}, 0.026
+        return 200, {"people": [], "matches": []}, 0.0
+
+    for cursor_val, expected_page in ((5, 6), (25, 26), (49, 50), (50, 1)):
+        seen_p = tmp_path / f"seen_{cursor_val}.json"
+        seen_p.write_text(json.dumps({"seen": {}, "cursor": cursor_val}), encoding="utf-8")
+        collect_treg_apollo_leads(
+            tmp_path / f"out_{cursor_val}.jsonl",
+            seen_p,
+            verticals=["d2c_ecom"],
+            treg_fn=mock_treg,
+        )
+        assert pages_seen[-1] == expected_page
+
