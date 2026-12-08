@@ -44,6 +44,7 @@ except ImportError:
 
 SEEN_DAYS = 90
 MAX_API_CALLS_PER_RUN = 60
+_LAST_RUN_HAD_HUNG_WORKERS: bool = False
 
 WHOP_QUERIES = (
     'site:whop.com/discover ("per 1,000 views" OR "content rewards") ("Budget" OR "CPM") -blog -docs -terms',
@@ -2451,7 +2452,8 @@ def collect_all_veins(
     whop_min_pool_usd: int = 0,
     market_profile: str = "global",
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    global _ACTIVE_RUN_CURSOR
+    global _ACTIVE_RUN_CURSOR, _LAST_RUN_HAD_HUNG_WORKERS
+    _LAST_RUN_HAD_HUNG_WORKERS = False
     today = day or date.today()
     merged_seen = fresh_seen(seen or {}, today)
     if limit <= 0:
@@ -2545,6 +2547,7 @@ def collect_all_veins(
                 per_vein_counts[v_name] = len(v_rows)
         finally:
             pool.shutdown(wait=(deadline is None or not not_done_set), cancel_futures=True)
+            _LAST_RUN_HAD_HUNG_WORKERS = bool(not_done_set)
 
         seen_row_ids: set[str] = set()
         for v_name in active_veins:
@@ -2612,3 +2615,7 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+    if _LAST_RUN_HAD_HUNG_WORKERS:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)

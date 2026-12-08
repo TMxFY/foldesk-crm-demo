@@ -651,3 +651,92 @@ def test_follower_graph_main_loads_db_cfg_via_get_leadgen_config(tmp_path: Path,
     assert (tmp_path / "summary.json").is_file()
     assert isinstance(captured.get("cfg"), dict)
     assert float(captured["cfg"]["enrichment"]["daily_budget_cap_usd"]) == pytest.approx(12.0)
+
+
+def test_follower_graph_global_profile_uses_global_seeds_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.leadgen_settings import (
+        DEFAULT_FOLLOWER_SEEDS_IG_GCC,
+        DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL,
+        DEFAULT_FOLLOWER_SEEDS_X_GCC,
+        DEFAULT_FOLLOWER_SEEDS_X_GLOBAL,
+        save_leadgen_config,
+    )
+
+    conn = _make_ledger_conn()
+    monkeypatch.setattr(fg, "check_treg_ready", lambda: True)
+    monkeypatch.setattr(fg, "is_monid_free_enabled", lambda *a, **kw: False)
+
+    seen_endpoints: list[tuple[str, str]] = []
+
+    def _fake_treg(endpoint: str, *, query: dict, **kwargs):
+        if endpoint == fg.EP_X_FOLLOWERS:
+            seen_endpoints.append(("x", str(query.get("screen_name") or query.get("username") or "")))
+            return 200, {"users": [], "next_cursor": ""}, 0.0
+        if endpoint == fg.EP_IG_FOLLOWERS:
+            seen_endpoints.append(("instagram", str(query.get("username") or "")))
+            return 200, {"data": {"data": [], "pagination_token": ""}}, 0.0
+        return 404, {}, 0.0
+
+    state = {
+        "seen": {},
+        "cursors": {},
+        # Exhaust all global & gcc seeds except verifying the seed queue order via seen endpoints
+        "seed_totals": {},
+        "second_degree_queue": [],
+    }
+    fg.collect_follower_leads(
+        day=date(2026, 12, 8),
+        state=state,
+        market_profile="global",
+        platforms=("x", "instagram"),
+        seeds_x=None,
+        seeds_ig=None,
+        seeds_x_ofm=(),
+        seeds_ig_ofm=(),
+        budget_usd=1.0,
+        ofm_share_pct=0,
+        max_followers_per_seed=5,
+        max_degree=1,
+        conn=conn,
+        treg_call_fn=_fake_treg,
+        jev_direct_fn=lambda _: {"fit": 0.0, "enough": 0.0},
+        jev_cache_path=tmp_path / "jev_global.json",
+    )
+
+    x_called = [h for p, h in seen_endpoints if p == "x"]
+    ig_called = [h for p, h in seen_endpoints if p == "instagram"]
+    assert x_called[: len(DEFAULT_FOLLOWER_SEEDS_X_GLOBAL)] == DEFAULT_FOLLOWER_SEEDS_X_GLOBAL
+    assert ig_called[: len(DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL)] == DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL
+    for s in DEFAULT_FOLLOWER_SEEDS_X_GCC:
+        assert s in x_called
+    for s in DEFAULT_FOLLOWER_SEEDS_IG_GCC:
+        assert s in ig_called
+
+    # main() without --market-profile should honor active_market_profile='global' from DB config
+    db_path = tmp_path / "fg_global_main.db"
+    db_conn = connect(db_path)
+    init_db(db_conn)
+    save_leadgen_config(db_conn, {"active_market_profile": "global"})
+    db_conn.close()
+
+    main_captured: dict = {}
+
+    def _fake_collect(**kwargs):
+        main_captured["market_profile"] = kwargs.get("market_profile")
+        return [], kwargs.get("state") or {}, {"leads_found": 0}
+
+    monkeypatch.setattr(fg, "collect_follower_leads", _fake_collect)
+    fg.main(
+        [
+            "--output",
+            str(tmp_path / "out_g.jsonl"),
+            "--state",
+            str(tmp_path / "state_g.json"),
+            "--db",
+            str(db_path),
+            "--dry-run",
+        ]
+    )
+    assert main_captured["market_profile"] == "global"

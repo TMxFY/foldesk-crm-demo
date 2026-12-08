@@ -369,7 +369,20 @@ def _default_x_profile(
     lead_key: str = "",
 ) -> dict[str, Any] | None:
     clean = str(handle or "").strip().lstrip("@")
-    if not clean or not allow_paid:
+    if not clean:
+        return None
+    if monid_fn is None and treg_fn is None:
+        try:
+            try:
+                from leadgen.monid_free_social import fetch_x_profile_free
+            except ImportError:
+                from monid_free_social import fetch_x_profile_free
+            free_res = fetch_x_profile_free(clean, lane="tg_identity_bridge")
+            if isinstance(free_res, dict) and free_res:
+                return free_res
+        except Exception as exc:
+            logger.debug("monid_free_social x_profile lookup failed: %s", exc)
+    if not allow_paid:
         return None
     if _check_bridge_budget_guard(budget_guard_fn, "monid", "twitterdata.io:/users", COST_MONID_X_PROFILE_USD):
         try:

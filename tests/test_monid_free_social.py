@@ -1676,3 +1676,36 @@ def test_direct_leadgen_script_execution_without_pythonpath() -> None:
         assert probe.returncode == 0, f"probe {rel_script} failed: {probe.stderr}"
         resolved_mod = Path(probe.stdout.strip().splitlines()[-1]).resolve()
         assert resolved_mod == (repo_root / "leadgen" / "monid_free_social.py").resolve()
+
+
+def test_tg_identity_bridge_x_profile_prefers_free_sft_then_falls_back(monkeypatch) -> None:
+    from leadgen import monid_client, tg_identity_bridge
+
+    free_calls: list[tuple[str, str]] = []
+    paid_calls: list[tuple[str, str, dict]] = []
+
+    def _fake_free(handle: str, *, lane: str = "contact_waterfall", **kwargs):
+        free_calls.append((handle, lane))
+        return {"username": handle, "description": "Telegram: @free_founder"}
+
+    def _fake_paid(provider: str, endpoint: str, *, query=None, **kwargs):
+        paid_calls.append((provider, endpoint, dict(query or {})))
+        return {"username": (query or {}).get("username", ""), "description": "t.me/paid_founder"}
+
+    monkeypatch.setattr(mfs, "fetch_x_profile_free", _fake_free)
+    monkeypatch.setattr(monid_client, "check_monid_ready", lambda *a, **kw: True)
+    monkeypatch.setattr(monid_client, "run_monid", _fake_paid)
+
+    res_free = tg_identity_bridge._default_x_profile("@founder_free", allow_paid=False)
+    assert res_free == {"username": "founder_free", "description": "Telegram: @free_founder"}
+    assert free_calls == [("founder_free", "tg_identity_bridge")]
+    assert paid_calls == []
+
+    # When free sft returns None, allow_paid=False must stop, allow_paid=True falls back to paid twitterdata.io
+    monkeypatch.setattr(mfs, "fetch_x_profile_free", lambda *a, **kw: None)
+    assert tg_identity_bridge._default_x_profile("founder_paid", allow_paid=False) is None
+    assert paid_calls == []
+
+    res_paid = tg_identity_bridge._default_x_profile("@founder_paid", allow_paid=True)
+    assert res_paid == {"username": "founder_paid", "description": "t.me/paid_founder"}
+    assert paid_calls == [("twitterdata.io", "/users", {"username": "founder_paid"})]
