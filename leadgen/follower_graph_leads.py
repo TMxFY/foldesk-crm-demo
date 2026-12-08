@@ -46,8 +46,10 @@ try:
     from app.db import utc_now
     from app.leadgen_settings import (
         DEFAULT_FOLLOWER_SEEDS_IG_GCC,
+        DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL,
         DEFAULT_FOLLOWER_SEEDS_IG_OFM,
         DEFAULT_FOLLOWER_SEEDS_X_GCC,
+        DEFAULT_FOLLOWER_SEEDS_X_GLOBAL,
         DEFAULT_FOLLOWER_SEEDS_X_OFM,
         GCC_EXTENDED_GEOS,
         GCC_PRIMARY_GEOS,
@@ -70,8 +72,10 @@ except ImportError:  # pragma: no cover - script invocation fallback
     from app.db import utc_now
     from app.leadgen_settings import (
         DEFAULT_FOLLOWER_SEEDS_IG_GCC,
+        DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL,
         DEFAULT_FOLLOWER_SEEDS_IG_OFM,
         DEFAULT_FOLLOWER_SEEDS_X_GCC,
+        DEFAULT_FOLLOWER_SEEDS_X_GLOBAL,
         DEFAULT_FOLLOWER_SEEDS_X_OFM,
         GCC_EXTENDED_GEOS,
         GCC_PRIMARY_GEOS,
@@ -1578,10 +1582,33 @@ def collect_follower_leads(
     if not active_platforms:
         active_platforms = ["x", "instagram"]
 
-    x_seeds = [str(s).strip().lstrip("@") for s in (seeds_x if seeds_x is not None else DEFAULT_FOLLOWER_SEEDS_X_GCC) if str(s).strip()]
-    ig_seeds = [str(s).strip().lstrip("@") for s in (seeds_ig if seeds_ig is not None else DEFAULT_FOLLOWER_SEEDS_IG_GCC) if str(s).strip()]
-    ofm_x = [str(s).strip().lstrip("@") for s in (seeds_x_ofm if seeds_x_ofm is not None else DEFAULT_FOLLOWER_SEEDS_X_OFM) if str(s).strip()]
-    ofm_ig = [str(s).strip().lstrip("@") for s in (seeds_ig_ofm if seeds_ig_ofm is not None else DEFAULT_FOLLOWER_SEEDS_IG_OFM) if str(s).strip()]
+    def _dedup_seed_handles(*groups: Sequence[str]) -> list[str]:
+        out: list[str] = []
+        seen_low: set[str] = set()
+        for grp in groups:
+            for raw in grp:
+                clean = str(raw).strip().lstrip("@")
+                low = clean.casefold()
+                if clean and low not in seen_low:
+                    seen_low.add(low)
+                    out.append(clean)
+        return out
+
+    if seeds_x is not None:
+        x_seeds = _dedup_seed_handles(seeds_x)
+    elif market_profile == "global":
+        x_seeds = _dedup_seed_handles(DEFAULT_FOLLOWER_SEEDS_X_GLOBAL, DEFAULT_FOLLOWER_SEEDS_X_GCC)
+    else:
+        x_seeds = _dedup_seed_handles(DEFAULT_FOLLOWER_SEEDS_X_GCC)
+
+    if seeds_ig is not None:
+        ig_seeds = _dedup_seed_handles(seeds_ig)
+    elif market_profile == "global":
+        ig_seeds = _dedup_seed_handles(DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL, DEFAULT_FOLLOWER_SEEDS_IG_GCC)
+    else:
+        ig_seeds = _dedup_seed_handles(DEFAULT_FOLLOWER_SEEDS_IG_GCC)
+    ofm_x = _dedup_seed_handles(seeds_x_ofm if seeds_x_ofm is not None else DEFAULT_FOLLOWER_SEEDS_X_OFM)
+    ofm_ig = _dedup_seed_handles(seeds_ig_ofm if seeds_ig_ofm is not None else DEFAULT_FOLLOWER_SEEDS_IG_OFM)
 
     caller = treg_call_fn or call_with_cost
     use_free_sft = (free_monid_fn is not None) or (treg_call_fn is None and is_monid_free_enabled())
@@ -2485,7 +2512,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--state", default=str(DEFAULT_STATE_PATH))
     parser.add_argument("--summary-out", default="")
     parser.add_argument("--db", default="")
-    parser.add_argument("--market-profile", default="gcc_december", choices=["global", "gcc_december"])
+    parser.add_argument("--market-profile", default="", choices=["", "global", "gcc_december"])
     parser.add_argument("--platforms", default="x,instagram")
     parser.add_argument("--seeds-x", default="")
     parser.add_argument("--seeds-ig", default="")
@@ -2566,9 +2593,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             except Exception as exc:
                 print(f"follower_graph: failed to load leadgen_config ({exc})", file=sys.stderr)
                 db_cfg = None
+        eff_profile = str(args.market_profile or "").strip()
+        if not eff_profile:
+            eff_profile = str((db_cfg or {}).get("active_market_profile") or "global").strip()
+        if eff_profile not in {"global", "gcc_december"}:
+            eff_profile = "global"
         leads, new_state, stats = collect_follower_leads(
             state=state,
-            market_profile=args.market_profile,
+            market_profile=eff_profile,
             platforms=[p.strip().lower() for p in args.platforms.split(",") if p.strip()],
             seeds_x=seeds_x,
             seeds_ig=seeds_ig,

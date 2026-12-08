@@ -1318,3 +1318,45 @@ def test_app_store_vein_falls_back_to_web_landing_discovery_when_website_missing
     assert rows[0]["rating_count"] == 1424
 
 
+def test_collect_all_veins_tracks_hung_worker_flag(monkeypatch) -> None:
+    import threading
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def _slow_whop(*, limit, day, seen, min_pool_usd=0, call_budget=None):
+        started.set()
+        release.wait(timeout=2.0)
+        return [], seen
+
+    monkeypatch.setattr(high_yield_veins, "collect_whop_content_rewards", _slow_whop)
+    try:
+        rows_hung, _ = high_yield_veins.collect_all_veins(
+            day=date(2026, 12, 8),
+            seen={},
+            limit=4,
+            veins=("whop",),
+            max_runtime_sec=0.05,
+        )
+        assert started.is_set()
+        assert rows_hung == []
+        assert high_yield_veins._LAST_RUN_HAD_HUNG_WORKERS is True
+    finally:
+        release.set()
+
+    monkeypatch.setattr(
+        high_yield_veins,
+        "collect_whop_content_rewards",
+        lambda *, limit, day, seen, min_pool_usd=0, call_budget=None: ([], seen),
+    )
+    rows_ok, _ = high_yield_veins.collect_all_veins(
+        day=date(2026, 12, 8),
+        seen={},
+        limit=4,
+        veins=("whop",),
+        max_runtime_sec=5.0,
+    )
+    assert rows_ok == []
+    assert high_yield_veins._LAST_RUN_HAD_HUNG_WORKERS is False
+
+

@@ -111,9 +111,16 @@ jobs:
                 install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.service" /etc/systemd/system/crmtg-leadgen.service
                 install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.timer" /etc/systemd/system/crmtg-leadgen.timer
               fi
+              if [ -f "$APP_DIR/deploy/systemd/crmtg-follower-graph.service" ]; then
+                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-follower-graph.service" /etc/systemd/system/crmtg-follower-graph.service
+                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-follower-graph.timer" /etc/systemd/system/crmtg-follower-graph.timer
+              fi
               systemctl daemon-reload
               if [ -f /etc/systemd/system/crmtg-leadgen.timer ]; then
                 systemctl enable --now crmtg-leadgen.timer || true
+              fi
+              if [ -f /etc/systemd/system/crmtg-follower-graph.timer ]; then
+                systemctl enable --now crmtg-follower-graph.timer || true
               fi
             fi
 
