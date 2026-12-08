@@ -1,10 +1,12 @@
 import asyncio
 import base64
+from collections.abc import Mapping
 import contextlib
 from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -15,7 +17,10 @@ import sys
 import threading
 import time
 import types
+from typing import Any
 import urllib.parse
+
+logger = logging.getLogger(__name__)
 
 from app.db import DEFAULT_DB, resolve_session, utc_now
 from app.telegram_gateway import (
@@ -647,7 +652,8 @@ class WhatsAppGateway(TelegramGateway):
         try:
             if not self._db_path.exists():
                 return
-            with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
+            with contextlib.closing(sqlite3.connect(self._db_path, timeout=2.0)) as conn:
+                conn.execute("PRAGMA busy_timeout = 2000")
                 if cooldown_reason:
                     mark_wa_account_cooldown(
                         conn,
@@ -704,8 +710,8 @@ class WhatsAppGateway(TelegramGateway):
                             (pairing_code, utc_now(), session_path),
                         )
                 conn.commit()
-        except Exception:
-            pass
+        except Exception as sync_exc:
+            logger.debug("_sync_db_account_state skipped for %s: %s", session_path, sync_exc)
 
     def _is_session_in_cooldown(self, session_path: str) -> tuple[bool, str]:
         now_ts = time.time()
@@ -722,7 +728,8 @@ class WhatsAppGateway(TelegramGateway):
             self._pending.pop(session_path, None)
         try:
             if self._db_path.exists():
-                with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
+                with contextlib.closing(sqlite3.connect(self._db_path, timeout=2.0)) as conn:
+                    conn.execute("PRAGMA busy_timeout = 2000")
                     acc_row = conn.execute(
                         "SELECT id, health, last_error FROM accounts WHERE session_path = ? LIMIT 1",
                         (session_path,),
@@ -794,7 +801,8 @@ class WhatsAppGateway(TelegramGateway):
         current_acc_id: int | None = None
         if self._db_path.exists():
             try:
-                with contextlib.closing(sqlite3.connect(self._db_path, timeout=15.0)) as conn:
+                with contextlib.closing(sqlite3.connect(self._db_path, timeout=2.0)) as conn:
+                    conn.execute("PRAGMA busy_timeout = 2000")
                     acc_row = conn.execute(
                         "SELECT id FROM accounts WHERE session_path = ? LIMIT 1",
                         (session_path,),
@@ -1481,6 +1489,213 @@ class WhatsAppGateway(TelegramGateway):
         self, session_path: str, phones: list[str]
     ) -> list[dict]:
         return await self.check_numbers(session_path, phones)
+
+    async def inspect_wa_recipient(
+        self, session_path: str, phone: str
+    ) -> dict[str, Any]:
+        """Inspect WhatsApp registration, business profile, avatar, and about text without presence polling."""
+        digits = _normalize_wa_e164_digits(str(phone or ""))[-15:]
+        if len(digits) < 7:
+            return {
+                "phone": str(phone or ""),
+                "registered": None,
+                "jid": "",
+                "tier": "unknown",
+                "is_business": False,
+                "has_avatar": False,
+                "about": "",
+            }
+        e164 = f"+{digits}"
+        try:
+            checked = await self.check_numbers(session_path, [e164])
+        except Exception as exc:
+            if is_wa_error_463(exc):
+                await self._handle_error_463(session_path, exc)
+                raise WhatsAppProtocol463Error(
+                    f"WhatsApp Error 463 during recipient inspection: {exc}"
+                ) from exc
+            logger.debug("inspect_wa_recipient check_numbers fail-open for %s: %s", e164, exc)
+            return {
+                "phone": e164,
+                "registered": None,
+                "jid": "",
+                "tier": "unknown",
+                "is_business": False,
+                "has_avatar": False,
+                "about": "",
+            }
+
+        item = checked[0] if checked else None
+        if not item or item.get("found") is False:
+            return {
+                "phone": e164,
+                "registered": False,
+                "jid": "",
+                "tier": "unregistered",
+                "is_business": False,
+                "has_avatar": False,
+                "about": "",
+            }
+
+        jid_str = str(item.get("wa_jid") or f"{digits}@s.whatsapp.net")
+        jid_obj = _ensure_jid(jid_str) if _ensure_jid is not None else jid_str
+        is_business = False
+        has_avatar = False
+        about = ""
+
+        client = self._neonize_clients.get(session_path)
+        if client is None and _inspect_whatsmeow_db(session_path) is not None:
+            try:
+                client = await self._ensure_neonize_client(session_path, fresh_qr=False)
+            except Exception as exc:
+                if is_wa_error_463(exc):
+                    await self._handle_error_463(session_path, exc)
+                    raise WhatsAppProtocol463Error(str(exc)) from exc
+                client = None
+
+        if client is not None:
+            if hasattr(client, "get_business_profile"):
+                try:
+                    bp = await asyncio.wait_for(
+                        client.get_business_profile(jid_obj),
+                        timeout=5.0,
+                    )
+                    if bp is not None:
+                        if isinstance(bp, Mapping):
+                            is_business = bool(
+                                bp.get("is_business")
+                                or bp.get("isBusiness")
+                                or bp.get("address")
+                                or bp.get("Address")
+                                or bp.get("email")
+                                or bp.get("Email")
+                                or bp.get("categories")
+                                or bp.get("Categories")
+                                or bp.get("verified_name")
+                            )
+                        else:
+                            is_business = any(
+                                bool(getattr(bp, attr, None))
+                                for attr in (
+                                    "Address",
+                                    "Email",
+                                    "Categories",
+                                    "BusinessHoursTimeZone",
+                                    "BusinessHours",
+                                    "address",
+                                    "email",
+                                    "categories",
+                                    "verified_name",
+                                    "is_business",
+                                )
+                            )
+                except Exception as exc:
+                    if is_wa_error_463(exc):
+                        await self._handle_error_463(session_path, exc)
+                        raise WhatsAppProtocol463Error(str(exc)) from exc
+                    logger.debug("inspect_wa_recipient get_business_profile fail-open for %s: %s", jid_str, exc)
+
+            if hasattr(client, "get_profile_picture"):
+                try:
+                    ppi = await asyncio.wait_for(
+                        client.get_profile_picture(jid_obj),
+                        timeout=5.0,
+                    )
+                    if ppi is not None:
+                        if isinstance(ppi, str):
+                            has_avatar = bool(ppi.strip())
+                        elif isinstance(ppi, Mapping):
+                            has_avatar = bool(
+                                ppi.get("url")
+                                or ppi.get("URL")
+                                or ppi.get("id")
+                                or ppi.get("ID")
+                            )
+                        else:
+                            has_avatar = bool(
+                                getattr(ppi, "URL", None)
+                                or getattr(ppi, "ID", None)
+                                or getattr(ppi, "url", None)
+                                or getattr(ppi, "id", None)
+                            )
+                except Exception as exc:
+                    if is_wa_error_463(exc):
+                        await self._handle_error_463(session_path, exc)
+                        raise WhatsAppProtocol463Error(str(exc)) from exc
+                    logger.debug("inspect_wa_recipient get_profile_picture fail-open for %s: %s", jid_str, exc)
+
+            if hasattr(client, "get_user_info"):
+                try:
+                    uinfo_res = await asyncio.wait_for(
+                        client.get_user_info(jid_obj),
+                        timeout=5.0,
+                    )
+                    first_entry = None
+                    if isinstance(uinfo_res, Mapping):
+                        first_entry = uinfo_res
+                    elif isinstance(uinfo_res, (list, tuple)) or hasattr(uinfo_res, "__iter__"):
+                        for elem in uinfo_res:
+                            first_entry = elem
+                            break
+                    elif uinfo_res is not None:
+                        first_entry = uinfo_res
+
+                    if first_entry is not None:
+                        uinfo = getattr(first_entry, "UserInfo", first_entry)
+                        if isinstance(uinfo, Mapping):
+                            status_txt = str(uinfo.get("Status") or uinfo.get("status") or uinfo.get("about") or "").strip()
+                            pic_id = str(uinfo.get("PictureID") or uinfo.get("picture_id") or "").strip()
+                            if uinfo.get("VerifiedName") or uinfo.get("verified_name") or uinfo.get("is_business"):
+                                is_business = True
+                        else:
+                            status_txt = str(
+                                getattr(uinfo, "Status", None)
+                                or getattr(uinfo, "status", None)
+                                or getattr(uinfo, "about", None)
+                                or ""
+                            ).strip()
+                            pic_id = str(
+                                getattr(uinfo, "PictureID", None)
+                                or getattr(uinfo, "picture_id", None)
+                                or ""
+                            ).strip()
+                            has_field_fn = getattr(uinfo, "HasField", None)
+                            if callable(has_field_fn):
+                                try:
+                                    if has_field_fn("VerifiedName"):
+                                        is_business = True
+                                except ValueError:
+                                    pass
+                            else:
+                                vname = getattr(uinfo, "VerifiedName", None) or getattr(uinfo, "verified_name", None)
+                                if vname:
+                                    is_business = True
+                        if status_txt:
+                            about = status_txt
+                        if pic_id:
+                            has_avatar = True
+                except Exception as exc:
+                    if is_wa_error_463(exc):
+                        await self._handle_error_463(session_path, exc)
+                        raise WhatsAppProtocol463Error(str(exc)) from exc
+                    logger.debug("inspect_wa_recipient get_user_info fail-open for %s: %s", jid_str, exc)
+
+        if is_business:
+            tier = "business_verified"
+        elif has_avatar or bool(about):
+            tier = "active_profile"
+        else:
+            tier = "minimal_registered"
+
+        return {
+            "phone": e164,
+            "registered": True,
+            "jid": jid_str,
+            "is_business": is_business,
+            "has_avatar": has_avatar,
+            "about": about,
+            "tier": tier,
+        }
 
     async def search_dialogs(
         self, session_path: str, query: str, limit: int = 30

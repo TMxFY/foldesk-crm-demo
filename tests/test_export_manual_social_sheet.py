@@ -229,6 +229,7 @@ def test_run_export_with_llm_verification_and_sheet_write(tmp_path: Path) -> Non
         db_path=db_path,
         direct_x_jsonl=jsonl_path,
         dry_run=False,
+        check_freshness=False,
         llm_chat_fn=fake_llm,
         http_fn=fake_http,
         token="test-tok",
@@ -298,6 +299,7 @@ def test_standalone_outreacher_spreadsheet_checkboxes_dropdowns_and_json_roundtr
         from_verified_json=verified_json,
         create_title="SoftUGC — Ручной аутрич",
         dry_run=False,
+        check_freshness=False,
         http_fn=fake_http,
         token="test-tok",
     )

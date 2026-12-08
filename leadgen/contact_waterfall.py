@@ -36,12 +36,16 @@ from __future__ import annotations
 import argparse
 import html as html_mod
 import inspect
+import ipaddress
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
 import sys
+import threading
+import time
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -54,6 +58,13 @@ if str(ROOT) not in sys.path:
 try:
     from leadgen import treg_enrich as _treg_enrich_mod
     from leadgen.monid_client import check_monid_ready, run_monid
+    from leadgen.monid_free_social import (
+        fetch_instagram_profile_free,
+        fetch_tiktok_profile_free,
+        fetch_x_profile_free,
+        fetch_youtube_channel_free,
+        is_monid_free_enabled,
+    )
     from leadgen.treg_client import call as treg_call, check_treg_ready, walk_strings
     from leadgen.treg_enrich import domain_of, find_company_decision_maker, root_company_domain
     from leadgen.tg_identity_bridge import bridge_lead_to_telegram
@@ -62,6 +73,13 @@ try:
 except ImportError:
     import treg_enrich as _treg_enrich_mod
     from monid_client import check_monid_ready, run_monid
+    from monid_free_social import (
+        fetch_instagram_profile_free,
+        fetch_tiktok_profile_free,
+        fetch_x_profile_free,
+        fetch_youtube_channel_free,
+        is_monid_free_enabled,
+    )
     from treg_client import call as treg_call, check_treg_ready, walk_strings
     from treg_enrich import domain_of, find_company_decision_maker, root_company_domain
     from tg_identity_bridge import bridge_lead_to_telegram
@@ -1834,113 +1852,645 @@ def _collect_urls_from_field(val: Any) -> list[str]:
     return urls
 
 
-def fetch_fb_ig_business_contacts(
-    row: Mapping[str, Any],
-    monid_fn: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Layer 0.5 (monid): extract phone, website, links, and email from FB Page & IG profile.
-
-    - Facebook Page (`fb_page_id` or `fb_page_url`): calls `anyapi` `/facebook.page_contact`
-      with `route="giraffe"`.
-    - Instagram Profile (`instagram_handle` or `instagram_url`): calls `anyapi`
-      `/instagram.profile_contact` with `route="octopus"`, falling back to `route="chameleon"`
-      when octopus fails or returns zero contacts/links.
-    """
-    empty: dict[str, Any] = {
-        "phones": [],
-        "phone": "",
-        "emails": [],
-        "email": "",
-        "website": "",
-        "links": [],
-        "whatsapp": "",
-        "telegram_username": "",
-        "cost_usd": 0.0,
-        "sources": [],
+_SOCIAL_PROFILE_HOSTS = frozenset(
+    {
+        "instagram.com",
+        "x.com",
+        "twitter.com",
+        "tiktok.com",
+        "youtube.com",
+        "youtu.be",
+        "facebook.com",
+        "fb.com",
+        "linkedin.com",
+        "reddit.com",
+        "t.me",
+        "telegram.me",
+        "wa.me",
+        "api.whatsapp.com",
+        "whatsapp.com",
+        "t.co",
     }
-    if monid_fn is not None:
-        caller = monid_fn
-    elif run_monid is not _ORIG_RUN_MONID or check_monid_ready():
-        caller = run_monid
-    else:
-        return empty
+)
 
-    phones: list[str] = []
-    seen_phones: set[str] = set()
-    emails: list[str] = []
-    seen_emails: set[str] = set()
-    links: list[str] = []
-    seen_links: set[str] = set()
-    text_blobs: list[str] = []
-    sources: list[str] = []
-    website = ""
-    total_cost = 0.0
 
-    def _add_phone(raw_p: Any) -> bool:
+def _is_social_profile_url(url: str) -> bool:
+    dom = (domain_of(url) or "").lower().removeprefix("www.")
+    if not dom:
+        return False
+    return any(dom == host or dom.endswith("." + host) for host in _SOCIAL_PROFILE_HOSTS)
+
+
+def _extract_tiktok_handle_from_row(row: Mapping[str, Any]) -> str:
+    for key in ("tiktok_handle", "tiktok", "tiktok_url"):
+        raw = str(row.get(key) or "").strip()
+        if not raw:
+            continue
+        if "tiktok.com" in raw.lower():
+            m = re.search(r"tiktok\.com/@([A-Za-z0-9._]{2,35})", raw, re.I)
+            if m:
+                return m.group(1)
+        elif "://" not in raw and "/" not in raw:
+            h = raw.lstrip("@").strip(".")
+            if h and re.fullmatch(r"[A-Za-z0-9._]{2,35}", h):
+                return h
+    for u in _collect_urls_from_field(row.get("links")):
+        if "tiktok.com" in u.lower():
+            m = re.search(r"tiktok\.com/@([A-Za-z0-9._]{2,35})", u, re.I)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def _extract_youtube_channel_from_row(row: Mapping[str, Any]) -> str:
+    for key in ("youtube_channel", "youtube_url", "youtube"):
+        raw = str(row.get(key) or "").strip()
+        if not raw:
+            continue
+        if "youtube.com" in raw.lower():
+            return raw
+        if raw.startswith("@") and len(raw) >= 3:
+            return raw
+    for u in _collect_urls_from_field(row.get("links")):
+        if "youtube.com/@" in u.lower() or "youtube.com/channel/" in u.lower():
+            return u
+    return ""
+
+
+_TCO_HOSTS = frozenset({"t.co", "www.t.co"})
+_TCO_DISALLOWED_DEST_HOSTS = frozenset({"t.co", "x.com", "twitter.com", "mobile.twitter.com"})
+_TCO_REDIRECT_CACHE: dict[str, str] = {}
+_TCO_REDIRECT_CACHE_LOCK = threading.RLock()
+_TCO_REDIRECT_CACHE_MAX = 1024
+MAX_TCO_UNWRAPS_PER_BAG = 3
+
+
+def _is_tco_url(url: str) -> bool:
+    parsed = _safe_urlparse(str(url or "").strip())
+    if parsed is None or (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False
+    return (parsed.hostname or "").strip().lower() in _TCO_HOSTS
+
+
+def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if _is_disallowed_ip(ip_obj.ipv4_mapped):
+            return True
+    return bool(
+        not getattr(ip_obj, "is_global", False)
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+    )
+
+
+def _classify_safe_public_http_url(url: str) -> tuple[bool, bool]:
+    """Return `(is_safe, is_permanent_block)` for outbound URL SSRF validation."""
+    parsed = _safe_urlparse(str(url or "").strip())
+    if parsed is None or (parsed.scheme or "").lower() not in {"http", "https"}:
+        return False, True
+    try:
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False, True
+    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(
+        (".localhost", ".local", ".internal", ".arpa")
+    ):
+        return False, True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_disallowed_ip(ip_obj):
+            return False, True
+        return True, False
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except UnicodeError:
+        return False, True
+    except OSError:
+        return False, False
+    if not infos:
+        return False, False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        addr = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False, True
+        if _is_disallowed_ip(resolved_ip):
+            return False, True
+    return True, False
+
+
+def _is_safe_public_http_url(url: str) -> bool:
+    return _classify_safe_public_http_url(url)[0]
+
+
+def _resolve_tco_redirect(
+    url: str,
+    *,
+    timeout: float = 4.0,
+    http_head_fn: Callable[..., Any] | None = None,
+) -> str:
+    """Safely expand a `t.co` short URL via hop-by-hop HEAD/GET and pre-hop SSRF guards ($0.00)."""
+    raw = str(url or "").strip()
+    if not _is_tco_url(raw):
+        return ""
+    clean_url = _normalize_http_url(raw)
+    if not clean_url:
+        return ""
+
+    if http_head_fn is None:
+        with _TCO_REDIRECT_CACHE_LOCK:
+            if clean_url in _TCO_REDIRECT_CACHE:
+                return _TCO_REDIRECT_CACHE[clean_url]
+
+    def _call_head_fn(fn: Callable[..., Any], target_url: str, rem_timeout: float) -> Any:
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_var_kw or "allow_redirects" in params:
+                kwargs["allow_redirects"] = False
+            if accepts_var_kw or "timeout" in params:
+                kwargs["timeout"] = rem_timeout
+            if accepts_var_kw or "headers" in params:
+                kwargs["headers"] = HTTP_HEADERS
+        except (TypeError, ValueError):
+            kwargs = {"allow_redirects": False, "timeout": rem_timeout, "headers": HTTP_HEADERS}
+        return fn(target_url, **kwargs)
+
+    result = ""
+    cacheable = False
+    cur_url = clean_url
+    max_hops = 5
+    deadline = time.monotonic() + min(max(0.2, float(timeout)), 4.0)
+
+    for hop in range(max_hops + 1):
+        cur_safe, cur_perm_block = _classify_safe_public_http_url(cur_url)
+        if not cur_safe:
+            result = ""
+            cacheable = cur_perm_block
+            break
+
+        rem_timeout = deadline - time.monotonic()
+        if rem_timeout <= 0:
+            result = ""
+            cacheable = False
+            break
+
+        try:
+            if http_head_fn is not None:
+                resp = _call_head_fn(http_head_fn, cur_url, rem_timeout)
+            else:
+                resp = requests.head(
+                    cur_url,
+                    allow_redirects=False,
+                    timeout=rem_timeout,
+                    headers=HTTP_HEADERS,
+                )
+                status = int(getattr(resp, "status_code", 200) or 200)
+                if status in (403, 405):
+                    rem_get = deadline - time.monotonic()
+                    if rem_get <= 0:
+                        result = ""
+                        cacheable = False
+                        break
+                    get_resp = requests.get(
+                        cur_url,
+                        allow_redirects=False,
+                        stream=True,
+                        timeout=rem_get,
+                        headers=HTTP_HEADERS,
+                    )
+                    try:
+                        resp = get_resp
+                    finally:
+                        try:
+                            get_resp.close()
+                        except (OSError, AttributeError):
+                            pass
+        except Exception:
+            result = ""
+            cacheable = False
+            break
+
+        if resp is None:
+            result = ""
+            cacheable = False
+            break
+
+        if isinstance(resp, str):
+            norm_str = _normalize_http_url(resp.strip())
+            if not norm_str:
+                result = ""
+                cacheable = True
+                break
+            str_safe, str_perm_block = _classify_safe_public_http_url(norm_str)
+            if str_safe:
+                str_host = _safe_hostname(_safe_urlparse(norm_str))
+                if str_host and not any(
+                    str_host == d or str_host.endswith("." + d) for d in _TCO_DISALLOWED_DEST_HOSTS
+                ):
+                    result = norm_str
+                cacheable = True
+            else:
+                result = ""
+                cacheable = str_perm_block
+            break
+
+        status_code = int(getattr(resp, "status_code", 200) or 200)
+        if status_code >= 500 or status_code == 429:
+            result = ""
+            cacheable = False
+            break
+
+        headers = getattr(resp, "headers", None) or {}
+        if 300 <= status_code < 400:
+            loc = str(headers.get("Location") or headers.get("location") or "").strip() if hasattr(headers, "get") else ""
+            if not loc:
+                result = ""
+                cacheable = False
+                break
+            next_url = _normalize_http_url(urljoin(cur_url, loc))
+            if not next_url:
+                result = ""
+                cacheable = True
+                break
+            next_safe, next_perm_block = _classify_safe_public_http_url(next_url)
+            if not next_safe:
+                result = ""
+                cacheable = next_perm_block
+                break
+            if hop >= max_hops:
+                result = ""
+                cacheable = False
+                break
+            cur_url = next_url
+            continue
+
+        final_raw = str(getattr(resp, "url", "") or cur_url).strip()
+        norm_final = _normalize_http_url(final_raw)
+        if not norm_final:
+            result = ""
+            cacheable = True
+            break
+        final_safe, final_perm_block = _classify_safe_public_http_url(norm_final)
+        if not final_safe:
+            result = ""
+            cacheable = final_perm_block
+            break
+
+        final_host = _safe_hostname(_safe_urlparse(norm_final))
+        if final_host and not any(
+            final_host == d or final_host.endswith("." + d) for d in _TCO_DISALLOWED_DEST_HOSTS
+        ):
+            result = norm_final
+            cacheable = True
+        else:
+            result = ""
+            cacheable = status_code not in (403, 405)
+        break
+
+    if http_head_fn is None and cacheable:
+        with _TCO_REDIRECT_CACHE_LOCK:
+            if len(_TCO_REDIRECT_CACHE) >= _TCO_REDIRECT_CACHE_MAX:
+                _TCO_REDIRECT_CACHE.pop(next(iter(_TCO_REDIRECT_CACHE)))
+            _TCO_REDIRECT_CACHE[clean_url] = result
+
+    return result
+
+
+class _SocialContactBag:
+    """Shared normalized collector for paid (anyapi) and free (sft) social profiles."""
+
+    def __init__(
+        self,
+        row: Mapping[str, Any],
+        *,
+        resolve_tco: bool = True,
+        http_get_fn: Callable[..., Any] | None = None,
+        tco_resolver_fn: Callable[[str], str] | None = None,
+    ) -> None:
+        self.row = row
+        self.phones: list[str] = []
+        self.seen_phones: set[str] = set()
+        self.emails: list[str] = []
+        self.seen_emails: set[str] = set()
+        self.links: list[str] = []
+        self.seen_links: set[str] = set()
+        self.text_blobs: list[str] = []
+        self.sources: list[str] = []
+        self.website = ""
+        self.total_cost = 0.0
+        env_tco = os.getenv("CONTACT_WATERFALL_RESOLVE_TCO", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+        self.resolve_tco = bool(resolve_tco) and env_tco and ((http_get_fn is None) or (tco_resolver_fn is not None))
+        self._tco_resolver_fn = tco_resolver_fn
+        self._tco_unwraps = 0
+        self._tco_memo: dict[str, str] = {}
+
+    def _unwrap_tco(self, url: str) -> str:
+        if not self.resolve_tco or not _is_tco_url(url):
+            return url
+        if url in self._tco_memo:
+            return self._tco_memo[url] or url
+        if self._tco_unwraps >= MAX_TCO_UNWRAPS_PER_BAG:
+            return url
+        self._tco_unwraps += 1
+        resolver = self._tco_resolver_fn or _resolve_tco_redirect
+        try:
+            resolved = str(resolver(url) or "").strip()
+        except Exception:
+            resolved = ""
+        self._tco_memo[url] = resolved
+        return resolved or url
+
+    def add_phone(self, raw_p: Any) -> bool:
         if isinstance(raw_p, dict):
             added = False
             for k in ("phone", "number", "value", "publicPhone", "e164", "raw"):
-                if raw_p.get(k) and _add_phone(raw_p.get(k)):
+                if raw_p.get(k) and self.add_phone(raw_p.get(k)):
                     added = True
             return added
         if isinstance(raw_p, (list, tuple)):
             added = False
             for item in raw_p:
-                if _add_phone(item):
+                if self.add_phone(item):
                     added = True
             return added
-        cc = _infer_row_country_code(row, domain_of(website or str(row.get("project_url") or row.get("website") or "")))
+        cc = _infer_row_country_code(
+            self.row, domain_of(self.website or str(self.row.get("project_url") or self.row.get("website") or ""))
+        )
         norm = _normalize_phone_e164(raw_p, default_country=cc)
         if not norm:
             return False
         key = norm.lstrip("+")
-        if key not in seen_phones:
-            seen_phones.add(key)
-            phones.append(norm)
+        if key not in self.seen_phones:
+            self.seen_phones.add(key)
+            self.phones.append(norm)
         return True
 
-    def _add_email(raw_e: Any) -> bool:
+    def add_email(self, raw_e: Any) -> bool:
         if isinstance(raw_e, (list, tuple)):
             added = False
             for item in raw_e:
-                if _add_email(item):
+                if self.add_email(item):
                     added = True
             return added
         clean = _clean_email_candidate(raw_e)
         if not clean or _is_disposable_or_bogus_email(clean):
             return False
-        if clean not in seen_emails:
-            seen_emails.add(clean)
-            emails.append(clean)
+        if clean not in self.seen_emails:
+            self.seen_emails.add(clean)
+            self.emails.append(clean)
         return True
 
-    def _add_link(raw_u: Any) -> bool:
+    def add_link(self, raw_u: Any) -> bool:
         added = False
         for u in _collect_urls_from_field(raw_u):
             norm = _normalize_http_url(u)
             if not norm:
                 continue
+            norm = self._unwrap_tco(norm)
             key = norm.casefold()
-            if key not in seen_links:
-                seen_links.add(key)
-                links.append(norm)
-            text_blobs.append(norm)
+            if key not in self.seen_links:
+                self.seen_links.add(key)
+                self.links.append(norm)
+            self.text_blobs.append(norm)
             added = True
         return added
 
-    def _maybe_set_website(raw_u: Any) -> None:
-        nonlocal website
+    def maybe_set_website(self, raw_u: Any) -> None:
         for u in _collect_urls_from_field(raw_u):
             norm = _normalize_http_url(u)
             if not norm:
                 continue
-            _add_link(norm)
-            if not website and not _is_bio_hub_url(norm) and domain_of(norm):
-                website = norm
+            norm = self._unwrap_tco(norm)
+            self.add_link(norm)
+            if (
+                not self.website
+                and not _is_bio_hub_url(norm)
+                and not _is_social_profile_url(norm)
+                and domain_of(norm)
+            ):
+                self.website = norm
+
+    def add_bio_urls(self, bio_txt: str) -> bool:
+        added = False
+        for m in _URL_IN_TEXT_RE.finditer(bio_txt):
+            cand = m.group(0).rstrip(".,;:)'\"")
+            if cand and self.add_link(cand):
+                self.maybe_set_website(cand)
+                added = True
+        return added
+
+    def ingest_ig_payload(self, payload: Mapping[str, Any]) -> bool:
+        ig_data = _unwrap_monid_payload(dict(payload))
+        got = False
+        if self.add_phone(ig_data.get("publicPhone")):
+            got = True
+        if self.add_phone(ig_data.get("phones")):
+            got = True
+        if self.add_email(ig_data.get("publicEmail")):
+            got = True
+        if self.add_email(ig_data.get("emails")):
+            got = True
+        if self.add_link(ig_data.get("bioLinks")):
+            got = True
+        for url_key in ("externalUrl", "external_url", "website"):
+            val = ig_data.get(url_key)
+            if val and self.add_link(val):
+                self.maybe_set_website(val)
+                got = True
+        bio_txt = ig_data.get("bio") or ig_data.get("biography")
+        if isinstance(bio_txt, str) and bio_txt.strip():
+            self.text_blobs.append(bio_txt)
+            for em in _extract_emails_from_text(bio_txt):
+                if self.add_email(em):
+                    got = True
+            if self.add_bio_urls(bio_txt):
+                got = True
+        return got
+
+    def ingest_generic_profile(self, payload: Mapping[str, Any]) -> bool:
+        data = _unwrap_monid_payload(dict(payload))
+        got = False
+        if self.add_phone(data.get("phone")) or self.add_phone(data.get("phones")):
+            got = True
+        if self.add_email(data.get("email")) or self.add_email(data.get("emails")):
+            got = True
+        for link_key in ("links", "bioLinks"):
+            if self.add_link(data.get(link_key)):
+                got = True
+        for site_key in ("externalUrl", "external_url", "website"):
+            val = data.get(site_key)
+            if val and self.add_link(val):
+                self.maybe_set_website(val)
+                got = True
+        bio_txt = data.get("bio") or data.get("biography") or data.get("description")
+        if isinstance(bio_txt, str) and bio_txt.strip():
+            self.text_blobs.append(bio_txt)
+            for em in _extract_emails_from_text(bio_txt):
+                if self.add_email(em):
+                    got = True
+            if self.add_bio_urls(bio_txt):
+                got = True
+        return got
+
+    def has_direct_contact(self) -> bool:
+        if self.phones or self.emails:
+            return True
+        joined = "\n".join(self.text_blobs)
+        return bool(_extract_whatsapp_url(joined) or _extract_tg_handles_from_text(joined))
+
+    def to_result(self) -> dict[str, Any]:
+        joined_blobs = "\n".join(self.text_blobs)
+        wa_found = _extract_whatsapp_url(joined_blobs)
+        tg_handles = _extract_tg_handles_from_text(joined_blobs)
+        tg_found = _pick_best_tg_handle(tg_handles)
+        best_email = rank_and_pick_best_email(self.emails, domain=domain_of(self.website))
+        return {
+            "phones": self.phones,
+            "phone": self.phones[0] if self.phones else "",
+            "emails": self.emails,
+            "email": best_email,
+            "website": self.website,
+            "links": self.links,
+            "whatsapp": wa_found,
+            "telegram_username": tg_found,
+            "cost_usd": round(self.total_cost, 6),
+            "sources": self.sources,
+        }
+
+
+def fetch_free_social_profile_contacts(
+    row: Mapping[str, Any],
+    *,
+    free_ig_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    free_x_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    free_tt_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    free_yt_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    resolve_tco: bool = True,
+    http_get_fn: Callable[..., Any] | None = None,
+    tco_resolver_fn: Callable[[str], str] | None = None,
+    allow_paid_fallback: bool = False,
+) -> dict[str, Any]:
+    """Layer 0.4 ($0.00 Monid sft): resolve bio, website, email, WA, and TG from free profiles."""
+    bag = _SocialContactBag(
+        row,
+        resolve_tco=resolve_tco,
+        http_get_fn=http_get_fn,
+        tco_resolver_fn=tco_resolver_fn,
+    )
+    custom_free = any(fn is not None for fn in (free_ig_fn, free_x_fn, free_tt_fn, free_yt_fn))
+    if not custom_free and not is_monid_free_enabled():
+        return bag.to_result()
+
+    ig_handle = _extract_ig_handle(row.get("instagram_handle") or row.get("instagram_url") or "")
+    if ig_handle and (free_ig_fn is not None or not custom_free):
+        ig_caller = free_ig_fn or (
+            lambda h: fetch_instagram_profile_free(
+                h, lane="contact_waterfall", allow_paid_fallback=allow_paid_fallback
+            )
+        )
+        try:
+            raw_ig = ig_caller(ig_handle)
+        except Exception:
+            raw_ig = None
+        if isinstance(raw_ig, Mapping) and raw_ig:
+            bag.sources.append("sft:/free/instagram/profile")
+            bag.ingest_ig_payload(raw_ig)
+
+    if not (bag.has_direct_contact() and bag.website):
+        x_handle = _extract_valid_x_handle_from_row(row)
+        if x_handle and (free_x_fn is not None or not custom_free):
+            x_caller = free_x_fn or (lambda h: fetch_x_profile_free(h, lane="contact_waterfall"))
+            try:
+                raw_x = x_caller(x_handle)
+            except Exception:
+                raw_x = None
+            if isinstance(raw_x, Mapping) and raw_x:
+                bag.sources.append("sft:/free/x/profile")
+                bag.ingest_generic_profile(raw_x)
+
+    if not (bag.has_direct_contact() and bag.website):
+        tt_handle = _extract_tiktok_handle_from_row(row)
+        if tt_handle and (free_tt_fn is not None or not custom_free):
+            tt_caller = free_tt_fn or (
+                lambda h: fetch_tiktok_profile_free(
+                    h, lane="contact_waterfall", allow_paid_fallback=allow_paid_fallback
+                )
+            )
+            try:
+                raw_tt = tt_caller(tt_handle)
+            except Exception:
+                raw_tt = None
+            if isinstance(raw_tt, Mapping) and raw_tt:
+                bag.sources.append("sft:/free/tiktok/profile")
+                bag.ingest_generic_profile(raw_tt)
+
+    if not (bag.has_direct_contact() and bag.website):
+        yt_chan = _extract_youtube_channel_from_row(row)
+        if yt_chan and (free_yt_fn is not None or not custom_free):
+            yt_caller = free_yt_fn or (lambda c: fetch_youtube_channel_free(c, lane="contact_waterfall"))
+            try:
+                raw_yt = yt_caller(yt_chan)
+            except Exception:
+                raw_yt = None
+            if isinstance(raw_yt, Mapping) and raw_yt:
+                bag.sources.append("sft:/free/youtube/channel")
+                bag.ingest_generic_profile(raw_yt)
+
+    return bag.to_result()
+
+
+def fetch_fb_ig_business_contacts(
+    row: Mapping[str, Any],
+    monid_fn: Callable[..., Any] | None = None,
+    *,
+    free_ig_fn: Callable[[str], dict[str, Any] | None] | None = None,
+    resolve_tco: bool = True,
+    http_get_fn: Callable[..., Any] | None = None,
+    tco_resolver_fn: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """Layer 0.5 (monid): extract phone, website, links, and email from FB Page & IG profile.
+
+    - Facebook Page (`fb_page_id` or `fb_page_url`): calls `anyapi` `/facebook.page_contact`
+      with `route="giraffe"`.
+    - Instagram Profile (`instagram_handle` or `instagram_url`): tries free `sft`
+      `/free/instagram/profile` first (when `free_ig_fn` is passed or `monid_fn is None`
+      and free social is enabled); falls back to paid `anyapi` `/instagram.profile_contact`
+      (`octopus` -> `chameleon`) when direct contact (phone/email/WA/TG) is still missing.
+    """
+    bag = _SocialContactBag(
+        row,
+        resolve_tco=resolve_tco,
+        http_get_fn=http_get_fn,
+        tco_resolver_fn=tco_resolver_fn,
+    )
+    use_paid_monid = (monid_fn is not None) or check_monid_ready()
+    use_free_ig = (free_ig_fn is not None) or (monid_fn is None and is_monid_free_enabled())
+    if not use_paid_monid and not use_free_ig:
+        return bag.to_result()
+    caller = monid_fn if monid_fn is not None else run_monid
 
     # 1) Facebook Page contact
     fb_target = str(row.get("fb_page_url") or row.get("fb_page_id") or "").strip()
-    if fb_target:
+    if fb_target and use_paid_monid:
         raw_fb = _invoke_monid(
             caller,
             "anyapi",
@@ -1948,90 +2498,67 @@ def fetch_fb_ig_business_contacts(
             body={"page": fb_target, "route": "giraffe"},
         )
         if isinstance(raw_fb, dict) and raw_fb:
-            total_cost += _extract_payload_cost(raw_fb, COST_MONID_FB_CONTACT_USD)
-            sources.append("facebook.page_contact:giraffe")
+            bag.total_cost += _extract_payload_cost(raw_fb, COST_MONID_FB_CONTACT_USD)
+            bag.sources.append("facebook.page_contact:giraffe")
             fb_data = _unwrap_monid_payload(raw_fb)
-            _maybe_set_website(fb_data.get("website"))
-            _add_link(fb_data.get("links"))
-            for cand_u in links:
-                if not website and not _is_bio_hub_url(cand_u) and domain_of(cand_u):
-                    website = cand_u
+            bag.maybe_set_website(fb_data.get("website"))
+            bag.add_link(fb_data.get("links"))
+            for cand_u in bag.links:
+                if not bag.website and not _is_bio_hub_url(cand_u) and not _is_social_profile_url(cand_u) and domain_of(cand_u):
+                    bag.website = cand_u
                     break
-            _add_phone(fb_data.get("phone"))
-            _add_phone(fb_data.get("phones"))
-            _add_email(fb_data.get("email"))
-            _add_email(fb_data.get("emails"))
+            bag.add_phone(fb_data.get("phone"))
+            bag.add_phone(fb_data.get("phones"))
+            bag.add_email(fb_data.get("email"))
+            bag.add_email(fb_data.get("emails"))
             if isinstance(fb_data.get("about"), str):
-                text_blobs.append(fb_data["about"])
+                bag.text_blobs.append(fb_data["about"])
 
-    # 2) Instagram Profile contact (route="octopus" -> fallback route="chameleon")
+    # 2) Instagram Profile contact ($0 sft free-first -> paid anyapi octopus -> chameleon)
     ig_handle = _extract_ig_handle(row.get("instagram_handle") or row.get("instagram_url") or "")
     if ig_handle:
-        def _ingest_ig(payload: dict[str, Any]) -> bool:
-            ig_data = _unwrap_monid_payload(payload)
-            got = False
-            if _add_phone(ig_data.get("publicPhone")):
-                got = True
-            if _add_phone(ig_data.get("phones")):
-                got = True
-            if _add_email(ig_data.get("publicEmail")):
-                got = True
-            if _add_email(ig_data.get("emails")):
-                got = True
-            if _add_link(ig_data.get("bioLinks")):
-                got = True
-            if _add_link(ig_data.get("externalUrl")):
-                _maybe_set_website(ig_data.get("externalUrl"))
-                got = True
-            if isinstance(ig_data.get("bio"), str) and ig_data["bio"].strip():
-                text_blobs.append(ig_data["bio"])
-                for em in _extract_emails_from_text(ig_data["bio"]):
-                    if _add_email(em):
-                        got = True
-            return got
+        ig_direct_from_free = False
+        if use_free_ig:
+            ig_free_caller = free_ig_fn or (
+                lambda h: fetch_instagram_profile_free(
+                    h, lane="contact_waterfall", allow_paid_fallback=False
+                )
+            )
+            try:
+                raw_free_ig = ig_free_caller(ig_handle)
+            except Exception:
+                raw_free_ig = None
+            if isinstance(raw_free_ig, Mapping) and raw_free_ig:
+                bag.sources.append("sft:/free/instagram/profile")
+                bag.ingest_ig_payload(raw_free_ig)
+                ig_direct_from_free = bag.has_direct_contact()
 
-        raw_oct = _invoke_monid(
-            caller,
-            "anyapi",
-            "/instagram.profile_contact",
-            body={"handle": ig_handle, "route": "octopus"},
-        )
-        oct_got = False
-        if isinstance(raw_oct, dict) and raw_oct:
-            total_cost += _extract_payload_cost(raw_oct, COST_MONID_IG_OCTOPUS_USD)
-            sources.append("instagram.profile_contact:octopus")
-            oct_got = _ingest_ig(raw_oct)
-
-        if not oct_got:
-            raw_cham = _invoke_monid(
+        if not ig_direct_from_free and use_paid_monid:
+            raw_oct = _invoke_monid(
                 caller,
                 "anyapi",
                 "/instagram.profile_contact",
-                body={"handle": ig_handle, "route": "chameleon"},
+                body={"handle": ig_handle, "route": "octopus"},
             )
-            if isinstance(raw_cham, dict) and raw_cham:
-                total_cost += _extract_payload_cost(raw_cham, COST_MONID_IG_CHAMELEON_USD)
-                sources.append("instagram.profile_contact:chameleon")
-                _ingest_ig(raw_cham)
+            oct_got = False
+            if isinstance(raw_oct, dict) and raw_oct:
+                bag.total_cost += _extract_payload_cost(raw_oct, COST_MONID_IG_OCTOPUS_USD)
+                bag.sources.append("instagram.profile_contact:octopus")
+                oct_got = bag.ingest_ig_payload(raw_oct)
 
-    joined_blobs = "\n".join(text_blobs)
-    wa_found = _extract_whatsapp_url(joined_blobs)
-    tg_handles = _extract_tg_handles_from_text(joined_blobs)
-    tg_found = _pick_best_tg_handle(tg_handles)
-    best_email = rank_and_pick_best_email(emails, domain=domain_of(website))
+            if not oct_got:
+                raw_cham = _invoke_monid(
+                    caller,
+                    "anyapi",
+                    "/instagram.profile_contact",
+                    body={"handle": ig_handle, "route": "chameleon"},
+                )
+                if isinstance(raw_cham, dict) and raw_cham:
+                    bag.total_cost += _extract_payload_cost(raw_cham, COST_MONID_IG_CHAMELEON_USD)
+                    bag.sources.append("instagram.profile_contact:chameleon")
+                    bag.ingest_ig_payload(raw_cham)
 
-    return {
-        "phones": phones,
-        "phone": phones[0] if phones else "",
-        "emails": emails,
-        "email": best_email,
-        "website": website,
-        "links": links,
-        "whatsapp": wa_found,
-        "telegram_username": tg_found,
-        "cost_usd": round(total_cost, 6),
-        "sources": sources,
-    }
+    return bag.to_result()
 
 
 def _extract_phones_with_hints_from_payload(
@@ -3396,6 +3923,105 @@ def resolve_preferred_outreach_route(
     }
 
 
+def _merge_monid_social_contacts(
+    out: dict[str, Any],
+    social_res: Mapping[str, Any],
+    *,
+    links_list: list[str],
+    email_pool: list[str],
+    project_url: str,
+    dom: str,
+    row_cc: str,
+    http_get_fn: Callable[..., Any] | None,
+    active_treg: Callable[..., Any] | None,
+    hlr_cache: dict[str, dict[str, Any]],
+) -> tuple[str, str, str, bool]:
+    """Merge Layer 0.4/0.5 social profile contacts into lead row and crawl newly found links."""
+    monid_cost = float(social_res.get("cost_usd") or 0.0)
+    unlocked = False
+    email_pool.extend(social_res.get("emails") or [])
+    new_links_from_monid: list[str] = []
+    seen_existing_links = {u.casefold() for u in links_list}
+    for u in social_res.get("links") or []:
+        if u and u.casefold() not in seen_existing_links:
+            seen_existing_links.add(u.casefold())
+            links_list.append(u)
+            new_links_from_monid.append(u)
+
+    discovered_site = _sanitize_project_url(social_res.get("website") or "")
+    if discovered_site and not project_url:
+        project_url = discovered_site
+        out["project_url"] = discovered_site
+        dom = dom or root_company_domain(discovered_site) or domain_of(discovered_site)
+        if dom and not str(out.get("company_domain") or "").strip():
+            out["company_domain"] = dom
+        row_cc = row_cc or _infer_row_country_code(out, dom or domain_of(discovered_site))
+        if monid_cost > 0:
+            unlocked = True
+
+    if (discovered_site or any(_is_bio_hub_url(u) for u in new_links_from_monid)) and not (
+        _has_personal_tg(out) or _extract_whatsapp_url(out.get("whatsapp") or "")
+    ):
+        extra_crawled = crawl_domain_and_bio_links(
+            discovered_site if discovered_site else "",
+            extra_links=new_links_from_monid,
+            http_get_fn=http_get_fn,
+        )
+        email_pool.extend(extra_crawled.get("emails") or [])
+        if not str(out.get("founder_x") or "").strip() and extra_crawled.get("founder_x"):
+            out["founder_x"] = extra_crawled["founder_x"]
+        if not linkedin_in_url(out.get("founder_linkedin") or "") and extra_crawled.get("founder_linkedin"):
+            out["founder_linkedin"] = extra_crawled["founder_linkedin"]
+        if not str(out.get("contact_form_url") or "").strip() and extra_crawled.get("contact_form_url"):
+            out["contact_form_url"] = extra_crawled["contact_form_url"]
+        if not _extract_whatsapp_url(out.get("whatsapp") or "") and extra_crawled.get("whatsapp"):
+            out["whatsapp"] = extra_crawled["whatsapp"]
+            extra_wa_digits = re.sub(r"\D", "", extra_crawled["whatsapp"])
+            if extra_wa_digits and not str(out.get("phone") or "").strip():
+                out["phone"] = f"+{extra_wa_digits}"
+        if not _has_personal_tg(out) and extra_crawled.get("telegram_username"):
+            out["username"] = extra_crawled["telegram_username"]
+            out["telegram_username"] = extra_crawled["telegram_username"]
+        for disc_u in extra_crawled.get("discovered_links") or []:
+            if disc_u and disc_u.casefold() not in seen_existing_links:
+                seen_existing_links.add(disc_u.casefold())
+                links_list.append(disc_u)
+
+    if social_res.get("whatsapp") and not _extract_whatsapp_url(out.get("whatsapp") or ""):
+        out["whatsapp"] = social_res["whatsapp"]
+        wa_digits = re.sub(r"\D", "", social_res["whatsapp"])
+        if wa_digits and not str(out.get("phone") or "").strip():
+            out["phone"] = f"+{wa_digits}"
+        if monid_cost > 0:
+            unlocked = True
+    if social_res.get("telegram_username") and not _has_personal_tg(out):
+        out["username"] = social_res["telegram_username"]
+        out["telegram_username"] = social_res["telegram_username"]
+        if monid_cost > 0:
+            unlocked = True
+
+    if social_res.get("phones") and not str(out.get("phone") or "").strip():
+        for monid_phone in social_res["phones"]:
+            digits = monid_phone.lstrip("+")
+            if active_treg is not None:
+                if digits in hlr_cache:
+                    hlr = hlr_cache[digits]
+                else:
+                    hlr = validate_phone_hlr(monid_phone, treg_fn=active_treg)
+                    hlr_cache[digits] = hlr
+                if not hlr.get("keep"):
+                    continue
+                out["phone"] = str(hlr["phone"])
+                out["phone_line_type"] = str(hlr.get("line_type") or "UNKNOWN")
+            else:
+                out["phone"] = monid_phone
+            if monid_cost > 0:
+                unlocked = True
+            break
+
+    return project_url, dom, row_cc, unlocked
+
+
 def enrich_lead_contacts(
     row: dict[str, Any],
     *,
@@ -3404,6 +4030,7 @@ def enrich_lead_contacts(
     http_get_fn: Callable[..., Any] | None = None,
     treg_fn: Callable[..., Any] | None = None,
     monid_fn: Callable[..., Any] | None = None,
+    free_social_fn: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None,
     dm_finder_fn: Callable[[str, str], dict[str, Any]] | None = None,
     dm_multi_finder_fn: Callable[..., list[dict[str, Any]]] | None = None,
     tg_bridge_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -3553,6 +4180,41 @@ def enrich_lead_contacts(
     active_treg = treg_fn if treg_fn is not None else (treg_call if check_treg_ready() else None)
     hlr_cache: dict[str, dict[str, Any]] = {}
 
+    # --- Layer 0.4 (Monid Free Social sft, $0.00): independent of paid budget/tier2 ---
+    has_free_social_target = bool(
+        _extract_ig_handle(out.get("instagram_handle") or out.get("instagram_url") or "")
+        or _extract_valid_x_handle_from_row(out)
+        or _extract_tiktok_handle_from_row(out)
+        or _extract_youtube_channel_from_row(out)
+    )
+    if (
+        has_free_social_target
+        and (free_social_fn is not None or (not custom_mode and is_monid_free_enabled()))
+        and not (_has_personal_tg(out) or _extract_whatsapp_url(out.get("whatsapp") or ""))
+    ):
+        free_res = (
+            free_social_fn(out)
+            if free_social_fn is not None
+            else fetch_free_social_profile_contacts(
+                out,
+                http_get_fn=http_get_fn,
+                allow_paid_fallback=False,
+            )
+        )
+        if isinstance(free_res, Mapping) and free_res:
+            project_url, dom, row_cc, _ = _merge_monid_social_contacts(
+                out,
+                free_res,
+                links_list=links_list,
+                email_pool=email_pool,
+                project_url=project_url,
+                dom=dom,
+                row_cc=row_cc,
+                http_get_fn=http_get_fn,
+                active_treg=active_treg,
+                hlr_cache=hlr_cache,
+            )
+
     # --- Layer 0.5 (monid): FB Page & IG Business Contact when TG/WA still missing ---
     has_fb_or_ig = bool(
         str(out.get("fb_page_url") or out.get("fb_page_id") or "").strip()
@@ -3572,7 +4234,7 @@ def enrich_lead_contacts(
         if _remaining() + 1e-9 >= est_monid_cost and _check_budget_guard(
             budget_guard_fn, "monid", est_monid_cost, endpoint=monid_ep_hint
         ):
-            fb_ig = fetch_fb_ig_business_contacts(out, monid_fn=monid_fn)
+            fb_ig = fetch_fb_ig_business_contacts(out, monid_fn=monid_fn, http_get_fn=http_get_fn)
             monid_cost = float(fb_ig.get("cost_usd") or 0.0)
             if monid_cost > 0:
                 lead_cost += monid_cost
@@ -3590,85 +4252,20 @@ def enrich_lead_contacts(
                         or fb_ig.get("website")
                     ),
                 )
-            email_pool.extend(fb_ig.get("emails") or [])
-            new_links_from_monid: list[str] = []
-            seen_existing_links = {u.casefold() for u in links_list}
-            for u in fb_ig.get("links") or []:
-                if u and u.casefold() not in seen_existing_links:
-                    seen_existing_links.add(u.casefold())
-                    links_list.append(u)
-                    new_links_from_monid.append(u)
-
-            discovered_site = _sanitize_project_url(fb_ig.get("website") or "")
-            if discovered_site and not project_url:
-                project_url = discovered_site
-                out["project_url"] = discovered_site
-                dom = dom or root_company_domain(discovered_site) or domain_of(discovered_site)
-                if dom and not str(out.get("company_domain") or "").strip():
-                    out["company_domain"] = dom
-                row_cc = row_cc or _infer_row_country_code(out, dom or domain_of(discovered_site))
-                if monid_cost > 0:
-                    tier2_unlocked_contact = True
-
-            if (discovered_site or any(_is_bio_hub_url(u) for u in new_links_from_monid)) and not (
-                _has_personal_tg(out) or _extract_whatsapp_url(out.get("whatsapp") or "")
-            ):
-                extra_crawled = crawl_domain_and_bio_links(
-                    discovered_site if discovered_site else "",
-                    extra_links=new_links_from_monid,
-                    http_get_fn=http_get_fn,
-                )
-                email_pool.extend(extra_crawled.get("emails") or [])
-                if not str(out.get("founder_x") or "").strip() and extra_crawled.get("founder_x"):
-                    out["founder_x"] = extra_crawled["founder_x"]
-                if not linkedin_in_url(out.get("founder_linkedin") or "") and extra_crawled.get("founder_linkedin"):
-                    out["founder_linkedin"] = extra_crawled["founder_linkedin"]
-                if not str(out.get("contact_form_url") or "").strip() and extra_crawled.get("contact_form_url"):
-                    out["contact_form_url"] = extra_crawled["contact_form_url"]
-                if not _extract_whatsapp_url(out.get("whatsapp") or "") and extra_crawled.get("whatsapp"):
-                    out["whatsapp"] = extra_crawled["whatsapp"]
-                    extra_wa_digits = re.sub(r"\D", "", extra_crawled["whatsapp"])
-                    if extra_wa_digits and not str(out.get("phone") or "").strip():
-                        out["phone"] = f"+{extra_wa_digits}"
-                if not _has_personal_tg(out) and extra_crawled.get("telegram_username"):
-                    out["username"] = extra_crawled["telegram_username"]
-                    out["telegram_username"] = extra_crawled["telegram_username"]
-                for disc_u in extra_crawled.get("discovered_links") or []:
-                    if disc_u and disc_u.casefold() not in seen_existing_links:
-                        seen_existing_links.add(disc_u.casefold())
-                        links_list.append(disc_u)
-
-            if fb_ig.get("whatsapp") and not _extract_whatsapp_url(out.get("whatsapp") or ""):
-                out["whatsapp"] = fb_ig["whatsapp"]
-                wa_digits = re.sub(r"\D", "", fb_ig["whatsapp"])
-                if wa_digits and not str(out.get("phone") or "").strip():
-                    out["phone"] = f"+{wa_digits}"
-                if monid_cost > 0:
-                    tier2_unlocked_contact = True
-            if fb_ig.get("telegram_username") and not _has_personal_tg(out):
-                out["username"] = fb_ig["telegram_username"]
-                out["telegram_username"] = fb_ig["telegram_username"]
-                if monid_cost > 0:
-                    tier2_unlocked_contact = True
-
-            if fb_ig.get("phones") and not str(out.get("phone") or "").strip():
-                for monid_phone in fb_ig["phones"]:
-                    digits = monid_phone.lstrip("+")
-                    if active_treg is not None:
-                        if digits in hlr_cache:
-                            hlr = hlr_cache[digits]
-                        else:
-                            hlr = validate_phone_hlr(monid_phone, treg_fn=active_treg)
-                            hlr_cache[digits] = hlr
-                        if not hlr.get("keep"):
-                            continue
-                        out["phone"] = str(hlr["phone"])
-                        out["phone_line_type"] = str(hlr.get("line_type") or "UNKNOWN")
-                    else:
-                        out["phone"] = monid_phone
-                    if monid_cost > 0:
-                        tier2_unlocked_contact = True
-                    break
+            project_url, dom, row_cc, unlocked_monid = _merge_monid_social_contacts(
+                out,
+                fb_ig,
+                links_list=links_list,
+                email_pool=email_pool,
+                project_url=project_url,
+                dom=dom,
+                row_cc=row_cc,
+                http_get_fn=http_get_fn,
+                active_treg=active_treg,
+                hlr_cache=hlr_cache,
+            )
+            if unlocked_monid:
+                tier2_unlocked_contact = True
 
     # --- Tier 1 DM lookup (supports up to MAX_DM_CANDIDATES = 3 decision makers) ---
     dm_candidates: list[dict[str, str]] = []

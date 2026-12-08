@@ -11,31 +11,84 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
+import contextlib
 import copy
 import hashlib
+import inspect
 import json
+import logging
 import os
 import re
+import sqlite3
+import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 try:
-    from treg_client import call, call_status
+    from leadgen.treg_client import call, call_status
 except ImportError:
     try:
-        from leadgen.treg_client import call, call_status
+        from treg_client import call, call_status
     except ImportError:
         from scripts.treg_client import call, call_status
 
 try:
-    from supply_side import is_supply_side
+    from leadgen.supply_side import is_supply_side
 except ImportError:
     try:
-        from leadgen.supply_side import is_supply_side
+        from supply_side import is_supply_side
     except ImportError:
         from scripts.supply_side import is_supply_side
+
+try:
+    from leadgen.monid_client import check_monid_ready
+except ImportError:
+    try:
+        from monid_client import check_monid_ready
+    except ImportError:
+        from scripts.monid_client import check_monid_ready
+
+try:
+    from leadgen.monid_free_social import (
+        _parse_epoch_seconds,
+        is_monid_free_enabled,
+        search_reddit_anyapi,
+        search_x_free,
+        search_x_replies_free,
+    )
+except ImportError:
+    try:
+        from monid_free_social import (
+            _parse_epoch_seconds,
+            is_monid_free_enabled,
+            search_reddit_anyapi,
+            search_x_free,
+            search_x_replies_free,
+        )
+    except ImportError:
+        from scripts.monid_free_social import (
+            _parse_epoch_seconds,
+            is_monid_free_enabled,
+            search_reddit_anyapi,
+            search_x_free,
+            search_x_replies_free,
+        )
+
+try:
+    from leadgen.budget_guard import check_and_reserve_budget, record_enrichment_spend
+except ImportError:
+    try:
+        from budget_guard import check_and_reserve_budget, record_enrichment_spend
+    except ImportError:
+        from scripts.budget_guard import check_and_reserve_budget, record_enrichment_spend
+
+DEFAULT_MAX_POST_AGE_DAYS = 60
 
 # Reddit stays a single theme inside one subreddit: multi-word search is fuzzy.
 # X no longer rotates; buyer_queries() is the whole list every night.
@@ -267,7 +320,95 @@ def fresh_seen(seen: dict[str, str], day: date, keep_days: int = SEEN_DAYS) -> d
     return kept
 
 
-def _live_x_call(query: str) -> tuple[int | None, dict | None]:
+def _resolve_budget_db_path() -> Path | None:
+    for env_key in ("CRMTG_DB_PATH", "CRMTG_DB"):
+        env_db = os.getenv(env_key, "").strip()
+        if env_db:
+            p = Path(env_db).expanduser()
+            return p if p.is_file() else None
+    try:
+        from app.db import DEFAULT_DB
+        p = Path(DEFAULT_DB)
+        return p if p.is_file() else None
+    except Exception as exc:
+        logging.getLogger(__name__).warning("failed to resolve default budget db path: %s", exc)
+        return None
+
+
+def _monid_paid_budget_guard(provider: str, endpoint: str, est_cost: float) -> bool:
+    if os.getenv("MONID_PAID_SOCIAL_FALLBACK", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    db_path = _resolve_budget_db_path()
+    if db_path is None:
+        return True
+    try:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            ok, _reason = check_and_reserve_budget(
+                conn,
+                provider="monid",
+                estimated_cost=float(est_cost),
+            )
+            return bool(ok)
+    except Exception:
+        return False
+
+
+def _monid_paid_cost_callback(
+    provider: str,
+    endpoint: str,
+    cost_usd: float,
+    hit: bool,
+    *,
+    lead_key: str = "treg_social_leads",
+) -> None:
+    db_path = _resolve_budget_db_path()
+    if db_path is None:
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            record_enrichment_spend(
+                conn,
+                provider="monid",
+                endpoint=endpoint,
+                lead_key=lead_key,
+                cost_usd=float(cost_usd),
+                hit=bool(hit),
+            )
+            conn.commit()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("monid paid cost callback skipped: %s", exc)
+
+
+def _call_with_supported_kwargs(fn, *args, **kwargs):
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(*args, **kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in params}
+        return fn(*args, **filtered)
+    except (TypeError, ValueError):
+        return fn(*args)
+
+
+def _live_x_call(
+    query: str,
+    *,
+    budget_guard_fn=None,
+    cost_callback=None,
+) -> tuple[int | None, dict | None]:
+    if is_monid_free_enabled():
+        eff_guard = _monid_paid_budget_guard if budget_guard_fn is None else budget_guard_fn
+        eff_cost = _monid_paid_cost_callback if cost_callback is None else cost_callback
+        st, free_payload = _call_with_supported_kwargs(
+            search_x_free,
+            query,
+            limit=20,
+            budget_guard_fn=eff_guard,
+            cost_callback=eff_cost,
+        )
+        if st == 200 and isinstance(free_payload, dict):
+            return 200, free_payload
     return call_status(
         "anyapi.x.search.posts",
         method="POST",
@@ -309,13 +450,24 @@ def filter_x_payload(payload: dict, query: str) -> dict:
     return walked if isinstance(walked, dict) else payload
 
 
-def search_x(query: str, *, call_fn=None) -> dict | None:
+def search_x(
+    query: str,
+    *,
+    call_fn=None,
+    budget_guard_fn=None,
+    cost_callback=None,
+) -> dict | None:
     """Search as written. On HTTP 400, buyer queries retry without operators.
 
     A comment query keeps from:. Stripping it would search the whole site and
     reply_post_urls could open someone else's thread. That account is skipped.
     """
-    caller = call_fn or _live_x_call
+    if call_fn is not None:
+        caller = call_fn
+    elif budget_guard_fn is not None or cost_callback is not None:
+        caller = lambda q: _live_x_call(q, budget_guard_fn=budget_guard_fn, cost_callback=cost_callback)
+    else:
+        caller = _live_x_call
     status, payload = caller(query)
     if status == 400 and re.search(r"(?<!\w)from:", query, flags=re.I):
         print("social: x search 400; skip from: query", flush=True)
@@ -334,6 +486,10 @@ def search_x(query: str, *, call_fn=None) -> dict | None:
 
 def search_comments(url: str, *, call_fn=None) -> dict | None:
     """Replies on one post. Body is only the catalog fields: url, limit."""
+    if call_fn is None and is_monid_free_enabled():
+        free_res = search_x_replies_free(url, limit=COMMENT_LIMIT)
+        if _posts(free_res):
+            return free_res
     data = {"url": url, "limit": COMMENT_LIMIT}
     caller = call_fn or call
     payload = caller(
@@ -345,7 +501,25 @@ def search_comments(url: str, *, call_fn=None) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def search_reddit(subreddit: str, query: str) -> dict | None:
+def search_reddit(
+    subreddit: str,
+    query: str,
+    *,
+    budget_guard_fn=None,
+    cost_callback=None,
+) -> dict | None:
+    if check_monid_ready():
+        eff_guard = _monid_paid_budget_guard if budget_guard_fn is None else budget_guard_fn
+        eff_cost = _monid_paid_cost_callback if cost_callback is None else cost_callback
+        anyapi_res = _call_with_supported_kwargs(
+            search_reddit_anyapi,
+            subreddit,
+            query,
+            budget_guard_fn=eff_guard,
+            cost_callback=eff_cost,
+        )
+        if isinstance(anyapi_res, dict):
+            return anyapi_res
     return call(
         "scrapecreators.x.v1-reddit-subreddit-search",
         query={
@@ -440,7 +614,7 @@ def _author_name(post: dict, handle: str) -> str:
             return text[:160]
     author = post.get("author")
     if isinstance(author, dict):
-        text = str(author.get("name") or "").strip()
+        text = str(author.get("displayName") or author.get("name") or "").strip()
         if text:
             return text[:160]
     return handle
@@ -534,7 +708,46 @@ def _take(candidates: list[tuple[str, dict | None]], *, seen: set[str], cap: int
     return rows, remember
 
 
-def x_candidates(payload: dict | None) -> list[tuple[str, dict | None]]:
+def _resolve_max_post_age_days(max_post_age_days: int | None = None) -> int:
+    if max_post_age_days is not None:
+        return int(max_post_age_days)
+    raw = os.getenv("SOCIAL_MAX_POST_AGE_DAYS")
+    if raw is not None and str(raw).strip():
+        try:
+            return int(str(raw).strip())
+        except ValueError:
+            pass
+    return DEFAULT_MAX_POST_AGE_DAYS
+
+
+def _is_post_stale(post: dict, *, max_age_days: int, ref_epoch: float) -> bool:
+    if max_age_days <= 0:
+        return False
+    for key in ("createdUtc", "created_utc", "postedAt", "createdAt", "created_at", "timestamp"):
+        if key not in post:
+            continue
+        ep = _parse_epoch_seconds(post.get(key))
+        if ep is not None:
+            return (ref_epoch - float(ep)) > (float(max_age_days) * 86400.0)
+    return False
+
+
+def _ref_epoch(now: datetime | None = None) -> float:
+    if now is None:
+        return datetime.now(timezone.utc).timestamp()
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc).timestamp()
+    return now.astimezone(timezone.utc).timestamp()
+
+
+def x_candidates(
+    payload: dict | None,
+    max_post_age_days: int | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[tuple[str, dict | None]]:
+    eff_max_age = _resolve_max_post_age_days(max_post_age_days)
+    ref_ep = _ref_epoch(now)
     out: list[tuple[str, dict | None]] = []
     for post in _posts(payload):
         if post.get("isReply") is True:
@@ -546,7 +759,10 @@ def x_candidates(payload: dict | None) -> list[tuple[str, dict | None]]:
         if not handle:
             author = post.get("author") or post.get("user") or {}
             if isinstance(author, dict):
-                handle = _clean_handle(author.get("username") or author.get("screen_name"), kind="x")
+                handle = _clean_handle(
+                    author.get("handle") or author.get("username") or author.get("screen_name"),
+                    kind="x",
+                )
             elif isinstance(author, str):
                 handle = _clean_handle(author, kind="x")
         if not handle:
@@ -556,6 +772,9 @@ def x_candidates(payload: dict | None) -> list[tuple[str, dict | None]]:
         urls = _urls(text, post.get("url"))
         site = next((_site(url) for url in urls if _site(url)), "")
         key = "x:" + handle.casefold()
+        if _is_post_stale(post, max_age_days=eff_max_age, ref_epoch=ref_ep):
+            out.append((key, None))
+            continue
         if is_social_noise_post(text, author_bio):
             out.append((key, None))
             continue
@@ -575,12 +794,22 @@ def x_candidates(payload: dict | None) -> list[tuple[str, dict | None]]:
     return out
 
 
-def reddit_candidates(payload: dict | None, subreddit: str) -> list[tuple[str, dict | None]]:
+def reddit_candidates(
+    payload: dict | None,
+    subreddit: str,
+    max_post_age_days: int | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[tuple[str, dict | None]]:
+    eff_max_age = _resolve_max_post_age_days(max_post_age_days)
+    ref_ep = _ref_epoch(now)
     out: list[tuple[str, dict | None]] = []
     for post in _posts(payload):
         author = post.get("author")
         if isinstance(author, dict):
-            author = author.get("name") or author.get("username")
+            author = author.get("handle") or author.get("name") or author.get("username")
+        if not author:
+            author = post.get("authorUsername") or post.get("author_username")
         handle = _clean_handle(author, kind="reddit")
         if not handle:
             continue
@@ -595,6 +824,9 @@ def reddit_candidates(payload: dict | None, subreddit: str) -> list[tuple[str, d
                 x_url = f"https://x.com/{x_handle}"
                 break
         key = "reddit:" + handle.casefold()
+        if _is_post_stale(post, max_age_days=eff_max_age, ref_epoch=ref_ep):
+            out.append((key, None))
+            continue
         if is_social_noise_post(text, author_bio):
             out.append((key, None))
             continue
@@ -616,7 +848,7 @@ def reddit_candidates(payload: dict | None, subreddit: str) -> list[tuple[str, d
 
 def collect(*, day: date, seen: dict[str, str], cap: int,
             x_payload: dict | None, reddit_payload: dict | None,
-            subreddit: str) -> tuple[list[dict], dict[str, str]]:
+            subreddit: str, max_post_age_days: int | None = None) -> tuple[list[dict], dict[str, str]]:
     """Turn the two payloads into lead rows and an updated seen map.
 
     A missing payload remembers nobody from that source: the call failed, and
@@ -624,15 +856,22 @@ def collect(*, day: date, seen: dict[str, str], cap: int,
     """
     current = fresh_seen(seen, day)
     stamp = day.isoformat()
+    day_now = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)
     rows: list[dict] = []
     if x_payload is not None:
-        picked, remember = _take(x_candidates(x_payload), seen=set(current), cap=cap)
+        picked, remember = _take(
+            x_candidates(x_payload, max_post_age_days=max_post_age_days, now=day_now),
+            seen=set(current),
+            cap=cap,
+        )
         rows.extend(picked)
         for key in remember:
             current[key] = stamp
     if reddit_payload is not None:
         picked, remember = _take(
-            reddit_candidates(reddit_payload, subreddit), seen=set(current), cap=cap,
+            reddit_candidates(reddit_payload, subreddit, max_post_age_days=max_post_age_days, now=day_now),
+            seen=set(current),
+            cap=cap,
         )
         rows.extend(picked)
         for key in remember:
@@ -650,7 +889,10 @@ def _x_author(post: dict) -> str:
         return handle
     author = post.get("author") or post.get("user") or {}
     if isinstance(author, dict):
-        return _clean_handle(author.get("username") or author.get("screen_name"), kind="x")
+        return _clean_handle(
+            author.get("handle") or author.get("username") or author.get("screen_name"),
+            kind="x",
+        )
     if isinstance(author, str):
         return _clean_handle(author, kind="x")
     return ""
@@ -698,7 +940,12 @@ def reply_post_urls(payload: dict | None, *, limit: int = POSTS_PER_BRAND) -> li
         if post.get("isReply") is True:
             continue
         try:
-            replies = int(post.get("replyCount") if post.get("replyCount") is not None else post.get("reply_count") or 0)
+            raw_replies = post.get("replyCount")
+            if raw_replies is None:
+                raw_replies = post.get("reply_count")
+            if raw_replies is None:
+                raw_replies = post.get("comments")
+            replies = int(raw_replies or 0)
         except (TypeError, ValueError):
             replies = 0
         if replies <= 0:
@@ -749,7 +996,10 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
              search_x_fn=search_x, search_reddit_fn=search_reddit,
              search_comments_fn=search_comments, x_cap: int = X_QUERY_CAP,
              comment_cap: int = X_COMMENT_CAP,
-             market_profile: str = "global") -> tuple[list[dict], dict[str, str], dict]:
+             market_profile: str = "global",
+             max_post_age_days: int | None = None,
+             budget_guard_fn=None,
+             cost_callback=None) -> tuple[list[dict], dict[str, str], dict]:
     """All buyer queries plus competitor comments. Reddit stays on its own rotation.
 
     `cap` is the Reddit cap (TREG_SOCIAL_CAP). X keywords and comments have
@@ -757,6 +1007,7 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
     """
     current = fresh_seen(seen, day)
     stamp = day.isoformat()
+    day_now = datetime(day.year, day.month, day.day, 23, 59, 59, tzinfo=timezone.utc)
     rows: list[dict] = []
     posts = 0
     filtered = 0
@@ -767,6 +1018,27 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
     errors = 0
     budget_sec = float(os.getenv("TREG_SOCIAL_BUDGET_SEC", "210"))
     deadline = time.monotonic() + budget_sec
+
+    def _invoke_search_x(q: str) -> dict | None:
+        if budget_guard_fn is not None or cost_callback is not None:
+            return _call_with_supported_kwargs(
+                search_x_fn,
+                q,
+                budget_guard_fn=budget_guard_fn,
+                cost_callback=cost_callback,
+            )
+        return search_x_fn(q)
+
+    def _invoke_search_reddit(sub: str, theme: str) -> dict | None:
+        if budget_guard_fn is not None or cost_callback is not None:
+            return _call_with_supported_kwargs(
+                search_reddit_fn,
+                sub,
+                theme,
+                budget_guard_fn=budget_guard_fn,
+                cost_callback=cost_callback,
+            )
+        return search_reddit_fn(sub, theme)
 
     def _run_x_queries(queries: list[str] | tuple[str, ...]) -> list[dict | None]:
         if not queries:
@@ -783,7 +1055,7 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
                     if enforce_budget and time.monotonic() >= deadline:
                         break
                     chunk = list(enumerate(queries[start : start + batch_size], start=start))
-                    fut_map = {pool.submit(search_x_fn, q): idx for idx, q in chunk}
+                    fut_map = {pool.submit(_invoke_search_x, q): idx for idx, q in chunk}
                     wait_timeout = (
                         max(0.01, deadline - time.monotonic())
                         if enforce_budget
@@ -809,7 +1081,7 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
                 res_payloads.append(None)
                 continue
             try:
-                res_payloads.append(search_x_fn(q))
+                res_payloads.append(_invoke_search_x(q))
             except Exception:
                 res_payloads.append(None)
         return res_payloads
@@ -829,7 +1101,7 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
         grow = any(core in query for core in _GROW_CORE)
         large = any(core in query for core in _LARGE_CORE)
         classic = any(core in query for core in _CLASSIC_CORE)
-        for key, row in x_candidates(payload):
+        for key, row in x_candidates(payload, max_post_age_days=max_post_age_days, now=day_now):
             if row is None:
                 filtered += 1
                 x_cands.append((key, None))
@@ -899,12 +1171,14 @@ def discover(*, day: date, seen: dict[str, str], cap: int,
     for subreddit, theme in reddit_targets:
         if budget_sec > 0 and time.monotonic() >= deadline:
             break
-        reddit_payload = search_reddit_fn(subreddit, theme)
+        reddit_payload = _invoke_search_reddit(subreddit, theme)
         if reddit_payload is None:
             errors += 1
         else:
             picked, remember = _take(
-                reddit_candidates(reddit_payload, subreddit), seen=set(current), cap=cap,
+                reddit_candidates(reddit_payload, subreddit, max_post_age_days=max_post_age_days, now=day_now),
+                seen=set(current),
+                cap=cap,
             )
             rows.extend(picked)
             for key in remember:
