@@ -1192,6 +1192,7 @@ def test_follower_graph_apify_fallback_spend_ledger_and_budget_guard(
     monkeypatch.setenv("CRMTG_DB_PATH", str(db_path))
     monkeypatch.setenv("SOCIAL_FRESHNESS_CACHE_PATH", str(tmp_path / "fg_monid_fresh.json"))
     monkeypatch.setattr(fg, "check_treg_ready", lambda: True)
+    monkeypatch.setattr(mfs, "check_monid_ready", lambda *a, **kw: True)
 
     recent_iso = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat().replace("+00:00", "Z")
     paid_calls: list[tuple[str, str]] = []
