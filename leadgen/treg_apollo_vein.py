@@ -1634,7 +1634,7 @@ def collect_treg_apollo_leads(
         }
 
     seen_map, cursor = _load_seen(seen_file)
-    page = (cursor % 5) + 1
+    page = (cursor % 50) + 1
     today_iso = date.today().isoformat()
 
     total_cost_usd = 0.0

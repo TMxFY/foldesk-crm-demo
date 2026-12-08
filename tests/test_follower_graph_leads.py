@@ -740,3 +740,81 @@ def test_follower_graph_global_profile_uses_global_seeds_first(
         ]
     )
     assert main_captured["market_profile"] == "global"
+
+
+def test_follower_graph_operator_pain_honors_60_day_post_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    conn = _make_ledger_conn()
+    monkeypatch.setattr(fg, "check_treg_ready", lambda: True)
+    monkeypatch.setattr(fg, "is_monid_free_enabled", lambda *a, **kw: False)
+
+    post_45d_iso = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat().replace("+00:00", "Z")
+
+    def fake_treg(endpoint: str, *, query: dict | None = None, data: dict | None = None, **kwargs):
+        if endpoint == fg.EP_X_FOLLOWERS:
+            return (
+                200,
+                {
+                    "users": [
+                        {
+                            "screen_name": "op_45d_founder",
+                            "name": "Sam Founder",
+                            "description": "Founder at GlowD2C scaling Meta ads https://glowd2c.com",
+                            "followers_count": 3500,
+                        }
+                    ],
+                    "next_cursor": "",
+                },
+                0.0,
+            )
+        if endpoint == fg.EP_X_POSTS:
+            return (
+                200,
+                {
+                    "tweets": [
+                        {
+                            "text": "Our Meta CPM keeps rising and we are hiring UGC creators to fix ad fatigue",
+                            "created_at": post_45d_iso,
+                        }
+                    ]
+                },
+                0.0,
+            )
+        return 404, {}, 0.0
+
+    leads, _state, stats = fg.collect_follower_leads(
+        day=date(2026, 12, 8),
+        state={"seen": {}, "cursors": {}, "seed_totals": {}, "second_degree_queue": []},
+        market_profile="global",
+        platforms=("x",),
+        seeds_x=("triplewhale",),
+        seeds_ig=(),
+        seeds_x_ofm=(),
+        seeds_ig_ofm=(),
+        budget_usd=2.0,
+        ofm_share_pct=0,
+        max_followers_per_seed=5,
+        max_followers_lead=100_000,
+        min_followers_lead=250,
+        max_post_age_days=60,
+        operator_pain_filter=True,
+        max_degree=1,
+        fit_threshold=1.5,
+        conn=conn,
+        treg_call_fn=fake_treg,
+        freshness_fn=lambda *a, **kw: {"fresh": True, "status": "fresh", "last_post_age_days": 45.0},
+        jev_direct_fn=lambda _: {
+            "fit": 1.85,
+            "enough": 0.95,
+            "business_type": "d2c_physical",
+            "role": "founder_exec",
+            "is_gcc_mena": 0.1,
+        },
+        jev_cache_path=tmp_path / "jev_45d.json",
+    )
+
+    assert stats["dropped_operator_filter"] == 0
+    assert [l["id"] for l in leads] == ["follower_graph:x:op_45d_founder"]

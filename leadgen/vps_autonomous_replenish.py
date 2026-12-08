@@ -5376,6 +5376,55 @@ def _resolve_conn_db_path(conn: sqlite3.Connection) -> str:
     return os.environ.get("CRMTG_DB", DEFAULT_DB_PATH)
 
 
+def _maybe_sync_manual_outreach_sheet(
+    *,
+    db_path: str,
+    state_dir: Path,
+    active_runner: Any,
+    stages_run: list[str],
+) -> dict[str, Any] | None:
+    sa_env = (os.environ.get("CRMTG_GSHEETS_SA_JSON") or "").strip()
+    sa_exists = bool(
+        (sa_env and Path(sa_env).is_file())
+        or Path("/opt/crmtg/data/google-service-account.json").is_file()
+    )
+    if not sa_exists or not db_path or db_path == ":memory:":
+        return None
+    stages_run.append("sync_manual_outreach_sheet")
+    cmd = [
+        sys.executable,
+        str(ROOT / "leadgen" / "sync_manual_outreach_sheet.py"),
+        "--db",
+        str(db_path),
+        "--direct-x",
+        str(state_dir / "direct_x_leads.jsonl"),
+        "--freshness-budget-usd",
+        "0.25",
+    ]
+    try:
+        proc = active_runner(
+            cmd,
+            env=dict(os.environ),
+            timeout=240,
+            cwd=str(ROOT),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        rc = int(getattr(proc, "returncode", 0) or 0)
+        if rc == 0:
+            out_lines = [ln.strip() for ln in str(getattr(proc, "stdout", "") or "").splitlines() if ln.strip()]
+            if out_lines:
+                return json.loads(out_lines[-1])
+            return {"ok": True}
+        err_txt = str(getattr(proc, "stderr", "") or "").strip()[-400:]
+        logger.warning("Manual sheet sync failed non-fatally (rc=%s): %s", rc, err_txt)
+        return {"ok": False, "returncode": rc, "error": err_txt}
+    except Exception as exc:
+        logger.warning("Manual sheet sync raised non-fatally: %s", exc)
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _run_autonomous_replenish_locked(
     conn: sqlite3.Connection,
     *,
@@ -7623,6 +7672,15 @@ def _run_autonomous_replenish_locked(
                 "stage_error_count": len(stage_errors),
             },
         )
+    manual_sheet_sync: dict[str, Any] | None = None
+    if is_real_subprocess_runner:
+        manual_sheet_sync = _maybe_sync_manual_outreach_sheet(
+            db_path=str(db_path or ""),
+            state_dir=st_dir,
+            active_runner=active_runner,
+            stages_run=stages_run,
+        )
+
     result_payload = {
         "ok": True,
         "timestamp": run_timestamp,
@@ -7666,6 +7724,7 @@ def _run_autonomous_replenish_locked(
         "active_channels": active_channels,
         "email_backlog_count": email_backlog_count,
         "x_sidecar_candidates_count": x_sidecar_candidates_count,
+        "manual_sheet_sync": manual_sheet_sync,
     }
     daily_digest_res: dict[str, Any] | None = None
     should_emit_digest = (
@@ -7740,6 +7799,7 @@ def _run_autonomous_replenish_locked(
                         "active_channels": active_channels,
                         "email_backlog_count": email_backlog_count,
                         "x_sidecar_candidates_count": x_sidecar_candidates_count,
+                        "manual_sheet_sync": manual_sheet_sync,
                         "daily_digest": daily_digest_res,
                     },
                     ensure_ascii=False,
