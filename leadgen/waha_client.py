@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "batch_check_whatsapp_exists",
     "check_whatsapp_exists",
+    "inspect_whatsapp_contact_waha",
     "is_us_phone",
     "normalize_phone_e164",
 ]
@@ -302,3 +303,167 @@ def batch_check_whatsapp_exists(
         else:
             consecutive_conn_errors = 0
     return results
+
+
+def _parse_waha_json_response(resp: Any) -> Mapping[str, Any] | None:
+    if isinstance(resp, Mapping):
+        return resp
+    status_code = getattr(resp, "status_code", 200)
+    try:
+        status_int = int(status_code)
+    except (TypeError, ValueError):
+        status_int = 200
+    if status_int >= 400:
+        return None
+    payload: Any = None
+    json_fn = getattr(resp, "json", None)
+    if callable(json_fn):
+        try:
+            payload = json_fn()
+        except Exception:
+            payload = None
+    if payload is None:
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str) and raw_text.strip():
+            try:
+                payload = json.loads(raw_text)
+            except json.JSONDecodeError:
+                return None
+    return payload if isinstance(payload, Mapping) else None
+
+
+def inspect_whatsapp_contact_waha(
+    phone: str,
+    *,
+    base_url: str | None = None,
+    session: str | None = None,
+    api_key: str | None = None,
+    http_get_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect WA registration, business status, avatar, and bio via WAHA Core without presence polling."""
+    e164 = normalize_phone_e164(phone)
+    resolved_session = (
+        str(session or "").strip()
+        or str(os.getenv("WAHA_SESSION") or "").strip()
+        or "default"
+    )
+    exists_res = check_whatsapp_exists(
+        phone,
+        base_url=base_url,
+        api_key=api_key,
+        session=resolved_session,
+        http_get_fn=http_get_fn,
+        timeout=5.0,
+    )
+    exists_val = exists_res.get("exists")
+    if exists_val is None:
+        return {
+            "phone": exists_res.get("phone") or e164,
+            "registered": None,
+            "jid": str(exists_res.get("jid") or ""),
+            "tier": "unknown",
+            "is_business": False,
+            "has_avatar": False,
+            "about": "",
+            "checked": False,
+            "error": str(exists_res.get("error") or ""),
+        }
+    if exists_val is False:
+        return {
+            "phone": exists_res.get("phone") or e164,
+            "registered": False,
+            "jid": "",
+            "tier": "unregistered",
+            "is_business": False,
+            "has_avatar": False,
+            "about": "",
+            "checked": True,
+            "error": "",
+        }
+
+    resolved_base = (
+        str(base_url).strip()
+        if base_url is not None
+        else str(os.getenv("WAHA_BASE_URL") or "").strip()
+    ).rstrip("/")
+    resolved_key = (
+        str(api_key).strip()
+        if api_key is not None
+        else str(os.getenv("WAHA_API_KEY") or "").strip()
+    )
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if resolved_key:
+        headers["X-Api-Key"] = resolved_key
+
+    jid = str(exists_res.get("jid") or f"{e164.lstrip('+')}@c.us")
+    getter = requests.get if http_get_fn is None else http_get_fn
+    common_params = {"contactId": jid, "session": resolved_session}
+
+    def _safe_waha_get(endpoint: str) -> Mapping[str, Any] | None:
+        if not resolved_base:
+            return None
+        try:
+            resp = _invoke_http_get(
+                getter,
+                f"{resolved_base}{endpoint}",
+                params=common_params,
+                headers=headers,
+                timeout=5.0,
+            )
+            return _parse_waha_json_response(resp)
+        except Exception as exc:
+            logger.debug("WAHA %s failed for %s: %s", endpoint, jid, exc)
+            return None
+
+    about = ""
+    about_payload = _safe_waha_get("/api/contacts/about")
+    if about_payload is not None:
+        inner_about = about_payload.get("data")
+        src_about = inner_about if isinstance(inner_about, Mapping) else about_payload
+        about = str(src_about.get("about") or src_about.get("status") or "").strip()
+
+    has_avatar = False
+    pic_payload = _safe_waha_get("/api/contacts/profile-picture")
+    if pic_payload is not None:
+        inner_pic = pic_payload.get("data")
+        src_pic = inner_pic if isinstance(inner_pic, Mapping) else pic_payload
+        pic_url = (
+            src_pic.get("profilePictureURL")
+            or src_pic.get("profilePictureUrl")
+            or src_pic.get("url")
+            or src_pic.get("pictureUrl")
+            or ""
+        )
+        has_avatar = bool(str(pic_url).strip())
+
+    is_business = False
+    contact_payload = _safe_waha_get("/api/contacts")
+    if contact_payload is not None:
+        inner_contact = contact_payload.get("data")
+        src_contact = inner_contact if isinstance(inner_contact, Mapping) else contact_payload
+        is_business = bool(
+            _coerce_bool(src_contact.get("isBusiness"))
+            or _coerce_bool(src_contact.get("is_business"))
+            or _coerce_bool(src_contact.get("isEnterprise"))
+            or str(src_contact.get("verifiedName") or "").strip()
+            or src_contact.get("businessProfile")
+        )
+
+    if is_business:
+        tier = "business_verified"
+    elif has_avatar or bool(about):
+        tier = "active_profile"
+    else:
+        tier = "minimal_registered"
+
+    return {
+        "phone": exists_res.get("phone") or e164,
+        "registered": True,
+        "jid": jid,
+        "tier": tier,
+        "is_business": is_business,
+        "has_avatar": has_avatar,
+        "about": about,
+        "checked": True,
+        "error": "",
+    }

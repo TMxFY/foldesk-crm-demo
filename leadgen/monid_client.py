@@ -628,3 +628,16 @@ def resolve_app_store_developer(
         }
 
     return {}
+
+
+try:
+    from leadgen.monid_free_social import is_monid_free_enabled, run_monid_free_status
+except ImportError:
+    try:
+        from monid_free_social import is_monid_free_enabled, run_monid_free_status
+    except ImportError:
+        try:
+            from scripts.monid_free_social import is_monid_free_enabled, run_monid_free_status
+        except ImportError:  # pragma: no cover
+            is_monid_free_enabled = None  # type: ignore[assignment]
+            run_monid_free_status = None  # type: ignore[assignment]

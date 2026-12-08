@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 import contextlib
 import hashlib
 import html
@@ -12,6 +13,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from typing import Any
 import weakref
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -591,6 +593,176 @@ def _classify_tl_contact_requirement(req_obj) -> dict:
     return {"kind": "unknown", "stars_amount": 0}
 
 
+def _tg_field(obj: Any, *names: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        return default
+    for name in names:
+        val = getattr(obj, name, None)
+        if val is not None:
+            return val
+    return default
+
+
+def _parse_tg_status_dt(raw_val: Any) -> datetime | None:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, datetime):
+        return raw_val if raw_val.tzinfo is not None else raw_val.replace(tzinfo=timezone.utc)
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        try:
+            return datetime.fromtimestamp(float(raw_val), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(raw_val, str):
+        text = raw_val.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def classify_tg_user_safety(
+    user_obj: Any,
+    *,
+    full_user: Any = None,
+    max_inactive_days: int = 30,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Classify a Telegram user entity for safe Step 1 outreach and reply-probability priority."""
+    eff_full = getattr(full_user, "full_user", full_user) if full_user is not None else None
+    raw_common = _tg_field(eff_full, "common_chats_count", default=None)
+    if raw_common is None:
+        raw_common = _tg_field(user_obj, "common_chats_count", default=0)
+    try:
+        common_chats_count = max(0, int(raw_common or 0))
+    except (TypeError, ValueError):
+        common_chats_count = 0
+
+    personal_ch_val = _tg_field(eff_full, "personal_channel_id", "personal_channel", default=None)
+    if personal_ch_val is None:
+        personal_ch_val = _tg_field(user_obj, "personal_channel_id", "personal_channel", default=None)
+    has_personal_channel = bool(personal_ch_val)
+
+    def _result(
+        *,
+        safe: bool,
+        bucket: str,
+        skip_reason: str = "",
+        priority: int = 0,
+        last_seen_days: float | None = None,
+    ) -> dict[str, Any]:
+        eff_prio = int(priority)
+        if safe:
+            if common_chats_count > 0:
+                eff_prio += 20
+            if has_personal_channel:
+                eff_prio += 10
+        return {
+            "safe": bool(safe),
+            "bucket": bucket,
+            "skip_reason": skip_reason,
+            "priority": eff_prio,
+            "last_seen_days": last_seen_days,
+            "common_chats_count": common_chats_count,
+            "has_personal_channel": has_personal_channel,
+        }
+
+    if user_obj is None:
+        return _result(safe=True, bucket="unknown", priority=50)
+
+    obj_cls_name = type(user_obj).__name__
+    if (
+        obj_cls_name in ("Channel", "Chat", "InputPeerChannel", "InputPeerChat")
+        or bool(_tg_field(user_obj, "broadcast", "megagroup", default=False))
+    ):
+        return _result(safe=False, bucket="non_user", skip_reason="tg_non_user_peer", priority=0)
+
+    for flag_names, bucket_name, reason in (
+        (("deleted",), "deleted", "tg_deleted_user"),
+        (("bot", "is_bot"), "bot", "tg_bot_user"),
+        (("scam", "is_scam"), "scam", "tg_scam_user"),
+        (("fake", "is_fake"), "fake", "tg_fake_user"),
+        (("restricted",), "restricted", "tg_restricted_user"),
+    ):
+        if bool(_tg_field(user_obj, *flag_names, default=False)):
+            return _result(safe=False, bucket=bucket_name, skip_reason=reason, priority=0)
+
+    try:
+        eff_max_days = max(1, int(max_inactive_days))
+    except (TypeError, ValueError):
+        eff_max_days = 30
+
+    st_obj = _tg_field(user_obj, "status", default=None)
+    if st_obj is None:
+        return _result(safe=False, bucket="empty", skip_reason="tg_long_time_ago", priority=0)
+
+    if isinstance(st_obj, str):
+        st_token = st_obj.strip().lower()
+    else:
+        st_token = type(st_obj).__name__.lower()
+
+    if st_token in ("userstatusonline", "online"):
+        return _result(safe=True, bucket="online", priority=100)
+    if st_token in ("userstatusrecently", "recently"):
+        return _result(safe=True, bucket="recently", priority=85)
+    if st_token in ("userstatuslastweek", "last_week", "lastweek"):
+        return _result(safe=True, bucket="last_week", priority=65)
+    if st_token in ("userstatuslastmonth", "last_month", "lastmonth"):
+        if eff_max_days >= 30:
+            return _result(safe=True, bucket="last_month", priority=25)
+        return _result(
+            safe=False,
+            bucket="last_month",
+            skip_reason="tg_last_month_inactive",
+            priority=0,
+        )
+    if st_token in ("userstatusempty", "empty"):
+        return _result(safe=False, bucket="empty", skip_reason="tg_long_time_ago", priority=0)
+
+    if st_token in ("userstatusoffline", "offline"):
+        was_raw = _tg_field(st_obj, "was_online", default=None)
+        if was_raw is None:
+            was_raw = _tg_field(user_obj, "was_online", default=None)
+        was_dt = _parse_tg_status_dt(was_raw)
+        if was_dt is None:
+            return _result(safe=True, bucket="unknown", priority=50)
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        else:
+            ref_now = ref_now.astimezone(timezone.utc)
+        delta_days = max(0.0, (ref_now - was_dt).total_seconds() / 86400.0)
+        rounded_days = round(delta_days, 2)
+        if delta_days <= float(eff_max_days):
+            prio = max(30, min(95, int(round(95.0 - min(65.0, delta_days * 2.0)))))
+            return _result(
+                safe=True,
+                bucket="offline_recent",
+                priority=prio,
+                last_seen_days=rounded_days,
+            )
+        return _result(
+            safe=False,
+            bucket="stale",
+            skip_reason=f"tg_stale_last_seen:{int(delta_days)}d",
+            priority=0,
+            last_seen_days=rounded_days,
+        )
+
+    return _result(safe=True, bucket="unknown", priority=50)
+
+
 class GatewayError(Exception):
     def __init__(
         self,
@@ -719,6 +891,25 @@ class TelegramGateway(ABC):
         username: str | None = None,
     ) -> dict | None:
         return None
+
+    async def inspect_recipient_safety(
+        self,
+        session_path: str,
+        target,
+        *,
+        max_inactive_days: int = 30,
+    ) -> dict[str, Any]:
+        """Pre-send safety & activity classification; fail-open by default."""
+        del session_path, target, max_inactive_days
+        return {
+            "safe": True,
+            "bucket": "unknown",
+            "skip_reason": "",
+            "priority": 50,
+            "last_seen_days": None,
+            "common_chats_count": 0,
+            "has_personal_channel": False,
+        }
 
     async def fetch_messages(self, session_path: str, peer_id: int, limit: int = 50) -> list:
         """Last personal-dialog messages, oldest first. Not groups or channels."""
@@ -1030,6 +1221,10 @@ def _classify_session_error(exc: Exception) -> dict:
         return {"health": "unauthorized", "last_error": text}
     if (
         "auth_key_unregistered" in blob
+        or "authkeyunregistered" in blob
+        or "sessionrevoked" in blob
+        or "session_revoked" in blob
+        or "userdeactivated" in blob
         or "connectionlayerinvalid" in blob
         or "invokewithlayer" in blob
         or "authorization key" in blob
@@ -1041,6 +1236,34 @@ def _classify_session_error(exc: Exception) -> dict:
     if errors is not None and isinstance(exc, errors.TimedOutError):
         return {"health": "offline", "last_error": text or "Нет связи"}
     return {"health": "offline", "last_error": text or "Не удалось проверить сессию"}
+
+
+def _is_tg_safety_propagating_error(exc: Exception) -> tuple[bool, bool]:
+    """Return (should_propagate, is_session_auth_error) for FloodWait / auth errors in inspect_recipient_safety."""
+    blob = f"{exc.__class__.__name__} {exc}".casefold()
+    try:
+        from telethon import errors as tl_errors
+    except Exception:
+        tl_errors = None
+    flood_cls = getattr(tl_errors, "FloodWaitError", None) if tl_errors is not None else None
+    if (flood_cls is not None and isinstance(exc, flood_cls)) or "floodwait" in blob or "a wait of " in blob:
+        return True, False
+    sess_health = _classify_session_error(exc).get("health")
+    if sess_health in ("unauthorized", "banned", "frozen"):
+        return True, True
+    if any(
+        tok in blob
+        for tok in (
+            "authkeyunregistered",
+            "auth_key_unregistered",
+            "userdeactivated",
+            "user_deactivated",
+            "sessionrevoked",
+            "session_revoked",
+        )
+    ):
+        return True, True
+    return False, False
 
 
 _TELEGRAM_DC_IPV4: dict[int, tuple[str, int]] = {
@@ -4147,6 +4370,7 @@ class TelethonGateway(TelegramGateway):
                             )
                             break
 
+                safety_meta = classify_tg_user_safety(user_obj, full_user=full_user)
                 bio = str(getattr(full_user, "about", None) or "").strip() or None
                 return {
                     "peer_id": int(getattr(user_obj, "id", target)),
@@ -4156,6 +4380,8 @@ class TelethonGateway(TelegramGateway):
                     "phone": clean_phone,
                     "bio": bio,
                     "status_text": status_text,
+                    "last_seen_bucket": safety_meta["bucket"],
+                    "last_seen_days": safety_meta["last_seen_days"],
                     "is_premium": bool(getattr(user_obj, "premium", False)),
                     "is_verified": bool(getattr(user_obj, "verified", False)),
                     "is_scam": bool(getattr(user_obj, "scam", False)),
@@ -4190,8 +4416,140 @@ class TelethonGateway(TelegramGateway):
             if owned:
                 try:
                     await self._close(session_path)
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug("fetch_peer_profile close failed for %s: %s", session_path, close_exc)
+
+    async def inspect_recipient_safety(
+        self,
+        session_path: str,
+        target,
+        *,
+        max_inactive_days: int = 30,
+    ) -> dict[str, Any]:
+        """Resolve Telegram entity + optional UserFull to classify activity/safety, failing open on transient errors."""
+        fail_open = {
+            "safe": True,
+            "bucket": "unknown",
+            "skip_reason": "",
+            "priority": 50,
+            "last_seen_days": None,
+            "common_chats_count": 0,
+            "has_personal_channel": False,
+        }
+        raw_str = str(target or "").strip() if target is not None else ""
+        if not raw_str:
+            return fail_open
+        norm_target = self._normalize_peer_target(target)
+
+        lock = self._session_lock(session_path)
+        lock_acquired = False
+        client = None
+        owned = False
+        try:
+            try:
+                async with asyncio.timeout(min(5.0, max(1.0, self._rpc_timeout))):
+                    await lock.acquire()
+                lock_acquired = True
+            except TimeoutError:
+                return fail_open
+
+            client, owned = await asyncio.wait_for(
+                self._open(session_path), timeout=min(self._rpc_timeout, 10.0)
+            )
+            try:
+                entity = await asyncio.wait_for(
+                    client.get_entity(norm_target),
+                    timeout=min(self._rpc_timeout, 8.0),
+                )
+            except Exception as first_exc:
+                if (
+                    isinstance(norm_target, int)
+                    and "could not find the input entity" in str(first_exc).casefold()
+                    and session_path not in self._warmed_dialogs
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            client.get_dialogs(limit=150),
+                            timeout=min(self._rpc_timeout, 8.0),
+                        )
+                        self._warmed_dialogs.add(session_path)
+                    except Exception as warm_exc:
+                        logger.debug("inspect_recipient_safety dialog warm skipped: %s", warm_exc)
+                    entity = await asyncio.wait_for(
+                        client.get_entity(norm_target),
+                        timeout=min(self._rpc_timeout, 8.0),
+                    )
+                else:
+                    raise
+
+            if entity is None:
+                return fail_open
+
+            ent_cls = type(entity).__name__
+            if (
+                ent_cls in ("Channel", "Chat", "InputPeerChannel", "InputPeerChat")
+                or bool(getattr(entity, "broadcast", False))
+                or bool(getattr(entity, "megagroup", False))
+            ):
+                return classify_tg_user_safety(entity, max_inactive_days=max_inactive_days)
+
+            user_obj = entity
+            full_user = None
+            try:
+                from telethon.tl.functions.users import GetFullUserRequest
+
+                if callable(client):
+                    full = await asyncio.wait_for(
+                        client(GetFullUserRequest(entity)),
+                        timeout=4.0,
+                    )
+                    if full is not None:
+                        full_user = getattr(full, "full_user", full)
+                        for candidate in getattr(full, "users", None) or ():
+                            if getattr(candidate, "id", None) == getattr(entity, "id", None):
+                                user_obj = candidate
+                                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as full_exc:
+                prop_full, is_auth_full = _is_tg_safety_propagating_error(full_exc)
+                if prop_full:
+                    if is_auth_full:
+                        await self._evict_client_unlocked(session_path)
+                    raise
+                logger.debug("inspect_recipient_safety GetFullUser skipped for %s: %s", norm_target, full_exc)
+
+            return classify_tg_user_safety(
+                user_obj,
+                full_user=full_user,
+                max_inactive_days=max_inactive_days,
+            )
+        except asyncio.CancelledError:
+            raise
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+            is_conn_err = isinstance(exc, ConnectionError) or (
+                isinstance(exc, OSError) and not isinstance(exc, TimeoutError)
+            )
+            if client is not None and (is_conn_err or not client.is_connected()):
+                await self._drop_zombie_client_unlocked(session_path)
+            logger.debug("inspect_recipient_safety fail-open on transport error for %s: %s", norm_target, exc)
+            return fail_open
+        except Exception as exc:
+            prop_err, is_auth_err = _is_tg_safety_propagating_error(exc)
+            if prop_err:
+                if is_auth_err:
+                    await self._evict_client_unlocked(session_path)
+                raise
+            logger.debug("inspect_recipient_safety fail-open on error for %s: %s", norm_target, exc)
+            return fail_open
+        finally:
+            if lock_acquired:
+                lock.release()
+            if owned:
+                try:
+                    await self._close(session_path)
+                except Exception as close_exc:
+                    logger.debug("inspect_recipient_safety close failed for %s: %s", session_path, close_exc)
 
     async def fetch_messages(self, session_path: str, peer_id, limit: int = 50) -> list:
         async with self._session_lock(session_path):
@@ -5039,6 +5397,7 @@ class FakeGateway(TelegramGateway):
         profiles=None,
         phone_contacts=None,
         contact_requirements=None,
+        recipient_safety=None,
     ):
         self.code = code
         self.password = password
@@ -5060,6 +5419,12 @@ class FakeGateway(TelegramGateway):
             norm_rk = raw_rk.lstrip("@").lower() if not raw_rk.lstrip("-").isdigit() else raw_rk
             if norm_rk:
                 self.contact_requirements[norm_rk] = dict(rv) if isinstance(rv, dict) else {"kind": "unknown", "stars_amount": 0}
+        self.recipient_safety = {}
+        for sk, sv in (recipient_safety or {}).items():
+            raw_sk = str(sk).strip()
+            norm_sk = raw_sk.lstrip("@").lower() if not raw_sk.lstrip("-").isdigit() else raw_sk
+            if norm_sk:
+                self.recipient_safety[norm_sk] = dict(sv) if isinstance(sv, dict) else sv
         self.dialogs = [dict(item) for item in (dialogs or [])]
         self.folders = []
         for item in folders or []:
@@ -5905,6 +6270,70 @@ class FakeGateway(TelegramGateway):
                 return dict(self.profiles[k])
         return None
 
+    async def inspect_recipient_safety(
+        self,
+        session_path: str,
+        target,
+        *,
+        max_inactive_days: int = 30,
+    ) -> dict[str, Any]:
+        del session_path
+        raw_s = str(target or "").strip() if target is not None else ""
+        norm = raw_s.lstrip("@").lower() if raw_s and not raw_s.lstrip("-").isdigit() else raw_s
+        norm_map: dict[str, Any] = {}
+        for rk, rv in (self.recipient_safety or {}).items():
+            k_str = str(rk).strip()
+            k_norm = k_str.lstrip("@").lower() if k_str and not k_str.lstrip("-").isdigit() else k_str
+            norm_map[k_norm] = rv
+
+        cfg = norm_map.get(norm)
+        if cfg is None and raw_s:
+            cfg = norm_map.get(raw_s)
+        if cfg is not None:
+            if isinstance(cfg, Mapping) and "safe" in cfg:
+                return {
+                    "safe": bool(cfg.get("safe", True)),
+                    "bucket": str(cfg.get("bucket") or ("unknown" if cfg.get("safe", True) else "skipped")),
+                    "skip_reason": str(cfg.get("skip_reason") or ""),
+                    "priority": int(cfg.get("priority") if cfg.get("priority") is not None else (50 if cfg.get("safe", True) else 0)),
+                    "last_seen_days": cfg.get("last_seen_days"),
+                    "common_chats_count": int(cfg.get("common_chats_count") or 0),
+                    "has_personal_channel": bool(cfg.get("has_personal_channel") or cfg.get("personal_channel")),
+                }
+            return classify_tg_user_safety(
+                cfg,
+                full_user=cfg.get("full_user") if isinstance(cfg, Mapping) else None,
+                max_inactive_days=max_inactive_days,
+            )
+
+        prof = self.profiles.get(norm)
+        if prof is not None and (
+            "status" in prof
+            or any(bool(prof.get(flag)) for flag in ("deleted", "bot", "is_bot", "scam", "is_scam", "fake", "is_fake", "restricted"))
+        ):
+            return classify_tg_user_safety(prof, full_user=prof, max_inactive_days=max_inactive_days)
+
+        for dlg in self.dialogs:
+            d_uname = str(dlg.get("username") or "").strip().lstrip("@").lower()
+            d_uid = str(dlg.get("telegram_user_id")) if dlg.get("telegram_user_id") is not None else ""
+            if norm and norm in (d_uname, d_uid):
+                if (
+                    "status" in dlg
+                    or any(bool(dlg.get(flag)) for flag in ("deleted", "bot", "is_bot", "scam", "is_scam", "fake", "is_fake", "restricted"))
+                ):
+                    return classify_tg_user_safety(dlg, full_user=dlg, max_inactive_days=max_inactive_days)
+                break
+
+        return {
+            "safe": True,
+            "bucket": "unknown",
+            "skip_reason": "",
+            "priority": 50,
+            "last_seen_days": None,
+            "common_chats_count": 0,
+            "has_personal_channel": False,
+        }
+
     async def fetch_messages(self, session_path: str, peer_id, limit: int = 50) -> list:
         cap = _history_limit(limit)
         peer_key = (
@@ -5959,3 +6388,6 @@ def _folder_person(peer) -> bool:
     if (peer.get("peer_type") or "user") != "user":
         return False
     return peer.get("telegram_user_id") is not None
+
+
+InMemoryTelegramGateway = FakeGateway

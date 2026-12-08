@@ -41,6 +41,12 @@ from leadgen.outreach_copy import (
     sanitize_copy_text,
 )
 from leadgen.relay_route import chat_with_model
+from leadgen.social_freshness import (
+    DEFAULT_MAX_POST_AGE_DAYS,
+    _extract_row_social_target,
+    check_social_freshness,
+    filter_fresh_social_rows,
+)
 from leadgen.supply_side import is_non_icp_agency_or_megacorp, is_supply_side
 from leadgen.treg_enrich import domain_of
 
@@ -555,6 +561,8 @@ def deterministic_icp_filter(
                 "role": role,
                 "email": email,
                 "contact_url": contact_url,
+                "x_url": contacts["x_url"],
+                "ig_url": contacts["ig_url"],
                 "source": source,
                 "niche": niche,
                 "description": desc[:260],
@@ -788,6 +796,16 @@ def rows_for_sheet(verified: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
         person_parts = [p for p in (_clean_str(r.get("person_name")), _clean_str(r.get("role"))) if p]
         lpr = " — ".join(person_parts) if len(person_parts) == 2 else (person_parts[0] if person_parts else "")
         lpr = humanize_outreach_copy(lpr)
+        why_icp = _clean_str(r.get("why_icp") or "")
+        age_days_val = r.get("last_post_age_days")
+        if age_days_val is not None and not isinstance(age_days_val, bool):
+            try:
+                age_d = max(0, int(round(float(age_days_val))))
+                tag = f"[post: {age_d}d ago]"
+                if "[post:" not in why_icp:
+                    why_icp = f"{why_icp} {tag}".strip()
+            except (TypeError, ValueError):
+                pass
         out.append(
             [
                 False,
@@ -803,7 +821,7 @@ def rows_for_sheet(verified: Sequence[Mapping[str, Any]]) -> list[list[Any]]:
                 _safe_sheet_cell(lpr),
                 str(r.get("contact_url") or ""),
                 str(r.get("website") or ""),
-                _safe_sheet_cell(r.get("why_icp") or ""),
+                _safe_sheet_cell(why_icp),
                 _safe_sheet_cell(r.get("first_touch") or ""),
                 _safe_sheet_cell(r.get("source") or ""),
             ]
@@ -1317,6 +1335,113 @@ def export_to_google_sheet(
     }
 
 
+def _is_wa_channel(row: Mapping[str, Any]) -> bool:
+    ch = str(row.get("channel") or "").strip()
+    return ch.upper().startswith("WA") or ch.lower() == "whatsapp"
+
+
+def _has_x_or_ig_social(row: Mapping[str, Any]) -> bool:
+    if _is_wa_channel(row):
+        return False
+    if row.get("x_url") or row.get("ig_url"):
+        return True
+    plat, handle = _extract_row_social_target(row)
+    return bool(plat in {"x", "instagram"} and handle)
+
+
+def _apply_verified_freshness_filter(
+    verified: Sequence[Mapping[str, Any]],
+    *,
+    max_post_age_days: int,
+    freshness_fn: Callable[[str, str], dict[str, Any]] | None,
+    allow_paid_fallback: bool = False,
+    budget_guard_fn: Callable[..., Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    row_list = [dict(r) for r in verified]
+    if freshness_fn is None:
+        social_rows = [r for r in row_list if _has_x_or_ig_social(r)]
+        if not social_rows:
+            return row_list, [], {"total": len(row_list), "kept": len(row_list), "dropped": 0}
+        return filter_fresh_social_rows(
+            row_list,
+            max_age_days=max_post_age_days,
+            allow_paid_fallback=allow_paid_fallback,
+            budget_guard_fn=budget_guard_fn,
+        )
+
+    kept: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    verdict_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    summary: Counter[str] = Counter()
+    summary["total"] = len(row_list)
+
+    for r in row_list:
+        if not _has_x_or_ig_social(r):
+            r.setdefault("last_post_age_days", None)
+            r.setdefault("freshness_status", "not_applicable")
+            summary["skipped_no_social_handle"] += 1
+            summary["kept"] += 1
+            kept.append(r)
+            continue
+
+        plat, handle = _extract_row_social_target(r)
+        if not plat or not handle:
+            r.setdefault("last_post_age_days", None)
+            r.setdefault("freshness_status", "not_applicable")
+            summary["skipped_no_social_handle"] += 1
+            summary["kept"] += 1
+            kept.append(r)
+            continue
+
+        key = (plat, handle.casefold())
+        if key not in verdict_cache:
+            try:
+                raw_res = freshness_fn(plat, handle)
+            except Exception:
+                raw_res = None
+            if isinstance(raw_res, Mapping) and (
+                "fresh" in raw_res
+                or str(raw_res.get("status") or "") in {"fresh", "stale_post", "no_posts", "unknown"}
+            ):
+                verdict = dict(raw_res)
+                age_val = verdict.get("last_post_age_days")
+                if age_val is not None and max_post_age_days > 0:
+                    try:
+                        if float(age_val) > float(max_post_age_days):
+                            verdict["fresh"] = False
+                            verdict.setdefault("status", "stale_post")
+                    except (TypeError, ValueError):
+                        pass
+                verdict.setdefault("status", "fresh" if verdict.get("fresh", True) else "stale_post")
+                verdict.setdefault("fresh", verdict["status"] not in {"stale_post", "no_posts"})
+            else:
+                verdict = check_social_freshness(
+                    plat,
+                    handle,
+                    max_age_days=max_post_age_days,
+                    fetcher_fn=lambda _p, _h, payload=raw_res: payload,
+                    allow_paid_fallback=allow_paid_fallback,
+                    budget_guard_fn=budget_guard_fn,
+                )
+            verdict_cache[key] = verdict
+
+        v = verdict_cache[key]
+        status = str(v.get("status") or "unknown")
+        r["last_post_age_days"] = v.get("last_post_age_days")
+        r["freshness_status"] = status
+        r["freshness_platform"] = plat
+        if not _is_wa_channel(r) and (status in {"stale_post", "no_posts"} or v.get("fresh") is False):
+            summary[status] += 1
+            summary["dropped"] += 1
+            rejected.append(r)
+        else:
+            summary[status] += 1
+            summary["kept"] += 1
+            kept.append(r)
+
+    return kept, rejected, dict(summary)
+
+
 def run_export(
     *,
     db_path: str | Path | None = None,
@@ -1329,6 +1454,11 @@ def run_export(
     from_verified_json: str | Path | None = None,
     batch_size: int = 8,
     max_workers: int = 3,
+    max_post_age_days: int = DEFAULT_MAX_POST_AGE_DAYS,
+    check_freshness: bool = True,
+    freshness_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    allow_paid_fallback: bool = False,
+    budget_guard_fn: Callable[..., Any] | None = None,
     llm_chat_fn: Callable[..., tuple[str, str]] | None = None,
     http_fn: Callable[[str, str, str, dict[str, Any] | None], dict[str, Any]] | None = None,
     token: str | None = None,
@@ -1353,16 +1483,38 @@ def run_export(
             max_workers=max_workers,
             llm_chat_fn=llm_chat_fn,
         )
-        by_channel = Counter(r["channel"] for r in verified)
-        by_tier = Counter(r["tier"] for r in verified)
         stats_dict = {
             **det_stats,
             "llm_verified": len(verified),
             "llm_rejected": len(llm_rejected),
             "llm_parse_errors": sum(1 for r in llm_rejected if r.get("reject_reason") == "llm_parse_error"),
-            "by_channel": dict(by_channel),
-            "by_tier": dict(by_tier),
         }
+
+    stale_rejected: list[dict[str, Any]] = []
+    if check_freshness and int(max_post_age_days) > 0 and verified:
+        verified, stale_rejected, fresh_summary = _apply_verified_freshness_filter(
+            verified,
+            max_post_age_days=int(max_post_age_days),
+            freshness_fn=freshness_fn,
+            allow_paid_fallback=allow_paid_fallback,
+            budget_guard_fn=budget_guard_fn,
+        )
+        stats_dict["freshness"] = fresh_summary
+    stats_dict["stale_social_rejected"] = len(stale_rejected)
+    if stale_rejected:
+        llm_rejected = list(llm_rejected) + [
+            {
+                **r,
+                "reject_reason": f"stale_social:{r.get('freshness_status') or 'stale_post'}",
+            }
+            for r in stale_rejected
+        ]
+
+    by_channel = Counter(r.get("channel") or "" for r in verified if r.get("channel"))
+    by_tier = Counter(r.get("tier") or "" for r in verified if r.get("tier"))
+    if not from_verified_json:
+        stats_dict["by_channel"] = dict(by_channel)
+        stats_dict["by_tier"] = dict(by_tier)
 
     if json_out:
         out_path = Path(json_out)
@@ -1424,6 +1576,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--from-verified-json", default="", help="Skip DB+LLM and export directly from verified JSON")
     parser.add_argument("--batch-size", type=int, default=8, help="LLM verification batch size")
     parser.add_argument("--max-workers", type=int, default=3, help="Concurrent LLM workers")
+    parser.add_argument("--max-post-age-days", type=int, default=DEFAULT_MAX_POST_AGE_DAYS, help="Drop X/IG leads whose last post is older than N days")
+    parser.add_argument("--skip-freshness-check", action="store_true", help="Skip X/IG last-post freshness verification")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if not args.from_verified_json and not args.db:
@@ -1441,6 +1595,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from_verified_json=args.from_verified_json or None,
         batch_size=args.batch_size,
         max_workers=args.max_workers,
+        max_post_age_days=args.max_post_age_days,
+        check_freshness=not args.skip_freshness_check,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,10 @@ import sys
 import time
 from typing import Any
 from urllib.parse import urlparse
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 try:
     from app.db import utc_now
@@ -48,14 +53,20 @@ try:
         GCC_PRIMARY_GEOS,
     )
     from leadgen.budget_guard import check_and_reserve_budget, record_enrichment_spend
+    from leadgen.monid_free_social import (
+        EST_COST_IG_PROFILE_APIFY,
+        EST_COST_X_SEARCH_ANYAPI,
+        fetch_instagram_profile_free,
+        fetch_x_followers_free,
+        fetch_x_profile_free,
+        is_monid_free_enabled,
+    )
+    from leadgen.social_freshness import check_social_freshness
     from leadgen.supply_side import is_supply_side
     from leadgen.treg_client import call_with_cost, check_treg_ready
     from leadgen.treg_enrich import domain_of
     from leadgen.typesafe_leads import AsyncTypeSafeClient, Choice, Noul, _load_key as _load_typesafe_key
 except ImportError:  # pragma: no cover - script invocation fallback
-    ROOT_DIR = Path(__file__).resolve().parent.parent
-    if str(ROOT_DIR) not in sys.path:
-        sys.path.insert(0, str(ROOT_DIR))
     from app.db import utc_now
     from app.leadgen_settings import (
         DEFAULT_FOLLOWER_SEEDS_IG_GCC,
@@ -66,6 +77,15 @@ except ImportError:  # pragma: no cover - script invocation fallback
         GCC_PRIMARY_GEOS,
     )
     from leadgen.budget_guard import check_and_reserve_budget, record_enrichment_spend
+    from leadgen.monid_free_social import (
+        EST_COST_IG_PROFILE_APIFY,
+        EST_COST_X_SEARCH_ANYAPI,
+        fetch_instagram_profile_free,
+        fetch_x_followers_free,
+        fetch_x_profile_free,
+        is_monid_free_enabled,
+    )
+    from leadgen.social_freshness import check_social_freshness
     from leadgen.supply_side import is_supply_side
     from leadgen.treg_client import call_with_cost, check_treg_ready
     from leadgen.treg_enrich import domain_of
@@ -590,7 +610,7 @@ def _extract_follower_items(payload: Any, platform: str) -> tuple[list[dict[str,
         if not isinstance(raw, Mapping):
             continue
         if platform == "x":
-            handle = str(raw.get("screen_name") or raw.get("username") or "").strip().lstrip("@")
+            handle = str(raw.get("screen_name") or raw.get("username") or raw.get("handle") or "").strip().lstrip("@")
             if not handle:
                 continue
             aff = raw.get("affiliates")
@@ -612,8 +632,8 @@ def _extract_follower_items(payload: Any, platform: str) -> tuple[list[dict[str,
                 cand = str(cand_raw or "").strip()
                 if not cand:
                     continue
-                cand_host = (urlparse(cand if "://" in cand else f"https://{cand}").hostname or "").lower()
-                if cand_host not in {"t.co", "www.t.co"}:
+                cand_host = (urlparse(cand if "://" in cand else f"https://{cand}").hostname or "").lower().removeprefix("www.")
+                if cand_host not in {"t.co", "x.com", "twitter.com"}:
                     website = cand
                     break
             items.append(
@@ -621,12 +641,12 @@ def _extract_follower_items(payload: Any, platform: str) -> tuple[list[dict[str,
                     "platform": "x",
                     "user_id": str(raw.get("user_id") or raw.get("id_str") or raw.get("id") or ""),
                     "handle": handle,
-                    "name": str(raw.get("name") or "").strip(),
-                    "bio": str(raw.get("description") or "").strip(),
+                    "name": str(raw.get("name") or raw.get("displayName") or "").strip(),
+                    "bio": str(raw.get("description") or raw.get("bio") or "").strip(),
                     "website": website,
                     "location": str(raw.get("location") or "").strip(),
-                    "followers_count": int(raw.get("followers_count") or 0),
-                    "profile_image": str(raw.get("profile_image") or raw.get("profile_image_url_https") or "").strip(),
+                    "followers_count": int(raw.get("followers_count") or raw.get("followers") or 0),
+                    "profile_image": str(raw.get("profile_image") or raw.get("profile_image_url_https") or raw.get("avatarUrl") or "").strip(),
                     "blue_verified": bool(raw.get("blue_verified")),
                     "verified": bool(raw.get("verified")),
                     "badge": badge,
@@ -694,13 +714,19 @@ def _merge_profile_payload(base: dict[str, Any], payload: Any, platform: str) ->
         node = node["user"]
 
     if platform == "x":
-        out["name"] = str(node.get("name") or out.get("name") or "").strip()
+        out["name"] = str(node.get("name") or node.get("displayName") or out.get("name") or "").strip()
         out["bio"] = str(node.get("description") or node.get("bio") or out.get("bio") or "").strip()
         out["location"] = str(node.get("location") or out.get("location") or "").strip()
         out["followers_count"] = int(
             node.get("followers_count") or node.get("followers") or out.get("followers_count") or 0
         )
-        website = str(node.get("website") or node.get("url") or out.get("website") or "").strip()
+        raw_site = str(node.get("website") or "").strip()
+        if not raw_site:
+            cand_url = str(node.get("url") or "").strip()
+            cand_host = (urlparse(cand_url if "://" in cand_url else f"https://{cand_url}").hostname or "").lower().removeprefix("www.")
+            if cand_url and cand_host not in {"x.com", "twitter.com", "t.co"}:
+                raw_site = cand_url
+        website = raw_site or str(out.get("website") or "").strip()
         if not website:
             urls = ((node.get("entities") or {}).get("url") or {}).get("urls") or []
             if isinstance(urls, list) and urls and isinstance(urls[0], Mapping):
@@ -708,9 +734,9 @@ def _merge_profile_payload(base: dict[str, Any], payload: Any, platform: str) ->
         out["website"] = website
     else:
         raw_ig = _extract_raw_ig_user(payload)
-        out["name"] = str(node.get("full_name") or raw_ig.get("full_name") or node.get("name") or out.get("name") or "").strip()
+        out["name"] = str(node.get("full_name") or raw_ig.get("full_name") or node.get("displayName") or node.get("name") or out.get("name") or "").strip()
         out["bio"] = str(node.get("biography") or raw_ig.get("biography") or node.get("bio") or out.get("bio") or "").strip()
-        website = str(node.get("external_url") or raw_ig.get("external_url") or node.get("website") or out.get("website") or "").strip()
+        website = str(node.get("external_url") or node.get("externalUrl") or raw_ig.get("external_url") or node.get("website") or out.get("website") or "").strip()
         if not website and isinstance(raw_ig.get("bio_links"), list):
             for bl in raw_ig["bio_links"]:
                 if isinstance(bl, Mapping) and str(bl.get("url") or "").strip():
@@ -733,7 +759,7 @@ def _merge_profile_payload(base: dict[str, Any], payload: Any, platform: str) ->
             or out.get("business_category")
             or ""
         ).strip()
-        out["is_private"] = bool(node.get("is_private") or raw_ig.get("is_private") or out.get("is_private"))
+        out["is_private"] = bool(node.get("is_private") or node.get("private") or raw_ig.get("is_private") or out.get("is_private"))
         pub_phone = str(
             node.get("public_phone_number")
             or node.get("contact_phone_number")
@@ -1385,6 +1411,118 @@ def _save_jev_cache(path: Path, cache: Mapping[str, dict[str, Any]]) -> None:
         pass
 
 
+def _has_explicit_empty_x_posts(payload: Any) -> bool:
+    if isinstance(payload, list):
+        return len(payload) == 0
+    if not isinstance(payload, Mapping):
+        return False
+    saw_empty = False
+    saw_nonempty = False
+
+    def _walk(node: Any) -> None:
+        nonlocal saw_empty, saw_nonempty
+        if isinstance(node, list):
+            if len(node) == 0:
+                saw_empty = True
+            else:
+                saw_nonempty = True
+            return
+        if not isinstance(node, Mapping):
+            return
+        for key in ("posts", "tweets", "items", "timeline"):
+            val = node.get(key)
+            if isinstance(val, list):
+                if len(val) == 0:
+                    saw_empty = True
+                else:
+                    saw_nonempty = True
+        for wrap in ("output", "data", "result"):
+            child = node.get(wrap)
+            if isinstance(child, (list, Mapping)):
+                _walk(child)
+
+    _walk(payload)
+    return saw_empty and not saw_nonempty
+
+
+def _eval_profile_freshness(
+    platform: str,
+    handle: str,
+    *,
+    max_post_age_days: int,
+    freshness_fn: Callable[[str, str], Any] | None,
+    free_monid_fn: Callable[..., Any] | None,
+    cache_path: Path | None,
+    allow_paid_fallback: bool,
+    profile_fetcher_fn: Callable[..., Any] | None = None,
+    budget_guard_fn: Callable[..., Any] | None = None,
+    cost_callback: Callable[[str, str, float, bool], None] | None = None,
+) -> dict[str, Any]:
+    eff_profile_fetcher: Callable[..., Any] | None = profile_fetcher_fn
+    if eff_profile_fetcher is None and free_monid_fn is not None and platform == "instagram":
+        eff_profile_fetcher = lambda _p, h: free_monid_fn("ig_profile", h)
+
+    cs_sig = inspect.signature(check_social_freshness)
+    cs_params = cs_sig.parameters
+    cs_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cs_params.values())
+
+    if freshness_fn is not None:
+        try:
+            raw = freshness_fn(platform, handle)
+        except Exception:
+            return {"fresh": True, "status": "unknown", "last_post_age_days": None}
+        if isinstance(raw, Mapping) and (
+            "fresh" in raw
+            or str(raw.get("status") or "") in {"fresh", "stale_post", "no_posts", "unknown"}
+        ):
+            verdict = dict(raw)
+            age_val = verdict.get("last_post_age_days")
+            if age_val is not None and max_post_age_days > 0:
+                try:
+                    if float(age_val) > float(max_post_age_days):
+                        verdict["fresh"] = False
+                        verdict.setdefault("status", "stale_post")
+                except (TypeError, ValueError):
+                    pass
+            verdict.setdefault("status", "fresh" if verdict.get("fresh", True) else "stale_post")
+            verdict.setdefault("fresh", verdict["status"] not in {"stale_post", "no_posts"})
+            return verdict
+        raw_kw: dict[str, Any] = {
+            "max_age_days": max_post_age_days,
+            "fetcher_fn": lambda _p, _h, p=raw: p,
+        }
+        if cache_path is not None and (cs_has_kw or "cache_path" in cs_params):
+            raw_kw["cache_path"] = cache_path
+        if cs_has_kw or "allow_paid_fallback" in cs_params:
+            raw_kw["allow_paid_fallback"] = allow_paid_fallback
+        if eff_profile_fetcher is not None and (cs_has_kw or "profile_fetcher_fn" in cs_params):
+            raw_kw["profile_fetcher_fn"] = eff_profile_fetcher
+        if budget_guard_fn is not None and (cs_has_kw or "budget_guard_fn" in cs_params):
+            raw_kw["budget_guard_fn"] = budget_guard_fn
+        if cost_callback is not None and (cs_has_kw or "cost_callback" in cs_params):
+            raw_kw["cost_callback"] = cost_callback
+        return check_social_freshness(platform, handle, **raw_kw)
+
+    cs_kw: dict[str, Any] = {"max_age_days": max_post_age_days}
+    if cache_path is not None and (cs_has_kw or "cache_path" in cs_params):
+        cs_kw["cache_path"] = cache_path
+    if cs_has_kw or "allow_paid_fallback" in cs_params:
+        cs_kw["allow_paid_fallback"] = allow_paid_fallback
+    if budget_guard_fn is not None and (cs_has_kw or "budget_guard_fn" in cs_params):
+        cs_kw["budget_guard_fn"] = budget_guard_fn
+    if cost_callback is not None and (cs_has_kw or "cost_callback" in cs_params):
+        cs_kw["cost_callback"] = cost_callback
+    if free_monid_fn is not None and (cs_has_kw or "fetcher_fn" in cs_params):
+        kind = "ig_reels" if platform == "instagram" else "x_posts"
+        cs_kw["fetcher_fn"] = lambda _p, h, k=kind: free_monid_fn(k, h)
+    if eff_profile_fetcher is not None and (cs_has_kw or "profile_fetcher_fn" in cs_params):
+        cs_kw["profile_fetcher_fn"] = eff_profile_fetcher
+    try:
+        return check_social_freshness(platform, handle, **cs_kw)
+    except Exception:
+        return {"fresh": True, "status": "unknown", "last_post_age_days": None}
+
+
 def collect_follower_leads(
     *,
     day: date | None = None,
@@ -1401,7 +1539,7 @@ def collect_follower_leads(
     max_followers_per_seed_total: int = 2500,
     min_followers_lead: int = 0,
     max_followers_lead: int = 150_000,
-    max_post_age_days: int = 90,
+    max_post_age_days: int = 60,
     operator_pain_filter: bool = False,
     max_degree: int = 2,
     fit_threshold: float = 1.5,
@@ -1413,8 +1551,11 @@ def collect_follower_leads(
     conn: sqlite3.Connection | None = None,
     cfg: Mapping[str, Any] | None = None,
     treg_call_fn: Callable[..., tuple[int | None, dict[str, Any] | None, float]] | None = None,
+    free_monid_fn: Callable[..., dict[str, Any] | None] | None = None,
+    freshness_fn: Callable[[str, str], Any] | None = None,
     jev_direct_fn: Callable[[str], dict[str, Any] | None] | None = None,
     jev_cache_path: Path | None = DEFAULT_JEV_CACHE_PATH,
+    freshness_cache_path: Path | None = None,
     dry_run: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Run Follower API discovery across X & Instagram with strict budget, wall-clock & CPL guards."""
@@ -1443,9 +1584,15 @@ def collect_follower_leads(
     ofm_ig = [str(s).strip().lstrip("@") for s in (seeds_ig_ofm if seeds_ig_ofm is not None else DEFAULT_FOLLOWER_SEEDS_IG_OFM) if str(s).strip()]
 
     caller = treg_call_fn or call_with_cost
+    use_free_sft = (free_monid_fn is not None) or (treg_call_fn is None and is_monid_free_enabled())
+    treg_available = (treg_call_fn is not None) or check_treg_ready()
     direct_jev = jev_direct_fn or _score_via_direct_typesafe
     jev_cache = _load_jev_cache(jev_cache_path) if jev_cache_path is not None else {}
+    eff_freshness_cache = freshness_cache_path
+    if eff_freshness_cache is None and jev_cache_path is not None and jev_cache_path != DEFAULT_JEV_CACHE_PATH:
+        eff_freshness_cache = Path(jev_cache_path).parent / "social_freshness_cache.json"
     company_cache: dict[str, dict[str, Any]] = {}
+    fetched_ig_profiles: dict[str, dict[str, Any]] = {}
 
     total_budget = max(0.0, float(budget_usd))
     ofm_pct = max(0, min(100, int(ofm_share_pct))) if (ofm_x or ofm_ig) else 0
@@ -1474,6 +1621,7 @@ def collect_follower_leads(
         "leads_gcc": 0,
         "leads_ofm": 0,
         "second_degree_promoted": 0,
+        "free_sft_calls": 0,
         "cpl_usd": 0.0,
         "stop_reason": "",
     }
@@ -1487,7 +1635,7 @@ def collect_follower_leads(
             "seed_rr_offsets": seed_rr_offsets,
         }, stats
 
-    if treg_call_fn is None and not check_treg_ready():
+    if treg_call_fn is None and not check_treg_ready() and not use_free_sft:
         stats["stop_reason"] = "treg_unavailable"
         return [], {
             "seen": seen_map,
@@ -1497,19 +1645,38 @@ def collect_follower_leads(
             "seed_rr_offsets": seed_rr_offsets,
         }, stats
 
-    def _can_spend(lane_spent: float, lane_cap: float, est_cost: float) -> bool:
+    def _can_spend(
+        lane_spent: float,
+        lane_cap: float,
+        est_cost: float,
+        *,
+        provider: str = "treg",
+    ) -> bool:
         if stats["spent_usd"] + est_cost > total_budget + 1e-9:
             return False
         if lane_spent + est_cost > lane_cap + 1e-9:
             return False
         if conn is not None:
-            ok, reason = check_and_reserve_budget(conn, provider="treg", estimated_cost=est_cost, cfg=cfg, day=stamp)
+            ok, reason = check_and_reserve_budget(
+                conn,
+                provider=provider,
+                estimated_cost=est_cost,
+                cfg=cfg,
+                day=stamp,
+            )
             if not ok:
                 stats["stop_reason"] = reason
                 return False
         return True
 
-    def _charge(endpoint: str, lead_key: str, cost: float, hit: bool) -> float:
+    def _charge(
+        endpoint: str,
+        lead_key: str,
+        cost: float,
+        hit: bool,
+        *,
+        provider: str = "treg",
+    ) -> float:
         c = round(max(0.0, float(cost)), 6)
         stats["spent_usd"] = round(stats["spent_usd"] + c, 6)
         if endpoint == EP_JEV_OPENROUTER:
@@ -1517,7 +1684,7 @@ def collect_follower_leads(
         if conn is not None and c > 0:
             record_enrichment_spend(
                 conn,
-                provider="treg",
+                provider=provider,
                 endpoint=endpoint,
                 lead_key=lead_key,
                 cost_usd=c,
@@ -1613,7 +1780,8 @@ def collect_follower_leads(
         is_ofm: bool,
         lane_deadline: float | None = None,
     ) -> None:
-        if lane_cap <= 0 or _is_run_deadline_hit():
+        free_only_mode = lane_cap <= 0 and use_free_sft
+        if (lane_cap <= 0 and not use_free_sft) or _is_run_deadline_hit():
             return
         lane_spent = [0.0]
         lane_evals = 0
@@ -1628,6 +1796,32 @@ def collect_follower_leads(
             if lane_deadline is not None and now_mono() >= lane_deadline:
                 return
             plat_spent = 0.0
+
+            def _make_monid_paid_hooks(
+                lead_key: str,
+            ) -> tuple[
+                Callable[[str, str, float], bool],
+                Callable[[str, str, float, bool], None],
+                dict[str, bool],
+            ]:
+                paid_flag = {"paid": False}
+
+                def _guard(_prov: str, _ep: str, est_cost: float) -> bool:
+                    if free_only_mode:
+                        return False
+                    if plat_spent + est_cost > per_plat_cap + 1e-9:
+                        return False
+                    return _can_spend(lane_spent[0], lane_cap, est_cost, provider="monid")
+
+                def _on_cost(_prov: str, ep: str, cost: float, hit: bool) -> None:
+                    nonlocal plat_spent
+                    paid_flag["paid"] = True
+                    charged = _charge(ep, lead_key, cost, hit, provider="monid")
+                    lane_spent[0] += charged
+                    plat_spent += charged
+
+                return _guard, _on_cost, paid_flag
+
             raw_plat_seeds = list(seeds_by_platform.get(plat) or [])
             if not raw_plat_seeds:
                 continue
@@ -1648,7 +1842,7 @@ def collect_follower_leads(
                     return
                 if plat_deadline is not None and now_mono() >= plat_deadline:
                     break
-                if lane_spent[0] >= lane_cap - 1e-9 or plat_spent >= per_plat_cap - 1e-9:
+                if (not free_only_mode) and (lane_spent[0] >= lane_cap - 1e-9 or plat_spent >= per_plat_cap - 1e-9):
                     break
                 seed_key = f"{plat}:{seed_handle.casefold()}"
                 already_pulled = seed_totals.get(seed_key, 0)
@@ -1677,20 +1871,42 @@ def collect_follower_leads(
                     if plat_deadline is not None and now_mono() >= plat_deadline:
                         break
                     est_page_cost = EST_COST_X_FOLLOWERS if plat == "x" else EST_COST_IG_FOLLOWERS
-                    if plat_spent + est_page_cost > per_plat_cap + 1e-9 or not _can_spend(lane_spent[0], lane_cap, est_page_cost):
-                        break
-                    if plat == "x":
-                        q_params = {"screen_name": seed_handle}
-                        if cur_cursor:
-                            q_params["cursor"] = cur_cursor
-                        st, page_body, p_cost = caller(EP_X_FOLLOWERS, query=q_params, timeout=30)
-                        c_used = _charge(EP_X_FOLLOWERS, seed_key, p_cost, hit=(st == 200 and bool(page_body)))
-                    else:
-                        q_params = {"username": seed_handle}
-                        if cur_cursor:
-                            q_params["pagination_token"] = cur_cursor
-                        st, page_body, p_cost = caller(EP_IG_FOLLOWERS, query=q_params, timeout=30)
-                        c_used = _charge(EP_IG_FOLLOWERS, seed_key, p_cost, hit=(st == 200 and bool(page_body)))
+                    st: int | None = None
+                    page_body: dict[str, Any] | None = None
+                    c_used = 0.0
+                    used_free_followers = False
+                    if plat == "x" and not cur_cursor and use_free_sft:
+                        try:
+                            free_page = (
+                                free_monid_fn("x_followers", seed_handle, limit=50)
+                                if free_monid_fn is not None
+                                else fetch_x_followers_free(seed_handle, limit=50, lane="follower_graph")
+                            )
+                        except Exception:
+                            free_page = None
+                        if isinstance(free_page, Mapping) and _extract_follower_items(free_page, "x")[0]:
+                            st = 200
+                            page_body = dict(free_page)
+                            used_free_followers = True
+                            stats["free_sft_calls"] += 1
+
+                    if not used_free_followers:
+                        if not treg_available:
+                            break
+                        if plat_spent + est_page_cost > per_plat_cap + 1e-9 or not _can_spend(lane_spent[0], lane_cap, est_page_cost):
+                            break
+                        if plat == "x":
+                            q_params = {"screen_name": seed_handle}
+                            if cur_cursor:
+                                q_params["cursor"] = cur_cursor
+                            st, page_body, p_cost = caller(EP_X_FOLLOWERS, query=q_params, timeout=30)
+                            c_used = _charge(EP_X_FOLLOWERS, seed_key, p_cost, hit=(st == 200 and bool(page_body)))
+                        else:
+                            q_params = {"username": seed_handle}
+                            if cur_cursor:
+                                q_params["pagination_token"] = cur_cursor
+                            st, page_body, p_cost = caller(EP_IG_FOLLOWERS, query=q_params, timeout=30)
+                            c_used = _charge(EP_IG_FOLLOWERS, seed_key, p_cost, hit=(st == 200 and bool(page_body)))
                     lane_spent[0] += c_used
                     plat_spent += c_used
 
@@ -1717,7 +1933,7 @@ def collect_follower_leads(
                         if plat_deadline is not None and now_mono() >= plat_deadline:
                             page_completed = False
                             break
-                        if lane_spent[0] >= lane_cap - 1e-9 or plat_spent >= per_plat_cap - 1e-9:
+                        if (not free_only_mode) and (lane_spent[0] >= lane_cap - 1e-9 or plat_spent >= per_plat_cap - 1e-9):
                             page_completed = False
                             break
                         if cpl_stop_usd > 0 and lane_evals >= 20 and lane_spent[0] > 0.50:
@@ -1740,31 +1956,70 @@ def collect_follower_leads(
                         # Fetch full bio when follower row lacks description/bio (standard for X & IG)
                         if not profile.get("bio"):
                             est_prof = EST_COST_X_PROFILE if plat == "x" else EST_COST_IG_PROFILE
-                            if plat_spent + est_prof > per_plat_cap + 1e-9 or not _can_spend(lane_spent[0], lane_cap, est_prof):
-                                page_completed = False
-                                break
-                            if plat == "x":
-                                pst, pbody, pr_cost = caller(
-                                    EP_X_PROFILE,
-                                    method="POST",
-                                    data={"username": profile["handle"]},
-                                    headers={"X-Treg-Route-Max-Cost": MAX_COST_X_PROFILE},
-                                    timeout=25,
-                                )
-                                c_prof = _charge(EP_X_PROFILE, u_key, pr_cost, hit=(pst == 200 and bool(pbody)))
-                            else:
-                                pst, pbody, pr_cost = caller(
-                                    EP_IG_PROFILE,
-                                    method="POST",
-                                    data={"username": profile["handle"]},
-                                    headers={"X-Treg-Route-Max-Cost": MAX_COST_IG_PROFILE},
-                                    timeout=25,
-                                )
-                                c_prof = _charge(EP_IG_PROFILE, u_key, pr_cost, hit=(pst == 200 and bool(pbody)))
+                            pst: int | None = None
+                            pbody: dict[str, Any] | None = None
+                            c_prof = 0.0
+                            used_free_prof = False
+                            prof_paid_flag = {"paid": False}
+                            if use_free_sft:
+                                try:
+                                    if plat == "x":
+                                        free_prof = (
+                                            free_monid_fn("x_profile", profile["handle"])
+                                            if free_monid_fn is not None
+                                            else fetch_x_profile_free(profile["handle"], lane="follower_graph")
+                                        )
+                                    else:
+                                        ig_prof_guard, ig_prof_cost_cb, prof_paid_flag = _make_monid_paid_hooks(u_key)
+                                        free_prof = (
+                                            free_monid_fn("ig_profile", profile["handle"])
+                                            if free_monid_fn is not None
+                                            else fetch_instagram_profile_free(
+                                                profile["handle"],
+                                                lane="follower_graph",
+                                                allow_paid_fallback=(not free_only_mode and total_budget > 0),
+                                                budget_guard_fn=ig_prof_guard,
+                                                cost_callback=ig_prof_cost_cb,
+                                            )
+                                        )
+                                except Exception:
+                                    free_prof = None
+                                if isinstance(free_prof, Mapping) and free_prof:
+                                    pst = 200
+                                    pbody = dict(free_prof)
+                                    used_free_prof = True
+                                    if not prof_paid_flag["paid"]:
+                                        stats["free_sft_calls"] += 1
+
+                            if not used_free_prof and treg_available:
+                                if plat_spent + est_prof > per_plat_cap + 1e-9 or not _can_spend(lane_spent[0], lane_cap, est_prof):
+                                    page_completed = False
+                                    break
+                                if plat == "x":
+                                    pst, pbody, pr_cost = caller(
+                                        EP_X_PROFILE,
+                                        method="POST",
+                                        data={"username": profile["handle"]},
+                                        headers={"X-Treg-Route-Max-Cost": MAX_COST_X_PROFILE},
+                                        timeout=25,
+                                    )
+                                    c_prof = _charge(EP_X_PROFILE, u_key, pr_cost, hit=(pst == 200 and bool(pbody)))
+                                else:
+                                    pst, pbody, pr_cost = caller(
+                                        EP_IG_PROFILE,
+                                        method="POST",
+                                        data={"username": profile["handle"]},
+                                        headers={"X-Treg-Route-Max-Cost": MAX_COST_IG_PROFILE},
+                                        timeout=25,
+                                    )
+                                    c_prof = _charge(EP_IG_PROFILE, u_key, pr_cost, hit=(pst == 200 and bool(pbody)))
                             lane_spent[0] += c_prof
                             plat_spent += c_prof
-                            stats["profiles_fetched"] += 1
+                            if used_free_prof or prof_paid_flag["paid"] or treg_available:
+                                stats["profiles_fetched"] += 1
                             if pst == 200 and pbody:
+                                if plat == "instagram":
+                                    fetched_ig_profiles[u_key] = dict(pbody)
                                 profile = _merge_profile_payload(profile, pbody, plat)
 
                         seen_map[u_key] = stamp
@@ -1816,6 +2071,7 @@ def collect_follower_leads(
 
                         posts: list[str] = []
                         posts_meta: dict[str, Any] = {}
+                        x_posts_checked = False
                         company_info: dict[str, Any] = {}
                         prelim_contacts = _extract_contact_signals(profile)
                         need_pass2 = (
@@ -1825,6 +2081,7 @@ def collect_follower_leads(
                         if (
                             need_pass2
                             and plat == "x"
+                            and treg_available
                             and not _is_run_deadline_hit()
                             and _can_spend(lane_spent[0], lane_cap, EST_COST_X_POSTS)
                         ):
@@ -1839,7 +2096,11 @@ def collect_follower_leads(
                             lane_spent[0] += c_posts
                             plat_spent += c_posts
                             stats["posts_fetched"] += 1
-                            if post_st == 200 and post_body:
+                            if post_st == 200 and post_body is not None:
+                                x_posts_checked = True
+                                if max_post_age_days > 0 and _has_explicit_empty_x_posts(post_body):
+                                    stats["dropped_inactive"] += 1
+                                    continue
                                 posts_meta = _extract_posts_with_meta(post_body)
                                 posts = list(posts_meta.get("original_texts") or posts_meta.get("all_texts") or [])
                                 if posts_meta.get("all_retweets") or (
@@ -1900,6 +2161,7 @@ def collect_follower_leads(
                         if (
                             not posts
                             and plat == "x"
+                            and treg_available
                             and not _is_run_deadline_hit()
                             and _can_spend(lane_spent[0], lane_cap, EST_COST_X_POSTS)
                         ):
@@ -1914,7 +2176,11 @@ def collect_follower_leads(
                             lane_spent[0] += c_posts
                             plat_spent += c_posts
                             stats["posts_fetched"] += 1
-                            if post_st == 200 and post_body:
+                            if post_st == 200 and post_body is not None:
+                                x_posts_checked = True
+                                if max_post_age_days > 0 and _has_explicit_empty_x_posts(post_body):
+                                    stats["dropped_inactive"] += 1
+                                    continue
                                 posts_meta = _extract_posts_with_meta(post_body)
                                 posts = list(posts_meta.get("original_texts") or posts_meta.get("all_texts") or [])
                                 if posts_meta.get("all_retweets") or (
@@ -1924,6 +2190,76 @@ def collect_follower_leads(
                                 ):
                                     stats["dropped_inactive"] += 1
                                     continue
+
+                        if (
+                            plat == "x"
+                            and max_post_age_days > 0
+                            and not x_posts_checked
+                            and not _is_run_deadline_hit()
+                            and (treg_call_fn is None or free_monid_fn is not None or freshness_fn is not None)
+                        ):
+                            x_guard, x_cost_cb, x_paid_flag = _make_monid_paid_hooks(u_key)
+                            x_fresh = _eval_profile_freshness(
+                                "x",
+                                profile["handle"],
+                                max_post_age_days=max_post_age_days,
+                                freshness_fn=freshness_fn,
+                                free_monid_fn=free_monid_fn,
+                                cache_path=eff_freshness_cache,
+                                allow_paid_fallback=(not free_only_mode and total_budget > 0),
+                                budget_guard_fn=x_guard,
+                                cost_callback=x_cost_cb,
+                            )
+                            if (
+                                freshness_fn is None
+                                and not x_paid_flag["paid"]
+                                and not x_fresh.get("cached")
+                                and x_fresh.get("status") in {"fresh", "stale_post", "no_posts"}
+                            ):
+                                stats["free_sft_calls"] += 1
+                            if x_fresh.get("status") in ("stale_post", "no_posts") or x_fresh.get("fresh") is False:
+                                stats["dropped_inactive"] += 1
+                                continue
+                            if x_fresh.get("last_post_age_days") is not None:
+                                posts_meta["original_age_days"] = x_fresh["last_post_age_days"]
+
+                        if (
+                            plat == "instagram"
+                            and max_post_age_days > 0
+                            and not _is_run_deadline_hit()
+                            and (treg_call_fn is None or free_monid_fn is not None or freshness_fn is not None)
+                        ):
+                            ig_fresh_guard, ig_fresh_cost_cb, ig_paid_flag = _make_monid_paid_hooks(u_key)
+                            cached_ig_prof = fetched_ig_profiles.get(u_key)
+                            ig_prof_fetcher = (
+                                (lambda _p, _h, prof=cached_ig_prof: prof)
+                                if cached_ig_prof is not None
+                                else None
+                            )
+                            ig_fresh = _eval_profile_freshness(
+                                "instagram",
+                                profile["handle"],
+                                max_post_age_days=max_post_age_days,
+                                freshness_fn=freshness_fn,
+                                free_monid_fn=free_monid_fn,
+                                cache_path=eff_freshness_cache,
+                                allow_paid_fallback=(not free_only_mode and total_budget > 0),
+                                profile_fetcher_fn=ig_prof_fetcher,
+                                budget_guard_fn=ig_fresh_guard,
+                                cost_callback=ig_fresh_cost_cb,
+                            )
+                            if (
+                                freshness_fn is None
+                                and not ig_paid_flag["paid"]
+                                and not ig_fresh.get("cached")
+                                and ig_fresh.get("status") in {"fresh", "stale_post", "no_posts"}
+                            ):
+                                stats["free_sft_calls"] += 1
+                            if ig_fresh.get("status") in ("stale_post", "no_posts") or ig_fresh.get("fresh") is False:
+                                stats["dropped_inactive"] += 1
+                                continue
+                            if ig_fresh.get("last_post_age_days") is not None:
+                                posts_meta["original_age_days"] = ig_fresh["last_post_age_days"]
 
                         contacts = _extract_contact_signals(profile, posts=posts)
                         if not is_ofm and market_profile == "gcc_december":
@@ -2160,7 +2496,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--max-followers-per-seed-total", type=int, default=2500)
     parser.add_argument("--min-followers-lead", type=int, default=0)
     parser.add_argument("--max-followers-lead", type=int, default=150_000)
-    parser.add_argument("--max-post-age-days", type=int, default=90)
+    parser.add_argument("--max-post-age-days", type=int, default=60)
     parser.add_argument("--operator-pain-filter", action="store_true")
     parser.add_argument("--max-degree", type=int, default=2)
     parser.add_argument("--fit-threshold", type=float, default=1.5)

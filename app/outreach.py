@@ -51,6 +51,8 @@ TG_PAID_STARS_REROUTED_ERROR = "tg_paid_stars_rerouted"
 TG_NON_PRIVATE_BLOCKED_ERROR = "blocked_non_private_chat"
 TG_PHONE_DIRECT_BLOCKED_ERROR = "tg_phone_direct_blocked_non_disposable"
 TG_PREMIUM_REQUIRED_ERROR = "tg_premium_required_no_premium_account"
+TG_RECIPIENT_SAFETY_SKIP_PREFIX = "tg_recipient_safety_skip"
+WA_RECIPIENT_UNREGISTERED_SKIP_PREFIX = "wa_recipient_unregistered"
 ICP_GUARD_ERROR = "Остановлено ICP-фильтром: нерелевантный профиль или пустой продукт"
 QUARANTINED_SOURCE_ERROR = "Источник поставлен на авто-карантин из-за жалоб/низкого качества"
 from app.inbox import (
@@ -3729,6 +3731,9 @@ def _classify_outreach_send_error(exc: Exception) -> tuple[str, str]:
             "two different ip addresses",
             "auth_key",
             "authkey",
+            "authkeyunregistered",
+            "sessionrevoked",
+            "session_revoked",
             "unauthorized",
             "userdeactivated",
             "сессия не авторизована",
@@ -7611,6 +7616,8 @@ async def run_campaign_batch(
         else:
             dedup_scope_cids = [int(campaign_id)]
 
+        recipient_safety_cache: dict[str, dict[str, Any]] = {}
+        wa_recipient_safety_cache: dict[str, dict[str, Any]] = {}
         for row in eligible_rows:
             if sent_count >= effective_quota or failed_in_batch >= max_failed_in_batch:
                 break
@@ -8487,6 +8494,7 @@ async def run_campaign_batch(
                         dialog = _ensure_recipient_dialog(
                             conn, chosen_account_id, rec, now, provider="whatsapp"
                         )
+                        conn.commit()
                     else:
                         need_username_resolve = (
                             not rec.get("telegram_user_id")
@@ -8545,6 +8553,7 @@ async def run_campaign_batch(
                         dialog = _ensure_recipient_dialog(
                             conn, chosen_account_id, rec, now, provider="telegram"
                         )
+                        conn.commit()
                         if isinstance(dialog, Mapping) and str(dialog.get("peer_type") or "user").strip().lower() != "user":
                             _cleanup_empty_step0_dialog(conn, step_idx, dialog)
                             conn.execute(
@@ -8565,18 +8574,28 @@ async def run_campaign_batch(
                             replied_skipped = True
                             break
 
+                    tg_preflight_target: str | None = None
+                    if acc_provider == "telegram":
+                        if clean_rec_uname:
+                            tg_preflight_target = f"@{clean_rec_uname}"
+                        elif real_rec_peer_id is not None and not _is_synthetic_peer_id(real_rec_peer_id):
+                            tg_preflight_target = str(real_rec_peer_id)
+                        elif (
+                            isinstance(dialog, Mapping)
+                            and dialog.get("peer_id") is not None
+                            and not _is_synthetic_peer_id(dialog["peer_id"])
+                        ):
+                            tg_preflight_target = str(dialog["peer_id"])
+
                     # Pre-flight Telegram contact requirements check ($0 Paid Stars policy + Premium routing)
                     if (
                         acc_provider == "telegram"
                         and step_idx == 0
                         and use_gateway
+                        and tg_preflight_target is not None
                         and hasattr(active_gw, "get_requirements_to_contact")
                     ):
-                        req_target = (
-                            f"@{clean_rec_uname}"
-                            if clean_rec_uname
-                            else str(real_rec_peer_id or dialog["peer_id"])
-                        )
+                        req_target = tg_preflight_target
                         req_info = contact_req_cache.get(req_target)
                         if req_info is None:
                             try:
@@ -8635,10 +8654,170 @@ async def run_campaign_batch(
                             break
                         if req_action == "require_premium" and not _is_account_tg_premium(conn, account_raw):
                             _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                            conn.commit()
                             recipient_excluded_accounts.add(chosen_account_id)
                             premium_required_for_rec = True
                             rotated_after_failure = True
                             continue
+
+                    # Pre-flight Telegram activity & anti-ban safety gate on Step 1 (step_idx == 0 ONLY!)
+                    if (
+                        acc_provider == "telegram"
+                        and step_idx == 0
+                        and use_gateway
+                        and tg_preflight_target is not None
+                        and hasattr(active_gw, "inspect_recipient_safety")
+                    ):
+                        req_target = tg_preflight_target
+                        safety_info = recipient_safety_cache.get(req_target)
+                        if safety_info is None:
+                            try:
+                                max_inactive_days = max(
+                                    1, int(os.environ.get("TG_MAX_INACTIVE_DAYS", "30") or "30")
+                                )
+                            except (TypeError, ValueError):
+                                max_inactive_days = 30
+                            raw_safety = None
+                            try:
+                                inspect_fn = getattr(active_gw, "inspect_recipient_safety")
+                                accepts_max_days = False
+                                try:
+                                    sig_insp = inspect.signature(inspect_fn)
+                                    accepts_max_days = "max_inactive_days" in sig_insp.parameters or any(
+                                        p.kind == inspect.Parameter.VAR_KEYWORD
+                                        for p in sig_insp.parameters.values()
+                                    )
+                                except (TypeError, ValueError):
+                                    accepts_max_days = False
+                                if accepts_max_days:
+                                    raw_safety = await inspect_fn(
+                                        session_path,
+                                        req_target,
+                                        max_inactive_days=max_inactive_days,
+                                    )
+                                else:
+                                    raw_safety = await inspect_fn(session_path, req_target)
+                            except Exception as safety_exc:
+                                err_kind_safety, _ = _classify_outreach_send_error(safety_exc)
+                                safety_blob = f"{safety_exc.__class__.__name__} {safety_exc}".casefold()
+                                if err_kind_safety == "account_dead" or (
+                                    err_kind_safety == "account_transient"
+                                    and (
+                                        _extract_flood_wait_seconds(safety_exc) > 0
+                                        or "floodwait" in safety_blob
+                                        or "a wait of " in safety_blob
+                                        or "peerflood" in safety_blob
+                                        or "too many requests" in safety_blob
+                                    )
+                                ):
+                                    raise
+                                logger.debug(
+                                    "inspect_recipient_safety skipped for %s: %s",
+                                    req_target,
+                                    safety_exc,
+                                )
+                                raw_safety = None
+                            if isinstance(raw_safety, Mapping):
+                                safety_info = dict(raw_safety)
+                                if str(safety_info.get("bucket") or "").strip().lower() != "unknown":
+                                    recipient_safety_cache[req_target] = safety_info
+                            else:
+                                safety_info = {
+                                    "safe": True,
+                                    "bucket": "unknown",
+                                    "skip_reason": "",
+                                }
+
+                        if safety_info.get("safe") is False:
+                            skip_reason = str(
+                                safety_info.get("skip_reason")
+                                or safety_info.get("bucket")
+                                or "unsafe"
+                            ).strip()
+                            _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                            conn.execute(
+                                """
+                                UPDATE campaign_recipients
+                                SET status = 'failed',
+                                    error_text = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    f"{TG_RECIPIENT_SAFETY_SKIP_PREFIX}:{skip_reason}"[:300],
+                                    now,
+                                    rec["id"],
+                                ),
+                            )
+                            conn.commit()
+                            replied_skipped = True
+                            break
+
+                    # Pre-flight WhatsApp registration & profile check on Step 1 (step_idx == 0 ONLY!)
+                    if (
+                        acc_provider == "whatsapp"
+                        and step_idx == 0
+                        and use_gateway
+                        and hasattr(active_gw, "inspect_wa_recipient")
+                    ):
+                        wa_phone_digits = re.sub(
+                            r"\D", "", str(rec.get("phone") or dialog.get("phone") or "")
+                        )
+                        wa_target_phone = (
+                            f"+{wa_phone_digits}"
+                            if wa_phone_digits
+                            else str(rec.get("phone") or dialog.get("phone") or "").strip()
+                        )
+                        if wa_target_phone:
+                            wa_safety_info = wa_recipient_safety_cache.get(wa_target_phone)
+                            if wa_safety_info is None:
+                                raw_wa_safety = None
+                                try:
+                                    raw_wa_safety = await active_gw.inspect_wa_recipient(
+                                        session_path, wa_target_phone
+                                    )
+                                except Exception as wa_insp_exc:
+                                    if _is_wa_463_or_cooldown_error(wa_insp_exc):
+                                        raise
+                                    logger.debug(
+                                        "inspect_wa_recipient fail-open for %s: %s",
+                                        wa_target_phone,
+                                        wa_insp_exc,
+                                    )
+                                    raw_wa_safety = None
+                                if isinstance(raw_wa_safety, Mapping):
+                                    wa_safety_info = dict(raw_wa_safety)
+                                    if wa_safety_info.get("registered") is not None:
+                                        wa_recipient_safety_cache[wa_target_phone] = wa_safety_info
+                                else:
+                                    wa_safety_info = {
+                                        "phone": wa_target_phone,
+                                        "registered": None,
+                                        "tier": "unknown",
+                                    }
+                            if wa_safety_info.get("registered") is False:
+                                _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                                wa_disp_digits = wa_phone_digits or re.sub(
+                                    r"\D", "", wa_target_phone
+                                )
+                                wa_err = (
+                                    f"{WA_RECIPIENT_UNREGISTERED_SKIP_PREFIX}: Номер +{wa_disp_digits} не зарегистрирован в WhatsApp"
+                                    if wa_disp_digits
+                                    else f"{WA_RECIPIENT_UNREGISTERED_SKIP_PREFIX}: Номер не зарегистрирован в WhatsApp"
+                                )
+                                conn.execute(
+                                    """
+                                    UPDATE campaign_recipients
+                                    SET status = 'completed',
+                                        error_text = ?,
+                                        updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (wa_err[:300], now, rec["id"]),
+                                )
+                                conn.commit()
+                                replied_skipped = True
+                                break
 
                     # Before sending follow-up (step_idx >= 1), check live and cached messages for reply
                     if step_idx >= 1 and isinstance(dialog, dict) and safe_int(dialog.get("id")) is not None:
@@ -9093,6 +9272,7 @@ async def run_campaign_batch(
                         chosen_state["disabled"] = True
                         rotated_after_failure = True
                         _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                        conn.commit()
                         if err_kind == "account_transient":
                             wait_sec = _extract_flood_wait_seconds(exc)
                             cd_until = set_account_cooldown(
