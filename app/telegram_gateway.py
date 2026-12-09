@@ -962,7 +962,7 @@ class TelegramGateway(ABC):
         """Personal dialogs already listed in one own folder."""
         raise GatewayError("Папки не подключены")
 
-    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
+    async def list_groups(self, session_path: str, limit: int = 0) -> list[dict]:
         """Own Telegram groups and channels only (personal user DMs excluded)."""
         raise GatewayError("Группы не подключены")
 
@@ -5254,7 +5254,7 @@ class TelethonGateway(TelegramGateway):
                         await self._close(session_path)
             raise GatewayError("Не удалось прочитать папку")
 
-    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
+    async def list_groups(self, session_path: str, limit: int = 0) -> list[dict]:
         async with self._session_lock(session_path):
             for attempt in range(2):
                 was_cached = (
@@ -5263,8 +5263,8 @@ class TelethonGateway(TelegramGateway):
                 )
                 client, owned = await self._open(session_path)
                 try:
-                    eff_limit = max(1, min(int(limit), 500))
-                    eff_timeout = max(float(getattr(self, "_rpc_timeout", 30.0) or 30.0), 45.0)
+                    eff_limit = 0 if int(limit) <= 0 else max(1, min(int(limit), 5000))
+                    eff_timeout = max(float(getattr(self, "_rpc_timeout", 30.0) or 30.0), 90.0)
                     return await asyncio.wait_for(
                         self._iter_groups(client, limit=eff_limit),
                         timeout=eff_timeout,
@@ -5285,45 +5285,70 @@ class TelethonGateway(TelegramGateway):
                         await self._close(session_path)
             raise GatewayError("Не удалось прочитать группы")
 
-    async def _iter_groups(self, client, limit: int = 300) -> list[dict]:
-        cap = max(1, min(int(limit), 500))
+    async def _iter_groups(self, client, limit: int = 0) -> list[dict]:
+        eff_limit: int | None = None if limit is None or int(limit) <= 0 else max(1, min(int(limit), 5000))
+        iter_fn = client.iter_dialogs
+        try:
+            sig = inspect.signature(iter_fn)
+            params = sig.parameters
+            supports_archived = "archived" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supports_archived = False
+
+        passes: tuple[tuple[bool | None, bool], ...] = (
+            ((False, False), (True, True)) if supports_archived else ((None, False),)
+        )
         items: list[dict] = []
         seen_ids: set[int] = set()
-        async for dialog in client.iter_dialogs(limit=cap):
-            if getattr(dialog, "is_user", False):
-                continue
-            is_group = bool(getattr(dialog, "is_group", False))
-            is_channel = bool(getattr(dialog, "is_channel", False))
-            if not is_group and not is_channel:
-                continue
-            entity = getattr(dialog, "entity", None)
-            peer_id = int(getattr(dialog, "id", 0) or getattr(entity, "id", 0) or 0)
-            if peer_id in seen_ids:
-                continue
-            seen_ids.add(peer_id)
-            raw_title = getattr(dialog, "name", None) or getattr(entity, "title", None) or ""
-            title = str(raw_title).strip()
-            raw_uname = getattr(entity, "username", None)
-            username = (str(raw_uname).strip().lstrip("@") or None) if raw_uname else None
-            participants_count = int(getattr(entity, "participants_count", 0) or 0)
-            is_megagroup = bool(getattr(entity, "megagroup", False))
-            is_broadcast = bool(getattr(entity, "broadcast", False))
-            is_chat_group = bool(is_group or is_megagroup)
-            if is_chat_group:
-                kind = "public_group" if username else "private_group"
-            elif is_broadcast:
-                kind = "public_channel" if username else "private_channel"
-            else:
-                kind = "public_group" if username else "private_group"
-            items.append(
-                {
-                    "peer_id": peer_id,
-                    "title": title,
-                    "username": username,
-                    "participants_count": participants_count,
-                    "kind": kind,
-                }
-            )
+        for archived_arg, default_archived in passes:
+            kwargs: dict[str, Any] = {"limit": eff_limit}
+            if archived_arg is not None:
+                kwargs["archived"] = archived_arg
+            async for dialog in iter_fn(**kwargs):
+                if getattr(dialog, "is_user", False):
+                    continue
+                is_group = bool(getattr(dialog, "is_group", False))
+                is_channel = bool(getattr(dialog, "is_channel", False))
+                if not is_group and not is_channel:
+                    continue
+                entity = getattr(dialog, "entity", None)
+                peer_id = int(getattr(dialog, "id", 0) or getattr(entity, "id", 0) or 0)
+                if peer_id in seen_ids:
+                    continue
+                seen_ids.add(peer_id)
+                raw_title = getattr(dialog, "name", None) or getattr(entity, "title", None) or ""
+                title = str(raw_title).strip()
+                raw_uname = getattr(entity, "username", None)
+                username = (str(raw_uname).strip().lstrip("@") or None) if raw_uname else None
+                participants_count = int(getattr(entity, "participants_count", 0) or 0)
+                is_megagroup = bool(getattr(entity, "megagroup", False))
+                is_gigagroup = bool(getattr(entity, "gigagroup", False))
+                is_broadcast = bool(getattr(entity, "broadcast", False))
+                is_chat_group = bool(is_group or is_megagroup or is_gigagroup)
+                if is_chat_group:
+                    kind = "public_group" if username else "private_group"
+                elif is_broadcast:
+                    kind = "public_channel" if username else "private_channel"
+                else:
+                    kind = "public_group" if username else "private_group"
+                raw_dlg = getattr(dialog, "dialog", None)
+                is_archived = bool(
+                    default_archived
+                    or getattr(dialog, "archived", False)
+                    or (getattr(raw_dlg, "folder_id", 0) == 1)
+                )
+                items.append(
+                    {
+                        "peer_id": peer_id,
+                        "title": title,
+                        "username": username,
+                        "participants_count": participants_count,
+                        "kind": kind,
+                        "archived": is_archived,
+                    }
+                )
         items.sort(
             key=lambda g: (
                 -int(g.get("participants_count") or 0),
@@ -6465,8 +6490,8 @@ class FakeGateway(TelegramGateway):
             )
         return people
 
-    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
-        cap = max(1, min(int(limit), 500))
+    async def list_groups(self, session_path: str, limit: int = 0) -> list[dict]:
+        cap = None if limit is None or int(limit) <= 0 else max(1, min(int(limit), 5000))
         source = self.groups if self.groups else [
             item
             for item in self.dialogs
@@ -6492,6 +6517,7 @@ class FakeGateway(TelegramGateway):
                     "username": username,
                     "participants_count": int(item.get("participants_count") or 0),
                     "kind": kind,
+                    "archived": bool(item.get("archived", False)),
                 }
             )
         rows.sort(
@@ -6500,7 +6526,7 @@ class FakeGateway(TelegramGateway):
                 str(g.get("title") or "").lower(),
             )
         )
-        return rows[:cap]
+        return rows if cap is None else rows[:cap]
 
 
 def _folder_person(peer) -> bool:
