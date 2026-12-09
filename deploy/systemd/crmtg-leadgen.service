@@ -12,5 +12,6 @@ Environment="PATH=/opt/crmtg/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PYTHONUNBUFFERED=1"
 Environment="CRMTG_VPS_RUNTIME=1"
+Environment="TYPESAFE_ENABLED=0"
 ExecStart=/opt/crmtg/.venv/bin/python -m leadgen.vps_autonomous_replenish --db /opt/crmtg/data/crm.db
 TimeoutStartSec=3600

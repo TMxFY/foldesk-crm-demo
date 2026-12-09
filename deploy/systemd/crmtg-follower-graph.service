@@ -12,5 +12,6 @@ Environment="PATH=/opt/crmtg/.venv/bin:/usr/local/bin:/usr/bin:/bin"
 Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PYTHONUNBUFFERED=1"
 Environment="CRMTG_VPS_RUNTIME=1"
+Environment="TYPESAFE_ENABLED=0"
 ExecStart=/opt/crmtg/.venv/bin/python -m leadgen.follower_graph_leads --output /opt/crmtg/data/leadgen_state/follower_graph_latest.jsonl --state /opt/crmtg/data/leadgen_state/follower_graph_state.json --summary-out /opt/crmtg/data/leadgen_state/follower_graph_last_summary.json --db /opt/crmtg/data/crm.db --min-followers-lead 250 --max-followers-lead 100000 --ofm-share-pct 0 --market-profile global --max-post-age-days 60 --operator-pain-filter --max-runtime-sec 720
 TimeoutStartSec=900
