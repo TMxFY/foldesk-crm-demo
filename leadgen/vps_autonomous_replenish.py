@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import copy
@@ -3462,6 +3462,60 @@ def _pick_comment_channels_batch(
     return selected
 
 
+DEFAULT_TG_GROUPS_BATCH_SIZE = 15
+
+
+def _rotate_tg_groups_window(
+    groups: Sequence[str] | Iterable[str],
+    cursor_path: Path,
+    window_size: int = DEFAULT_TG_GROUPS_BATCH_SIZE,
+) -> list[str]:
+    """Deterministically rotate through TG groups in fixed circular windows.
+
+    Preserves the full list without slicing when total deduplicated groups <= window_size.
+    """
+    deduped: list[str] = []
+    seen_low: set[str] = set()
+    for raw in groups or ():
+        item = str(raw or "").strip()
+        if not item:
+            continue
+        low = item.lstrip("@").lower()
+        if low in seen_low:
+            continue
+        seen_low.add(low)
+        deduped.append(item)
+
+    if not deduped:
+        return []
+
+    eff_window = max(1, int(window_size))
+    if len(deduped) <= eff_window:
+        return deduped
+
+    offset = 0
+    if cursor_path.is_file():
+        try:
+            cur_obj = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if isinstance(cur_obj, dict):
+                offset = max(0, int(cur_obj.get("offset") or 0))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.debug("Ignoring unreadable tg_groups rotation cursor %s: %s", cursor_path, exc)
+            offset = 0
+
+    start = offset % len(deduped)
+    selected = [deduped[(start + idx) % len(deduped)] for idx in range(eff_window)]
+    next_offset = (start + eff_window) % len(deduped)
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_cur = cursor_path.with_name(f".{cursor_path.name}.tmp.{os.getpid()}")
+    tmp_cur.write_text(
+        json.dumps({"offset": next_offset, "total": len(deduped)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    tmp_cur.replace(cursor_path)
+    return selected
+
+
 def _retry_pending_tg_verify_queue(
     conn: sqlite3.Connection,
     *,
@@ -5912,6 +5966,8 @@ def _run_autonomous_replenish_locked(
             if primary_ro_session is not None:
                 sub_env["TG_SESSION"] = str(primary_ro_session)
                 sub_env["TG_JOBS_SESSION"] = str(primary_ro_session)
+            if "TYPESAFE_ENABLED" in os.environ:
+                sub_env["TYPESAFE_ENABLED"] = str(os.environ["TYPESAFE_ENABLED"])
 
             stage_lock = threading.Lock()
 
@@ -6876,10 +6932,26 @@ def _run_autonomous_replenish_locked(
                                 pool.shutdown(wait=False, cancel_futures=True)
 
                     # Native TG scrapers (RO pool, non-overlapping SQLite session locking)
-                    effective_groups: list[str] = []
+                    all_effective_groups: list[str] = []
                     for g in [*(b2b_cfg.get("tg_groups_new") or []), *(b2b_cfg.get("tg_groups_old") or [])]:
-                        if g not in effective_groups:
-                            effective_groups.append(g)
+                        if g not in all_effective_groups:
+                            all_effective_groups.append(g)
+                    try:
+                        tg_groups_window_size = max(
+                            1, int(b2b_cfg.get("tg_groups_batch_size") or DEFAULT_TG_GROUPS_BATCH_SIZE)
+                        )
+                    except (TypeError, ValueError) as exc:
+                        logger.debug(
+                            "Invalid tg_groups_batch_size %r: %s",
+                            b2b_cfg.get("tg_groups_batch_size"),
+                            exc,
+                        )
+                        tg_groups_window_size = DEFAULT_TG_GROUPS_BATCH_SIZE
+                    effective_groups = _rotate_tg_groups_window(
+                        all_effective_groups,
+                        state_dir / "tg_groups_rotation_cursor.json",
+                        window_size=tg_groups_window_size,
+                    )
 
                     if (
                         primary_ro_session is not None
@@ -6918,7 +6990,7 @@ def _run_autonomous_replenish_locked(
                             scrape_cmd.extend(["--exclude", str(master_jsonl)])
                         _exec_stage("tg_scrape_posters", scrape_cmd)
 
-                        comment_excluded = set(quarantined) | {str(g).strip().lstrip("@").lower() for g in effective_groups}
+                        comment_excluded = set(quarantined) | {str(g).strip().lstrip("@").lower() for g in all_effective_groups}
                         comment_batch = _pick_comment_channels_batch(
                             state_dir,
                             excluded=comment_excluded,
@@ -6955,11 +7027,23 @@ def _run_autonomous_replenish_locked(
                             _exec_stage("tg_scrape_comment_channels", comment_cmd)
 
                         raw_b2b_new = b2b_cfg.get("tg_groups_new")
-                        b2b_group_list = _clean_chat_list(
+                        raw_b2b_new_cleaned = _clean_chat_list(
                             ["productcircle_chat", "solofounderschat", "saasfounders"]
                             if raw_b2b_new is None
                             else raw_b2b_new
                         )
+                        if len(raw_b2b_new_cleaned) > tg_groups_window_size:
+                            eff_low_set = {
+                                str(g).strip().lstrip("@").lower()
+                                for g in _clean_chat_list(effective_groups)
+                            }
+                            b2b_group_list = [
+                                g for g in raw_b2b_new_cleaned if g.lower() in eff_low_set
+                            ]
+                            if not b2b_group_list:
+                                b2b_group_list = raw_b2b_new_cleaned[:tg_groups_window_size]
+                        else:
+                            b2b_group_list = raw_b2b_new_cleaned
                         if b2b_group_list:
                             _exec_stage(
                                 "b2b_tg_groups",
@@ -7192,6 +7276,11 @@ def _run_autonomous_replenish_locked(
                                 qualified_jsonl.unlink(missing_ok=True)
                                 curated_jsonl.unlink(missing_ok=True)
                                 if has_new_rows or not is_real_subprocess_runner:
+                                    typesafe_override = (
+                                        {"TYPESAFE_ENABLED": str(os.environ["TYPESAFE_ENABLED"])}
+                                        if "TYPESAFE_ENABLED" in os.environ
+                                        else None
+                                    )
                                     qual_ok = _exec_stage(
                                         "tg_llm_qualify",
                                         [
@@ -7202,6 +7291,7 @@ def _run_autonomous_replenish_locked(
                                             "--output",
                                             str(qualified_jsonl),
                                         ],
+                                        env_override=typesafe_override,
                                     )
                                 else:
                                     qual_ok = True

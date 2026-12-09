@@ -1,0 +1,1154 @@
+from __future__ import annotations
+
+import ast
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+import pytest
+
+from app.db import connect, init_db, utc_now
+from app.funnel_analytics import ensure_funnel_columns
+from leadgen import reengage_old_base as mod
+from leadgen.outreach_copy import check_copy_language
+
+
+def _make_db(tmp_path: Path, *, with_funnel_cols: bool = True) -> Path:
+    db_path = tmp_path / "crm.db"
+    conn = connect(db_path)
+    try:
+        init_db(conn)
+        if with_funnel_cols:
+            ensure_funnel_columns(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
+
+
+def _seed_account(
+    conn,
+    *,
+    account_id: int,
+    phone: str,
+    username: str,
+    status: str = "connected",
+    health: str = "active",
+) -> None:
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO accounts (
+            id, phone, session_path, status, telegram_user_id,
+            telegram_username, telegram_name, created_at, health, updated_at, provider
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'telegram')
+        """,
+        (
+            account_id,
+            phone,
+            f"data/sessions/test_{account_id}.session",
+            status,
+            700000 + account_id,
+            username,
+            f"Acc {account_id}",
+            now,
+            health,
+            now,
+        ),
+    )
+
+
+def _seed_campaign(
+    conn,
+    *,
+    campaign_id: int,
+    name: str,
+    status: str = "paused",
+    segment: str = "b2b",
+    leadgen_sources_json: str = "[]",
+) -> None:
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO campaigns (
+            id, name, daily_limit, status, leadgen_enabled, leadgen_daily_quota,
+            leadgen_sources_json, segment, language, copy_profile, created_at, updated_at
+        ) VALUES (?, ?, 20, ?, 0, 0, ?, ?, 'en', 'default', ?, ?)
+        """,
+        (campaign_id, name, status, leadgen_sources_json, segment, now, now),
+    )
+
+
+def _seed_lead(
+    conn,
+    *,
+    lead_id: int,
+    username: str | None = None,
+    name: str | None = None,
+    phone: str | None = None,
+    niche: str | None = None,
+    url: str | None = None,
+    note: str | None = None,
+    telegram_user_id: int | None = None,
+) -> None:
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO leads (
+            id, telegram_user_id, username, name, phone, status,
+            note, created_at, updated_at, url, niche
+        ) VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)
+        """,
+        (lead_id, telegram_user_id, username, name, phone, note, now, now, url, niche),
+    )
+
+
+def _seed_recipient(
+    conn,
+    *,
+    rec_id: int,
+    campaign_id: int,
+    lead_id: int | None = None,
+    assigned_account_id: int | None = None,
+    sent_account_id: int | None = None,
+    telegram_user_id: int | None = None,
+    username: str | None = None,
+    name: str | None = None,
+    phone: str | None = None,
+    company: str | None = None,
+    website: str | None = None,
+    category: str | None = None,
+    their_angle: str | None = None,
+    hook: str | None = None,
+    note: str | None = None,
+    current_step: int = 0,
+    status: str = "pending",
+    last_sent_at: str | None = None,
+    error_text: str | None = None,
+    read_at: str | None = None,
+) -> None:
+    now = utc_now()
+    cols = mod._table_columns(conn, "campaign_recipients")
+    if "read_at" in cols:
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                id, campaign_id, lead_id, assigned_account_id, sent_account_id,
+                telegram_user_id, username, name, phone, company, note, website,
+                category, their_angle, hook, current_step, status, last_sent_at,
+                error_text, read_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                campaign_id,
+                lead_id,
+                assigned_account_id,
+                sent_account_id,
+                telegram_user_id,
+                username,
+                name,
+                phone,
+                company,
+                note,
+                website,
+                category,
+                their_angle,
+                hook,
+                current_step,
+                status,
+                last_sent_at,
+                error_text,
+                read_at,
+                now,
+                now,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                id, campaign_id, lead_id, assigned_account_id, sent_account_id,
+                telegram_user_id, username, name, phone, company, note, website,
+                category, their_angle, hook, current_step, status, last_sent_at,
+                error_text, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                campaign_id,
+                lead_id,
+                assigned_account_id,
+                sent_account_id,
+                telegram_user_id,
+                username,
+                name,
+                phone,
+                company,
+                note,
+                website,
+                category,
+                their_angle,
+                hook,
+                current_step,
+                status,
+                last_sent_at,
+                error_text,
+                now,
+                now,
+            ),
+        )
+
+
+def _seed_dialog(
+    conn,
+    *,
+    dialog_id: int,
+    account_id: int,
+    peer_id: int,
+    username: str | None,
+    lead_id: int | None = None,
+    phone: str | None = None,
+    read_outbox_max_id: int = 0,
+    last_from_peer: int = 0,
+) -> None:
+    now = utc_now()
+    cols = mod._table_columns(conn, "dialogs")
+    if "read_outbox_max_id" in cols:
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                id, account_id, peer_type, peer_id, username, title,
+                lead_id, phone, last_from_peer, read_outbox_max_id, last_message_at, created_at, updated_at
+            ) VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dialog_id,
+                account_id,
+                peer_id,
+                username,
+                username or f"Peer {peer_id}",
+                lead_id,
+                phone,
+                last_from_peer,
+                read_outbox_max_id,
+                now,
+                now,
+                now,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                id, account_id, peer_type, peer_id, username, title,
+                lead_id, phone, last_from_peer, last_message_at, created_at, updated_at
+            ) VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dialog_id,
+                account_id,
+                peer_id,
+                username,
+                username or f"Peer {peer_id}",
+                lead_id,
+                phone,
+                last_from_peer,
+                now,
+                now,
+                now,
+            ),
+        )
+
+
+def _seed_message(
+    conn,
+    *,
+    dialog_id: int,
+    telegram_message_id: int,
+    direction: str,
+    text: str,
+) -> None:
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO messages (
+            dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (dialog_id, telegram_message_id, direction, text, now, now, now),
+    )
+
+
+@contextmanager
+def _mock_crm_server(
+    db_path: Path | None = None,
+    *,
+    rate_limit_after_n_deletes: int | None = None,
+    rate_limit_status: int = 429,
+    rate_limit_detail: str = "FloodWait 120s",
+    require_auth: bool = True,
+    mutate_db_on_delete: bool = True,
+):
+    recorded: dict[str, Any] = {
+        "logins": [],
+        "syncs": [],
+        "deletes": [],
+        "user_agents": [],
+    }
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def _send_json(self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if headers:
+                for k, v in headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            if not require_auth:
+                return True
+            auth = self.headers.get("Authorization", "")
+            tok = self.headers.get("X-Foldesk-Token", "")
+            cookie = self.headers.get("Cookie", "")
+            return (
+                auth == "Bearer test-session-token"
+                or tok == "test-session-token"
+                or "foldesk_auth=test-session-token" in cookie
+            )
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            data = json.loads(body or "{}")
+            ua = self.headers.get("User-Agent", "")
+            with lock:
+                recorded["user_agents"].append(ua)
+            if "python-requests" in ua.lower() or "python-urllib" in ua.lower():
+                self._send_json(403, {"detail": "Blocked UA"})
+                return
+
+            if self.path == "/api/auth/login":
+                with lock:
+                    recorded["logins"].append(data)
+                if data.get("username") == "tim" and data.get("password") == "secret-pw":
+                    self._send_json(
+                        200,
+                        {"ok": True, "authenticated": True, "token": "test-session-token"},
+                        headers={"Set-Cookie": "foldesk_auth=test-session-token; Path=/"},
+                    )
+                else:
+                    self._send_json(401, {"detail": "Bad credentials"})
+                return
+
+            if not self._check_auth():
+                self._send_json(401, {"detail": "Unauthorized"})
+                return
+
+            if self.path == "/api/inbox/sync":
+                with lock:
+                    recorded["syncs"].append(data)
+                self._send_json(200, {"synced": 2, "dialogs": []})
+                return
+
+            self._send_json(404, {"detail": "Not found"})
+
+        def do_DELETE(self) -> None:
+            ua = self.headers.get("User-Agent", "")
+            with lock:
+                recorded["user_agents"].append(ua)
+            if "python-requests" in ua.lower() or "python-urllib" in ua.lower():
+                self._send_json(403, {"detail": "Blocked UA"})
+                return
+            if not self._check_auth():
+                self._send_json(401, {"detail": "Unauthorized"})
+                return
+
+            path_only, _, query = self.path.partition("?")
+            parts = path_only.strip("/").split("/")
+            # api/dialogs/{dialog_id}/messages/{msg_id}
+            if len(parts) == 5 and parts[:2] == ["api", "dialogs"] and parts[3] == "messages":
+                did = int(parts[2])
+                mid = int(parts[4])
+                with lock:
+                    recorded["deletes"].append({"dialog_id": did, "msg_id": mid, "query": query})
+                    del_idx = len(recorded["deletes"])
+                if rate_limit_after_n_deletes is not None and del_idx >= rate_limit_after_n_deletes:
+                    self._send_json(rate_limit_status, {"detail": rate_limit_detail})
+                    return
+                if mutate_db_on_delete and db_path is not None:
+                    c = connect(db_path)
+                    try:
+                        c.execute(
+                            "UPDATE messages SET deleted_at = ?, deleted_by = 'mock', updated_at = ? "
+                            "WHERE dialog_id = ? AND telegram_message_id = ?",
+                            (utc_now(), utc_now(), did, mid),
+                        )
+                        c.commit()
+                    finally:
+                        c.close()
+                self._send_json(200, {"ok": True, "dialog_id": did, "telegram_message_id": mid})
+                return
+            self._send_json(404, {"detail": "Not found"})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", recorded
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_five_buckets_and_ofm_exclusion(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path, with_funnel_cols=True)
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="sender_active", status="connected", health="active")
+        _seed_account(conn, account_id=2, phone="+447900445566", username="sender_banned", status="error", health="banned")
+
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        _seed_campaign(conn, campaign_id=22, name="Whales Legacy")
+        _seed_campaign(conn, campaign_id=23, name="Founders Old")
+        _seed_campaign(conn, campaign_id=24, name="SoftUGC — OFM (TG)", segment="ofm", leadgen_sources_json='["ofm_groups"]')
+
+        # 1. skip_replied (by incoming message even though status='in_progress')
+        _seed_lead(conn, lead_id=101, username="replied_in_msg", name="Ivan", niche="SaaS")
+        _seed_recipient(
+            conn, rec_id=1, campaign_id=5, lead_id=101, sent_account_id=1,
+            telegram_user_id=1001, username="replied_in_msg", name="Ivan",
+            company="RepliedApp", website="https://repliedapp.io",
+            their_angle="SaaS analytics tool", current_step=1, status="in_progress",
+            last_sent_at="2026-10-01T10:00:00",
+        )
+        _seed_dialog(conn, dialog_id=101, account_id=1, peer_id=1001, username="replied_in_msg", lead_id=101, read_outbox_max_id=10)
+        _seed_message(conn, dialog_id=101, telegram_message_id=10, direction="out", text="Hello")
+        _seed_message(conn, dialog_id=101, telegram_message_id=11, direction="in", text="Tell me more")
+
+        # 2a. skip_read via read_outbox_max_id >= max_out_tg_id
+        _seed_lead(conn, lead_id=102, username="read_outbox_lead", name="Max", niche="E-com / D2C")
+        _seed_recipient(
+            conn, rec_id=2, campaign_id=5, lead_id=102, sent_account_id=1,
+            telegram_user_id=1002, username="read_outbox_lead", name="Max",
+            company="ReadStore", website="https://readstore.com",
+            their_angle="D2C e-commerce store", current_step=1, status="completed",
+            last_sent_at="2026-10-01T10:00:00",
+        )
+        _seed_dialog(conn, dialog_id=102, account_id=1, peer_id=1002, username="read_outbox_lead", lead_id=102, read_outbox_max_id=55)
+        _seed_message(conn, dialog_id=102, telegram_message_id=55, direction="out", text="Old cold pitch")
+
+        # 2b. skip_read via cr.read_at IS NOT NULL
+        _seed_recipient(
+            conn, rec_id=3, campaign_id=22, lead_id=None, sent_account_id=1,
+            telegram_user_id=1003, username="read_at_lead", name="Sam",
+            company="ReadAtLabs", website="https://readat.io",
+            their_angle="AI SaaS platform", current_step=1, status="completed",
+            last_sent_at="2026-10-01T10:00:00", read_at="2026-10-02T12:00:00",
+        )
+
+        # 3a. unread_sent_candidate (active connected account, partially read: 100 read, 105 unread)
+        _seed_lead(conn, lead_id=104, username="fmcpay_lead", name="James Harden", niche="CEX / биржа")
+        _seed_recipient(
+            conn, rec_id=4, campaign_id=5, lead_id=104, sent_account_id=1,
+            telegram_user_id=1004, username="fmcpay_lead", name="James Harden",
+            company="FMCPAY", website="https://fmcpay.com", category="CEX / биржа",
+            their_angle="Crypto exchange FMCPAY, token listings and growth",
+            current_step=2, status="completed", last_sent_at="2026-10-01T10:00:00",
+        )
+        _seed_dialog(conn, dialog_id=104, account_id=1, peer_id=1004, username="fmcpay_lead", lead_id=104, read_outbox_max_id=100)
+        _seed_message(conn, dialog_id=104, telegram_message_id=100, direction="out", text="Step 1")
+        _seed_message(conn, dialog_id=104, telegram_message_id=105, direction="out", text="Step 2")
+
+        # 3b. unread_sent_candidate on banned account -> revoke_eligible=False
+        _seed_recipient(
+            conn, rec_id=5, campaign_id=22, lead_id=None, sent_account_id=2,
+            telegram_user_id=1005, username="goodstore_banned", name="Max",
+            company="Good Store", category="E-com / D2C",
+            their_angle="D2C ecommerce store selling wellness products",
+            current_step=1, status="completed", last_sent_at="2026-10-01T10:00:00",
+        )
+        _seed_dialog(conn, dialog_id=105, account_id=2, peer_id=1005, username="goodstore_banned", read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=105, telegram_message_id=205, direction="out", text="Old pitch")
+
+        # 4. never_sent_candidate (step0 failed with regional block + phone WA fallback)
+        _seed_recipient(
+            conn, rec_id=6, campaign_id=23, lead_id=None, assigned_account_id=1,
+            telegram_user_id=1006, username="genora_founder", name="Alex",
+            phone="+14155550199", company="Genora AI", website="",
+            category="SaaS / AI app",
+            their_angle="AI video platform for {{product.brand}}",
+            hook="Grow {{product.brand}} daily",
+            current_step=0, status="failed", last_sent_at=None,
+            error_text="Telegram отклонил холодный контакт со всех аккаунтов (региональное ограничение)",
+        )
+
+        # 5. skip_unverifiable_no_contact
+        _seed_recipient(
+            conn, rec_id=7, campaign_id=5, lead_id=None,
+            telegram_user_id=None, username=None, phone=None,
+            name="Ghost", company="NoContactCorp", their_angle="SaaS app",
+            current_step=0, status="pending", last_sent_at=None,
+        )
+
+        # 6. OFM campaign recipient (must NEVER be scanned or included)
+        _seed_recipient(
+            conn, rec_id=8, campaign_id=24, lead_id=None, sent_account_id=1,
+            telegram_user_id=1008, username="ofm_excluded", name="OFM Boss",
+            company="Model Agency", their_angle="Founder at SaaS & OFM",
+            current_step=0, status="pending", last_sent_at=None,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = mod.run_reengage_old_base(
+        db_path=db_path,
+        campaign_ids=(5, 22, 23, 24),
+        apply=False,
+    )
+
+    assert [c["campaign_id"] for c in report["skipped_ofm_campaigns"]] == [24]
+    assert report["bucket_totals"] == {
+        "skip_replied": 1,
+        "skip_read": 2,
+        "skip_unverifiable_no_contact": 1,
+        "never_sent_candidate": 1,
+        "unread_sent_candidate": 2,
+    }
+
+    unread_items = {x["recipient_id"]: x for x in report["qualified_unread_to_revoke"]}
+    assert set(unread_items) == {4, 5}
+    assert unread_items[4]["revoke_eligible"] is True
+    assert unread_items[4]["dialog_id"] == 104
+    assert unread_items[4]["account_id"] == 1
+    assert unread_items[4]["msg_ids"] == [105]  # msg 100 was read, never included!
+    assert unread_items[4]["tier"] == "tier1_whale"
+
+    assert unread_items[5]["revoke_eligible"] is False  # banned account
+
+    never_items = {x["recipient_id"]: x for x in report["qualified_never_sent"]}
+    assert set(never_items) == {6}
+    assert never_items[6]["retry_strategy"] == "non_ru_active_or_wa"
+    assert never_items[6]["wa_url"] == "https://wa.me/14155550199"
+    assert "{{" not in never_items[6]["step1_text"]
+    assert "Genora AI" in never_items[6]["step1_text"]
+
+
+def test_garbage_rejection_and_real_cases_without_url(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path, with_funnel_cols=False)
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+
+        junk_profiles = [
+            # 3 Anti-ICP
+            (10, "ofm_va", "Kate", "OFM Studio", "", "OFM", "OnlyFans VA / chatter looking for model account manager role"),
+            (11, "nigeria_fl", "Chidi", "Creative", "", "SMM", "Lagos Nigeria freelance video editor & SMM, open to work"),
+            (12, "revshare_only", "Solo Dev", "DevApp", "", "SaaS", "Solo dev building app, rev-share only, no fixed fee"),
+            # 7 calibration False Positives
+            (13, "ilyasmart", "IlyaSmart", "Serbinovy Consulting", "", "Consulting", "Founder and Product Creator in Serbinovy Consulting https://t.me/serbinovy"),
+            (14, "veronikabirman", "Veronika", "thebigocean.group", "", "Tourism", "Owner & CEO of thebigocean.group : tourism, Maldives, yacht charters, MICE"),
+            (15, "denyamsk", "Denis", "Relocation Spain", "", "Consulting", "Expert in Startup Relocation to Spain (DM me) | Ex-Startup Founder | AI! Agents!"),
+            (16, "desanji", "Vladimir", "", "", "Education", "Обучение по нейросетям 2026 | пользоваться нейронками научу"),
+            (17, "maker38", "Dmitry", "", "", "Consulting", "Канал Дмитрия Комкова о росте без хаоса"),
+            (18, "myselfkushal", "Kushal", "Piyo", "https://piyo.poko.video", "TTS", "Your FREE TTS ALWAYS! To be paid by sponsors!"),
+            (19, "josephangelox", "Joseph", "NodeTheory", "https://nodetheory.io", "Infra", "Building NodeTheory.io | Remote iPhone rental"),
+            # Additional non-ICP (VC / freelancer / dev)
+            (20, "vc_guy", "Mark", "Alpha Ventures", "", "VC", "Early stage VC investor funding crypto teams"),
+        ]
+        for rid, uname, name, comp, site, cat, angle in junk_profiles:
+            _seed_recipient(
+                conn, rec_id=rid, campaign_id=5, username=uname, name=name,
+                company=comp, website=site, category=cat, their_angle=angle,
+                current_step=0, status="pending", last_sent_at=None,
+            )
+
+        # Real cases WITHOUT website URL (classic База Все2 style) + RU & Agency
+        real_profiles = [
+            (30, "fmcpay_nourl", "James Harden", "FMCPAY", "", "CEX / биржа", "Crypto exchange FMCPAY, spot trading and listings", ""),
+            (31, "goodstore_nourl", "Max", "Good Store", "", "E-com / D2C", "D2C ecommerce store selling wellness products", ""),
+            (32, "genora_nourl", "Alex", "Genora AI", "", "SaaS / AI app", "AI automation platform for {{product.brand}}", "Scale {{product.brand}} reels"),
+            (33, "ru_founder", "Иван Петров", "ФинБот", "https://finbot.ru", "SaaS / AI app", "ИИ-сервис аналитики для бизнеса", ""),
+            (34, "agency_en", "Sarah", "GrowthFlow Agency", "https://growthflow.io", "Agency", "Performance marketing agency scaling D2C brands", ""),
+            (35, "agency_ru", "Антон", "X6 Agency", "", "Agency", "Трафик и маркетинг агентство для брендов", ""),
+        ]
+        for rid, uname, name, comp, site, cat, angle, hook in real_profiles:
+            _seed_recipient(
+                conn, rec_id=rid, campaign_id=5, username=uname, name=name,
+                company=comp, website=site, category=cat, their_angle=angle, hook=hook,
+                current_step=0, status="pending", last_sent_at=None,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = mod.run_reengage_old_base(db_path=db_path, campaign_ids=(5,), apply=False)
+
+    passed_ids = {x["recipient_id"] for x in report["qualified_never_sent"]}
+    assert passed_ids == {30, 31, 32, 33, 34, 35}
+
+    by_id = {x["recipient_id"]: x for x in report["qualified_never_sent"]}
+    assert by_id[30]["copy_profile"] == "whale_mass"
+    assert by_id[31]["copy_profile"] == "whale_mass"
+    assert by_id[32]["copy_profile"] == "whale_mass"
+    assert by_id[33]["copy_profile"] == "whale_mass_ru"
+    assert by_id[34]["copy_profile"] == "agency_whitelabel_en"
+    assert by_id[35]["copy_profile"] == "agency_whitelabel_ru"
+
+    for rid, item in by_id.items():
+        for txt in (item["step1_text"], item["step2_text"], item["step3_text"]):
+            if not txt:
+                continue
+            assert "creatoros" not in txt.lower(), f"CreatorOS leaked for {rid}"
+            assert "—" not in txt and "--" not in txt, f"Dash leaked for {rid}"
+            assert "{{" not in txt and "}}" not in txt, f"Placeholder leaked for {rid}"
+            ok_lang, reason = check_copy_language(txt, item["language"])
+            assert ok_lang, f"Language error for {rid}: {reason}"
+
+    assert report["rejection_reasons"]
+    assert sum(report["rejection_reasons"].values()) == len(junk_profiles)
+
+
+def test_dry_run_makes_zero_db_writes_and_zero_http_deletes(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    report_path = tmp_path / "out" / "dry_report.json"
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="acc1", status="connected", health="active")
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('outreach_autopilot_enabled', '0', ?)",
+            (utc_now(),),
+        )
+        for idx in range(1, 7):
+            _seed_recipient(
+                conn,
+                rec_id=idx,
+                campaign_id=5,
+                sent_account_id=1,
+                telegram_user_id=5000 + idx,
+                username=f"brand_{idx}",
+                name="Alex",
+                company=f"Brand{idx} AI",
+                website=f"https://brand{idx}.ai",
+                category="SaaS / AI app",
+                their_angle="AI video SaaS for {{product.brand}}",
+                current_step=1,
+                status="completed",
+                last_sent_at="2026-10-01T00:00:00",
+            )
+            _seed_dialog(conn, dialog_id=200 + idx, account_id=1, peer_id=5000 + idx, username=f"brand_{idx}")
+            _seed_message(conn, dialog_id=200 + idx, telegram_message_id=900 + idx, direction="out", text="Old")
+        conn.commit()
+        before_camps = conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0]
+        before_recs = conn.execute("SELECT COUNT(*) FROM campaign_recipients").fetchone()[0]
+        before_msgs_del = conn.execute("SELECT COUNT(*) FROM messages WHERE deleted_at IS NOT NULL").fetchone()[0]
+    finally:
+        conn.close()
+
+    with _mock_crm_server(db_path) as (base_url, recorded):
+        exit_code = mod.main(
+            [
+                "--db",
+                str(db_path),
+                "--campaign-ids",
+                "5",
+                "--sync-inbox",
+                "--base-url",
+                base_url,
+                "--username",
+                "tim",
+                "--password",
+                "secret-pw",
+                "--dry-run",
+                "--report-out",
+                str(report_path),
+            ]
+        )
+        assert exit_code == 0
+
+    assert len(recorded["logins"]) == 1
+    assert len(recorded["syncs"]) == 1
+    assert recorded["syncs"][0] == {"crm_only": True}
+    assert recorded["deletes"] == []
+    assert all(
+        "python-requests" not in ua.lower() and "python-urllib" not in ua.lower()
+        for ua in recorded["user_agents"]
+    )
+
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["mode"] == "dry_run"
+    assert len(report["preview_samples"]) == 6  # 5..10 Rule 5 previews
+    for sample in report["preview_samples"]:
+        s1 = sample["step1_text"]
+        assert "CreatorOS" not in s1
+        assert "—" not in s1 and "--" not in s1
+        assert "{{product.brand}}" not in s1
+
+    conn_after = connect(db_path)
+    try:
+        assert conn_after.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0] == before_camps
+        assert conn_after.execute("SELECT COUNT(*) FROM campaign_recipients").fetchone()[0] == before_recs
+        assert conn_after.execute("SELECT COUNT(*) FROM messages WHERE deleted_at IS NOT NULL").fetchone()[0] == before_msgs_del
+        assert (
+            conn_after.execute(
+                "SELECT value FROM kv_settings WHERE key = 'outreach_autopilot_enabled'"
+            ).fetchone()[0]
+            == "0"
+        )
+    finally:
+        conn_after.close()
+
+
+def test_apply_revokes_only_qualified_unread_creates_paused_campaigns_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path = _make_db(tmp_path)
+    report_path = tmp_path / "apply_report.json"
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="active_acc", status="connected", health="active")
+        _seed_account(conn, account_id=2, phone="+447900445566", username="dead_acc", status="error", health="banned")
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('outreach_autopilot_enabled', '0', ?)",
+            (utc_now(),),
+        )
+
+        # 1. Qualified unread EN on active account -> MUST be revoked (msg 501) and enrolled in EN paused
+        _seed_lead(conn, lead_id=1, username="fmcpay_boss", name="James Harden", niche="CEX / биржа")
+        _seed_recipient(
+            conn, rec_id=1, campaign_id=5, lead_id=1, sent_account_id=1,
+            telegram_user_id=2001, username="fmcpay_boss", name="James Harden",
+            company="FMCPAY", website="https://fmcpay.com", category="CEX / биржа",
+            their_angle="Crypto exchange FMCPAY", current_step=1, status="completed",
+            last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(conn, dialog_id=301, account_id=1, peer_id=2001, username="fmcpay_boss", lead_id=1, read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=301, telegram_message_id=501, direction="out", text="Old CreatorOS msg")
+
+        # 2. Qualified unread RU on active account -> MUST be revoked (msg 502) and enrolled in RU paused
+        _seed_lead(conn, lead_id=2, username="ru_whale", name="Иван", niche="SaaS / AI app")
+        _seed_recipient(
+            conn, rec_id=2, campaign_id=5, lead_id=2, sent_account_id=1,
+            telegram_user_id=2002, username="ru_whale", name="Иван",
+            company="НейроСервис", website="https://neuroservice.ru", category="SaaS / AI app",
+            their_angle="ИИ-платформа для автоматизации продаж", current_step=1, status="completed",
+            last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(conn, dialog_id=302, account_id=1, peer_id=2002, username="ru_whale", lead_id=2, read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=302, telegram_message_id=502, direction="out", text="Old RU msg")
+
+        # 3. Read lead -> MUST NEVER be deleted or enrolled
+        _seed_recipient(
+            conn, rec_id=3, campaign_id=5, sent_account_id=1,
+            telegram_user_id=2003, username="read_user", name="Bob",
+            company="ReadCorp", website="https://readcorp.io", their_angle="SaaS tool",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(conn, dialog_id=303, account_id=1, peer_id=2003, username="read_user", read_outbox_max_id=503)
+        _seed_message(conn, dialog_id=303, telegram_message_id=503, direction="out", text="Read msg")
+
+        # 4. Replied lead -> MUST NEVER be deleted or enrolled
+        _seed_recipient(
+            conn, rec_id=4, campaign_id=5, sent_account_id=1,
+            telegram_user_id=2004, username="replied_user", name="Sue",
+            company="RepliedCorp", website="https://repliedcorp.io", their_angle="SaaS tool",
+            current_step=1, status="replied", last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(conn, dialog_id=304, account_id=1, peer_id=2004, username="replied_user", read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=304, telegram_message_id=504, direction="out", text="Pitch")
+        _seed_message(conn, dialog_id=304, telegram_message_id=505, direction="in", text="Yes")
+
+        # 5. Rejected Anti-ICP unread -> MUST NEVER be deleted or enrolled
+        _seed_recipient(
+            conn, rec_id=5, campaign_id=5, sent_account_id=1,
+            telegram_user_id=2005, username="ofm_chatter", name="Kate",
+            company="OFM", their_angle="OnlyFans VA chatter",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(conn, dialog_id=305, account_id=1, peer_id=2005, username="ofm_chatter", read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=305, telegram_message_id=506, direction="out", text="Old msg")
+
+        # 6. Unread on dead/banned account -> NOT revoked via HTTP, enrolled in EN paused
+        _seed_recipient(
+            conn, rec_id=6, campaign_id=5, sent_account_id=2,
+            telegram_user_id=2006, username="good_store_owner", name="Max",
+            company="Good Store", category="E-com / D2C",
+            their_angle="D2C ecommerce store", current_step=1, status="completed",
+            last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(conn, dialog_id=306, account_id=2, peer_id=2006, username="good_store_owner", read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=306, telegram_message_id=507, direction="out", text="Old msg")
+
+        # 7. Never sent Genora AI -> enrolled in EN paused without {{product.brand}}
+        _seed_recipient(
+            conn, rec_id=7, campaign_id=5,
+            telegram_user_id=2007, username="genora_ai", name="Alex",
+            company="Genora AI", category="SaaS / AI app",
+            their_angle="AI productivity platform for {{product.brand}}",
+            current_step=0, status="failed", error_text="can't write",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _mock_crm_server(db_path) as (base_url, recorded):
+        rc1 = mod.main(
+            [
+                "--db", str(db_path), "--campaign-ids", "5",
+                "--apply", "--base-url", base_url,
+                "--username", "tim", "--password", "secret-pw",
+                "--delete-delay", "0", "--report-out", str(report_path),
+            ]
+        )
+        assert rc1 == 0
+        deletes_run1 = list(recorded["deletes"])
+        assert [(d["dialog_id"], d["msg_id"]) for d in deletes_run1] == [(301, 501), (302, 502)]
+        assert all(d["query"] == "revoke=1" for d in deletes_run1)
+
+        # Repeat --apply: 0 new deletes and 0 duplicates
+        rc2 = mod.main(
+            [
+                "--db", str(db_path), "--campaign-ids", "5",
+                "--apply", "--base-url", base_url,
+                "--username", "tim", "--password", "secret-pw",
+                "--delete-delay", "0", "--report-out", str(report_path),
+            ]
+        )
+        assert rc2 == 0
+        assert len(recorded["deletes"]) == 2
+
+    conn_chk = connect(db_path)
+    try:
+        camp_en = conn_chk.execute(
+            "SELECT id, status FROM campaigns WHERE name = ?", (mod.TARGET_CAMPAIGN_EN,)
+        ).fetchone()
+        camp_ru = conn_chk.execute(
+            "SELECT id, status FROM campaigns WHERE name = ?", (mod.TARGET_CAMPAIGN_RU,)
+        ).fetchone()
+        assert camp_en is not None and camp_en["status"] == "paused"
+        assert camp_ru is not None and camp_ru["status"] == "paused"
+
+        en_rows = conn_chk.execute(
+            "SELECT username, current_step, status, step1_text FROM campaign_recipients WHERE campaign_id = ? ORDER BY id",
+            (camp_en["id"],),
+        ).fetchall()
+        ru_rows = conn_chk.execute(
+            "SELECT username, current_step, status, step1_text FROM campaign_recipients WHERE campaign_id = ? ORDER BY id",
+            (camp_ru["id"],),
+        ).fetchall()
+
+        assert [r["username"] for r in en_rows] == ["fmcpay_boss", "good_store_owner", "genora_ai"]
+        assert [r["username"] for r in ru_rows] == ["ru_whale"]
+        for r in list(en_rows) + list(ru_rows):
+            assert r["current_step"] == 0
+            assert r["status"] == "pending"
+            assert "CreatorOS" not in r["step1_text"]
+            assert "—" not in r["step1_text"] and "--" not in r["step1_text"]
+            assert "{{" not in r["step1_text"]
+
+        assert (
+            conn_chk.execute(
+                "SELECT value FROM kv_settings WHERE key = 'outreach_autopilot_enabled'"
+            ).fetchone()[0]
+            == "0"
+        )
+    finally:
+        conn_chk.close()
+
+
+def test_apply_stops_immediately_on_429_floodwait(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="active_acc", status="connected", health="active")
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        for idx in (1, 2, 3):
+            _seed_recipient(
+                conn, rec_id=idx, campaign_id=5, sent_account_id=1,
+                telegram_user_id=3000 + idx, username=f"whale_{idx}", name="Founder",
+                company=f"Whale{idx}", website=f"https://whale{idx}.io",
+                category="SaaS / AI app", their_angle="B2B SaaS platform",
+                current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+            )
+            _seed_dialog(conn, dialog_id=400 + idx, account_id=1, peer_id=3000 + idx, username=f"whale_{idx}", read_outbox_max_id=0)
+            _seed_message(conn, dialog_id=400 + idx, telegram_message_id=700 + idx, direction="out", text="Old")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _mock_crm_server(db_path, rate_limit_after_n_deletes=2) as (base_url, recorded):
+        report = mod.run_reengage_old_base(
+            db_path=db_path,
+            campaign_ids=(5,),
+            apply=True,
+            base_url=base_url,
+            username="tim",
+            password="secret-pw",
+            delete_delay=0.0,
+        )
+
+    assert len(recorded["deletes"]) == 2
+    assert report["apply_results"]["stopped_on_rate_limit"] is True
+    assert report["apply_results"]["revoked_count"] == 1
+    assert report["apply_results"]["skipped_unrevoked"] == 2
+    assert report["apply_results"]["inserted_en"] == 1
+
+
+def test_apply_stops_immediately_on_telethon_400_wait_required(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="active_acc", status="connected", health="active")
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        for idx in (1, 2, 3):
+            _seed_recipient(
+                conn, rec_id=idx, campaign_id=5, sent_account_id=1,
+                telegram_user_id=3100 + idx, username=f"tele_wait_{idx}", name="Founder",
+                company=f"TeleWait{idx}", website=f"https://telewait{idx}.io",
+                category="SaaS / AI app", their_angle="B2B SaaS platform",
+                current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+            )
+            _seed_dialog(conn, dialog_id=500 + idx, account_id=1, peer_id=3100 + idx, username=f"tele_wait_{idx}", read_outbox_max_id=0)
+            _seed_message(conn, dialog_id=500 + idx, telegram_message_id=800 + idx, direction="out", text="Old")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _mock_crm_server(
+        db_path,
+        rate_limit_after_n_deletes=2,
+        rate_limit_status=400,
+        rate_limit_detail="A wait of 120 seconds is required (caused by NoneType)",
+    ) as (base_url, recorded):
+        report = mod.run_reengage_old_base(
+            db_path=db_path,
+            campaign_ids=(5,),
+            apply=True,
+            base_url=base_url,
+            username="tim",
+            password="secret-pw",
+            delete_delay=0.0,
+        )
+
+    assert len(recorded["deletes"]) == 2
+    assert report["apply_results"]["stopped_on_rate_limit"] is True
+    assert "A wait of 120 seconds is required" in (report["apply_results"]["stop_reason"] or "")
+    assert report["apply_results"]["revoked_count"] == 1
+    assert report["apply_results"]["skipped_unrevoked"] == 2
+    assert report["apply_results"]["inserted_en"] == 1
+
+
+def test_skip_replied_on_last_from_peer_with_empty_messages(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="active_acc", status="connected", health="active")
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+
+        # Dialog has last_from_peer=1 and ZERO rows in messages -> MUST be skip_replied
+        _seed_recipient(
+            conn, rec_id=1, campaign_id=5, sent_account_id=1,
+            telegram_user_id=4101, username="peer_replied_no_msgs", name="Alex",
+            company="PeerApp", website="https://peerapp.io",
+            category="SaaS / AI app", their_angle="B2B SaaS platform",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(
+            conn, dialog_id=601, account_id=1, peer_id=4101,
+            username="peer_replied_no_msgs", read_outbox_max_id=0, last_from_peer=1,
+        )
+
+        # Dialog has last_from_peer=0 and an unread outgoing message -> unread_sent_candidate
+        _seed_recipient(
+            conn, rec_id=2, campaign_id=5, sent_account_id=1,
+            telegram_user_id=4102, username="peer_unread_out", name="Sam",
+            company="UnreadApp", website="https://unreadapp.io",
+            category="SaaS / AI app", their_angle="B2B SaaS platform",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(
+            conn, dialog_id=602, account_id=1, peer_id=4102,
+            username="peer_unread_out", read_outbox_max_id=0, last_from_peer=0,
+        )
+        _seed_message(conn, dialog_id=602, telegram_message_id=9102, direction="out", text="Old")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _mock_crm_server(db_path) as (base_url, recorded):
+        report = mod.run_reengage_old_base(
+            db_path=db_path,
+            campaign_ids=(5,),
+            apply=True,
+            base_url=base_url,
+            username="tim",
+            password="secret-pw",
+            delete_delay=0.0,
+        )
+
+    assert report["bucket_totals"]["skip_replied"] == 1
+    assert report["bucket_totals"]["unread_sent_candidate"] == 1
+    assert [(d["dialog_id"], d["msg_id"]) for d in recorded["deletes"]] == [(602, 9102)]
+    assert report["apply_results"]["inserted_en"] == 1
+
+
+def test_live_connected_account_without_dialog_or_msg_ids_is_not_re_enqueued(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="active_acc", status="connected", health="active")
+        _seed_account(conn, account_id=2, phone="+447900445566", username="banned_acc", status="error", health="banned")
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+
+        # 1. Live connected account, dialog exists with last_from_peer=0, but messages table empty -> msg_ids=[] -> DO NOT enqueue
+        _seed_recipient(
+            conn, rec_id=1, campaign_id=5, sent_account_id=1,
+            telegram_user_id=5101, username="live_empty_msgs", name="Alex",
+            company="EmptyMsgsAI", website="https://emptymsgs.ai",
+            category="SaaS / AI app", their_angle="B2B SaaS platform",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+        _seed_dialog(
+            conn, dialog_id=701, account_id=1, peer_id=5101,
+            username="live_empty_msgs", read_outbox_max_id=0, last_from_peer=0,
+        )
+
+        # 2. Live connected account, NO dialog row at all -> dialog_id=None -> DO NOT enqueue
+        _seed_recipient(
+            conn, rec_id=2, campaign_id=5, sent_account_id=1,
+            telegram_user_id=5102, username="live_no_dialog", name="Bob",
+            company="NoDialogAI", website="https://nodialog.ai",
+            category="SaaS / AI app", their_angle="B2B SaaS platform",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+
+        # 3. Dead/banned account, NO msg_ids -> physical revoke impossible -> MAY be enrolled separately
+        _seed_recipient(
+            conn, rec_id=3, campaign_id=5, sent_account_id=2,
+            telegram_user_id=5103, username="dead_acc_no_msgs", name="Max",
+            company="DeadAccStore", website="https://deadacc.store",
+            category="E-com / D2C", their_angle="D2C ecommerce brand",
+            current_step=1, status="completed", last_sent_at="2026-10-01T00:00:00",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with _mock_crm_server(db_path) as (base_url, recorded):
+        report = mod.run_reengage_old_base(
+            db_path=db_path,
+            campaign_ids=(5,),
+            apply=True,
+            base_url=base_url,
+            username="tim",
+            password="secret-pw",
+            delete_delay=0.0,
+        )
+
+    assert recorded["deletes"] == []
+    by_rid = {x["recipient_id"]: x for x in report["qualified_unread_to_revoke"]}
+    assert by_rid[1]["enqueue"] is False
+    assert by_rid[1]["enqueue_block_reason"] == "skipped_unread_missing_msg_ids"
+    assert by_rid[2]["enqueue"] is False
+    assert by_rid[2]["enqueue_block_reason"] == "skipped_unread_missing_msg_ids"
+    assert by_rid[3]["enqueue"] is True
+    assert by_rid[3]["reengage_policy"] == "unrevokable_dead_or_deleted_account"
+
+    assert report["qualified_breakdown"]["unread_missing_msg_ids"] == 2
+    assert report["apply_results"]["skipped_unread_missing_msg_ids"] == 2
+    assert report["apply_results"]["inserted_en"] == 1
+
+    conn_chk = connect(db_path)
+    try:
+        camp_en = conn_chk.execute(
+            "SELECT id FROM campaigns WHERE name = ?", (mod.TARGET_CAMPAIGN_EN,)
+        ).fetchone()
+        assert camp_en is not None
+        enrolled = [
+            r["username"]
+            for r in conn_chk.execute(
+                "SELECT username FROM campaign_recipients WHERE campaign_id = ?",
+                (camp_en["id"],),
+            ).fetchall()
+        ]
+        assert enrolled == ["dead_acc_no_msgs"]
+    finally:
+        conn_chk.close()
+
+
+def test_real_fastapi_delete_endpoint_accepts_revoke_1(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    class FakeDeleteGateway:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Any, int, bool]] = []
+
+        async def delete_message(self, session_path: str, peer: Any, msg_id: int, *, revoke: bool = True) -> None:
+            self.calls.append((session_path, peer, int(msg_id), bool(revoke)))
+
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    gw = FakeDeleteGateway()
+    try:
+        _seed_account(conn, account_id=1, phone="+447900112233", username="acc1", status="connected", health="active")
+        _seed_dialog(conn, dialog_id=901, account_id=1, peer_id=8881, username="peer1", read_outbox_max_id=0)
+        _seed_message(conn, dialog_id=901, telegram_message_id=4321, direction="out", text="Old text")
+        conn.commit()
+
+        app = create_app(conn=conn, gateway=gw)
+        with TestClient(app) as client:
+            resp_bad = client.delete("/api/dialogs/901/messages/4321?revoke=true")
+            assert resp_bad.status_code == 422
+
+            resp_ok = client.delete("/api/dialogs/901/messages/4321?revoke=1")
+            assert resp_ok.status_code == 200
+            body = resp_ok.json()
+            assert body["ok"] is True
+            assert body["revoke"] is True
+            assert body["telegram_message_id"] == 4321
+            assert len(gw.calls) == 1
+            assert gw.calls[0][2] == 4321
+            assert gw.calls[0][3] is True
+    finally:
+        conn.close()
+
+
+def test_module_complies_with_static_gates() -> None:
+    import re
+
+    src_path = Path(mod.__file__).resolve()
+    src = src_path.read_text(encoding="utf-8")
+    assert "PYTEST_CURRENT_TEST" not in src
+    assert "_IN_TEST" not in src
+    assert "sqlite3.connect(" not in src
+    assert "app.runtime_context" not in src
+    # Sacred Rule 1 (zero legacy brand literal anywhere in leadgen/reengage_old_base.py)
+    forbidden_re = re.compile(r"\bCreator\s*OS\b|creatoros", re.IGNORECASE)
+    for lineno, line in enumerate(src.splitlines(), start=1):
+        assert not forbidden_re.search(line), f"Legacy brand literal found at line {lineno}: {line}"
+    tree = ast.parse(src, filename=str(src_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "typesafe_leads" not in alias.name
+        elif isinstance(node, ast.ImportFrom):
+            assert "typesafe_leads" not in str(node.module or "")
+        elif isinstance(node, ast.ExceptHandler) and len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+            if node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")):
+                pytest.fail(f"Bare except/pass found at line {node.lineno}")
