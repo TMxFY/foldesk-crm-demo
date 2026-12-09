@@ -3887,6 +3887,94 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         eff_days = max(1, min(90, int(days)))
         return _call(matrix_fn, request.app.state.conn, days=eff_days)
 
+    @app.get("/api/accounts/groups-inventory")
+    async def accounts_groups_inventory(
+        request: Request,
+        account_ids: str = "",
+        limit: int = 300,
+        groups_only: bool = False,
+    ):
+        eff_limit = max(1, min(int(limit), 500))
+        wanted_ids: set[int] = set()
+        if str(account_ids or "").strip():
+            for tok in str(account_ids).split(","):
+                raw = tok.strip()
+                if raw:
+                    try:
+                        wanted_ids.add(int(raw))
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=400, detail=f"Некорректный account_id: {raw}"
+                        ) from exc
+
+        with locked_conn(request.app.state.conn):
+            rows = request.app.state.conn.execute(
+                """
+                SELECT id, telegram_username, session_path, status,
+                       COALESCE(provider, 'telegram') AS provider
+                FROM accounts
+                WHERE status = 'connected'
+                  AND COALESCE(provider, 'telegram') != 'whatsapp'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            candidates = [as_dict(r) for r in rows]
+
+        if wanted_ids:
+            candidates = [a for a in candidates if int(a["id"]) in wanted_ids]
+
+        gateway = _gateway(request)
+        accounts_scanned: list[dict[str, Any]] = []
+        groups: list[dict[str, Any]] = []
+        errors: dict[str, str] = {}
+
+        for acc in candidates:
+            acc_id = int(acc["id"])
+            sess_path = str(acc.get("session_path") or "").strip()
+            raw_uname = str(acc.get("telegram_username") or "").strip().lstrip("@")
+            acc_uname = f"@{raw_uname}" if raw_uname else f"id={acc_id}"
+            if not sess_path:
+                errors[str(acc_id)] = "Пустой путь к сессии"
+                continue
+            try:
+                acc_groups = await gateway.list_groups(sess_path, limit=eff_limit)
+            except Exception as exc:
+                errors[str(acc_id)] = str(exc) or exc.__class__.__name__
+                continue
+            filtered: list[dict[str, Any]] = []
+            for item in acc_groups or []:
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind") or "")
+                if groups_only and kind not in ("private_group", "public_group"):
+                    continue
+                row = dict(item)
+                row["account_id"] = acc_id
+                row["account_username"] = acc_uname
+                filtered.append(row)
+            accounts_scanned.append(
+                {
+                    "account_id": acc_id,
+                    "account_username": acc_uname,
+                    "count": len(filtered),
+                }
+            )
+            groups.extend(filtered)
+
+        groups.sort(
+            key=lambda g: (
+                -int(g.get("participants_count") or 0),
+                str(g.get("title") or "").lower(),
+            )
+        )
+        return {
+            "ok": True,
+            "accounts_scanned": accounts_scanned,
+            "total": len(groups),
+            "groups": groups,
+            "errors": errors,
+        }
+
     def _require_admin_write_rbac(request: Request) -> None:
         from app.crm_auth import resolve_request_crm_user
 

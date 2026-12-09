@@ -962,6 +962,10 @@ class TelegramGateway(ABC):
         """Personal dialogs already listed in one own folder."""
         raise GatewayError("Папки не подключены")
 
+    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
+        """Own Telegram groups and channels only (personal user DMs excluded)."""
+        raise GatewayError("Группы не подключены")
+
 
 CHAT_TYPE_REASON = (
     "В папке стоят типы чатов или ссылки-приглашения. Уберите их в Telegram."
@@ -5250,6 +5254,84 @@ class TelethonGateway(TelegramGateway):
                         await self._close(session_path)
             raise GatewayError("Не удалось прочитать папку")
 
+    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
+        async with self._session_lock(session_path):
+            for attempt in range(2):
+                was_cached = (
+                    session_path in self._clients
+                    and self._clients[session_path].is_connected()
+                )
+                client, owned = await self._open(session_path)
+                try:
+                    eff_limit = max(1, min(int(limit), 500))
+                    eff_timeout = max(float(getattr(self, "_rpc_timeout", 30.0) or 30.0), 45.0)
+                    return await asyncio.wait_for(
+                        self._iter_groups(client, limit=eff_limit),
+                        timeout=eff_timeout,
+                    )
+                except GatewayError:
+                    raise
+                except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                    await self._drop_zombie_client_unlocked(session_path)
+                    if was_cached and attempt == 0:
+                        continue
+                    raise GatewayError(str(exc) or "Таймаут чтения групп") from exc
+                except Exception as exc:
+                    if _classify_session_error(exc).get("health") in ("unauthorized", "banned", "frozen"):
+                        await self._evict_client_unlocked(session_path)
+                    raise GatewayError(str(exc) or "Не удалось прочитать группы") from exc
+                finally:
+                    if owned:
+                        await self._close(session_path)
+            raise GatewayError("Не удалось прочитать группы")
+
+    async def _iter_groups(self, client, limit: int = 300) -> list[dict]:
+        cap = max(1, min(int(limit), 500))
+        items: list[dict] = []
+        seen_ids: set[int] = set()
+        async for dialog in client.iter_dialogs(limit=cap):
+            if getattr(dialog, "is_user", False):
+                continue
+            is_group = bool(getattr(dialog, "is_group", False))
+            is_channel = bool(getattr(dialog, "is_channel", False))
+            if not is_group and not is_channel:
+                continue
+            entity = getattr(dialog, "entity", None)
+            peer_id = int(getattr(dialog, "id", 0) or getattr(entity, "id", 0) or 0)
+            if peer_id in seen_ids:
+                continue
+            seen_ids.add(peer_id)
+            raw_title = getattr(dialog, "name", None) or getattr(entity, "title", None) or ""
+            title = str(raw_title).strip()
+            raw_uname = getattr(entity, "username", None)
+            username = (str(raw_uname).strip().lstrip("@") or None) if raw_uname else None
+            participants_count = int(getattr(entity, "participants_count", 0) or 0)
+            is_megagroup = bool(getattr(entity, "megagroup", False))
+            is_broadcast = bool(getattr(entity, "broadcast", False))
+            is_chat_group = bool(is_group or is_megagroup)
+            if is_chat_group:
+                kind = "public_group" if username else "private_group"
+            elif is_broadcast:
+                kind = "public_channel" if username else "private_channel"
+            else:
+                kind = "public_group" if username else "private_group"
+            items.append(
+                {
+                    "peer_id": peer_id,
+                    "title": title,
+                    "username": username,
+                    "participants_count": participants_count,
+                    "kind": kind,
+                }
+            )
+        items.sort(
+            key=lambda g: (
+                -int(g.get("participants_count") or 0),
+                str(g.get("title") or "").lower(),
+            )
+        )
+        return items
+
     async def _dialog_filters(self, client) -> list:
         from telethon.tl.functions.messages import GetDialogFiltersRequest
         from telethon.tl.types import DialogFilterDefault
@@ -5398,6 +5480,7 @@ class FakeGateway(TelegramGateway):
         phone_contacts=None,
         contact_requirements=None,
         recipient_safety=None,
+        groups=None,
     ):
         self.code = code
         self.password = password
@@ -5426,6 +5509,7 @@ class FakeGateway(TelegramGateway):
             if norm_sk:
                 self.recipient_safety[norm_sk] = dict(sv) if isinstance(sv, dict) else sv
         self.dialogs = [dict(item) for item in (dialogs or [])]
+        self.groups = [dict(item) for item in (groups or [])]
         self.folders = []
         for item in folders or []:
             self.folders.append(
@@ -6380,6 +6464,43 @@ class FakeGateway(TelegramGateway):
                 }
             )
         return people
+
+    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
+        cap = max(1, min(int(limit), 500))
+        source = self.groups if self.groups else [
+            item
+            for item in self.dialogs
+            if isinstance(item, dict)
+            and not item.get("is_user")
+            and (item.get("peer_type") or "user") != "user"
+        ]
+        rows: list[dict] = []
+        for item in source:
+            if not isinstance(item, dict) or item.get("is_user"):
+                continue
+            if (item.get("peer_type") or "") == "user":
+                continue
+            raw_uname = item.get("username")
+            username = (str(raw_uname).strip().lstrip("@") or None) if raw_uname else None
+            kind = str(item.get("kind") or "").strip()
+            if not kind:
+                kind = "public_group" if username else "private_group"
+            rows.append(
+                {
+                    "peer_id": int(item.get("peer_id") or 0),
+                    "title": str(item.get("title") or "").strip(),
+                    "username": username,
+                    "participants_count": int(item.get("participants_count") or 0),
+                    "kind": kind,
+                }
+            )
+        rows.sort(
+            key=lambda g: (
+                -int(g.get("participants_count") or 0),
+                str(g.get("title") or "").lower(),
+            )
+        )
+        return rows[:cap]
 
 
 def _folder_person(peer) -> bool:
