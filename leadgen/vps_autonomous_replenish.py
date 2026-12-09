@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
 import signal
 import sqlite3
@@ -53,10 +54,12 @@ from app.leadgen_settings import (
 from app.leads import create_lead as crm_create_lead
 from app.outreach import create_campaign, preview_outreach_batch
 from leadgen.budget_guard import (
+    DEFAULT_APOLLO_DAILY_CAP_USD,
     DEFAULT_LOW_BALANCE_STOP_USD,
     EnrichmentBudgetState,
     check_balances_and_alert,
     check_and_reserve_budget,
+    get_daily_endpoint_prefix_spend,
     get_daily_enrichment_spend,
     is_provider_paid_allowed,
     record_enrichment_spend,
@@ -2241,7 +2244,7 @@ def _make_budget_callbacks(
     """Build shared budget-reservation and spend-ledger callbacks."""
 
     def _guard_fn(provider: str = "treg", *rest: Any, estimated_cost: float = 0.0, **kwargs: Any) -> bool:
-        if state is not None and not state.paid_allowed:
+        if state is not None and not is_provider_paid_allowed(state, provider):
             return False
         if len(rest) == 1 and isinstance(rest[0], (int, float)):
             est_cost = float(rest[0])
@@ -2250,6 +2253,29 @@ def _make_budget_callbacks(
         else:
             est_cost = float(estimated_cost or 0.0)
         ep_name = str(kwargs.get("endpoint") or (rest[0] if len(rest) >= 2 and isinstance(rest[0], str) else "")).strip()
+        if ep_name.startswith("apollo.") and conn is not None:
+            ap_cap = DEFAULT_APOLLO_DAILY_CAP_USD
+            if isinstance(cfg, Mapping):
+                for sk, vk in (("treg_apollo", "daily_cap_usd"), ("enrichment", "apollo_daily_cap_usd")):
+                    sec = cfg.get(sk)
+                    if isinstance(sec, Mapping) and sec.get(vk) is not None:
+                        try:
+                            ap_cap = max(0.0, float(sec[vk]))
+                            break
+                        except (TypeError, ValueError):
+                            pass
+            env_ap = os.environ.get("APOLLO_DAILY_CAP_USD", "").strip()
+            if env_ap:
+                try:
+                    ap_cap = max(0.0, float(env_ap))
+                except ValueError:
+                    pass
+            try:
+                spent_ap = get_daily_endpoint_prefix_spend(conn, "apollo.")
+                if ap_cap > 0 and (spent_ap + est_cost) > ap_cap + 1e-9:
+                    return False
+            except Exception:
+                spent_ap = 0.0
         if ep_name == "contactout.people.contact.phone" and isinstance(cfg, Mapping):
             enr_sub = cfg.get("enrichment") if isinstance(cfg.get("enrichment"), Mapping) else {}
             fg_sub = cfg.get("follower_graph") if isinstance(cfg.get("follower_graph"), Mapping) else {}
@@ -2312,8 +2338,9 @@ def run_contact_waterfall_with_budget(
     dm_multi_finder_fn: Callable[..., list[dict[str, Any]]] | None = None,
     tg_bridge_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     max_wall_clock_sec: float = 900.0,
+    per_lead_timeout_sec: float = 60.0,
 ) -> tuple[list[dict[str, Any]], EnrichmentBudgetState]:
-    """Check balances/daily cap first, then run contact_waterfall with budget_guard_fn and ledger spend tracking."""
+    """Check balances/daily cap first, then run contact_waterfall concurrently with per-provider budget guards."""
     state = (
         budget_state
         if budget_state is not None
@@ -2328,17 +2355,95 @@ def run_contact_waterfall_with_budget(
     if not rows:
         return [], state
 
-    _guard_fn, _cost_fn = _make_budget_callbacks(conn, cfg, state)
+    _raw_guard_fn, _raw_cost_fn = _make_budget_callbacks(conn, cfg, state)
+    treg_paid = is_provider_paid_allowed(state, "treg")
+    monid_paid = is_provider_paid_allowed(state, "monid")
+    allow_any_paid = bool(treg_paid or monid_paid)
 
     active_enrich = enrich_lead_contacts if enrich_fn is None else enrich_fn
-    eff_treg_fn = treg_fn if state.paid_allowed else (lambda *args, **kwargs: {})
-    eff_monid_fn = monid_fn if state.paid_allowed else (lambda *args, **kwargs: {})
+    eff_treg_fn = treg_fn if treg_paid else (lambda *args, **kwargs: {})
+    eff_monid_fn = monid_fn if monid_paid else (lambda *args, **kwargs: {})
+
+    deadline = (
+        time.monotonic() + float(max_wall_clock_sec)
+        if max_wall_clock_sec is not None and float(max_wall_clock_sec) > 0
+        else None
+    )
+
+    if len(rows) <= 1 or (max_wall_clock_sec is not None and 0 < float(max_wall_clock_sec) < 1.0):
+        def _budgeted_tg_bridge_seq(row_arg: dict[str, Any]) -> dict[str, Any]:
+            return _call_with_supported_kwargs(
+                bridge_lead_to_telegram,
+                row_arg,
+                allow_paid=allow_any_paid,
+                budget_guard_fn=_raw_guard_fn,
+                cost_record_fn=_raw_cost_fn,
+                treg_fn=eff_treg_fn,
+                monid_fn=eff_monid_fn,
+            )
+
+        eff_tg_bridge_seq = tg_bridge_fn if tg_bridge_fn is not None else _budgeted_tg_bridge_seq
+        out_seq: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning(
+                    "contact_waterfall wall-clock cap %.2fs reached at row %d/%d; preserving remaining rows untouched",
+                    float(max_wall_clock_sec),
+                    idx,
+                    len(rows),
+                )
+                out_seq.extend(dict(r) for r in rows[idx:])
+                break
+            item = dict(row)
+            enriched = _call_with_supported_kwargs(
+                active_enrich,
+                item,
+                allow_paid_tier2=allow_any_paid,
+                budget_guard_fn=_raw_guard_fn,
+                cost_record_fn=_raw_cost_fn,
+                cfg=cfg,
+                http_get_fn=http_get_fn,
+                treg_fn=eff_treg_fn,
+                monid_fn=eff_monid_fn,
+                dm_finder_fn=dm_finder_fn,
+                dm_multi_finder_fn=dm_multi_finder_fn,
+                tg_bridge_fn=eff_tg_bridge_seq,
+            )
+            out_seq.append(dict(enriched) if isinstance(enriched, Mapping) else item)
+        return out_seq, state
+
+    owner_thread_id = threading.get_ident()
+    db_q: queue.Queue[
+        tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any], threading.Event, list[Any]]
+    ] = queue.Queue()
+    stop_pump = threading.Event()
+
+    def _call_on_owner(fn: Callable[..., Any], *args: Any, default_ret: Any = None, **kwargs: Any) -> Any:
+        if threading.get_ident() == owner_thread_id:
+            return fn(*args, **kwargs)
+        if stop_pump.is_set():
+            return default_ret
+        done_ev = threading.Event()
+        res_box: list[Any] = [None, default_ret]
+        db_q.put((fn, args, kwargs, done_ev, res_box))
+        while not done_ev.wait(timeout=0.02):
+            if stop_pump.is_set():
+                return default_ret
+        if res_box[0] is not None:
+            raise res_box[0]
+        return res_box[1]
+
+    def _guard_fn(*args: Any, **kwargs: Any) -> bool:
+        return bool(_call_on_owner(_raw_guard_fn, *args, default_ret=False, **kwargs))
+
+    def _cost_fn(*args: Any, **kwargs: Any) -> None:
+        _call_on_owner(_raw_cost_fn, *args, default_ret=None, **kwargs)
 
     def _budgeted_tg_bridge(row_arg: dict[str, Any]) -> dict[str, Any]:
         return _call_with_supported_kwargs(
             bridge_lead_to_telegram,
             row_arg,
-            allow_paid=bool(state.paid_allowed),
+            allow_paid=allow_any_paid,
             budget_guard_fn=_guard_fn,
             cost_record_fn=_cost_fn,
             treg_fn=eff_treg_fn,
@@ -2346,27 +2451,20 @@ def run_contact_waterfall_with_budget(
         )
 
     eff_tg_bridge_fn = tg_bridge_fn if tg_bridge_fn is not None else _budgeted_tg_bridge
-    out_rows: list[dict[str, Any]] = []
-    deadline = (
-        time.monotonic() + float(max_wall_clock_sec)
-        if max_wall_clock_sec is not None and float(max_wall_clock_sec) > 0
-        else None
-    )
-    for idx, row in enumerate(rows):
+    started_at: dict[int, float] = {}
+    started_lock = threading.Lock()
+    results_by_idx: dict[int, dict[str, Any]] = {}
+
+    def _enrich_one(idx: int, row: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        with started_lock:
+            started_at[idx] = time.monotonic()
         if deadline is not None and time.monotonic() >= deadline:
-            logger.warning(
-                "contact_waterfall wall-clock cap %.1fs reached at row %d/%d; preserving remaining rows untouched",
-                float(max_wall_clock_sec),
-                idx,
-                len(rows),
-            )
-            out_rows.extend(dict(r) for r in rows[idx:])
-            break
+            return idx, dict(row)
         item = dict(row)
         enriched = _call_with_supported_kwargs(
             active_enrich,
             item,
-            allow_paid_tier2=bool(state.paid_allowed),
+            allow_paid_tier2=allow_any_paid,
             budget_guard_fn=_guard_fn,
             cost_record_fn=_cost_fn,
             cfg=cfg,
@@ -2377,8 +2475,99 @@ def run_contact_waterfall_with_budget(
             dm_multi_finder_fn=dm_multi_finder_fn,
             tg_bridge_fn=eff_tg_bridge_fn,
         )
-        out_rows.append(dict(enriched) if isinstance(enriched, Mapping) else item)
-    return out_rows, state
+        return idx, (dict(enriched) if isinstance(enriched, Mapping) else item)
+
+    max_workers = min(6, len(rows))
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        fut_to_idx: dict[concurrent.futures.Future[tuple[int, dict[str, Any]]], int] = {}
+        pending: set[concurrent.futures.Future[tuple[int, dict[str, Any]]]] = set()
+        next_idx = 0
+        eff_lead_to = float(per_lead_timeout_sec) if per_lead_timeout_sec and float(per_lead_timeout_sec) > 0 else 0.0
+        while pending or next_idx < len(rows):
+            while True:
+                try:
+                    q_fn, q_args, q_kwargs, q_ev, q_box = db_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    q_box[1] = q_fn(*q_args, **q_kwargs)
+                except BaseException as q_exc:  # noqa: BLE001
+                    q_box[0] = q_exc
+                finally:
+                    q_ev.set()
+
+            done_now = [f for f in list(pending) if f.done()]
+            for fut in done_now:
+                pending.discard(fut)
+                orig_idx = fut_to_idx[fut]
+                try:
+                    r_idx, r_row = fut.result()
+                    results_by_idx[r_idx] = r_row
+                except Exception as exc:
+                    logger.warning("contact_waterfall row %d failed: %s", orig_idx, exc)
+                    results_by_idx[orig_idx] = dict(rows[orig_idx])
+
+            unprocessed = len(pending) + (len(rows) - next_idx)
+            if unprocessed == 0:
+                break
+
+            now_m = time.monotonic()
+            if deadline is not None and now_m >= deadline:
+                logger.warning(
+                    "contact_waterfall wall-clock cap %.1fs reached with %d/%d remaining rows; preserving remaining rows untouched",
+                    float(max_wall_clock_sec),
+                    unprocessed,
+                    len(rows),
+                )
+                break
+
+            if eff_lead_to > 0:
+                with started_lock:
+                    timed_out_futs = [
+                        f for f in pending
+                        if fut_to_idx[f] in started_at and (now_m - started_at[fut_to_idx[f]]) >= eff_lead_to
+                    ]
+                for tfut in timed_out_futs:
+                    pending.discard(tfut)
+                    t_idx = fut_to_idx[tfut]
+                    tfut.cancel()
+                    logger.warning(
+                        "contact_waterfall per-lead timeout %.1fs reached for row %d; preserving untouched",
+                        eff_lead_to,
+                        t_idx,
+                    )
+                    results_by_idx[t_idx] = dict(rows[t_idx])
+
+            # Sliding-window submission: keep at most max_workers futures in flight
+            # and never enqueue new rows once the wall-clock deadline has elapsed.
+            while next_idx < len(rows) and len(pending) < max_workers:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                fut = pool.submit(_enrich_one, next_idx, dict(rows[next_idx]))
+                fut_to_idx[fut] = next_idx
+                pending.add(fut)
+                next_idx += 1
+
+            if not pending and next_idx >= len(rows):
+                break
+
+            if deadline is None or time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        for rem_fut in pending:
+            rem_fut.cancel()
+    finally:
+        stop_pump.set()
+        while True:
+            try:
+                _fn, _a, _kw, q_ev, _box = db_q.get_nowait()
+                q_ev.set()
+            except queue.Empty:
+                break
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    return [results_by_idx.get(idx, dict(rows[idx])) for idx in range(len(rows))], state
 
 
 def _is_guessed_tg_row(row: Mapping[str, Any]) -> bool:
@@ -3897,11 +4086,15 @@ def run_wave2_vacancies_pipeline(
         vac_enrich_cfg = cfg.get("enrichment") if isinstance(cfg.get("enrichment"), Mapping) else {}
         raw_vac_low_bal = vac_enrich_cfg.get("low_balance_stop_usd")
         vac_low_bal_stop = DEFAULT_LOW_BALANCE_STOP_USD if raw_vac_low_bal is None else float(raw_vac_low_bal)
-        sub_env["BUDGET_PAID_ALLOWED"] = (
-            "1"
-            if is_provider_paid_allowed(budget_state, "treg", low_balance_stop_usd=vac_low_bal_stop)
-            else "0"
+        vac_treg_paid = is_provider_paid_allowed(
+            budget_state, "treg", low_balance_stop_usd=vac_low_bal_stop
         )
+        vac_monid_paid = is_provider_paid_allowed(
+            budget_state, "monid", low_balance_stop_usd=vac_low_bal_stop
+        )
+        sub_env["BUDGET_PAID_ALLOWED"] = "1" if vac_treg_paid else "0"
+        sub_env["BUDGET_TREG_ALLOWED"] = "1" if vac_treg_paid else "0"
+        sub_env["BUDGET_MONID_ALLOWED"] = "1" if vac_monid_paid else "0"
         if has_llm_key and (
             (mon_out.is_file() and mon_out.stat().st_size > 0)
             or not is_real_sub
@@ -3961,10 +4154,10 @@ def run_wave2_vacancies_pipeline(
         stats["hh_count"] = len(hh_rows)
         raw_candidates.extend(hh_rows)
 
-    # 3) Profi.ru / Kwork / Upwork freelance monitors (free assisted feeds)
+    # 3) Profi.ru / Kwork / Upwork / Habr freelance monitors (free assisted feeds)
     enabled_fl = [
         src
-        for src in ("profi_ru", "kwork", "upwork")
+        for src in ("profi_ru", "kwork", "upwork", "habr_career", "habr_freelance")
         if vac_sources.get(src, True) and src not in quarantined
     ]
     if enabled_fl:
@@ -5713,6 +5906,8 @@ def _run_autonomous_replenish_locked(
             sub_env["LEADGEN_STATE_DIR"] = str(state_dir)
             sub_env["LEADGEN_CONFIG_PATH"] = str(eff_cfg_path)
             sub_env["BUDGET_PAID_ALLOWED"] = "1" if treg_paid_allowed else "0"
+            sub_env["BUDGET_TREG_ALLOWED"] = "1" if treg_paid_allowed else "0"
+            sub_env["BUDGET_MONID_ALLOWED"] = "1" if monid_paid_allowed else "0"
             sub_env["CRMTG_COLD_EMAIL_ENABLED"] = "1" if is_cold_email_enabled() else "0"
             if primary_ro_session is not None:
                 sub_env["TG_SESSION"] = str(primary_ro_session)
@@ -6057,7 +6252,15 @@ def _run_autonomous_replenish_locked(
                         and "high_yield_veins" not in quarantined
                         and not _skip_deprioritized_14d("high_yield_veins")
                     ):
-                        if not paid_cli_discovery_allowed:
+                        monid_only_veins = [
+                            v for v in enabled_veins if v in ("whop", "tiktok_ads")
+                        ]
+                        hy_veins_to_run = (
+                            enabled_veins
+                            if paid_cli_discovery_allowed
+                            else (monid_only_veins if (monid_paid_allowed and monid_ready) else [])
+                        )
+                        if not paid_cli_discovery_allowed and not hy_veins_to_run:
                             _add_reason("budget_guard_skipped:high_yield_veins")
                         elif treg_ready or monid_ready or not is_real_subprocess_runner:
                             whop_min_pool = int(
@@ -6084,7 +6287,7 @@ def _run_autonomous_replenish_locked(
                                 "--limit",
                                 str(hy_limit),
                                 "--veins",
-                                ",".join(enabled_veins),
+                                ",".join(hy_veins_to_run),
                                 "--whop-min-pool-usd",
                                 str(max(0, whop_min_pool)),
                                 "--max-runtime-sec",
@@ -6188,9 +6391,13 @@ def _run_autonomous_replenish_locked(
                         and "social_x_reddit" not in quarantined
                         and not _skip_deprioritized_14d("social_x_reddit")
                     ):
-                        if not paid_cli_discovery_allowed:
+                        social_allowed = (
+                            (paid_cli_discovery_allowed and treg_ready)
+                            or (monid_paid_allowed and monid_ready)
+                        )
+                        if not paid_cli_discovery_allowed and not (monid_paid_allowed and monid_ready):
                             _add_reason("budget_guard_skipped:treg_social_leads")
-                        elif treg_ready:
+                        elif social_allowed:
                             wave_ran_sources.add("social_x_reddit")
                             _soc_cmd = [
                                 py_bin,
@@ -6215,18 +6422,22 @@ def _run_autonomous_replenish_locked(
                         and wave_idx == 1
                     ):
                         fg_roi_skip = _skip_roi_deprioritized("follower_graph")
+                        fg_can_run = (
+                            (paid_cli_discovery_allowed and (treg_ready or not is_real_subprocess_runner))
+                            or (monid_paid_allowed and monid_ready)
+                        )
                         if fg_roi_skip:
                             pass
                         elif skip_inline_fg:
                             _add_reason("skipped_inline_follower_graph_async_timer")
-                        elif not paid_cli_discovery_allowed:
+                        elif not paid_cli_discovery_allowed and not (monid_paid_allowed and monid_ready):
                             _add_reason("budget_guard_skipped:follower_graph")
-                        elif treg_ready or not is_real_subprocess_runner:
+                        elif fg_can_run:
                             fg_cfg = eff_cfg.get("follower_graph") if isinstance(eff_cfg.get("follower_graph"), Mapping) else {}
                             raw_fg_budget = fg_cfg.get("daily_budget_usd")
                             fg_budget = 4.0 if raw_fg_budget is None else float(raw_fg_budget)
                             raw_ofm_pct = fg_cfg.get("ofm_share_pct")
-                            fg_ofm_pct = 20 if raw_ofm_pct is None else int(raw_ofm_pct)
+                            fg_ofm_pct = 0 if raw_ofm_pct is None else int(raw_ofm_pct)
                             raw_cpl = fg_cfg.get("cpl_stop_usd")
                             fg_cpl = 0.50 if raw_cpl is None else float(raw_cpl)
                             fg_runtime_sec = max(60, min(210, int(stage_timeout) - 60))

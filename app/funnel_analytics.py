@@ -2423,15 +2423,16 @@ def _recommend_source_weight(
 ) -> tuple[float, str]:
     pos_rate = (positive_replies / contacted * 100.0) if contacted > 0 else 0.0
 
-    # 1. Quarantine (0.25x): 0 positive / 0 calls / 0 won with high junk rate
+    # 1. Quarantine (0.25x): 0 positive / 0 calls / 0 won with high junk rate on >= 10 candidates
     if (
         positive_replies == 0
         and calls_booked == 0
         and won_count == 0
+        and total_candidates >= 10
         and (
             junk_rate_pct >= 30.0
             or (contacted >= 20 and junk_rate_pct >= 20.0)
-            or (total_candidates >= 10 and junk_rate_pct >= 40.0)
+            or junk_rate_pct >= 40.0
         )
     ):
         return 0.25, "quarantine"

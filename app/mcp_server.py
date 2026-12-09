@@ -54,6 +54,7 @@ from leadgen.language_router import (
     CAMPAIGN_VACANCY_RU_WA,
     CAMPAIGN_WHALES_EN_TG,
     CAMPAIGN_WHALES_EN_WA,
+    CAMPAIGN_WHALES_RU_TG,
     detect_lead_language,
     detect_lead_segment,
     find_existing_vacancy_lead_by_company,
@@ -1599,6 +1600,15 @@ def _campaign_v2_defaults_for_name(
             "daily_limit": 30,
             "steps": DEFAULT_WHALES_TG_STEPS,
         }
+    if low == CAMPAIGN_WHALES_RU_TG.lower():
+        return {
+            "segment": "whale",
+            "language": "ru",
+            "copy_profile": "whale_mass_ru",
+            "exclude_from_airtable": 0,
+            "daily_limit": 30,
+            "steps": DEFAULT_RU_EXPERTS_STEPS,
+        }
     if low == CAMPAIGN_WHALES_EN_WA.lower():
         return {
             "segment": "whale",
@@ -1925,6 +1935,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
             or raw_low in {
                 CAMPAIGN_WHALES_EN_TG.lower(),
                 CAMPAIGN_WHALES_EN_WA.lower(),
+                CAMPAIGN_WHALES_RU_TG.lower(),
                 CAMPAIGN_VACANCY_RU_TG.lower(),
                 CAMPAIGN_VACANCY_RU_WA.lower(),
                 CAMPAIGN_VACANCY_EN_TG.lower(),
@@ -2288,9 +2299,9 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
     )
     skip_v2_revshare = bool(
         primary_v2_meta["copy_profile"]
-        in ("whale_mass", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
+        in ("whale_mass", "whale_mass_ru", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
         or str((camp_dict or {}).get("copy_profile") or "")
-        in ("whale_mass", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
+        in ("whale_mass", "whale_mass_ru", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
     )
     if not is_primary_vacancy:
         raw_leads = _auto_enrich_b2b_items_with_sonnet(
@@ -3197,7 +3208,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
 
                 expected_copy_lang: str = (
                     "ru"
-                    if resolved_profile in ("vacancy_ru", "ru_expert")
+                    if resolved_profile in ("vacancy_ru", "ru_expert", "whale_mass_ru", "agency_whitelabel_ru")
                     else "ar"
                     if resolved_profile == "gcc_mena_ar"
                     else "en"
@@ -3233,7 +3244,7 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                 raw_s1_str = str(raw_s1 or "").strip()
                 whale_legacy_offer_re = re.compile(r"\b(?:rev[\s\-]?share|cpa|creatoros)\b", re.I)
                 whale_revshare_leak = (
-                    resolved_profile == "whale_mass"
+                    resolved_profile in ("whale_mass", "whale_mass_ru")
                     and bool(raw_s1_str)
                     and bool(whale_legacy_offer_re.search(raw_s1_str))
                 )

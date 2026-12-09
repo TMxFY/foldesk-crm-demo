@@ -120,13 +120,24 @@ def resolve_jobs_session_path(cfg: dict | None = None) -> str:
 
     cfg_sess = str((vac_cfg or {}).get("vps_scraper_session") or "").strip()
     if cfg_sess:
-        return os.path.expanduser(cfg_sess)
+        expanded_cfg = os.path.expanduser(cfg_sess)
+        if expanded_cfg != DEFAULT_VPS_JOBS_SESSION or os.path.exists(expanded_cfg):
+            return expanded_cfg
+
+    if os.path.exists(DEFAULT_VPS_JOBS_SESSION):
+        return DEFAULT_VPS_JOBS_SESSION
 
     if (
-        os.path.exists(DEFAULT_VPS_JOBS_SESSION)
-        or os.environ.get("CRMTG_VPS_RUNTIME") == "1"
+        os.environ.get("CRMTG_VPS_RUNTIME") == "1"
         or os.path.isdir("/opt/crmtg")
     ):
+        for vps_cand in (
+            DEFAULT_VPS_JOBS_SESSION,
+            "/opt/crmtg/data/scraper_sessions/signals_ro.session",
+            "/opt/crmtg/data/scraper_sessions/phone_checker_2.session",
+        ):
+            if os.path.exists(vps_cand):
+                return vps_cand
         return DEFAULT_VPS_JOBS_SESSION
 
     scraper_env = (os.environ.get("SCRAPER_TG_SESSION") or "").strip()

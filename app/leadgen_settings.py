@@ -155,6 +155,10 @@ DEFAULT_FOLLOWER_SEEDS_X_GLOBAL: list[str] = [
     "the5ers",
     "hyros_com",
     "heycrayo",
+    "arcads",
+    "makeugc",
+    "Creatify_AI",
+    "reelfarm",
 ]
 DEFAULT_FOLLOWER_SEEDS_IG_GLOBAL: list[str] = [
     "triplewhale",
@@ -243,7 +247,7 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
             "ats_hiring": True,
             "ph_detailed": True,
             "d2c_whatsapp": True,
-            "ofm_groups": True,
+            "ofm_groups": False,
             "facebook_groups": True,
             "meta_ads": True,
             "yc_ph": True,
@@ -256,6 +260,8 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
             "profi_ru": True,
             "kwork": True,
             "upwork": True,
+            "habr_career": True,
+            "habr_freelance": True,
             "ru_experts": False,
         },
         "tg_groups_old": ["producthunt_heroes", "id1613398776"],
@@ -356,7 +362,7 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
         "followers_per_seed_cycle": 400,
         "max_followers_per_seed_total": 2500,
         "fit_threshold": 1.5,
-        "ofm_share_pct": 20,
+        "ofm_share_pct": 0,
         "cpl_stop_usd": 0.50,
         "contactout_for_all_fit_leads": True,
         "seeds_x_gcc": list(DEFAULT_FOLLOWER_SEEDS_X_GCC),
@@ -394,6 +400,8 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
             "hh_ru": True,
             "profi_ru": True,
             "kwork": True,
+            "habr_career": True,
+            "habr_freelance": True,
             "linkedin_jobs": True,
             "upwork": True,
         },
@@ -421,6 +429,11 @@ DEFAULT_LEADGEN_CONFIG: dict[str, Any] = {
         "ig_handles": [],
         "ig_to_tg_enabled": True,
         "daily_limit": 20,
+    },
+    "treg_apollo": {
+        "enabled": True,
+        "daily_cap_usd": 3.50,
+        "max_per_run_limit": 40,
     },
     "cases_bank_md": "",
 }
@@ -950,6 +963,18 @@ def _normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
         pause = 1.5
     vac["pause_between_chats"] = max(0.0, round(pause, 2))
     merged["vacancies"] = vac
+
+    raw_apollo = merged.get("treg_apollo") if isinstance(merged.get("treg_apollo"), dict) else {}
+    def_apollo = DEFAULT_LEADGEN_CONFIG["treg_apollo"]
+    merged["treg_apollo"] = {
+        "enabled": bool(raw_apollo.get("enabled", def_apollo["enabled"])),
+        "daily_cap_usd": _parse_non_neg_float(
+            raw_apollo.get("daily_cap_usd"), def_apollo["daily_cap_usd"], "treg_apollo.daily_cap_usd"
+        ),
+        "max_per_run_limit": _parse_int_range(
+            raw_apollo.get("max_per_run_limit"), def_apollo["max_per_run_limit"], 1, 200, "treg_apollo.max_per_run_limit"
+        ),
+    }
 
     if not merged.get("cases_bank_md"):
         merged["cases_bank_md"] = _read_cases_bank()
@@ -1506,7 +1531,7 @@ def build_segment_campaign_targets(
     b2b_quota = max(0, min(500, int(b2b.get("campaign_daily_limit") or 30)))
     b2b_enabled_sources = [
         k for k, v in (b2b.get("sources") or {}).items()
-        if v and k not in ("ofm_groups", "ru_experts", "hh_ru", "profi_ru", "kwork", "upwork")
+        if v and k not in ("ofm_groups", "ru_experts", "hh_ru", "profi_ru", "kwork", "upwork", "habr_career", "habr_freelance")
     ]
     wa_daily_lim = min(b2b_daily_lim, DEFAULT_WA_DAILY_LIMIT)
 
@@ -2581,7 +2606,6 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
             sniper_lead_violation_reason,
         )
         import leadgen.crm_mcp_push as _crm_mcp_push
-        from leadgen.lead_market import market_of
         from leadgen.supply_side import (
             NON_BUYER_ROLES,
             has_insufficient_product_info,
@@ -2764,8 +2788,6 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
                 name_s = str(cand.get("name") or cand.get("company") or cand.get("project") or "")
                 angle_s = str(cand.get("their_angle") or cand.get("what_they_do") or cand.get("bio") or "")
                 site_s = str(cand.get("project_url") or "")
-                if market_of(site_s, f"{name_s} {angle_s}") == "ru":
-                    continue
                 blob = "\n".join(
                     str(x)
                     for x in (

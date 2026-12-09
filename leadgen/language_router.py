@@ -12,6 +12,7 @@ LeadLanguage = Literal["ru", "en", "ar"]
 
 CAMPAIGN_WHALES_EN_TG = "Whales EN — TG"
 CAMPAIGN_WHALES_EN_WA = "Whales EN — WA"
+CAMPAIGN_WHALES_RU_TG = "Whales RU — TG"
 CAMPAIGN_VACANCY_RU_TG = "Client Reels & Вакансии RU — TG"
 CAMPAIGN_VACANCY_RU_WA = "Client Reels & Вакансии RU — WA"
 CAMPAIGN_VACANCY_EN_TG = "Client Reels & Вакансии EN — TG"
@@ -135,6 +136,11 @@ _RU_EXACT_SOURCES: frozenset[str] = frozenset(
         "profi",
         "kwork",
         "kwork.ru",
+        "habr_career",
+        "habr_freelance",
+        "habr.com",
+        "career.habr.com",
+        "freelance.habr.com",
         "ru_experts",
         "ru_expert",
         "tg_jobs_ru",
@@ -151,6 +157,9 @@ _RU_SOURCE_PREFIXES: tuple[str, ...] = (
     "profi_ru",
     "profi.ru",
     "kwork",
+    "habr_career",
+    "habr_freelance",
+    "habr.",
     "ru_expert",
     "tg_jobs_ru",
     "vacancies_ru",
@@ -168,6 +177,11 @@ _VACANCY_EXACT_SOURCES: frozenset[str] = frozenset(
         "profi",
         "kwork",
         "kwork.ru",
+        "habr_career",
+        "habr_freelance",
+        "habr.com",
+        "career.habr.com",
+        "freelance.habr.com",
         "upwork",
         "linkedin_jobs",
         "tg_jobs",
@@ -187,6 +201,9 @@ _VACANCY_SOURCE_PREFIXES: tuple[str, ...] = (
     "profi_ru",
     "profi.ru",
     "kwork",
+    "habr_career",
+    "habr_freelance",
+    "habr.",
     "upwork",
     "linkedin_jobs",
     "tg_jobs",
@@ -531,14 +548,16 @@ def resolve_target_campaign(
     if seg == "gcc_mena" or lang == "ar":
         return CAMPAIGN_GCC_MENA_WA if prov == "whatsapp" else CAMPAIGN_GCC_MENA_TG
     if seg == "whale":
-        return CAMPAIGN_WHALES_EN_WA if prov == "whatsapp" else CAMPAIGN_WHALES_EN_TG
+        if prov == "whatsapp":
+            return CAMPAIGN_WHALES_EN_WA
+        return CAMPAIGN_WHALES_RU_TG if lang == "ru" else CAMPAIGN_WHALES_EN_TG
     if seg in {"vacancy", "client_reels"}:
         if lang == "ru":
             return CAMPAIGN_VACANCY_RU_WA if prov == "whatsapp" else CAMPAIGN_VACANCY_RU_TG
         return CAMPAIGN_WHALES_EN_WA if prov == "whatsapp" else CAMPAIGN_VACANCY_EN_TG
 
     if lang == "ru":
-        return CAMPAIGN_VACANCY_RU_WA if prov == "whatsapp" else CAMPAIGN_VACANCY_RU_TG
+        return CAMPAIGN_VACANCY_RU_WA if prov == "whatsapp" else CAMPAIGN_WHALES_RU_TG
 
     cfg_key = "target_campaign_wa" if prov == "whatsapp" else "target_campaign_tg"
     configured = _cfg_nested_str(cfg, "b2b", cfg_key)
@@ -703,6 +722,7 @@ __all__ = [
     "CAMPAIGN_VACANCY_RU_WA",
     "CAMPAIGN_WHALES_EN_TG",
     "CAMPAIGN_WHALES_EN_WA",
+    "CAMPAIGN_WHALES_RU_TG",
     "EXPLICIT_SEGMENTS",
     "LeadLanguage",
     "LeadRoute",

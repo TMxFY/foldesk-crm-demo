@@ -95,7 +95,10 @@ VALID_AUDIENCES = frozenset({"buyers", "students", "users", "players", "listener
 SUPPORTED_COPY_PROFILES = frozenset(
     {
         "whale_mass",
+        "whale_mass_ru",
         "whale_egobreak",
+        "agency_whitelabel_ru",
+        "agency_whitelabel_en",
         "vacancy_ru",
         "vacancy_en",
         "ru_expert",
@@ -115,12 +118,34 @@ PROFILE_METADATA: dict[str, dict[str, Any]] = {
         "prewarm_story": True,
         "voice_followup": False,
     },
+    "whale_mass_ru": {
+        "language": "ru",
+        "delays": (0, 48, 96),
+        "allows_step3_image": False,
+        "variant_key": "A",
+        "prewarm_story": True,
+        "voice_followup": False,
+    },
     "whale_egobreak": {
         "language": "en",
         "delays": (0, 48, 72),
         "allows_step3_image": False,
         "variant_key": "B",
         "prewarm_story": True,
+        "voice_followup": False,
+    },
+    "agency_whitelabel_ru": {
+        "language": "ru",
+        "delays": (0, 48, 96),
+        "allows_step3_image": False,
+        "prewarm_story": False,
+        "voice_followup": False,
+    },
+    "agency_whitelabel_en": {
+        "language": "en",
+        "delays": (0, 48, 96),
+        "allows_step3_image": False,
+        "prewarm_story": False,
         "voice_followup": False,
     },
     "vacancy_ru": {"language": "ru", "delays": (0, 24, 72), "allows_step3_image": False},
@@ -869,11 +894,18 @@ def resolve_copy_profile(
         "whale": "whale_mass",
         "whales": "whale_mass",
         "whale_mass": "whale_mass",
+        "whale_mass_ru": "whale_mass_ru",
+        "whales_ru": "whale_mass_ru",
+        "whale_ru": "whale_mass_ru",
         "whale_egobreak": "whale_egobreak",
         "egobreak": "whale_egobreak",
         "dre_ghost": "whale_egobreak",
         "whale_b": "whale_egobreak",
         "variant_b": "whale_egobreak",
+        "agency_whitelabel_ru": "agency_whitelabel_ru",
+        "agency_ru": "agency_whitelabel_ru",
+        "agency_whitelabel_en": "agency_whitelabel_en",
+        "agency_en": "agency_whitelabel_en",
         "vacancy_ru": "vacancy_ru",
         "client_reels_ru": "vacancy_ru",
         "vacancy_en": "vacancy_en",
@@ -892,6 +924,8 @@ def resolve_copy_profile(
     }
     if cp in aliases:
         return aliases[cp]
+    if cp == "agency_whitelabel":
+        return "agency_whitelabel_ru" if lang == "ru" else "agency_whitelabel_en"
     if cp == "gcc_mena":
         return "gcc_mena_ar" if lang == "ar" else "gcc_mena_en"
     if cp in ("vacancy", "client_reels", "vacancy_assisted"):
@@ -900,7 +934,9 @@ def resolve_copy_profile(
         raise ValueError(f"Unknown copy_profile: {copy_profile!r}")
 
     if seg in ("whale", "whales"):
-        return "whale_mass"
+        return "whale_mass_ru" if lang == "ru" else "whale_mass"
+    if seg == "agency":
+        return "agency_whitelabel_ru" if lang == "ru" else "agency_whitelabel_en"
     if seg in ("ru_expert", "ru_experts"):
         return "ru_expert"
     if seg in ("social_manual", "manual_social", "social_manual_bridge"):
@@ -913,6 +949,8 @@ def resolve_copy_profile(
         return "gcc_mena_ar" if lang == "ar" else "gcc_mena_en"
     if lang == "ar":
         return "gcc_mena_ar"
+    if lang == "ru":
+        return "whale_mass_ru"
     return default_profile
 
 
@@ -1161,6 +1199,93 @@ def _build_whale_mass_steps(
     step1 = f"Hey,\n\n{pain_para}\n\n{render_whale_offer(brand)}"
     step2 = VLAD_STEP2_TEMPLATE.format(audience=audience)
     step3 = render_whale_whatsapp_step3(brand) if provider == "whatsapp" else VLAD_STEP3_TEXT
+    return step1, step2, step3
+
+
+def _build_whale_mass_ru_steps(
+    *,
+    first_name: str,
+    brand: str,
+    niche: str,
+    group_title: str = "",
+) -> tuple[str, str, str]:
+    clean_brand = (brand or "").strip() or "ваш проект"
+    clean_group = (group_title or "").strip().lstrip("@")
+    hello = f"Привет, {first_name}!" if first_name else "Привет!"
+    if clean_group:
+        intro = f"Мы с тобой в одном чате ({clean_group}), посмотрел профиль и {clean_brand}."
+    elif niche.strip():
+        intro = f"Увидел {clean_brand} и почитал, чем вы занимаетесь."
+    else:
+        intro = f"Увидел твой проект {clean_brand}."
+    step1 = sanitize_copy_text(
+        f"{hello}\n\n"
+        f"{intro} Сейчас ручной продакшн и закупка креаторов съедают бюджет, а ролики быстро выгорают.\n\n"
+        "Мы в SoftUGC закрываем поток коротких видео под ключ на собственной сетке аккаунтов: "
+        "реалистичные AI UGC ролики без съёмок, в 13-40 раз дешевле классических клипперов и фрилансеров. "
+        "На кейсах уже дали 183.5M просмотров за 90 дней и до 1 500+ публикаций в месяц.\n\n"
+        f"Скинуть 3 демо-примера роликов, как это может работать для {clean_brand}?"
+    )
+    step2 = sanitize_copy_text(
+        "Поднимаю сообщение, чтобы не затерялось в чатах. Можем за пару дней собрать пилотную связку AI UGC + ферму "
+        f"под трафик {clean_brand} с фокусом на созвон и тест. Показать 3 свежих кейса?"
+    )
+    step3 = sanitize_copy_text(
+        f"Если тема с органическим трафиком и сеткой аккаунтов для {clean_brand} сейчас не в фокусе, не буду отвлекать. Хорошего дня!"
+    )
+    return step1, step2, step3
+
+
+def _build_agency_whitelabel_steps(
+    *,
+    lang: Literal["en", "ru"],
+    first_name: str,
+    brand: str,
+    group_title: str = "",
+) -> tuple[str, str, str]:
+    clean_group = (group_title or "").strip().lstrip("@")
+    if lang == "ru":
+        clean_brand = (brand or "").strip() or "вашего агентства"
+        hello = f"Привет, {first_name}!" if first_name else "Привет!"
+        intro = (
+            f"Мы с тобой в одном чате ({clean_group}), посмотрел ваши кейсы в {clean_brand}."
+            if clean_group
+            else f"Увидел ваш подход и проекты в {clean_brand}."
+        )
+        step1 = sanitize_copy_text(
+            f"{hello}\n\n"
+            f"{intro} У многих агентств сейчас затык с тем, чтобы давать клиентам стабильный дешёвый видео-охват без раздувания штата монтажёров.\n\n"
+            "Мы в SoftUGC делаем white-label продакшн AI UGC-роликов + даём готовую сетку аккаунтов под ваших клиентов "
+            "(опт / ретейнер под ключ, 183.5M просмотров за 90 дней, в 10-40x выгоднее ручных креаторов).\n\n"
+            "Интересно посмотреть, как встроить это в линейку ваших услуг как доп-маржу? Могу скинуть примеры и формат под агентства."
+        )
+        step2 = sanitize_copy_text(
+            "Поднимаю прошлое сообщение. Для агентств у нас есть закрытый оптовый тариф на ферму + поток AI-роликов под клиентские ниши. "
+            "Прислать 3 примера под ваших клиентов?"
+        )
+        step3 = sanitize_copy_text(
+            "Если white-label AI UGC под клиентские проекты сейчас не актуален, закрываю диалог. На связи!"
+        )
+        return step1, step2, step3
+
+    clean_brand = (brand or "").strip() or "your agency"
+    hello = f"Hey {first_name}," if first_name else "Hey,"
+    intro = (
+        f"We're in the same group ({clean_group}) and I checked out {clean_brand}."
+        if clean_group
+        else f"Came across {clean_brand} and the brands you scale."
+    )
+    step1 = sanitize_copy_text(
+        f"{hello}\n\n"
+        f"{intro} Most agencies hit a margin ceiling when scaling short-form because hiring clippers and warming accounts is slow.\n\n"
+        "We run SoftUGC and partner with agencies on a white-label basis: AI UGC production + an owned account network "
+        "for your clients at wholesale retainer pricing (183.5M views in 90 days, zero shoots).\n\n"
+        f"Want to see 3 sample reels and how our white-label setup could plug into {clean_brand}?"
+    )
+    step2 = sanitize_copy_text(
+        f"Following up briefly. Happy to share wholesale volume numbers and 3 demo reels tailored for {clean_brand}'s clients if helpful."
+    )
+    step3 = sanitize_copy_text("If white-label short-form supply isn't a priority this month, I'll leave it here.")
     return step1, step2, step3
 
 
@@ -2212,6 +2337,27 @@ WHALE_SONNET_SYSTEM_PROMPT = (
     "Return ONLY a valid JSON array: [{\"i\": 0, \"pain\": \"...\", \"pitch\": \"...\", \"audience\": \"users\"}, ...]"
 )
 
+WHALE_RU_SYSTEM_PROMPT = (
+    "Ты пишешь живое первое B2B-сообщение в Telegram от SoftUGC на естественном русском языке без канцелярита.\n"
+    "Жёсткие правила:\n"
+    "1. Строго русский язык (допустимы только SoftUGC, AI, UGC, Reels, Shorts, TikTok и ссылки), ZERO устаревших брендов, ZERO длинных тире (— и –) и двойных дефисов (--).\n"
+    "2. Если передан group_title/source_group, органично начни с общего чата («Мы с тобой в одном чате ...») и зацепись за их продукт/канал.\n"
+    "3. Оффер: своя сетка аккаунтов + AI UGC-ролики под ключ от SoftUGC, в 13-40 раз дешевле живых клипперов и фрилансеров, кейс 183.5M просмотров за 90 дней.\n"
+    "4. Закрой мягким предложением скинуть 3 демо-примера роликов под их проект.\n"
+    "Верни ТОЛЬКО JSON массив: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"buyers\"}, ...]"
+)
+
+AGENCY_WHITELABEL_RU_SYSTEM_PROMPT = (
+    "Ты пишешь B2B-сообщение владельцу маркетинг/SEO/трафик-агентства от SoftUGC про white-label партнёрство.\n"
+    "Правила: строго русский язык, ZERO длинных тире (— и –) и --, без воды. Предлагай white-label AI UGC + готовую ферму аккаунтов оптом/по ретейнеру под их клиентов.\n"
+    "Верни ТОЛЬКО JSON массив: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"buyers\"}, ...]"
+)
+
+AGENCY_WHITELABEL_EN_SYSTEM_PROMPT = (
+    "You write concise B2B cold DMs from SoftUGC to marketing/growth/SEO agency owners pitching white-label AI UGC + owned account farm at wholesale retainer pricing. English only, zero Cyrillic, zero em-dashes.\n"
+    "Return ONLY a valid JSON array: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"buyers\"}, ...]"
+)
+
 VACANCY_RU_SYSTEM_PROMPT = (
     "Ты пишешь деловой отклик на RU-вакансию / запрос роликов от лица команды SoftUGC (Тим).\n"
     "Правила:\n"
@@ -2310,6 +2456,7 @@ def _build_format_context(
         "their_angle": str(lead.get("their_angle") or lead.get("what_they_do") or ""),
         "website": str(lead.get("website") or lead.get("project_url") or lead.get("site") or ""),
         "site": str(lead.get("website") or lead.get("project_url") or lead.get("site") or ""),
+        "group_title": str(lead.get("group_title") or lead.get("source_group") or lead.get("group") or "").strip().lstrip("@"),
     }
 
 
@@ -2331,10 +2478,33 @@ def _default_steps_for_profile(
     source = str(lead.get("source") or lead.get("lead_source") or "")
     pool_usd = lead.get("pool_usd") if lead.get("pool_usd") is not None else lead.get("bounty_usd")
 
+    group_title = str(lead.get("group_title") or lead.get("source_group") or lead.get("group") or "").strip()
+
     if profile == "gcc_mena_ar":
         return _build_gcc_mena_steps(lang="ar", brand=brand, first_name=first_name, lead=lead)
     if profile == "gcc_mena_en":
         return _build_gcc_mena_steps(lang="en", brand=brand, first_name=first_name, lead=lead)
+    if profile == "whale_mass_ru":
+        return _build_whale_mass_ru_steps(
+            first_name=first_name,
+            brand=brand,
+            niche=niche,
+            group_title=group_title,
+        )
+    if profile == "agency_whitelabel_ru":
+        return _build_agency_whitelabel_steps(
+            lang="ru",
+            first_name=first_name,
+            brand=brand,
+            group_title=group_title,
+        )
+    if profile == "agency_whitelabel_en":
+        return _build_agency_whitelabel_steps(
+            lang="en",
+            first_name=first_name,
+            brand=brand,
+            group_title=group_title,
+        )
     if profile == "whale_mass":
         return _build_whale_mass_steps(
             brand=brand,
@@ -2759,7 +2929,10 @@ def _system_prompt_for_profile(
 ) -> str:
     prompt_map = {
         "whale_mass": WHALE_SONNET_SYSTEM_PROMPT,
+        "whale_mass_ru": WHALE_RU_SYSTEM_PROMPT,
         "whale_egobreak": WHALE_EGOBREAK_SYSTEM_PROMPT,
+        "agency_whitelabel_ru": AGENCY_WHITELABEL_RU_SYSTEM_PROMPT,
+        "agency_whitelabel_en": AGENCY_WHITELABEL_EN_SYSTEM_PROMPT,
         "vacancy_ru": VACANCY_RU_SYSTEM_PROMPT,
         "vacancy_en": VACANCY_EN_SYSTEM_PROMPT,
         "ru_expert": RU_EXPERT_SYSTEM_PROMPT,

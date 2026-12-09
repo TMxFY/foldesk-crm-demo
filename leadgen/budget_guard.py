@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_DAILY_CAP_USD = 5.0
 DEFAULT_LOW_BALANCE_WARN_USD = 2.0
 DEFAULT_LOW_BALANCE_STOP_USD = 0.50
+DEFAULT_APOLLO_DAILY_CAP_USD = 3.50
 _EPS = 1e-9
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -255,9 +256,9 @@ def is_provider_paid_allowed(
 ) -> bool:
     """Return True when a specific paid provider ('treg' or 'monid') has healthy balance under daily cap.
 
-    Preserves global fail-closed semantics on daily-cap breach or ANY measured low balance
-    (`bal < low_balance_stop_usd`), while preventing a transient single-provider CLI outage
-    (e.g. `monid_balance_unavailable`) from stalling healthy `treg`-only stages.
+    Isolates `treg` and `monid` balances: a low or depleted balance on one provider
+    does NOT freeze the other healthy provider, while daily-cap breaches and LLM stops
+    remain global fail-closed guards.
     """
     if state is None:
         return True
@@ -266,12 +267,6 @@ def is_provider_paid_allowed(
     if state.paid_allowed:
         return True
     if state.daily_cap_usd <= 0.0 or state.spent_usd >= state.daily_cap_usd - _EPS:
-        return False
-    # Any measured balance strictly below the low-balance stop threshold triggers a global stop.
-    if (
-        (state.treg_balance_usd is not None and state.treg_balance_usd < low_balance_stop_usd)
-        or (state.monid_balance_usd is not None and state.monid_balance_usd < low_balance_stop_usd)
-    ):
         return False
     prov = str(provider or "").strip().lower()
     if prov == "treg":
@@ -412,6 +407,28 @@ def get_daily_enrichment_spend(
     return round(float(row[0] or 0.0), 6) if row else 0.0
 
 
+def get_daily_endpoint_prefix_spend(
+    conn: sqlite3.Connection | None,
+    endpoint_prefix: str,
+    *,
+    day: str | None = None,
+) -> float:
+    """Return total recorded USD spend in `enrichment_ledger` for an endpoint prefix (e.g. `apollo.`)."""
+    if conn is None:
+        return 0.0
+    clean_prefix = str(endpoint_prefix or "").strip()
+    if not clean_prefix:
+        return 0.0
+    eff_day = _resolve_day(day)
+    ensure_enrichment_ledger_table(conn)
+    with locked_conn(conn):
+        row = conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM enrichment_ledger WHERE day = ? AND endpoint LIKE ?",
+            (eff_day, f"{clean_prefix}%"),
+        ).fetchone()
+    return round(float(row[0] or 0.0), 6) if row else 0.0
+
+
 def _kv_get(conn: sqlite3.Connection, key: str) -> str | None:
     ensure_enrichment_ledger_table(conn)
     with locked_conn(conn):
@@ -487,12 +504,18 @@ def check_and_reserve_budget(
         global_stop = _kv_get(conn, _balance_stop_kv_key(eff_day))
         if global_stop:
             other_prov = "monid" if clean_prov == "treg" else "treg"
+            low_global = global_stop.lower()
+            if low_global.startswith("llm_"):
+                return False, global_stop
             body = global_stop.split(":", 1)[1] if ":" in global_stop else global_stop
             parts = [p.strip().lower() for p in body.split(";") if p.strip()]
-            # Bypass global stop ONLY when every recorded stop reason is the other provider's transient CLI outage.
-            # Any measured low balance (`provider=$X < $Y`) keeps the global stop enforced for all providers.
-            only_other_unavailable = bool(parts) and all(p == f"{other_prov}_balance_unavailable" for p in parts)
-            if not only_other_unavailable:
+            only_other_provider = bool(parts) and all(
+                p.startswith(f"{other_prov}=")
+                or p.startswith(f"{other_prov}_")
+                or p == other_prov
+                for p in parts
+            )
+            if not only_other_provider:
                 return False, global_stop
     else:
         stop_reason = _kv_get(conn, _balance_stop_kv_key(eff_day))

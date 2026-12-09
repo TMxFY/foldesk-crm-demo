@@ -82,6 +82,30 @@ COST_BULK_ENRICH_BATCH_USD = round(COST_BULK_ENRICH_PER_PERSON_USD * BULK_ENRICH
 DEFAULT_MAX_PEOPLE_PER_COMPANY = 2
 SEEN_DAYS = 90
 DEFAULT_LIVE_RUN_SAFETY_CAP_USD = 0.50
+DEFAULT_APOLLO_DAILY_CAP_USD = 3.50
+
+
+def _resolve_apollo_daily_cap_usd(
+    cfg: Mapping[str, Any] | None = None,
+    override: float | None = None,
+) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    env_raw = os.getenv("APOLLO_DAILY_CAP_USD", "").strip()
+    if env_raw:
+        try:
+            return max(0.0, float(env_raw))
+        except ValueError:
+            pass
+    if isinstance(cfg, Mapping):
+        for sect_key, val_key in (("treg_apollo", "daily_cap_usd"), ("enrichment", "apollo_daily_cap_usd")):
+            sect = cfg.get(sect_key)
+            if isinstance(sect, Mapping) and sect.get(val_key) is not None:
+                try:
+                    return max(0.0, float(sect[val_key]))
+                except (TypeError, ValueError):
+                    pass
+    return DEFAULT_APOLLO_DAILY_CAP_USD
 
 TARGET_LPR_TITLES: tuple[str, ...] = (
     "Founder",
@@ -1593,6 +1617,9 @@ def collect_treg_apollo_leads(
     treg_fn=None,
     budget_guard_fn=None,
     cost_record_fn=None,
+    conn: sqlite3.Connection | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    apollo_daily_cap_usd: float | None = None,
 ) -> dict[str, Any]:
     """Discover B2B whale leads via pay-per-call treg Apollo search + bulk_enrich."""
     out_file = Path(output_path)
@@ -1643,8 +1670,30 @@ def collect_treg_apollo_leads(
     skipped_budget = False
 
     live_cap = float(os.getenv("TREG_APOLLO_MAX_RUN_USD", str(DEFAULT_LIVE_RUN_SAFETY_CAP_USD)) or DEFAULT_LIVE_RUN_SAFETY_CAP_USD)
+    eff_apollo_daily_cap = _resolve_apollo_daily_cap_usd(cfg=cfg, override=apollo_daily_cap_usd)
+    initial_db_apollo_spent = 0.0
+    if conn is not None:
+        try:
+            from leadgen.budget_guard import get_daily_endpoint_prefix_spend
+
+            initial_db_apollo_spent = get_daily_endpoint_prefix_spend(conn, "apollo.")
+        except Exception:
+            initial_db_apollo_spent = 0.0
+
+    def _apollo_spent_today() -> float:
+        db_spent = 0.0
+        if conn is not None:
+            try:
+                from leadgen.budget_guard import get_daily_endpoint_prefix_spend
+
+                db_spent = get_daily_endpoint_prefix_spend(conn, "apollo.")
+            except Exception:
+                db_spent = 0.0
+        return max(db_spent, initial_db_apollo_spent + total_cost_usd)
 
     def _allow_paid_call(endpoint: str, est_cost: float) -> bool:
+        if eff_apollo_daily_cap > 0 and (_apollo_spent_today() + float(est_cost)) > eff_apollo_daily_cap + 1e-9:
+            return False
         if budget_guard_fn is not None:
             return _check_budget_guard(budget_guard_fn, "treg", est_cost, endpoint=endpoint)
         if treg_fn is None and live_cap > 0 and (total_cost_usd + est_cost) > live_cap + 1e-9:
@@ -1933,6 +1982,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_paid=not bool(args.no_paid),
                 budget_guard_fn=_cli_budget_guard,
                 cost_record_fn=_cli_cost_record,
+                conn=conn,
+                cfg=cfg,
             )
     else:
         summary = collect_treg_apollo_leads(

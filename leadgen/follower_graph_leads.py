@@ -1538,7 +1538,7 @@ def collect_follower_leads(
     seeds_x_ofm: Sequence[str] | None = None,
     seeds_ig_ofm: Sequence[str] | None = None,
     budget_usd: float = 4.0,
-    ofm_share_pct: int = 20,
+    ofm_share_pct: int = 0,
     max_followers_per_seed: int = 400,
     max_followers_per_seed_total: int = 2500,
     min_followers_lead: int = 0,
@@ -1612,7 +1612,11 @@ def collect_follower_leads(
 
     caller = treg_call_fn or call_with_cost
     use_free_sft = (free_monid_fn is not None) or (treg_call_fn is None and is_monid_free_enabled())
-    treg_available = (treg_call_fn is not None) or check_treg_ready()
+    treg_env_blocked = (
+        os.environ.get("BUDGET_TREG_ALLOWED", "").strip().lower() in {"0", "false", "no"}
+        or os.environ.get("BUDGET_PAID_ALLOWED", "").strip().lower() in {"0", "false", "no"}
+    )
+    treg_available = (treg_call_fn is not None) or (check_treg_ready() and not treg_env_blocked)
     direct_jev = jev_direct_fn or _score_via_direct_typesafe
     jev_cache = _load_jev_cache(jev_cache_path) if jev_cache_path is not None else {}
     eff_freshness_cache = freshness_cache_path
@@ -2518,7 +2522,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--seeds-ig", default="")
     parser.add_argument("--seeds-ofm", default="")
     parser.add_argument("--budget-usd", type=float, default=4.0)
-    parser.add_argument("--ofm-share-pct", type=int, default=20)
+    parser.add_argument("--ofm-share-pct", type=int, default=0)
     parser.add_argument("--max-followers-per-seed", type=int, default=400)
     parser.add_argument("--max-followers-per-seed-total", type=int, default=2500)
     parser.add_argument("--min-followers-lead", type=int, default=0)

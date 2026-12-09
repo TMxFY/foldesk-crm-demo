@@ -3701,6 +3701,8 @@ def _classify_outreach_send_error(exc: Exception) -> tuple[str, str]:
     if any(
         marker in blob
         for marker in (
+            "peerflood",
+            "peer_flood",
             "frozen",
             "spambot",
             "spam-reported",
@@ -8222,6 +8224,37 @@ async def run_campaign_batch(
                                 rec["id"],
                             ),
                         )
+                        rec_lead_id = safe_int(rec.get("lead_id"))
+                        raw_phone_fb = str(rec.get("phone") or "").strip()
+                        if not raw_phone_fb and rec_lead_id is not None:
+                            try:
+                                ph_row = conn.execute(
+                                    "SELECT phone FROM leads WHERE id = ?",
+                                    (rec_lead_id,),
+                                ).fetchone()
+                                if ph_row is not None and ph_row[0]:
+                                    raw_phone_fb = str(ph_row[0]).strip()
+                            except sqlite3.Error as ph_err:
+                                logger.debug("Failed loading fallback phone for lead_id=%s: %s", rec_lead_id, ph_err)
+                        phone_digits = re.sub(r"\D+", "", raw_phone_fb)
+                        if len(phone_digits) >= 7 and rec_lead_id is not None:
+                            wa_direct_url = f"https://wa.me/{phone_digits}"
+                            try:
+                                conn.execute(
+                                    """
+                                    UPDATE leads
+                                    SET manual_action_url = ?,
+                                        updated_at = ?
+                                    WHERE id = ?
+                                      AND COALESCE(trim(manual_action_url), '') = ''
+                                    """,
+                                    (wa_direct_url, now, rec_lead_id),
+                                )
+                            except sqlite3.Error as wa_err:
+                                logger.debug("Failed updating wa.me manual_action_url for lead_id=%s: %s", rec_lead_id, wa_err)
+                        _enqueue_paid_stars_multichannel_fallback(
+                            conn, rec, stars_amount=0, now_iso=now
+                        )
                         conn.commit()
                         _release_followup_reservation(int(rec["id"]))
                     elif step_idx == 0 and recipient_excluded_accounts and not capped_only_candidates:
@@ -9651,16 +9684,20 @@ async def run_autopilot_tick(
         )
     )
     with locked_conn(conn):
-        try:
-            _set_kv(conn, "outreach_autopilot_last_tick", tick_iso)
-            conn.commit()
-        except Exception:
-            if getattr(conn, "in_transaction", False):
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-            raise
+        if hasattr(conn, "transaction"):
+            with conn.transaction():
+                _set_kv(conn, "outreach_autopilot_last_tick", tick_iso)
+        else:
+            try:
+                _set_kv(conn, "outreach_autopilot_last_tick", tick_iso)
+                conn.commit()
+            except Exception:
+                if getattr(conn, "in_transaction", False):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                raise
 
     sched = get_outreach_schedule(conn, now_dt=effective_now)
     enabled = bool(sched["autopilot_enabled"])

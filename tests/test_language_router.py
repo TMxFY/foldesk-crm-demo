@@ -12,6 +12,7 @@ from leadgen.language_router import (
     CAMPAIGN_VACANCY_RU_WA,
     CAMPAIGN_WHALES_EN_TG,
     CAMPAIGN_WHALES_EN_WA,
+    CAMPAIGN_WHALES_RU_TG,
     QUEUE_ASSISTED_JOB,
     QUEUE_MANUAL_SOCIAL,
     LeadRoute,
@@ -260,6 +261,7 @@ def test_resolve_target_campaign_matrix() -> None:
     assert resolve_target_campaign("whale", "en", "wa") == CAMPAIGN_WHALES_EN_WA
     assert resolve_target_campaign("whale", "en", "telegram") == CAMPAIGN_WHALES_EN_TG
     assert resolve_target_campaign("whale", "en", "tg") == CAMPAIGN_WHALES_EN_TG
+    assert resolve_target_campaign("whale", "ru", "telegram") == CAMPAIGN_WHALES_RU_TG
 
     for seg in ("vacancy", "client_reels"):
         assert resolve_target_campaign(seg, "ru", "whatsapp") == CAMPAIGN_VACANCY_RU_WA
@@ -273,7 +275,7 @@ def test_resolve_target_campaign_matrix() -> None:
     # Fallback b2b
     assert resolve_target_campaign("b2b", "en", "telegram") == CAMPAIGN_WHALES_EN_TG
     assert resolve_target_campaign("b2b", "en", "whatsapp") == CAMPAIGN_WHALES_EN_WA
-    assert resolve_target_campaign("b2b", "ru", "telegram") == CAMPAIGN_VACANCY_RU_TG
+    assert resolve_target_campaign("b2b", "ru", "telegram") == CAMPAIGN_WHALES_RU_TG
     assert resolve_target_campaign("b2b", "ru", "whatsapp") == CAMPAIGN_VACANCY_RU_WA
     assert (
         resolve_target_campaign(
