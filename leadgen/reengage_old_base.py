@@ -24,7 +24,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import html
+from html.parser import HTMLParser
+import inspect
 import json
 import logging
 import os
@@ -33,6 +37,7 @@ import re
 import sys
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -52,6 +57,7 @@ try:
         check_copy_language,
         sanitize_copy_text,
     )
+    from leadgen.relay_route import chat_with_model
     from leadgen.supply_side import (
         is_invalid_product_name,
         is_rejected_buyer_category,
@@ -62,6 +68,7 @@ try:
         AI_APP_SIGNAL_RE,
         ECOM_SIGNAL_RE,
         ICP_KEYWORDS,
+        LINK_RE,
         PRODUCT_BUYER_SIGNAL_RE,
         WEB3_ALIVE_SIGNAL_RE,
         _SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE,
@@ -74,6 +81,7 @@ try:
         is_match,
         score_tg_profile_signals,
     )
+    from leadgen.tg_web_client import probe_tme_handle_web
 except ImportError:
     from language_router import detect_lead_language
     from outreach_copy import (
@@ -83,6 +91,7 @@ except ImportError:
         check_copy_language,
         sanitize_copy_text,
     )
+    from relay_route import chat_with_model
     from supply_side import (
         is_invalid_product_name,
         is_rejected_buyer_category,
@@ -93,6 +102,7 @@ except ImportError:
         AI_APP_SIGNAL_RE,
         ECOM_SIGNAL_RE,
         ICP_KEYWORDS,
+        LINK_RE,
         PRODUCT_BUYER_SIGNAL_RE,
         WEB3_ALIVE_SIGNAL_RE,
         _SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE,
@@ -105,6 +115,7 @@ except ImportError:
         is_match,
         score_tg_profile_signals,
     )
+    from tg_web_client import probe_tme_handle_web
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +169,202 @@ _RATE_LIMIT_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+ANTI_NOISE_REASONS: tuple[str, ...] = (
+    "empty_no_product_context",
+    "github_pet_project",
+    "non_decision_maker",
+    "hardware_infra_b2b",
+    "invalid_tg_username",
+    "wa_only_skipped_tg",
+)
+
+_VALID_TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+_TG_HANDLE_URL_RE = re.compile(
+    r"^(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z0-9_]+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+_TG_RESERVED_URL_PATHS = frozenset({"s", "joinchat", "addstickers", "proxy", "iv", "share", "bg"})
+_USERNAME_STUBS = frozenset(
+    {
+        "linkedin",
+        "telegram",
+        "whatsapp",
+        "instagram",
+        "twitter",
+        "facebook",
+        "youtube",
+        "tiktok",
+        "github",
+        "gitlab",
+        "discord",
+        "slack",
+        "email",
+        "none",
+        "null",
+        "na",
+        "n/a",
+        "nan",
+        "nil",
+        "void",
+        "empty",
+        "unknown",
+        "undefined",
+        "anonymous",
+        "anon",
+        "confidential",
+        "test",
+        "testing",
+        "demo",
+        "sample",
+        "example",
+        "admin",
+        "administrator",
+        "support",
+        "help",
+        "info",
+        "contact",
+        "sales",
+        "user",
+        "username",
+        "handle",
+        "tg",
+        "tme",
+        "link",
+        "url",
+        "website",
+        "http",
+        "https",
+        "www",
+        "bot",
+        "channel",
+        "group",
+        "placeholder",
+        "stub",
+        "default",
+        "n_a",
+        "not_set",
+        "no_username",
+        "not_available",
+        "phone",
+    }
+)
+
+_REPO_HOSTS = frozenset({"github.com", "gitlab.com", "gist.github.com"})
+_ALNUM_RE = re.compile(r"[A-Za-z0-9А-Яа-яЁё]")
+_CYRILLIC_CHAR_RE = re.compile(r"[А-Яа-яЁё]")
+_LETTER_CHAR_RE = re.compile(r"[A-Za-zА-Яа-яЁё]")
+_RU_DOMAIN_SUFFIXES = (".ru", ".su", ".рф", ".by", ".kz", ".xn--p1ai")
+
+_GENERIC_RU_CRM_NOTE_RE = re.compile(
+    r"(?:уточнить|не\s+указан\w*|нет\s+инф\w*|нет\s+описани\w*|без\s+описани\w*|"
+    r"без\s+сайта|неизвестн\w*|проверить|потенциальн\w*|релевантн\w*|подходит|"
+    r"сделать\s+оффер|предложить|написать\s+в|лид\s+из|парсинг|контакт\s+из|"
+    r"нужен\s+трафик|нуждается\s+в\s+трафике|нужно\s+привлечение|возможно\s+.{0,25}проект|"
+    r"чем\s+занимается|без\s+продукта|детали\s+продукта|описание\s+отсутствует|пустой\s+профиль)",
+    re.IGNORECASE,
+)
+_CONCRETE_PRODUCT_NOUN_RE = re.compile(
+    r"(?:\b(?:saas|e-?com\w*|d2c|dtc|exchange|wallet|defi|web3|igaming|edtech|fintech|agenc\w*)\b|"
+    r"агентств\w*|студи[яи]|бирж\w*|платформ\w*|сервис\w*|приложени\w*|магазин\w*|бренд\w*|маркетплейс\w*|клуб\w*)",
+    re.IGNORECASE,
+)
+
+_HIRING_ROLE_PHRASE_RE = re.compile(
+    r"\b(?:hiring|looking\s+for|seeking|need|recruiting|ищем|ищу|нужен|нужна|нужны|требуется|требуются)\s+"
+    r"(?:a\s+|an\s+|senior\s+|middle\s+|junior\s+|lead\s+)?"
+    r"(?:[a-zа-яё\-/]+\s+){0,2}"
+    r"(?:pm|prodlead|product\s+managers?|project\s+managers?|full[\s-]*stack(?:\s+(?:developers?|dev|engineers?))?|fullstack|"
+    r"backend\s+(?:developers?|dev|engineers?)|frontend\s+(?:developers?|dev|engineers?)|software\s+engineers?|"
+    r"developers?|programmers?|engineers?|designers?|qa\s+engineers?|analysts?|interns?|trainees?|"
+    r"разработчик\w*|программист\w*|дизайнер\w*|аналитик\w*|стаж[её]р\w*|тестировщик\w*)\b"
+    r"(?!\s+(?:job|work|role|position|internship|gig)\b)",
+    re.IGNORECASE,
+)
+_NON_DECISION_MAKER_RE = re.compile(
+    r"(?:"
+    r"(?<!dm/)(?<!/)(?<!\d\s)(?<!\d)(?<!to\s)(?<!in\s)(?<!via\s)\bpm\b"
+    r"(?!\s+(?:me|for|open|to|if|us|please|pls|anytime)\b)(?!/)(?!\.me\b)"
+    r"|\b(?:product\s+manager|project\s+manager|prod\s*lead|prodlead|"
+    r"full[\s-]*stack(?:\s+(?:developer|dev|engineer))?|backend\s+(?:developer|dev|engineer)|"
+    r"frontend\s+(?:developer|dev|engineer)|software\s+engineer|developer|programmer|"
+    r"designer|qa\s+engineer|analyst|intern|trainee)\b|"
+    r"\b(?:разработчик(?:ом)?|программист(?:ом|ка)?|дизайнер(?:ом|ка)?|"
+    r"аналитик(?:ом)?|стаж[её]р(?:ом|ка)?|тестировщик(?:ом|ца)?)\b|"
+    r"\b(?:бизнес|системн\w+|продуктов\w+|финансов\w+|маркетингов\w+)[\s-]+аналитик\w*\b|"
+    r"\bаналитик\w*\s+данных\b)",
+    re.IGNORECASE,
+)
+_LPR_MARKER_BASE_RE = re.compile(
+    r"(?:\b(?:founder|co[\s-]?founder|cofounder|ceo|cmo|cto|coo|owner|partner|head|director|vp|chief)\b|"
+    r"\b(?:основател\w*|соосновател\w*|фаундер\w*|владел\w*|директор\w*|руководител\w*|партн[её]р\w*|хэд\w*)\b)",
+    re.IGNORECASE,
+)
+_LPR_LIID_CONTEXT_RE = re.compile(
+    r"(?:\b(?:тим[\s-]?лид\w*|продакт[\s-]?лид\w*|тех[\s-]?лид\w*|маркетинг[\s-]?лид\w*)\b|"
+    r"(?<![а-яё])лид(?:\s+(?:маркетинг\w*|продукт\w*|команд\w*|рост\w*|направлени\w*|growth|product))?\b)",
+    re.IGNORECASE,
+)
+
+_HARDWARE_INFRA_B2B_RE = re.compile(
+    r"(?:\b(?:hardware|robotics|robot|industrial\s+automation|factory\s+automation|"
+    r"ota\s+firmware|firmware|embedded(?:\s+(?:system|systems|software|linux|engineer|dev))?|"
+    r"plc|scada|iot\s+hardware|iiot|pcb|semiconductor|microcontroller|sensor\s+network|"
+    r"cnc|drone\s+hardware|industrial\s+iot|manufacturing\s+automation)\b|"
+    r"\b(?:робототехник\w*|промышленн\w*\s+автоматизац\w*|прошивк\w*|встраиваем\w*\s+систем\w*|"
+    r"аппаратн\w*\s+обеспечени\w*|плк|асу\s*тп|микроконтроллер\w*|мехатроник\w*)\b)",
+    re.IGNORECASE,
+)
+_HARDWARE_CONSUMER_SAAS_GROWTH_RE = re.compile(
+    r"(?:\b(?:b2c|consumer[\s-]+(?:app|brand|product|electronics)|mobile\s+app|ios\s+app|android\s+app|"
+    r"app\s+store|google\s+play|subscription\s+app|saas|b2b\s+saas|ai\s+app|ai\s+saas|"
+    r"ecom|e-com|ecommerce|e-commerce|d2c|dtc|shopify|wildberries|ozon|online\s+store|hardware\s+wallet|"
+    r"ugc|reels|tiktok|instagram|short[\s-]*form|paid\s+social|media\s*buy\w*|mediabuy\w*|"
+    r"performance\s+marketing|growth\s+marketing|user\s+acquisition|digital\s+marketing|"
+    r"marketing\s+agenc\w*)\b|"
+    r"\b(?:потребительск\w*\s+приложени\w*|интернет[\s-]+магазин\w*|маркетплейс\w*|селле[рр]\w*|"
+    r"маркетингов\w*\s+агентств\w*|рекламн\w*\s+агентств\w*|трафик\w*|креатив\w*)\b)",
+    re.IGNORECASE,
+)
+
+_PARKED_OR_FOR_SALE_SITE_RE = re.compile(
+    r"(?:domain\s+(?:is\s+)?for\s+sale|buy\s+this\s+domain|inquire\s+about\s+this\s+domain|"
+    r"make\s+an\s+offer\s+on\s+this\s+domain|domain\s+(?:is\s+)?parked|parked\s+free|"
+    r"parkingcrew|sedoparking|hugedomains|afternic|dan\.com|domain\s+has\s+expired|"
+    r"account\s+suspended|домен\s+прода[её]тся|купить\s+этот\s+домен|"
+    r"срок\s+регистрации\s+домена\s+ист[её]к)",
+    re.IGNORECASE,
+)
+
+
+def _load_dotenv_if_needed(env_path: Path | None = None) -> None:
+    if (os.getenv("CRMTG_E2E_SANDBOX") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    if (os.getenv("CRMTG_SKIP_DOTENV") or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    target = env_path or (WORKTREE_ROOT / ".env")
+    if not target.is_file():
+        return
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        logger.debug("Could not read dotenv %s: %s", target, exc)
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        if key:
+            os.environ.setdefault(key, val)
+
 
 def _fix_mojibake(value: Any) -> str:
     txt = str(value or "").strip()
@@ -192,11 +399,33 @@ def _clean_field(value: Any) -> str:
     return txt
 
 
+def _parse_tg_username(raw: Any) -> tuple[str, bool]:
+    """Return `(valid_normalized_username, raw_was_nonempty_input)`."""
+    raw_txt = _fix_mojibake(raw).strip()
+    if not raw_txt or raw_txt == "-":
+        return "", False
+    cand = raw_txt.lstrip("@").strip()
+    url_m = _TG_HANDLE_URL_RE.match(cand)
+    if url_m:
+        extracted = url_m.group(1).strip()
+        if extracted.casefold() in _TG_RESERVED_URL_PATHS:
+            return "", True
+        cand = extracted
+    if not cand or cand.casefold() in _USERNAME_STUBS:
+        return "", True
+    if not _VALID_TG_USERNAME_RE.fullmatch(cand):
+        return "", True
+    return cand, True
+
+
 def _normalize_username(raw: Any) -> str:
-    txt = _clean_field(raw).lstrip("@").strip()
-    if not txt or txt.casefold() in _EMPTY_STRINGS:
-        return ""
-    return txt
+    valid, _ = _parse_tg_username(raw)
+    return valid
+
+
+def _has_invalid_raw_username(rec: Mapping[str, Any]) -> bool:
+    valid, raw_provided = _parse_tg_username(rec.get("username"))
+    return raw_provided and not valid
 
 
 def _normalize_phone(raw: Any) -> str:
@@ -623,19 +852,244 @@ def classify_recipient_bucket(
     return "unread_sent_candidate", primary_dlg
 
 
+def _extract_extra_dict(rec: Mapping[str, Any]) -> dict[str, Any]:
+    raw_extra = rec.get("extra_json")
+    if isinstance(raw_extra, Mapping):
+        return dict(raw_extra)
+    if isinstance(raw_extra, str) and raw_extra.strip():
+        try:
+            parsed = json.loads(raw_extra)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except (ValueError, TypeError) as exc:
+            logger.debug("Invalid extra_json ignored: %s", exc)
+    return {}
+
+
+def _rec_field(rec: Mapping[str, Any], *keys: str) -> str:
+    extra: dict[str, Any] | None = None
+    for key in keys:
+        val = rec.get(key)
+        if val is not None and str(val).strip():
+            return _clean_field(val)
+    if "extra_json" in rec:
+        extra = _extract_extra_dict(rec)
+        for key in keys:
+            val = extra.get(key)
+            if val is not None and str(val).strip():
+                return _clean_field(val)
+    return ""
+
+
+def _effective_bio(rec: Mapping[str, Any]) -> str:
+    if "live_tg_bio" in rec:
+        return strip_broken_placeholders(rec.get("live_tg_bio"))
+    return strip_broken_placeholders(_rec_field(rec, "bio"))
+
+
+def _effective_product_desc(rec: Mapping[str, Any]) -> str:
+    return strip_broken_placeholders(
+        _rec_field(rec, "product_desc", "what_they_do", "description", "lead_description")
+    )
+
+
+def _alnum_count(text: str) -> int:
+    return len(_ALNUM_RE.findall(text or ""))
+
+
+def _is_generic_ru_crm_note(text: str) -> bool:
+    cleaned = strip_broken_placeholders(text)
+    if not cleaned:
+        return True
+    if _GENERIC_RU_CRM_NOTE_RE.search(cleaned):
+        return True
+    if _CYRILLIC_CHAR_RE.search(cleaned) and not _CONCRETE_PRODUCT_NOUN_RE.search(cleaned):
+        return True
+    return False
+
+
+def _extract_all_links(text: str) -> list[str]:
+    if not text:
+        return []
+    links = [raw.rstrip(".,;:!?)\"'>]") for raw in LINK_RE.findall(text)]
+    for tok in re.split(r"[\s,;]+", text):
+        cand = tok.strip().rstrip(".,;:!?)\"'>]")
+        if not cand or "@" in cand:
+            continue
+        low = cand.lower()
+        if any(host in low for host in _REPO_HOSTS):
+            if cand not in links:
+                links.append(cand)
+    return links
+
+
+def _extract_url_host(raw_url: str) -> str:
+    s = (raw_url or "").strip().strip("<>\"'()")
+    if not s or s.startswith("@"):
+        return ""
+    if "://" not in s:
+        s = f"https://{s}"
+    try:
+        host = (urlparse(s).hostname or "").lower().removeprefix("www.").rstrip(".")
+    except ValueError:
+        return ""
+    return host
+
+
+def _has_repo_pet_link(text: str) -> bool:
+    for link in _extract_all_links(text):
+        host = _extract_url_host(link)
+        if host in _REPO_HOSTS or host.endswith(".gitlab.com"):
+            return True
+    return False
+
+
+def _has_ru_domain(values: Sequence[str]) -> bool:
+    for val in values:
+        for tok in re.split(r"[\s,;]+", val or ""):
+            if not tok or "@" in tok and "://" not in tok:
+                continue
+            host = _extract_url_host(tok)
+            if not host:
+                continue
+            candidates = [host]
+            try:
+                candidates.append(host.encode("ascii").decode("idna").casefold())
+            except UnicodeError as exc:
+                logger.debug("IDNA host decode skipped for %s: %s", host, exc)
+            if any(cand.endswith(_RU_DOMAIN_SUFFIXES) for cand in candidates):
+                return True
+    return False
+
+
+def _has_lpr_marker(text: str, *, allow_bare_ru_liid: bool) -> bool:
+    if not text:
+        return False
+    if _LPR_MARKER_BASE_RE.search(text):
+        return True
+    if allow_bare_ru_liid:
+        return bool(_LPR_LIID_CONTEXT_RE.search(text))
+    return bool(
+        re.search(
+            r"(?:\b(?:тим[\s-]?лид\w*|продакт[\s-]?лид\w*|тех[\s-]?лид\w*|маркетинг[\s-]?лид\w*)\b|"
+            r"\bлид\s+(?:маркетинг\w*|продукт\w*|команд\w*|рост\w*|направлени\w*|growth|product)\b)",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _is_non_decision_maker_text(
+    primary_role_bio_text: str,
+    secondary_text: str = "",
+) -> bool:
+    primary_clean = (primary_role_bio_text or "").strip()
+    secondary_clean = (secondary_text or "").strip()
+    combined = f"{primary_clean}\n{secondary_clean}".strip()
+    if not combined:
+        return False
+    cleaned_combined = _HIRING_ROLE_PHRASE_RE.sub(" ", combined)
+    if not _NON_DECISION_MAKER_RE.search(cleaned_combined):
+        return False
+    has_lpr_primary = _has_lpr_marker(primary_clean, allow_bare_ru_liid=True)
+    has_lpr_secondary = _has_lpr_marker(secondary_clean, allow_bare_ru_liid=False)
+    return not (has_lpr_primary or has_lpr_secondary)
+
+
+def check_strict_anti_noise_rules(
+    rec: Mapping[str, Any],
+    *,
+    live_only_bio: str = "",
+    live_only_name: str = "",
+    check_username: bool = True,
+) -> str | None:
+    """Apply the 5 strict anti-noise rules; returns rule name or None."""
+    if check_username and _has_invalid_raw_username(rec):
+        return "invalid_tg_username"
+
+    company = strip_broken_placeholders(rec.get("company"))
+    valid_company = (
+        company
+        if (company and not is_invalid_product_name(company) and not _looks_like_any_person_name(company))
+        else ""
+    )
+    bio = strip_broken_placeholders(live_only_bio) if live_only_bio else _effective_bio(rec)
+    tg_name = strip_broken_placeholders(live_only_name or _rec_field(rec, "live_tg_name", "name"))
+    role_field = strip_broken_placeholders(_rec_field(rec, "role", "title"))
+    product_desc = _effective_product_desc(rec)
+    their_angle = strip_broken_placeholders(rec.get("their_angle"))
+    note = strip_broken_placeholders(rec.get("note") or rec.get("lead_note"))
+    category = strip_broken_placeholders(rec.get("category") or rec.get("lead_niche"))
+    site_title = strip_broken_placeholders(rec.get("live_site_title"))
+    site_desc = strip_broken_placeholders(rec.get("live_site_description"))
+    website = _clean_field(rec.get("website") or rec.get("lead_url") or rec.get("url") or rec.get("project_url") or rec.get("site"))
+
+    link_sources = "\n".join(
+        part
+        for part in (website, bio, product_desc, their_angle, note)
+        if part
+    )
+    commercial_links = extract_product_links(link_sources)
+    if _has_repo_pet_link(link_sources) and not commercial_links:
+        return "github_pet_project"
+
+    has_valid_commercial_site = bool(commercial_links)
+    is_dead_rescued_high = (
+        str(rec.get("live_site_status") or "").strip().lower() == "dead_rescued"
+        and str(_rec_field(rec, "intent_priority") or "").strip().lower() == "high"
+        and bool(extract_product_links(_clean_field(rec.get("dead_website"))))
+    )
+    meaningful_primary_len = _alnum_count(" ".join(p for p in (valid_company, bio, product_desc) if p))
+    if not has_valid_commercial_site and not is_dead_rescued_high and meaningful_primary_len < 15:
+        has_concrete_fallback = False
+        if valid_company and their_angle and not _is_generic_ru_crm_note(their_angle):
+            angle_alnum = _alnum_count(their_angle)
+            if angle_alnum >= 15 and (meaningful_primary_len + angle_alnum) >= 20:
+                has_concrete_fallback = True
+        if not has_concrete_fallback:
+            return "empty_no_product_context"
+
+    primary_lpr_text = "\n".join(
+        p for p in (role_field, tg_name, bio) if p
+    )
+    secondary_lpr_text = "\n".join(
+        p for p in (product_desc, their_angle) if p
+    )
+    if _is_non_decision_maker_text(primary_lpr_text, secondary_lpr_text):
+        return "non_decision_maker"
+
+    hardware_text = "\n".join(
+        p
+        for p in (valid_company or company, bio, product_desc, site_title, site_desc, their_angle, category, note)
+        if p
+    )
+    if _HARDWARE_INFRA_B2B_RE.search(hardware_text) and not _HARDWARE_CONSUMER_SAAS_GROWTH_RE.search(hardware_text):
+        return "hardware_infra_b2b"
+
+    return None
+
+
 def build_profile_blob(rec: Mapping[str, Any]) -> str:
     """Concatenate canonical recipient + lead profile fields for ICP filtering."""
     parts: list[str] = []
     for key in (
         "name",
+        "live_tg_name",
         "company",
         "website",
+        "live_site_title",
+        "live_site_description",
+        "bio",
+        "live_tg_bio",
+        "product_desc",
+        "what_they_do",
         "category",
         "their_angle",
         "note",
         "lead_niche",
         "lead_url",
         "lead_note",
+        "lead_description",
     ):
         val = _clean_field(rec.get(key))
         if val and val not in parts:
@@ -648,9 +1102,10 @@ def evaluate_recipient_icp(
     *,
     allow_no_site: bool = True,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Run calibrated tg_scrape_posters filter (NO typesafe_leads) + structured CRM business fit."""
+    """Run calibrated tg_scrape_posters filter (NO typesafe_leads), 5 anti-noise rules, and CRM fit."""
     profile_blob = build_profile_blob(rec)
-    role = categorize(profile_blob)
+    role_probe_blob = _HIRING_ROLE_PHRASE_RE.sub(" ", profile_blob)
+    role = categorize(role_probe_blob)
     uname = _normalize_username(rec.get("username")).lower()
     company = strip_broken_placeholders(rec.get("company"))
     category = strip_broken_placeholders(rec.get("category") or rec.get("lead_niche"))
@@ -665,18 +1120,30 @@ def evaluate_recipient_icp(
         "profile_quality_score": 0,
     }
 
+    if _has_invalid_raw_username(rec):
+        return False, "rejected_anti_noise:invalid_tg_username", meta_base
+
     if uname and uname.endswith("bot"):
         return False, "rejected_non_icp:bot_username", meta_base
 
     if not profile_blob:
-        return False, "rejected_non_icp:empty_profile", meta_base
+        return False, "rejected_anti_noise:empty_no_product_context", meta_base
 
     if is_spam_shill(profile_blob):
         return False, "rejected_non_icp:spam_shill", meta_base
 
     hard_dropped, hard_reason = is_hard_dropped_profile(profile_blob, sample="")
-    if hard_dropped:
+    if hard_dropped and hard_reason != "hard_drop:non_commercial_dev":
         return False, f"rejected_hard_drop:{hard_reason}", meta_base
+
+    anti_noise_reason = check_strict_anti_noise_rules(rec, check_username=False)
+    if anti_noise_reason:
+        return False, f"rejected_anti_noise:{anti_noise_reason}", meta_base
+
+    if hard_dropped:
+        hard_dropped_no_hire, hard_reason_no_hire = is_hard_dropped_profile(role_probe_blob, sample="")
+        if hard_dropped_no_hire:
+            return False, f"rejected_hard_drop:{hard_reason_no_hire}", meta_base
 
     if is_rejected_buyer_category(category):
         return False, "rejected_non_icp:rejected_category", meta_base
@@ -688,7 +1155,7 @@ def evaluate_recipient_icp(
         return False, "rejected_non_icp:insufficient_product_info", meta_base
 
     passed_strict = bool(
-        is_match(profile_blob, role, sample="", allow_marketing_agencies=True)
+        is_match(role_probe_blob, role, sample="", allow_marketing_agencies=True)
     )
     passed = passed_strict
     reject_reason = ""
@@ -720,7 +1187,7 @@ def evaluate_recipient_icp(
                 and not is_invalid_product_name(company)
                 and not _looks_like_any_person_name(company)
             )
-            has_structured_context = bool(their_angle or category or note)
+            has_structured_context = bool(their_angle or category or note or _effective_bio(rec) or _effective_product_desc(rec))
             has_icp_signal = bool(
                 buyer_type in {"agency", "web3", "ecom", "ai_app", "saas_b2b"}
                 or ICP_KEYWORDS.search(profile_blob)
@@ -742,15 +1209,15 @@ def evaluate_recipient_icp(
     if not passed:
         return False, reject_reason, meta_base
 
-    first_name, last_name = _split_human_name(_clean_field(rec.get("name")))
-    bio_for_score = their_angle or note or category
+    first_name, last_name = _split_human_name(_clean_field(rec.get("live_tg_name") or rec.get("name")))
+    bio_for_score = _effective_bio(rec) or their_angle or note or category
     signals = score_tg_profile_signals(
         first_name=first_name,
         last_name=last_name,
         bio=bio_for_score,
         premium=False,
     )
-    raw_name_clean = strip_broken_placeholders(rec.get("name"))
+    raw_name_clean = strip_broken_placeholders(rec.get("live_tg_name") or rec.get("name"))
     name_is_company = bool(
         company and raw_name_clean and raw_name_clean.casefold() == company.casefold()
     )
@@ -770,12 +1237,44 @@ def evaluate_recipient_icp(
 
 
 def _detect_recipient_language(rec: Mapping[str, Any]) -> str:
+    """Detect `ru` vs `en` strictly from primary identity fields (website TLD, name, company, bio, site title/desc)."""
+    website_fields = [
+        _clean_field(rec.get(k))
+        for k in ("website", "lead_url", "url", "project_url", "site")
+    ]
+    website_fields = [w for w in website_fields if w]
+    if _has_ru_domain(website_fields):
+        return "ru"
+
+    bio_primary = (
+        strip_broken_placeholders(rec.get("live_tg_bio"))
+        if "live_tg_bio" in rec
+        else strip_broken_placeholders(_rec_field(rec, "bio"))
+    )
+    if "live_tg_bio" in rec and not bio_primary:
+        bio_primary = strip_broken_placeholders(_rec_field(rec, "bio"))
+
+    primary_texts = [
+        strip_broken_placeholders(rec.get("name")),
+        strip_broken_placeholders(rec.get("live_tg_name")),
+        strip_broken_placeholders(rec.get("company")),
+        bio_primary,
+        strip_broken_placeholders(rec.get("live_site_title")),
+        strip_broken_placeholders(rec.get("live_site_description")),
+    ]
+    non_empty_primary = [t for t in primary_texts if t and _LETTER_CHAR_RE.search(t)]
+
+    if any(_CYRILLIC_CHAR_RE.search(t) for t in non_empty_primary):
+        return "ru"
+
+    has_valid_primary_site = bool(website_fields and extract_product_links("\n".join(website_fields)))
+    if non_empty_primary or has_valid_primary_site or website_fields:
+        return "en"
+
+    # Fallback to CRM notes only when ALL primary identity fields are completely empty.
     probe = {
-        "name": strip_broken_placeholders(rec.get("name")),
-        "company": strip_broken_placeholders(rec.get("company")),
-        "website": _clean_field(rec.get("website")),
-        "url": _clean_field(rec.get("lead_url")),
         "their_angle": strip_broken_placeholders(rec.get("their_angle")),
+        "our_angle": strip_broken_placeholders(rec.get("our_angle")),
         "note": strip_broken_placeholders(rec.get("note") or rec.get("lead_note")),
         "source": "",
     }
@@ -810,12 +1309,14 @@ def generate_clean_recipient_copy(
     *,
     buyer_type: str,
 ) -> dict[str, str]:
-    """Generate validated SoftUGC Step 1..3 texts without `{{...}}`, запрещённого старого бренда, or em-dashes."""
+    """Generate validated SoftUGC Step 1..3 texts without `{{...}}`, forbidden legacy brand, or em-dashes."""
     language = _detect_recipient_language(rec)
     copy_profile = _select_copy_profile(buyer_type, language)
 
+    eff_bio = _effective_bio(rec)
+    eff_name = strip_broken_placeholders(rec.get("live_tg_name") or rec.get("name"))
     clean_lead = {
-        "name": strip_broken_placeholders(rec.get("name")),
+        "name": eff_name,
         "company": strip_broken_placeholders(rec.get("company")),
         "website": _clean_field(rec.get("website") or rec.get("lead_url")),
         "category": strip_broken_placeholders(rec.get("category") or rec.get("lead_niche")),
@@ -823,6 +1324,10 @@ def generate_clean_recipient_copy(
         "our_angle": strip_broken_placeholders(rec.get("our_angle")),
         "hook": strip_broken_placeholders(rec.get("hook")),
         "note": strip_broken_placeholders(rec.get("note") or rec.get("lead_note")),
+        "bio": eff_bio,
+        "product_desc": _effective_product_desc(rec),
+        "live_site_title": strip_broken_placeholders(rec.get("live_site_title")),
+        "live_site_description": strip_broken_placeholders(rec.get("live_site_description")),
         "provider": "telegram",
         "language": language,
     }
@@ -858,6 +1363,516 @@ def generate_clean_recipient_copy(
         "clean_our_angle": clean_lead["our_angle"],
         "clean_hook": clean_lead["hook"],
         "clean_note": clean_lead["note"],
+    }
+
+
+class _SiteMetaHTMLParser(HTMLParser):
+    """Lightweight stdlib HTML parser extracting title, meta description, og tags, and visible text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_title = False
+        self._skip_depth = 0
+        self.title_parts: list[str] = []
+        self.body_parts: list[str] = []
+        self.meta_description = ""
+        self.og_title = ""
+        self.og_description = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = True
+        elif t in {"script", "style", "noscript"}:
+            self._skip_depth += 1
+        elif t == "meta":
+            attr_map = {k.lower(): (v or "") for k, v in attrs if k}
+            name_val = attr_map.get("name", "").strip().lower()
+            prop_val = attr_map.get("property", "").strip().lower()
+            content = attr_map.get("content", "").strip()
+            if not content:
+                return
+            if name_val == "description" and not self.meta_description:
+                self.meta_description = content
+            elif prop_val == "og:title" or name_val == "og:title":
+                if not self.og_title:
+                    self.og_title = content
+            elif prop_val == "og:description" or name_val == "og:description":
+                if not self.og_description:
+                    self.og_description = content
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+        elif t in {"script", "style", "noscript"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not data:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        elif self._skip_depth == 0:
+            self.body_parts.append(data)
+
+
+def _clean_html_text(raw: str) -> str:
+    txt = html.unescape(str(raw or ""))
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    return " ".join(txt.split()).strip()
+
+
+def _parse_site_metadata(html_text: str) -> tuple[str, str, str]:
+    parser = _SiteMetaHTMLParser()
+    try:
+        parser.feed(html_text or "")
+        parser.close()
+    except (ValueError, TypeError) as exc:
+        logger.debug("HTML parser fallback triggered: %s", exc)
+    title = _clean_html_text(" ".join(parser.title_parts)) or _clean_html_text(parser.og_title)
+    desc = _clean_html_text(parser.meta_description) or _clean_html_text(parser.og_description)
+    body_snippet = _clean_html_text(" ".join(parser.body_parts))[:4000]
+    return title, desc, body_snippet
+
+
+def _fetch_commercial_site(
+    url: str,
+    *,
+    timeout: float = 5.0,
+    max_redirects: int = 5,
+) -> dict[str, Any]:
+    sess = requests.Session()
+    sess.max_redirects = max_redirects
+    try:
+        resp = sess.get(
+            url,
+            timeout=timeout,
+            allow_redirects=True,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        )
+        return {
+            "status_code": int(resp.status_code),
+            "text": resp.text or "",
+            "url": str(resp.url or url),
+        }
+    except (requests.RequestException, ValueError) as exc:
+        logger.debug("Commercial site fetch failed for %s: %s", url, exc)
+        return {"status_code": 0, "text": "", "url": url, "error": str(exc)[:200]}
+    finally:
+        sess.close()
+
+
+def _normalize_site_fetch_result(raw_resp: Any, fallback_url: str) -> dict[str, Any]:
+    if raw_resp is None:
+        return {"status_code": 0, "text": "", "title": "", "description": "", "url": fallback_url}
+    if isinstance(raw_resp, str):
+        return {"status_code": 200 if raw_resp.strip() else 0, "text": raw_resp, "title": "", "description": "", "url": fallback_url}
+    if isinstance(raw_resp, tuple) and len(raw_resp) >= 2:
+        return {
+            "status_code": int(raw_resp[0] or 0),
+            "text": str(raw_resp[1] or ""),
+            "title": "",
+            "description": "",
+            "url": fallback_url,
+        }
+    if isinstance(raw_resp, Mapping):
+        raw_status = raw_resp.get("status_code")
+        if raw_status is None:
+            raw_status = raw_resp.get("status")
+        body_txt = str(raw_resp.get("text") or raw_resp.get("html") or raw_resp.get("body") or "")
+        explicit_title = _clean_html_text(str(raw_resp.get("title") or ""))
+        explicit_desc = _clean_html_text(str(raw_resp.get("description") or raw_resp.get("meta_description") or ""))
+        if raw_status is None:
+            status = 200 if (body_txt.strip() or explicit_title) else 0
+        else:
+            status = int(raw_status)
+        return {
+            "status_code": status,
+            "text": body_txt,
+            "title": explicit_title,
+            "description": explicit_desc,
+            "url": str(raw_resp.get("url") or fallback_url),
+        }
+    status = int(getattr(raw_resp, "status_code", 0) or 0)
+    body_txt = str(getattr(raw_resp, "text", "") or "")
+    return {
+        "status_code": status,
+        "text": body_txt,
+        "title": "",
+        "description": "",
+        "url": str(getattr(raw_resp, "url", fallback_url) or fallback_url),
+    }
+
+
+def _verify_single_candidate_live(
+    item: Mapping[str, Any],
+    rec: Mapping[str, Any],
+    *,
+    tme_probe_fn: Callable[[str], Mapping[str, Any]],
+    site_fetch_fn: Callable[[str], Any],
+    allow_no_site: bool,
+) -> dict[str, Any]:
+    """Verify TG handle & commercial website live, re-run anti-noise/hard-drop, and re-evaluate language."""
+    updated_rec = dict(rec)
+    uname = _normalize_username(item.get("username") or rec.get("username"))
+    intent_priority = str(_rec_field(updated_rec, "intent_priority") or "").strip().lower()
+
+    tg_checked = False
+    site_checked = False
+    live_tg_bio = ""
+    live_tg_name = ""
+
+    if uname:
+        tg_checked = True
+        try:
+            probe = dict(tme_probe_fn(uname) or {})
+        except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
+            logger.debug("probe_tme_handle_web error for %s: %s", uname, exc)
+            probe = {"handle": uname, "kind": "unknown", "title": "", "bio": ""}
+        kind = str(probe.get("kind") or "unknown").strip().lower()
+        if kind in ("missing", "not_found", "deleted", "bot", "channel"):
+            norm_kind = "missing" if kind in ("not_found", "deleted") else kind
+            return {
+                "ok": False,
+                "stage": "live_tg",
+                "tg_kind": norm_kind,
+                "reason": f"rejected_live_tg:{norm_kind}",
+                "tg_checked": tg_checked,
+                "site_checked": site_checked,
+            }
+        if kind == "user":
+            live_tg_bio = strip_broken_placeholders(probe.get("bio"))
+            live_tg_name = strip_broken_placeholders(probe.get("title") or probe.get("name"))
+            updated_rec["live_tg_bio"] = live_tg_bio
+            updated_rec["live_tg_name"] = live_tg_name
+            fresh_blob = "\n".join(p for p in (live_tg_name, live_tg_bio) if p)
+            if fresh_blob:
+                if is_spam_shill(fresh_blob):
+                    return {
+                        "ok": False,
+                        "stage": "live_tg_hard_drop",
+                        "reason": "rejected_hard_drop:spam_shill",
+                        "tg_checked": tg_checked,
+                        "site_checked": site_checked,
+                    }
+                hard_dropped, hard_reason = is_hard_dropped_profile(fresh_blob, sample="")
+                if hard_dropped and hard_reason != "hard_drop:non_commercial_dev":
+                    return {
+                        "ok": False,
+                        "stage": "live_tg_hard_drop",
+                        "reason": f"rejected_hard_drop:{hard_reason}",
+                        "tg_checked": tg_checked,
+                        "site_checked": site_checked,
+                    }
+                if _is_non_decision_maker_text(fresh_blob, ""):
+                    return {
+                        "ok": False,
+                        "stage": "live_tg_anti_noise",
+                        "anti_noise_key": "non_decision_maker",
+                        "reason": "rejected_anti_noise:non_decision_maker",
+                        "tg_checked": tg_checked,
+                        "site_checked": site_checked,
+                    }
+
+    raw_site = _clean_field(
+        updated_rec.get("website")
+        or updated_rec.get("lead_url")
+        or updated_rec.get("url")
+        or updated_rec.get("project_url")
+        or updated_rec.get("site")
+    )
+    commercial_links = extract_product_links(raw_site) if raw_site else []
+    live_site_title = ""
+    live_site_description = ""
+    live_site_status: int | str | None = None
+    dead_website = ""
+
+    if commercial_links:
+        site_checked = True
+        target_url = commercial_links[0]
+        if "://" not in target_url:
+            target_url = f"https://{target_url}"
+        try:
+            raw_fetch = site_fetch_fn(target_url)
+        except (requests.RequestException, ValueError, RuntimeError, OSError) as exc:
+            logger.debug("site_fetch_fn error for %s: %s", target_url, exc)
+            raw_fetch = {"status_code": 0, "text": ""}
+        fetched = _normalize_site_fetch_result(raw_fetch, target_url)
+        live_site_status = int(fetched["status_code"])
+        parsed_title, parsed_desc, body_snippet = _parse_site_metadata(fetched["text"])
+        live_site_title = fetched["title"] or parsed_title
+        live_site_description = fetched["description"] or parsed_desc
+        updated_rec["live_site_title"] = live_site_title
+        updated_rec["live_site_description"] = live_site_description
+        updated_rec["live_site_status"] = live_site_status
+
+        parked_blob = "\n".join(
+            p for p in (live_site_title, live_site_description, body_snippet) if p
+        )
+        is_parked = bool(parked_blob and _PARKED_OR_FOR_SALE_SITE_RE.search(parked_blob))
+        site_ok = (200 <= live_site_status < 400) and not is_parked
+        if not site_ok:
+            if intent_priority != "high":
+                if is_parked:
+                    site_fail_reason = "rejected_live_site:parked_or_for_sale"
+                elif live_site_status == 0:
+                    site_fail_reason = "rejected_live_site:unreachable"
+                else:
+                    site_fail_reason = f"rejected_live_site:http_{live_site_status}"
+                return {
+                    "ok": False,
+                    "stage": "live_site",
+                    "reason": site_fail_reason,
+                    "tg_checked": tg_checked,
+                    "site_checked": site_checked,
+                }
+            live_site_title = ""
+            live_site_description = ""
+            live_site_status = "dead_rescued"
+            dead_website = str(updated_rec.get("website") or raw_site or "")
+            updated_rec["dead_website"] = dead_website
+            updated_rec["website"] = ""
+            for url_key in ("lead_url", "url", "project_url", "site"):
+                if updated_rec.get(url_key):
+                    updated_rec[url_key] = ""
+            updated_rec["live_site_title"] = ""
+            updated_rec["live_site_description"] = ""
+            updated_rec["live_site_status"] = "dead_rescued"
+
+    ok_icp, icp_reason, icp_meta = evaluate_recipient_icp(
+        updated_rec, allow_no_site=allow_no_site
+    )
+    if not ok_icp:
+        stage = "live_tg_hard_drop" if icp_reason.startswith("rejected_hard_drop:") else "live_tg_anti_noise"
+        anti_key = (
+            icp_reason.split(":", 1)[1]
+            if icp_reason.startswith("rejected_anti_noise:")
+            else None
+        )
+        return {
+            "ok": False,
+            "stage": stage,
+            "anti_noise_key": anti_key,
+            "reason": icp_reason,
+            "tg_checked": tg_checked,
+            "site_checked": site_checked,
+        }
+
+    return {
+        "ok": True,
+        "updated_rec": updated_rec,
+        "icp_meta": icp_meta,
+        "live_tg_bio": live_tg_bio,
+        "live_tg_name": live_tg_name,
+        "live_site_title": live_site_title,
+        "live_site_description": live_site_description,
+        "live_site_status": live_site_status,
+        "dead_website": dead_website,
+        "tg_checked": tg_checked,
+        "site_checked": site_checked,
+    }
+
+
+def _invoke_llm_fn(
+    llm_fn: Callable[..., Any] | None,
+    messages: list[dict[str, str]],
+) -> tuple[str, str]:
+    if llm_fn is None:
+        return chat_with_model(
+            messages, max_tokens=320, temperature=0.45, timeout=30
+        )
+    sig = inspect.signature(llm_fn)
+    params = sig.parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "max_tokens" in params:
+        kwargs["max_tokens"] = 320
+    if accepts_kwargs or "temperature" in params:
+        kwargs["temperature"] = 0.45
+    if accepts_kwargs or "timeout" in params:
+        kwargs["timeout"] = 30
+    res = llm_fn(messages, **kwargs)
+    if isinstance(res, tuple):
+        content = str(res[0] or "") if len(res) >= 1 else ""
+        model_used = str(res[1] or "custom") if len(res) >= 2 else "custom"
+        return content, model_used
+    if isinstance(res, Mapping):
+        content = str(res.get("content") or res.get("text") or res.get("step1_text") or "")
+        model_used = str(res.get("model") or "custom")
+        return content, model_used
+    return str(res or ""), "custom"
+
+
+def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]:
+    language = "ru" if item.get("language") == "ru" else "en"
+    buyer_type = str(item.get("buyer_type") or "buyer")
+    raw_name = str(item.get("live_tg_name") or item.get("name") or "").strip()
+    first_name, _ = _split_human_name(raw_name)
+    if not first_name or not _looks_like_any_person_name(first_name):
+        first_name = ""
+    company = str(item.get("company") or "").strip()
+    website = str(item.get("website") or "").strip()
+    live_site_title = str(item.get("live_site_title") or "").strip()
+    live_site_desc = str(item.get("live_site_description") or "").strip()
+    live_tg_bio = str(item.get("live_tg_bio") or item.get("bio") or "").strip()
+    product_desc = str(item.get("product_desc") or "").strip()
+    their_angle = str(item.get("their_angle") or "").strip()
+
+    if buyer_type == "agency":
+        softugc_pitch = (
+            "SoftUGC white-label AI UGC & organic short-form video engine "
+            "(183.5M organic views over 90 days across US/EU consumer apps & ecom, "
+            "letting agencies resell creator-free reels capacity with healthy margin)"
+        )
+    else:
+        softugc_pitch = (
+            "SoftUGC organic AI short-form distribution engine on owned account networks "
+            "(183.5M organic short-form views over 90 days across US/EU consumer apps & ecom, "
+            "no manual shoots, 13-40x cheaper than standard clippers)"
+        )
+
+    lang_instruction = (
+        "Write strictly in natural, sharp Russian (ru)."
+        if language == "ru"
+        else "Write strictly in natural, sharp English (en)."
+    )
+    sys_prompt = (
+        "You write ultra-concise, high-signal B2B Telegram outreach messages for SoftUGC.\n"
+        f"{lang_instruction}\n"
+        "Requirements:\n"
+        "- Write 3 to 4 crisp, human sentences.\n"
+        "- Total length MUST be strictly between 110 and 560 characters.\n"
+        "- Reference concrete real facts from the prospect's site title/description, TG bio, company, or product.\n"
+        "- Connect cleanly to SoftUGC (183.5M organic short-form views over 90 days across US/EU consumer apps & ecom"
+        + ("; white-label UGC engine for client retainers" if buyer_type == "agency" else "")
+        + ").\n"
+        "- End with a soft, low-friction CTA question (e.g. offering 3 demo reels tailored to their brand).\n"
+        "- FORBIDDEN: cliché openers ('I hope this finds you well', 'I hope you are doing great', 'My name is...', "
+        "'Меня зовут... я из компании...', 'Доброго времени суток', 'just checking in', 'sorry to bother').\n"
+        "- FORBIDDEN characters/tokens: em-dash '—', double-hyphen '--', braces '{{' or '}}', or any legacy brand name.\n"
+        "- Output ONLY the message text with no quotes, markdown, or explanation."
+    )
+    context_payload = {
+        "target_language": language,
+        "buyer_type": buyer_type,
+        "first_name": first_name,
+        "company": company,
+        "website": website,
+        "live_site_title": live_site_title,
+        "live_site_description": live_site_desc,
+        "live_tg_bio": live_tg_bio,
+        "product_desc": product_desc,
+        "notes_hint": their_angle if not _is_generic_ru_crm_note(their_angle) else "",
+        "softugc_offer": softugc_pitch,
+    }
+    return [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": json.dumps(context_payload, ensure_ascii=False)},
+    ]
+
+
+def _strip_llm_wrapping(raw_text: str) -> str:
+    txt = str(raw_text or "").strip()
+    if txt.startswith("```") and txt.endswith("```"):
+        lines = txt.splitlines()
+        if len(lines) >= 3:
+            txt = "\n".join(lines[1:-1]).strip()
+    if len(txt) >= 2 and txt[0] == txt[-1] and txt[0] in ('"', "'"):
+        txt = txt[1:-1].strip()
+    return txt
+
+
+def _validate_llm_personalized_step1(
+    raw_text: str,
+    *,
+    expected_language: str,
+) -> tuple[bool, str, str]:
+    txt = _strip_llm_wrapping(raw_text)
+    if not txt:
+        return False, "empty output", ""
+    if _LEGACY_BRAND_RE.search(txt):
+        return False, "contains forbidden legacy brand", txt
+    if "—" in txt or "--" in txt:
+        return False, "contains forbidden dash ('—' or '--')", txt
+    if "{{" in txt or "}}" in txt:
+        return False, "contains unrendered placeholder braces '{{'", txt
+    if _INSUFFICIENT_INFO_RE.search(txt):
+        return False, "contains insufficient info refusal", txt
+    if len(txt) < 110 or len(txt) > 560:
+        return False, f"length {len(txt)} must be within 110..560 chars", txt
+    ok_lang, lang_reason = check_copy_language(txt, expected_language)  # type: ignore[arg-type]
+    if not ok_lang:
+        return False, f"language check failed ({expected_language}): {lang_reason}", txt
+    return True, "", txt
+
+
+def _personalize_single_candidate_llm(
+    item: Mapping[str, Any],
+    *,
+    llm_fn: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Run LLM personalization with strict validator and 1 retry (max_attempts=2)."""
+    language = "ru" if item.get("language") == "ru" else "en"
+    messages = _build_personalize_messages(item)
+    last_reason = ""
+    model_used = ""
+
+    for attempt in range(1, 3):
+        try:
+            raw_out, model_used = _invoke_llm_fn(llm_fn, list(messages))
+        except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
+            last_reason = f"llm_error:{exc}"
+            logger.warning(
+                "LLM personalize attempt %d failed for recipient=%s: %s",
+                attempt,
+                item.get("recipient_id"),
+                exc,
+            )
+            if attempt == 1:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Previous attempt failed ({last_reason}). "
+                            "Output strictly the clean personalized outreach message (110-560 chars)."
+                        ),
+                    }
+                )
+            continue
+
+        ok_valid, reason, clean_txt = _validate_llm_personalized_step1(
+            raw_out, expected_language=language
+        )
+        if ok_valid:
+            return {
+                "ok": True,
+                "step1_text": clean_txt,
+                "model": model_used,
+                "attempts": attempt,
+            }
+        last_reason = reason
+        if attempt == 1:
+            messages.append({"role": "assistant", "content": raw_out})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Validation failed: {reason}. Rewrite strictly fixing that issue: "
+                        f"length 110-560 chars, language={language}, ZERO '—', ZERO '--', "
+                        "ZERO '{{', and NO forbidden old brand name. Output ONLY the message text."
+                    ),
+                }
+            )
+
+    return {
+        "ok": False,
+        "reason": last_reason or "validation_failed",
+        "model": model_used,
+        "attempts": 2,
     }
 
 
@@ -902,11 +1917,20 @@ def _select_preview_samples(
                         "campaign_id": int(pick["campaign_id"]),
                         "bucket": pick["bucket"],
                         "username": pick["username"],
+                        "name": pick.get("name") or "",
                         "company": pick["company"],
+                        "website": pick.get("website") or "",
                         "language": pick["language"],
                         "buyer_type": pick["buyer_type"],
                         "copy_profile": pick["copy_profile"],
                         "tier": pick["tier"],
+                        "personalization_source": pick.get("personalization_source", "deterministic"),
+                        "llm_model": pick.get("llm_model") or "",
+                        "live_tg_bio": pick.get("live_tg_bio") or "",
+                        "live_tg_name": pick.get("live_tg_name") or "",
+                        "live_site_title": pick.get("live_site_title") or "",
+                        "live_site_description": pick.get("live_site_description") or "",
+                        "live_site_status": pick.get("live_site_status"),
                         "step1_text": pick["step1_text"],
                         "step2_text": pick["step2_text"],
                     }
@@ -1022,6 +2046,106 @@ def _load_existing_campaign_identities(
     return unames, lead_ids, tg_uids, phones
 
 
+def _load_existing_campaign_recipients_map(
+    conn: Any, campaign_id: int
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[int, dict[str, Any]],
+    dict[int, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    by_u: dict[str, dict[str, Any]] = {}
+    by_l: dict[int, dict[str, Any]] = {}
+    by_t: dict[int, dict[str, Any]] = {}
+    by_p: dict[str, dict[str, Any]] = {}
+    for r in conn.execute(
+        """
+        SELECT id, username, lead_id, telegram_user_id, phone,
+               current_step, status, step1_text, extra_json
+        FROM campaign_recipients
+        WHERE campaign_id = ?
+        """,
+        (int(campaign_id),),
+    ).fetchall():
+        row_d = as_dict(r)
+        uname, lid, tg_uid, ph = _identity_keys(
+            username=row_d.get("username"),
+            lead_id=row_d.get("lead_id"),
+            telegram_user_id=row_d.get("telegram_user_id"),
+            phone=row_d.get("phone"),
+        )
+        if uname and uname not in by_u:
+            by_u[uname] = row_d
+        if lid is not None and lid not in by_l:
+            by_l[lid] = row_d
+        if tg_uid is not None and tg_uid not in by_t:
+            by_t[tg_uid] = row_d
+        if ph and ph not in by_p:
+            by_p[ph] = row_d
+    return by_u, by_l, by_t, by_p
+
+
+def _load_peer_profile_bios(conn: Any) -> tuple[dict[int, str], dict[str, str]]:
+    by_peer_id: dict[int, str] = {}
+    by_uname: dict[str, str] = {}
+    has_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_profiles'"
+    ).fetchone()
+    if has_tbl is None:
+        return by_peer_id, by_uname
+    pp_cols = _table_columns(conn, "peer_profiles")
+    if "bio" not in pp_cols:
+        return by_peer_id, by_uname
+    for row in conn.execute(
+        "SELECT peer_id, username, bio FROM peer_profiles WHERE bio IS NOT NULL AND trim(bio) != ''"
+    ).fetchall():
+        bio_val = _clean_field(row["bio"])
+        if not bio_val:
+            continue
+        pid = safe_int(row["peer_id"])
+        if pid is not None and pid > 0 and pid not in by_peer_id:
+            by_peer_id[pid] = bio_val
+        uname = _normalize_username(row["username"]).lower()
+        if uname and uname not in by_uname:
+            by_uname[uname] = bio_val
+    return by_peer_id, by_uname
+
+
+def _enrich_recipient_dict(
+    rec: dict[str, Any],
+    *,
+    peer_bios_by_id: Mapping[int, str],
+    peer_bios_by_uname: Mapping[str, str],
+) -> dict[str, Any]:
+    extra = _extract_extra_dict(rec)
+    for key in (
+        "bio",
+        "product_desc",
+        "what_they_do",
+        "role",
+        "title",
+        "intent_priority",
+        "live_tg_bio",
+        "live_tg_name",
+        "live_site_title",
+        "live_site_description",
+        "live_site_status",
+    ):
+        cur = rec.get(key)
+        if (cur is None or not str(cur).strip()) and key in extra and extra[key] not in (None, ""):
+            rec[key] = extra[key]
+    if not str(rec.get("bio") or "").strip():
+        tg_uid = safe_int(rec.get("telegram_user_id"))
+        uname = _normalize_username(rec.get("username")).lower()
+        bio_hit = (
+            (peer_bios_by_id.get(tg_uid) if tg_uid is not None else None)
+            or (peer_bios_by_uname.get(uname) if uname else None)
+        )
+        if bio_hit:
+            rec["bio"] = bio_hit
+    return rec
+
+
 def run_reengage_old_base(
     *,
     db_path: str | Path | None = None,
@@ -1037,9 +2161,17 @@ def run_reengage_old_base(
     report_out: str | Path | None = None,
     preview_limit: int = 10,
     allow_no_site: bool = True,
+    verify_live: bool = False,
+    personalize_llm: bool = False,
     http_session: requests.Session | None = None,
+    tme_probe_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    site_fetch_fn: Callable[[str], Any] | None = None,
+    llm_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Scan old non-OFM campaigns, classify 5 buckets, filter ICP, and optionally revoke/re-enroll."""
+    """Scan old non-OFM campaigns, classify 5 buckets, filter ICP/anti-noise, verify live, and optionally personalize/apply."""
+    if personalize_llm:
+        _load_dotenv_if_needed()
+
     target_cids = _parse_campaign_ids(campaign_ids)
     eff_db_path = Path(db_path) if db_path else DEFAULT_DB
     if not eff_db_path.is_file():
@@ -1126,6 +2258,7 @@ def run_reengage_old_base(
             dlg_by_phone,
             accounts_by_id,
         ) = _collect_dialog_lookup(conn)
+        peer_bios_by_id, peer_bios_by_uname = _load_peer_profile_bios(conn)
 
         rec_cols = _table_columns(conn, "campaign_recipients")
         lead_cols = _table_columns(conn, "leads")
@@ -1133,9 +2266,29 @@ def run_reengage_old_base(
         lead_niche_expr = "l.niche AS lead_niche" if "niche" in lead_cols else "NULL AS lead_niche"
         lead_url_expr = "l.url AS lead_url" if "url" in lead_cols else "NULL AS lead_url"
         lead_note_expr = "l.note AS lead_note" if "note" in lead_cols else "NULL AS lead_note"
+        lead_desc_expr = (
+            "l.description AS lead_description"
+            if "description" in lead_cols
+            else "NULL AS lead_description"
+        )
 
         bucket_totals: Counter[str] = Counter({b: 0 for b in ALL_BUCKETS})
         rejection_reasons: Counter[str] = Counter()
+        anti_noise_counters: dict[str, int] = {
+            reason: 0 for reason in ANTI_NOISE_REASONS
+        }
+        anti_noise_counters["rejected_invalid_username"] = 0
+        rejected_invalid_username = 0
+        wa_only_skipped_tg = 0
+        rejected_live_tg: dict[str, int] = {
+            "total": 0,
+            "missing": 0,
+            "bot": 0,
+            "channel": 0,
+            "post_live_hard_drop": 0,
+            "post_live_anti_noise": 0,
+        }
+        rejected_live_site = 0
         per_campaign_stats: dict[str, dict[str, Any]] = {}
 
         protected_unames: set[str] = set()
@@ -1156,13 +2309,15 @@ def run_reengage_old_base(
                 "qualified_unread": 0,
                 "qualified_never_sent": 0,
                 "rejected_hard_drop": 0,
+                "rejected_anti_noise": 0,
                 "rejected_non_icp": 0,
+                "rejected_live": 0,
             }
 
             rec_rows = conn.execute(
                 f"""
                 SELECT cr.*, {read_at_expr},
-                       {lead_niche_expr}, {lead_url_expr}, {lead_note_expr}
+                       {lead_niche_expr}, {lead_url_expr}, {lead_note_expr}, {lead_desc_expr}
                 FROM campaign_recipients cr
                 LEFT JOIN leads l ON l.id = cr.lead_id
                 WHERE cr.campaign_id = ?
@@ -1172,7 +2327,11 @@ def run_reengage_old_base(
             ).fetchall()
 
             for rr in rec_rows:
-                rec = as_dict(rr)
+                rec = _enrich_recipient_dict(
+                    as_dict(rr),
+                    peer_bios_by_id=peer_bios_by_id,
+                    peer_bios_by_uname=peer_bios_by_uname,
+                )
                 camp_stat["total_recipients"] += 1
                 matched_dlgs = _match_dialogs_for_recipient(
                     rec,
@@ -1202,28 +2361,17 @@ def run_reengage_old_base(
                         protected_phones.add(ph)
                     continue
 
-                if bucket not in ("never_sent_candidate", "unread_sent_candidate"):
-                    continue
-
-                ok_icp, icp_reason, icp_meta = evaluate_recipient_icp(
-                    rec, allow_no_site=allow_no_site
-                )
-                if not ok_icp:
-                    rejection_reasons[icp_reason] += 1
-                    if icp_reason.startswith("rejected_hard_drop:"):
-                        camp_stat["rejected_hard_drop"] += 1
-                    else:
+                if bucket == "skip_unverifiable_no_contact":
+                    if _has_invalid_raw_username(rec):
+                        rejected_invalid_username += 1
+                        anti_noise_counters["invalid_tg_username"] += 1
+                        anti_noise_counters["rejected_invalid_username"] += 1
+                        rejection_reasons["rejected_anti_noise:invalid_tg_username"] += 1
+                        camp_stat["rejected_anti_noise"] += 1
                         camp_stat["rejected_non_icp"] += 1
                     continue
 
-                try:
-                    copy_info = generate_clean_recipient_copy(
-                        rec, buyer_type=str(icp_meta["buyer_type"])
-                    )
-                except ValueError as exc:
-                    reason = f"rejected_non_icp:copy_guard_failed:{exc}"
-                    rejection_reasons[reason] += 1
-                    camp_stat["rejected_non_icp"] += 1
+                if bucket not in ("never_sent_candidate", "unread_sent_candidate"):
                     continue
 
                 clean_uname = _normalize_username(rec.get("username"))
@@ -1233,6 +2381,43 @@ def run_reengage_old_base(
                     tg_uid = None
                 lead_id = safe_int(rec.get("lead_id"))
 
+                if _has_invalid_raw_username(rec):
+                    rejected_invalid_username += 1
+                    anti_noise_counters["invalid_tg_username"] += 1
+                    anti_noise_counters["rejected_invalid_username"] += 1
+                    if clean_phone and tg_uid is None:
+                        wa_only_skipped_tg += 1
+                        anti_noise_counters["wa_only_skipped_tg"] += 1
+                    rejection_reasons["rejected_anti_noise:invalid_tg_username"] += 1
+                    camp_stat["rejected_anti_noise"] += 1
+                    camp_stat["rejected_non_icp"] += 1
+                    continue
+
+                if not clean_uname and tg_uid is None and clean_phone:
+                    wa_only_skipped_tg += 1
+                    anti_noise_counters["wa_only_skipped_tg"] += 1
+                    rejection_reasons["rejected_anti_noise:wa_only_skipped_tg"] += 1
+                    camp_stat["rejected_anti_noise"] += 1
+                    camp_stat["rejected_non_icp"] += 1
+                    continue
+
+                ok_icp, icp_reason, icp_meta = evaluate_recipient_icp(
+                    rec, allow_no_site=allow_no_site
+                )
+                if not ok_icp:
+                    rejection_reasons[icp_reason] += 1
+                    if icp_reason.startswith("rejected_hard_drop:"):
+                        camp_stat["rejected_hard_drop"] += 1
+                    elif icp_reason.startswith("rejected_anti_noise:"):
+                        key_name = icp_reason.split(":", 1)[1]
+                        if key_name in anti_noise_counters:
+                            anti_noise_counters[key_name] += 1
+                        camp_stat["rejected_anti_noise"] += 1
+                        camp_stat["rejected_non_icp"] += 1
+                    else:
+                        camp_stat["rejected_non_icp"] += 1
+                    continue
+
                 entry: dict[str, Any] = {
                     "recipient_id": int(rec["id"]),
                     "campaign_id": cid,
@@ -1241,23 +2426,26 @@ def run_reengage_old_base(
                     "telegram_user_id": tg_uid,
                     "username": clean_uname or None,
                     "phone": clean_phone or None,
-                    "name": copy_info["clean_name"],
-                    "company": copy_info["clean_company"],
-                    "website": copy_info["clean_website"],
-                    "category": copy_info["clean_category"],
-                    "their_angle": copy_info["clean_their_angle"],
-                    "our_angle": copy_info["clean_our_angle"],
-                    "hook": copy_info["clean_hook"],
-                    "note": copy_info["clean_note"],
-                    "language": copy_info["language"],
-                    "copy_profile": copy_info["copy_profile"],
+                    "name": strip_broken_placeholders(rec.get("name")),
+                    "company": strip_broken_placeholders(rec.get("company")),
+                    "website": _clean_field(rec.get("website") or rec.get("lead_url")),
+                    "category": strip_broken_placeholders(rec.get("category") or rec.get("lead_niche")),
+                    "their_angle": strip_broken_placeholders(rec.get("their_angle")),
+                    "our_angle": strip_broken_placeholders(rec.get("our_angle")),
+                    "hook": strip_broken_placeholders(rec.get("hook")),
+                    "note": strip_broken_placeholders(rec.get("note") or rec.get("lead_note")),
+                    "bio": _effective_bio(rec),
+                    "product_desc": _effective_product_desc(rec),
+                    "live_tg_bio": "",
+                    "live_tg_name": "",
+                    "live_site_title": "",
+                    "live_site_description": "",
+                    "live_site_status": None,
                     "buyer_type": icp_meta["buyer_type"],
                     "role": icp_meta["role"],
                     "tier": icp_meta["tier"],
                     "profile_quality_score": icp_meta["profile_quality_score"],
-                    "step1_text": copy_info["step1_text"],
-                    "step2_text": copy_info["step2_text"],
-                    "step3_text": copy_info["step3_text"],
+                    "_rec": rec,
                 }
 
                 if bucket == "unread_sent_candidate":
@@ -1344,8 +2532,7 @@ def run_reengage_old_base(
             per_campaign_stats[str(cid)] = camp_stat
 
         # Enforce cross-campaign protection for identities already replied/read elsewhere
-        qualified_unread_to_revoke: list[dict[str, Any]] = []
-        qualified_never_sent: list[dict[str, Any]] = []
+        cross_filtered_candidates: list[dict[str, Any]] = []
         for item in raw_qualified_candidates:
             uname, lid, tg_uid, ph = _identity_keys(
                 username=item.get("username"),
@@ -1369,6 +2556,174 @@ def run_reengage_old_base(
                         0, cstat["qualified_never_sent"] - 1
                     )
                 continue
+            cross_filtered_candidates.append(item)
+
+        # Optional parallel live verification (t.me handle probe + commercial website fetch)
+        live_tg_checked = 0
+        live_tg_passed = 0
+        live_site_checked = 0
+        live_site_passed = 0
+
+        if verify_live and cross_filtered_candidates:
+            eff_tme_probe = tme_probe_fn or probe_tme_handle_web
+            eff_site_fetch = site_fetch_fn or _fetch_commercial_site
+            live_results: list[dict[str, Any] | None] = [None] * len(cross_filtered_candidates)
+
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                future_to_idx = {
+                    pool.submit(
+                        _verify_single_candidate_live,
+                        item,
+                        item["_rec"],
+                        tme_probe_fn=eff_tme_probe,
+                        site_fetch_fn=eff_site_fetch,
+                        allow_no_site=allow_no_site,
+                    ): idx
+                    for idx, item in enumerate(cross_filtered_candidates)
+                }
+                for fut in as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    live_results[idx] = fut.result()
+
+            verified_candidates: list[dict[str, Any]] = []
+            for item, res in zip(cross_filtered_candidates, live_results):
+                assert res is not None
+                if res.get("tg_checked"):
+                    live_tg_checked += 1
+                if res.get("site_checked"):
+                    live_site_checked += 1
+                if not res["ok"]:
+                    reason = str(res["reason"])
+                    rejection_reasons[reason] += 1
+                    cstat = per_campaign_stats[str(item["campaign_id"])]
+                    cstat["rejected_live"] += 1
+                    if item["bucket"] == "unread_sent_candidate":
+                        cstat["qualified_unread"] = max(0, cstat["qualified_unread"] - 1)
+                    else:
+                        cstat["qualified_never_sent"] = max(0, cstat["qualified_never_sent"] - 1)
+
+                    stage = res.get("stage")
+                    if stage == "live_tg":
+                        tg_kind = str(res.get("tg_kind") or "missing")
+                        rejected_live_tg["total"] += 1
+                        if tg_kind in rejected_live_tg:
+                            rejected_live_tg[tg_kind] += 1
+                        cstat["rejected_non_icp"] += 1
+                    elif stage == "live_tg_hard_drop":
+                        rejected_live_tg["total"] += 1
+                        rejected_live_tg["post_live_hard_drop"] += 1
+                        cstat["rejected_hard_drop"] += 1
+                    elif stage == "live_tg_anti_noise":
+                        rejected_live_tg["total"] += 1
+                        rejected_live_tg["post_live_anti_noise"] += 1
+                        anti_key = res.get("anti_noise_key")
+                        if anti_key and anti_key in anti_noise_counters:
+                            anti_noise_counters[anti_key] += 1
+                        cstat["rejected_anti_noise"] += 1
+                        cstat["rejected_non_icp"] += 1
+                    elif stage == "live_site":
+                        rejected_live_site += 1
+                        cstat["rejected_non_icp"] += 1
+                    else:
+                        cstat["rejected_non_icp"] += 1
+                    continue
+
+                if res.get("tg_checked"):
+                    live_tg_passed += 1
+                if res.get("site_checked"):
+                    live_site_passed += 1
+                item["_rec"] = res["updated_rec"]
+                icp_meta = res["icp_meta"]
+                item["buyer_type"] = icp_meta["buyer_type"]
+                item["role"] = icp_meta["role"]
+                item["tier"] = icp_meta["tier"]
+                item["profile_quality_score"] = icp_meta["profile_quality_score"]
+                item["live_tg_bio"] = res["live_tg_bio"]
+                item["live_tg_name"] = res["live_tg_name"]
+                item["live_site_title"] = res["live_site_title"]
+                item["live_site_description"] = res["live_site_description"]
+                item["live_site_status"] = res["live_site_status"]
+                if res.get("dead_website"):
+                    item["dead_website"] = res["dead_website"]
+                if res["live_tg_bio"]:
+                    item["bio"] = res["live_tg_bio"]
+                verified_candidates.append(item)
+        else:
+            verified_candidates = cross_filtered_candidates
+
+        # Generate validated deterministic copy (uses updated live fields & fixed _detect_recipient_language)
+        copy_ready_candidates: list[dict[str, Any]] = []
+        for item in verified_candidates:
+            rec_obj = item.pop("_rec")
+            try:
+                copy_info = generate_clean_recipient_copy(
+                    rec_obj, buyer_type=str(item["buyer_type"])
+                )
+            except ValueError as exc:
+                reason = f"rejected_non_icp:copy_guard_failed:{exc}"
+                rejection_reasons[reason] += 1
+                cstat = per_campaign_stats[str(item["campaign_id"])]
+                cstat["rejected_non_icp"] += 1
+                if item["bucket"] == "unread_sent_candidate":
+                    cstat["qualified_unread"] = max(0, cstat["qualified_unread"] - 1)
+                else:
+                    cstat["qualified_never_sent"] = max(0, cstat["qualified_never_sent"] - 1)
+                continue
+
+            item.update(
+                {
+                    "name": copy_info["clean_name"],
+                    "company": copy_info["clean_company"],
+                    "website": copy_info["clean_website"],
+                    "category": copy_info["clean_category"],
+                    "their_angle": copy_info["clean_their_angle"],
+                    "our_angle": copy_info["clean_our_angle"],
+                    "hook": copy_info["clean_hook"],
+                    "note": copy_info["clean_note"],
+                    "language": copy_info["language"],
+                    "copy_profile": copy_info["copy_profile"],
+                    "step1_text": copy_info["step1_text"],
+                    "step2_text": copy_info["step2_text"],
+                    "step3_text": copy_info["step3_text"],
+                    "personalization_source": "deterministic",
+                    "llm_model": "",
+                }
+            )
+            copy_ready_candidates.append(item)
+
+        # Optional parallel LLM deep personalization (ThreadPoolExecutor(max_workers=6))
+        personalized_llm_count = 0
+        personalized_fallback_count = 0
+        llm_retried_count = 0
+
+        if personalize_llm and copy_ready_candidates:
+            llm_results: list[dict[str, Any] | None] = [None] * len(copy_ready_candidates)
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                future_to_idx = {
+                    pool.submit(_personalize_single_candidate_llm, item, llm_fn=llm_fn): idx
+                    for idx, item in enumerate(copy_ready_candidates)
+                }
+                for fut in as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    llm_results[idx] = fut.result()
+
+            for item, p_res in zip(copy_ready_candidates, llm_results):
+                assert p_res is not None
+                if int(p_res.get("attempts") or 1) > 1:
+                    llm_retried_count += 1
+                if p_res["ok"]:
+                    item["step1_text"] = p_res["step1_text"]
+                    item["personalization_source"] = "llm"
+                    item["llm_model"] = str(p_res.get("model") or "")
+                    personalized_llm_count += 1
+                else:
+                    item["personalization_source"] = "deterministic_fallback"
+                    item["llm_fallback_reason"] = str(p_res.get("reason") or "validation_failed")
+                    personalized_fallback_count += 1
+
+        qualified_unread_to_revoke: list[dict[str, Any]] = []
+        qualified_never_sent: list[dict[str, Any]] = []
+        for item in copy_ready_candidates:
             if item["bucket"] == "unread_sent_candidate":
                 qualified_unread_to_revoke.append(item)
             else:
@@ -1406,6 +2761,8 @@ def run_reengage_old_base(
             "has_wa_fallback": sum(
                 1 for x in qualified_never_sent if x.get("wa_url")
             ),
+            "personalized_llm_count": personalized_llm_count,
+            "personalized_fallback_count": personalized_fallback_count,
         }
 
         preview_candidates = [x for x in all_qualified if x.get("enqueue", True)] or all_qualified
@@ -1420,6 +2777,7 @@ def run_reengage_old_base(
             "campaigns": {},
             "inserted_en": 0,
             "inserted_ru": 0,
+            "updated_personalized": 0,
             "skipped_duplicates": 0,
             "skipped_unrevoked": 0,
             "skipped_unread_missing_msg_ids": 0,
@@ -1573,7 +2931,7 @@ def run_reengage_old_base(
                         "name": camp_name,
                         "status": "paused",
                     }
-                    seen_u, seen_l, seen_t, seen_p = _load_existing_campaign_identities(
+                    by_u, by_l, by_t, by_p = _load_existing_campaign_recipients_map(
                         conn, target_cid
                     )
                     inserted_cnt = 0
@@ -1584,27 +2942,70 @@ def run_reengage_old_base(
                             telegram_user_id=item.get("telegram_user_id"),
                             phone=item.get("phone"),
                         )
-                        if (
-                            (uname and uname in seen_u)
-                            or (lid is not None and lid in seen_l)
-                            or (tg_uid is not None and tg_uid in seen_t)
-                            or (ph and ph in seen_p)
-                        ):
-                            apply_results["skipped_duplicates"] += 1
-                            continue
+                        existing_row = (
+                            (by_u.get(uname) if uname else None)
+                            or (by_l.get(lid) if lid is not None else None)
+                            or (by_t.get(tg_uid) if tg_uid is not None else None)
+                            or (by_p.get(ph) if ph else None)
+                        )
 
-                        extra_meta = {
+                        extra_meta: dict[str, Any] = {
                             "reengaged_from_campaign_id": int(item["campaign_id"]),
                             "reengaged_from_recipient_id": int(item["recipient_id"]),
                             "reengage_bucket": item["bucket"],
                             "buyer_type": item["buyer_type"],
                             "tier": item["tier"],
                             "copy_profile": item["copy_profile"],
+                            "personalization_source": item.get("personalization_source", "deterministic"),
                         }
+                        if item.get("llm_model"):
+                            extra_meta["llm_model"] = item["llm_model"]
+                        if item.get("live_tg_bio"):
+                            extra_meta["live_tg_bio"] = item["live_tg_bio"]
+                        if item.get("live_tg_name"):
+                            extra_meta["live_tg_name"] = item["live_tg_name"]
+                        if item.get("live_site_title"):
+                            extra_meta["live_site_title"] = item["live_site_title"]
+                        if item.get("live_site_description"):
+                            extra_meta["live_site_description"] = item["live_site_description"]
+                        if item.get("live_site_status") is not None:
+                            extra_meta["live_site_status"] = item["live_site_status"]
+                        if item.get("dead_website"):
+                            extra_meta["dead_website"] = item["dead_website"]
                         if item.get("wa_url"):
                             extra_meta["wa_url"] = item["wa_url"]
                         if item.get("retry_strategy"):
                             extra_meta["retry_strategy"] = item["retry_strategy"]
+
+                        if existing_row is not None:
+                            if (
+                                personalize_llm
+                                and item.get("personalization_source") == "llm"
+                                and int(existing_row.get("current_step") or 0) == 0
+                                and str(existing_row.get("status") or "") == "pending"
+                                and str(existing_row.get("step1_text") or "") != item["step1_text"]
+                            ):
+                                conn.execute(
+                                    """
+                                    UPDATE campaign_recipients
+                                    SET step1_text = ?, step2_text = ?, step3_text = ?,
+                                        extra_json = ?, updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (
+                                        item["step1_text"],
+                                        item["step2_text"] or None,
+                                        item["step3_text"] or None,
+                                        json.dumps(extra_meta, ensure_ascii=False),
+                                        now_ts,
+                                        int(existing_row["id"]),
+                                    ),
+                                )
+                                existing_row["step1_text"] = item["step1_text"]
+                                apply_results["updated_personalized"] += 1
+                            else:
+                                apply_results["skipped_duplicates"] += 1
+                            continue
 
                         conn.execute(
                             """
@@ -1646,14 +3047,20 @@ def run_reengage_old_base(
                                 now_ts,
                             ),
                         )
+                        new_stub = {
+                            "id": -1,
+                            "current_step": 0,
+                            "status": "pending",
+                            "step1_text": item["step1_text"],
+                        }
                         if uname:
-                            seen_u.add(uname)
+                            by_u[uname] = new_stub
                         if lid is not None:
-                            seen_l.add(lid)
+                            by_l[lid] = new_stub
                         if tg_uid is not None:
-                            seen_t.add(tg_uid)
+                            by_t[tg_uid] = new_stub
                         if ph:
-                            seen_p.add(ph)
+                            by_p[ph] = new_stub
                         inserted_cnt += 1
                     if lang_key == "en":
                         apply_results["inserted_en"] = inserted_cnt
@@ -1662,6 +3069,22 @@ def run_reengage_old_base(
                 conn.commit()
     finally:
         conn.close()
+
+    live_verification_summary = {
+        "enabled": bool(verify_live),
+        "tg_checked": live_tg_checked,
+        "tg_passed": live_tg_passed,
+        "site_checked": live_site_checked,
+        "site_passed": live_site_passed,
+        "rejected_live_tg": dict(rejected_live_tg),
+        "rejected_live_site": rejected_live_site,
+    }
+    llm_personalization_summary = {
+        "enabled": bool(personalize_llm),
+        "personalized_llm_count": personalized_llm_count,
+        "personalized_fallback_count": personalized_fallback_count,
+        "retried_count": llm_retried_count,
+    }
 
     report: dict[str, Any] = {
         "mode": "apply" if apply else "dry_run",
@@ -1674,6 +3097,15 @@ def run_reengage_old_base(
         "per_campaign_stats": per_campaign_stats,
         "bucket_totals": dict(bucket_totals),
         "rejection_reasons": dict(rejection_reasons.most_common()),
+        "anti_noise_counters": anti_noise_counters,
+        "rejected_invalid_username": rejected_invalid_username,
+        "wa_only_skipped_tg": wa_only_skipped_tg,
+        "rejected_live_tg": dict(rejected_live_tg),
+        "rejected_live_site": rejected_live_site,
+        "live_verification": live_verification_summary,
+        "personalized_llm_count": personalized_llm_count,
+        "personalized_fallback_count": personalized_fallback_count,
+        "llm_personalization": llm_personalization_summary,
         "qualified_breakdown": breakdown,
         "qualified_unread_to_revoke": qualified_unread_to_revoke,
         "qualified_never_sent": qualified_never_sent,
@@ -1769,6 +3201,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Require strict site/role match without structured База Все2 no-site business fit",
     )
+    parser.add_argument(
+        "--verify-live",
+        action="store_true",
+        help="Verify TG handles via t.me and commercial websites via HTTP GET in parallel",
+    )
+    parser.add_argument(
+        "--personalize-llm",
+        action="store_true",
+        help="Generate deeply personalized Step 1 outreach messages via LLM with strict validation & fallback",
+    )
     return parser
 
 
@@ -1792,6 +3234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report_out=args.report_out,
         preview_limit=int(args.preview_limit),
         allow_no_site=not bool(args.strict_site_only),
+        verify_live=bool(args.verify_live),
+        personalize_llm=bool(args.personalize_llm),
     )
     summary = {
         "mode": report["mode"],
@@ -1799,6 +3243,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "bucket_totals": report["bucket_totals"],
         "qualified_breakdown": report["qualified_breakdown"],
         "rejection_reasons": report["rejection_reasons"],
+        "anti_noise_counters": report["anti_noise_counters"],
+        "rejected_invalid_username": report["rejected_invalid_username"],
+        "wa_only_skipped_tg": report["wa_only_skipped_tg"],
+        "live_verification": report["live_verification"],
+        "llm_personalization": report["llm_personalization"],
         "preview_count": len(report["preview_samples"]),
         "apply_results": {
             k: v

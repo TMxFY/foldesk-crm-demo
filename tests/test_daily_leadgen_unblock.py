@@ -794,3 +794,815 @@ def test_tim_session_daily_sync_stops_safely_on_floodwait_and_auth_error(
         )
     )
     assert ak_res["summary"]["session_status"] == "stopped_on_auth_error"
+
+
+def test_tim_sync_from_jsonl_strict_anti_noise_and_field_preservation(tmp_path: Path) -> None:
+    jsonl_in = tmp_path / "tim_daily_full_leads.jsonl"
+    leads_out = tmp_path / "out_leads.jsonl"
+    summary_out = tmp_path / "out_summary.json"
+
+    rows = [
+        # Dropped: icp_match=False
+        {
+            "id": 1,
+            "username": "non_icp_user",
+            "name": "Bob",
+            "bio": "Founder at https://bob.io",
+            "icp_match": False,
+        },
+        # Dropped: invalid TG username (too short / starts with digit / bad chars)
+        {
+            "id": 2,
+            "username": "ab",
+            "name": "Short Handle",
+            "bio": "CEO at https://short.io SaaS",
+            "icp_match": True,
+        },
+        {
+            "id": 3,
+            "username": "1bad_handle",
+            "name": "Digit Start",
+            "bio": "CEO at https://digit.io SaaS",
+            "icp_match": True,
+        },
+        # Dropped: non-LPR execution roles without founder/CEO/CMO/owner/head/director
+        {
+            "id": 4,
+            "username": "exec_pm_role",
+            "name": "Alex PM",
+            "bio": "PM at Acme B2B SaaS https://acme.io",
+            "sample": "Curious about growth loops",
+            "group": "CMO Chat",
+            "icp_match": True,
+        },
+        {
+            "id": 5,
+            "username": "exec_prodlead",
+            "name": "Nina",
+            "bio": "Prodlead @ MobileApp https://mobileapp.io",
+            "group": "Solo Founders",
+            "icp_match": True,
+        },
+        {
+            "id": 6,
+            "username": "exec_fullstack",
+            "name": "Oleg",
+            "bio": "Full-stack developer building SaaS https://devapp.io",
+            "group": "Agentic Engineering Club",
+            "icp_match": True,
+        },
+        {
+            "id": 7,
+            "username": "exec_designer",
+            "name": "Maya",
+            "bio": "Product Designer at https://designapp.io",
+            "group": "CMO Chat",
+            "icp_match": True,
+        },
+        {
+            "id": 8,
+            "username": "exec_analyst",
+            "name": "Timur",
+            "bio": "Data Analyst at https://ecombrand.io",
+            "group": "CMO Chat",
+            "icp_match": True,
+        },
+        # Dropped: github-only pet project without real commercial domain
+        {
+            "id": 9,
+            "username": "gh_pet_only",
+            "name": "Nick",
+            "bio": "Founder building open-source pet tool https://github.com/nick/pettool",
+            "links": ["https://github.com/nick/pettool"],
+            "group": "Claude Code Lovers",
+            "icp_match": True,
+        },
+        {
+            "id": 10,
+            "username": "gh_io_only",
+            "name": "Sam",
+            "bio": "Founder of tool at https://samtool.github.io",
+            "product_links": ["https://samtool.github.io"],
+            "group": "Claude Code Lovers",
+            "icp_match": True,
+        },
+        # Dropped: empty / no-product / no-intent profiles
+        {
+            "id": 11,
+            "username": "empty_profile",
+            "name": "Ghost",
+            "bio": "",
+            "personal_channel": "",
+            "sample": "agree +1",
+            "group": "CMO Chat",
+            "icp_match": True,
+        },
+        {
+            "id": 12,
+            "username": "bare_founder_noproduct",
+            "name": "Max",
+            "bio": "Founder",
+            "personal_channel": "",
+            "sample": "Hello everyone",
+            "group": "Solo Founders",
+            "icp_match": True,
+        },
+        # Kept 1: Co-founder & Full-stack developer WITH real commercial domain
+        {
+            "id": 101,
+            "username": "real_lpr_founder",
+            "name": "Elena Kovaleva",
+            "bio": "Co-Founder & Full-stack developer at https://pulsenote.ai (also https://github.com/pulsenote/sdk)",
+            "personal_channel": "PulseNote updates channel",
+            "sample": "Scaling short-form organic acquisition for our B2B SaaS",
+            "group": "CMO Chat",
+            "product_links": ["https://pulsenote.ai"],
+            "filter_verdict": "kept_whale_product",
+            "buyer_type": "ai_app",
+            "tier": "tier1_whale",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # Kept 2: Head of Growth / Marketing Director (valid LPR)
+        {
+            "id": 102,
+            "username": "head_of_growth",
+            "name": "Mark Stone",
+            "bio": "Head of Growth at https://flowdesk.app",
+            "personal_channel": "",
+            "sample": "Looking for UGC short-form reels for our app",
+            "group": "Solo Founders",
+            "product_links": ["https://flowdesk.app"],
+            "filter_verdict": "kept_intent_high",
+            "buyer_type": "saas_b2b",
+            "tier": "tier1_whale",
+            "intent_priority": "high",
+            "icp_match": True,
+        },
+        # Kept 3: Empty bio BUT explicit buyer intent in sample
+        {
+            "id": 103,
+            "username": "intent_only_buyer",
+            "name": "Дмитрий",
+            "bio": "",
+            "personal_channel": "",
+            "sample": "Посоветуйте кто делает UGC ролики и AI видео под ключ для нашего приложения?",
+            "group": "Синдикат Байера",
+            "product_links": [],
+            "filter_verdict": "kept_intent_ru",
+            "buyer_type": "intent",
+            "tier": "tier2_mass",
+            "intent_priority": "high",
+            "icp_match": True,
+        },
+    ]
+    jsonl_in.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+    # Run offline even if Telethon / macOS session is absent
+    res = tim_sync.run_from_jsonl_pipeline(
+        jsonl_in,
+        leads_out=leads_out,
+        summary_out=summary_out,
+        verify_sites=False,
+        personalize_llm=False,
+    )
+
+    kept_ids = [r["id"] for r in res["records"]]
+    assert set(kept_ids) == {101, 102, 103}
+
+    by_id = {r["id"]: r for r in res["records"]}
+    assert by_id[101]["group"] == "CMO Chat"
+    assert by_id[101]["sample"] == "Scaling short-form organic acquisition for our B2B SaaS"
+    assert "pulsenote.ai" in by_id[101]["bio"]
+    assert by_id[101]["personal_channel"] == "PulseNote updates channel"
+    assert by_id[101]["product_links"] == ["https://pulsenote.ai"]
+    assert by_id[101]["filter_verdict"] == "kept_whale_product"
+    assert by_id[101]["buyer_type"] == "ai_app"
+    assert by_id[101]["tier"] == "tier1_whale"
+    assert by_id[101]["intent_priority"] == "normal"
+
+    summary = json.loads(summary_out.read_text(encoding="utf-8"))
+    assert summary["mode"] == "from_jsonl"
+    assert summary["loaded_total"] == len(rows)
+    assert summary["anti_noise_dropped"] == 9  # ids 4..12
+    assert summary["final_icp_matched"] == 3
+    out_rows = [json.loads(ln) for ln in leads_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["id"] for r in out_rows] == kept_ids
+
+
+def test_tim_sync_verify_sites_live_dead_drop_and_rescued(tmp_path: Path) -> None:
+    records = [
+        # 1) Alive site -> extracts <title> & <meta description> with clean whitespace
+        {
+            "id": 201,
+            "username": "alive_saas_ceo",
+            "name": "Alice",
+            "bio": "CEO at https://aliveapp.io",
+            "personal_channel": "",
+            "sample": "Scaling user acquisition",
+            "group": "CMO Chat",
+            "product_links": ["https://aliveapp.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "ai_app",
+            "tier": "tier1_whale",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # 2) Alive site with og:title / og:description fallback
+        {
+            "id": 202,
+            "username": "alive_og_founder",
+            "name": "Bob",
+            "bio": "Founder at https://ogbrand.com",
+            "personal_channel": "",
+            "sample": "Testing reels",
+            "group": "Solo Founders",
+            "product_links": ["https://ogbrand.com"],
+            "filter_verdict": "passed",
+            "buyer_type": "ecom",
+            "tier": "tier2_mass",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # 3) Dead 404 without rescue -> dropped as rejected_dead_site
+        {
+            "id": 203,
+            "username": "dead_404_drop",
+            "name": "Carl",
+            "bio": "Founder at https://dead404.io",
+            "personal_channel": "",
+            "sample": "Hello",
+            "group": "CMO Chat",
+            "product_links": ["https://dead404.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "saas_b2b",
+            "tier": "tier2_mass",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # 4) Parked GoDaddy domain without rescue -> dropped as rejected_dead_site
+        {
+            "id": 204,
+            "username": "parked_godaddy_drop",
+            "name": "Dan",
+            "bio": "CEO at https://parkedname.io",
+            "personal_channel": "",
+            "sample": "Scaling",
+            "group": "CMO Chat",
+            "product_links": ["https://parkedname.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "saas_b2b",
+            "tier": "tier2_mass",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # 5) Timeout + domain for sale (dan.com / expired) -> dropped
+        {
+            "id": 205,
+            "username": "timeout_drop",
+            "name": "Eve",
+            "bio": "Founder at https://timeoutsite.io",
+            "personal_channel": "",
+            "sample": "Growth",
+            "group": "CMO Chat",
+            "product_links": ["https://timeoutsite.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "saas_b2b",
+            "tier": "tier2_mass",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # 6) Dead site (503) BUT intent_priority == "high" -> rescued (`dead_rescued`)
+        {
+            "id": 206,
+            "username": "dead_rescued_intent",
+            "name": "Frank",
+            "bio": "Founder at https://deadbuthigh.io",
+            "personal_channel": "",
+            "sample": "Looking for UGC short-form reels for our app",
+            "group": "CMO Chat",
+            "product_links": ["https://deadbuthigh.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "intent",
+            "tier": "tier2_mass",
+            "intent_priority": "high",
+            "icp_match": True,
+        },
+        # 7) Dead parked site (sedoparking) BUT has live personal_channel -> rescued (`dead_rescued`)
+        {
+            "id": 207,
+            "username": "dead_rescued_pc",
+            "name": "Anton",
+            "bio": "Founder at https://sedoparked.io",
+            "personal_channel": "Anton SaaS Notes: building B2B workflow automation tools",
+            "sample": "Sharing metrics",
+            "group": "Solo Founders",
+            "product_links": ["https://sedoparked.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "saas_b2b",
+            "tier": "tier1_whale",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        # 8) Lead without website -> untouched (`sites_checked` should NOT count it)
+        {
+            "id": 208,
+            "username": "no_site_intent",
+            "name": "Grace",
+            "bio": "Building consumer app",
+            "personal_channel": "",
+            "sample": "Looking for UGC short-form creators",
+            "group": "CMO Chat",
+            "product_links": [],
+            "filter_verdict": "passed",
+            "buyer_type": "intent",
+            "tier": "tier2_mass",
+            "intent_priority": "high",
+            "icp_match": True,
+        },
+    ]
+
+    def fake_site_fetch(url: str):
+        if "aliveapp.io" in url:
+            return (
+                200,
+                "https://aliveapp.io/",
+                "<html><head><title>  AliveApp   AI\n  Notes </title>"
+                "<meta content='Automated   short-form\nvideo analytics' name='description'>"
+                "</head><body>Live SaaS</body></html>",
+            )
+        if "ogbrand.com" in url:
+            return (
+                301,
+                "https://www.ogbrand.com/home",
+                "<html><head><meta property='og:title' content='OG Brand Store'>"
+                "<meta property='og:description' content='Clean D2C skincare line'>"
+                "</head></html>",
+            )
+        if "dead404.io" in url:
+            return (404, url, "<html><title>Not Found</title></html>")
+        if "parkedname.io" in url:
+            return (200, url, "<html><title>Domain for sale</title><body>Courtesy of GoDaddy</body></html>")
+        if "timeoutsite.io" in url:
+            raise TimeoutError("timed out")
+        if "deadbuthigh.io" in url:
+            return (503, url, "Service Unavailable")
+        if "sedoparked.io" in url:
+            return (200, "https://sedoparking.com/sedoparked.io", "<html><title>SedoParking</title></html>")
+        return (404, url, "")
+
+    jsonl_in = tmp_path / "verify_in.jsonl"
+    leads_out = tmp_path / "verify_out.jsonl"
+    summary_out = tmp_path / "verify_summary.json"
+    jsonl_in.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    res = tim_sync.run_from_jsonl_pipeline(
+        jsonl_in,
+        leads_out=leads_out,
+        summary_out=summary_out,
+        verify_sites=True,
+        personalize_llm=False,
+        site_fetch_fn=fake_site_fetch,
+    )
+
+    kept_by_id = {r["id"]: r for r in res["records"]}
+    assert set(kept_by_id.keys()) == {201, 202, 206, 207, 208}
+
+    assert kept_by_id[201]["live_site_status"] == "alive"
+    assert kept_by_id[201]["live_site_title"] == "AliveApp AI Notes"
+    assert kept_by_id[201]["live_site_description"] == "Automated short-form video analytics"
+    assert kept_by_id[202]["live_site_title"] == "OG Brand Store"
+    assert kept_by_id[202]["live_site_description"] == "Clean D2C skincare line"
+
+    # Rescued dead sites must wipe dead site title/desc so personalizer never cites them
+    assert kept_by_id[206]["live_site_status"] == "dead_rescued"
+    assert kept_by_id[206]["live_site_title"] == ""
+    assert kept_by_id[206]["live_site_description"] == ""
+    assert kept_by_id[207]["live_site_status"] == "dead_rescued"
+    assert kept_by_id[207]["live_site_title"] == ""
+
+    summary = json.loads(summary_out.read_text(encoding="utf-8"))
+    assert summary["sites_checked"] == 7
+    assert summary["sites_alive"] == 2
+    assert summary["sites_dead_dropped"] == 3
+    assert summary["sites_dead_rescued"] == 2
+
+
+def test_tim_sync_personalize_llm_lang_validation_retry_fallback_and_mcp_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify load_dotenv_if_allowed loads KIE_AI_API / RELAYFAST_API_KEY when CRMTG_SKIP_DOTENV is off
+    monkeypatch.delenv("CRMTG_SKIP_DOTENV", raising=False)
+    monkeypatch.delenv("KIE_AI_API", raising=False)
+    monkeypatch.delenv("RELAYFAST_API_KEY", raising=False)
+    fake_env = tmp_path / ".env"
+    fake_env.write_text(
+        'KIE_AI_API="kie-test-key-123"\nexport RELAYFAST_API_KEY=rf-test-key-456\n',
+        encoding="utf-8",
+    )
+    tim_sync.load_dotenv_if_allowed(fake_env)
+    assert tim_sync.os.environ.get("KIE_AI_API") == "kie-test-key-123"
+    assert tim_sync.os.environ.get("RELAYFAST_API_KEY") == "rf-test-key-456"
+
+    # Language detection coverage: .su domain, RU group, live_site_title, EN
+    assert tim_sync.detect_tim_lead_language({"name": "Ivan", "website": "https://brand.su"}) == "ru"
+    assert tim_sync.detect_tim_lead_language({"name": "Alex", "website": "https://brand.by"}) == "ru"
+    assert tim_sync.detect_tim_lead_language({"name": "Alex", "website": "https://brand.kz"}) == "ru"
+    assert tim_sync.detect_tim_lead_language({"name": "Alex", "group": "Синдикат Байера"}) == "ru"
+    assert tim_sync.detect_tim_lead_language({"name": "Alex", "live_site_title": "Сервис аналитики"}) == "ru"
+    assert tim_sync.detect_tim_lead_language({"name": "Alex", "bio": "Founder at https://bybit-tool.io"}) == "en"
+
+    # Prepare 4 qualified leads:
+    # 1) EN alive site -> attempt 1 returns em-dash + legacy brand -> retry feeds reason -> attempt 2 passes!
+    # 2) RU .su domain -> attempt 1 returns EN text -> retry fixes to RU -> attempt 2 passes!
+    # 3) Dead-rescued lead -> attempt 1 cites dead domain -> retry removes dead domain -> attempt 2 passes!
+    # 4) Agency lead -> both attempts fail (< 110 chars) -> fallback used!
+    records = [
+        {
+            "id": 301,
+            "username": "en_founder_alive",
+            "name": "Elena Vance",
+            "bio": "Founder & CEO at https://pulsenote.ai B2B SaaS",
+            "personal_channel": "PulseNote Changelog",
+            "sample": "Testing Reels hooks for our desktop app",
+            "group": "CMO Chat",
+            "product_links": ["https://pulsenote.ai"],
+            "filter_verdict": "passed",
+            "buyer_type": "ai_app",
+            "tier": "tier1_whale",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        {
+            "id": 302,
+            "username": "ru_founder_su",
+            "name": "Sergey",
+            "bio": "Founder at https://marketboost.su ecom tool",
+            "personal_channel": "",
+            "sample": "Нужны ролики для магазина",
+            "group": "CMO Chat",
+            "product_links": ["https://marketboost.su"],
+            "filter_verdict": "passed",
+            "buyer_type": "ecom",
+            "tier": "tier1_whale",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+        {
+            "id": 303,
+            "username": "dead_site_rescued_lead",
+            "name": "Anton",
+            "bio": "Founder at https://deadstartup.io",
+            "personal_channel": "Anton Builder Channel: scaling B2B SaaS workflows",
+            "sample": "Looking for UGC short-form reels for our app",
+            "group": "Solo Founders",
+            "product_links": ["https://deadstartup.io"],
+            "filter_verdict": "passed",
+            "buyer_type": "saas_b2b",
+            "tier": "tier2_mass",
+            "intent_priority": "high",
+            "icp_match": True,
+        },
+        {
+            "id": 304,
+            "username": "agency_fallback_lead",
+            "name": "Igor Sales",
+            "bio": "Founder @salesmaker_agency, performance marketing agency for SaaS",
+            "personal_channel": "",
+            "sample": "Scaling client retainers",
+            "group": "CMO Chat",
+            "product_links": [],
+            "filter_verdict": "passed",
+            "buyer_type": "agency",
+            "tier": "tier1_whale",
+            "intent_priority": "normal",
+            "icp_match": True,
+        },
+    ]
+
+    def fake_fetch(url: str):
+        if "pulsenote.ai" in url:
+            return (
+                200,
+                "https://pulsenote.ai",
+                "<html><title>PulseNote AI</title>"
+                "<meta name='description' content='Automated meeting notes for B2B teams'></html>",
+            )
+        if "marketboost.su" in url:
+            return (
+                200,
+                "https://marketboost.su",
+                "<html><title>MarketBoost</title>"
+                "<meta name='description' content='Аналитика карточек маркетплейсов'></html>",
+            )
+        if "deadstartup.io" in url:
+            return (404, url, "Not Found")
+        return (404, url, "")
+
+    legacy_brand_dynamic = "Creator" + "OS"
+    llm_calls_by_user: dict[str, list[list[dict[str, str]]]] = {}
+
+    def fake_llm(messages: list[dict[str, str]]):
+        joined = "\n".join(m["content"] for m in messages)
+        for uname in ("en_founder_alive", "ru_founder_su", "dead_site_rescued_lead", "agency_fallback_lead"):
+            if uname in joined or (
+                ("Elena Vance" in joined and uname == "en_founder_alive")
+                or ("marketboost.su" in joined and uname == "ru_founder_su")
+                or ("Anton Builder Channel" in joined and uname == "dead_site_rescued_lead")
+                or ("salesmaker_agency" in joined and uname == "agency_fallback_lead")
+            ):
+                key = uname
+                break
+        else:
+            key = "unknown"
+
+        calls = llm_calls_by_user.setdefault(key, [])
+        calls.append(messages)
+        attempt = len(calls)
+
+        if key == "en_founder_alive":
+            # Verify prompt context contains group, sample, bio, personal_channel, live_site_title & description
+            user_msg = messages[1]["content"]
+            assert "CMO Chat" in user_msg
+            assert "Testing Reels hooks" in user_msg
+            assert "PulseNote AI" in user_msg
+            assert "Automated meeting notes for B2B teams" in user_msg
+            assert "183.5M" in messages[0]["content"]
+            if attempt == 1:
+                return (
+                    f"Hey Elena — saw PulseNote AI in CMO Chat using {legacy_brand_dynamic}. "
+                    "Want to see 3 demo reels for your desktop app?",
+                    "test-model",
+                )
+            # Check retry receives rejection reason
+            assert "Rejected" in messages[-1]["content"]
+            return (
+                "Hey Elena, saw your note in CMO Chat about testing Reels hooks for PulseNote AI. "
+                "Turning automated meeting notes into short organic demos fits Reels well. "
+                "At SoftUGC we drive 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+                "Want to see 3 sample reels tailored for PulseNote?",
+                "test-model",
+            )
+
+        if key == "ru_founder_su":
+            if attempt == 1:
+                # Wrong language (EN) for a .su RU lead -> must be rejected and retried!
+                return (
+                    "Hey Sergey, saw MarketBoost in CMO Chat and your notes on scaling ecommerce stores. "
+                    "SoftUGC drives 183.5M organic views over 90 days. Want to see 3 demo reels?",
+                    "test-model",
+                )
+            assert "Language mismatch" in messages[-1]["content"]
+            return (
+                "Привет, Сергей! Видел тебя в чате CMO Chat и изучил MarketBoost с аналитикой карточек маркетплейсов. "
+                "В SoftUGC делаем поток органических AI UGC роликов на своей сетке аккаунтов, уже 183.5M просмотров за 90 дней без съёмок. "
+                "Скинуть 3 коротких примера под ваш магазин?",
+                "test-model",
+            )
+
+        if key == "dead_site_rescued_lead":
+            # Dead site domain must NOT be leaked in prompt context
+            assert "deadstartup.io" not in messages[1]["content"]
+            assert "Anton Builder Channel" in messages[1]["content"]
+            if attempt == 1:
+                # Even if model hallucinates dead domain, validator catches & retries (if known) or checks length
+                return "Too short {{broken}} -- draft", "test-model"
+            return (
+                "Hey Anton, saw your request in Solo Founders for UGC short-form reels and your Anton Builder Channel on B2B workflows. "
+                "At SoftUGC we produce AI short-form video on an owned account network, delivering 183.5M views in 90 days with zero shoots. "
+                "Should I send 3 sample reels for your workflow app?",
+                "test-model",
+            )
+
+        if key == "agency_fallback_lead":
+            assert "white-label" in messages[0]["content"].lower()
+            # Both attempts fail validation -> triggers deterministic fallback!
+            return "Short invalid draft {{bad}} --", "test-model"
+
+        raise AssertionError(f"Unexpected LLM prompt: {joined[:200]}")
+
+    jsonl_in = tmp_path / "pers_in.jsonl"
+    leads_out = tmp_path / "pers_out.jsonl"
+    summary_out = tmp_path / "pers_summary.json"
+    jsonl_in.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
+
+    res = tim_sync.run_from_jsonl_pipeline(
+        jsonl_in,
+        leads_out=leads_out,
+        summary_out=summary_out,
+        verify_sites=True,
+        personalize_llm=True,
+        site_fetch_fn=fake_fetch,
+        llm_fn=fake_llm,
+    )
+
+    assert len(llm_calls_by_user["en_founder_alive"]) == 2
+    assert len(llm_calls_by_user["ru_founder_su"]) == 2
+    assert len(llm_calls_by_user["dead_site_rescued_lead"]) == 2
+    assert len(llm_calls_by_user["agency_fallback_lead"]) == 2
+
+    by_id = {r["id"]: r for r in res["records"]}
+    assert by_id[301]["language"] == "en"
+    assert by_id[301]["personalization_source"] == "llm"
+    assert by_id[301]["live_site_title"] == "PulseNote AI"
+    assert by_id[301]["live_site_description"] == "Automated meeting notes for B2B teams"
+    assert "PulseNote AI" in by_id[301]["step1_text"]
+    assert "CMO Chat" in by_id[301]["step1_text"]
+
+    assert by_id[302]["language"] == "ru"
+    assert by_id[302]["personalization_source"] == "llm"
+    assert "MarketBoost" in by_id[302]["step1_text"]
+
+    assert by_id[303]["language"] == "en"
+    assert by_id[303]["personalization_source"] == "llm"
+    assert by_id[303]["live_site_status"] == "dead_rescued"
+    assert "deadstartup.io" not in by_id[303]["step1_text"]
+
+    assert by_id[304]["language"] == "en"
+    assert by_id[304]["personalization_source"] == "fallback"
+    assert 110 <= len(by_id[304]["step1_text"]) <= 560
+
+    summary = json.loads(summary_out.read_text(encoding="utf-8"))
+    assert summary["personalized_llm_count"] == 3
+    assert summary["personalized_fallback_count"] == 1
+
+    # Verify JSONL output stored step1_text + language + live_site_* + personalization_source
+    saved_rows = [json.loads(ln) for ln in leads_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    saved_by_id = {r["id"]: r for r in saved_rows}
+    for uid in (301, 302, 303, 304):
+        assert saved_by_id[uid]["step1_text"] == by_id[uid]["step1_text"]
+        assert saved_by_id[uid]["language"] == by_id[uid]["language"]
+        assert saved_by_id[uid]["personalization_source"] == by_id[uid]["personalization_source"]
+        assert "live_site_title" in saved_by_id[uid]
+        assert "live_site_description" in saved_by_id[uid]
+
+    # Verify build_mcp_lead_from_tim_record + push_tim_leads_to_prod preserve step1_text on prod DB
+    # and NEVER modify/enable outreach_autopilot_enabled
+    camp_en, pay_en = tim_sync.build_mcp_lead_from_tim_record(by_id[301])  # type: ignore[misc]
+    camp_ru, pay_ru = tim_sync.build_mcp_lead_from_tim_record(by_id[302])  # type: ignore[misc]
+    assert camp_en == "Whales EN — TG"
+    assert camp_ru == "Whales RU — TG"
+    assert pay_en["step1_text"] == by_id[301]["step1_text"]
+    assert pay_ru["step1_text"] == by_id[302]["step1_text"]
+
+    crm_conn = connect(tmp_path / "crm_personalized.db")
+    init_db(crm_conn)
+    cfg_before = get_leadgen_config(crm_conn)
+    autopilot_before = cfg_before.get("outreach_autopilot_enabled")
+
+    push_res = tim_sync.push_tim_leads_to_prod(
+        [by_id[301], by_id[302], by_id[303]],
+        pushed_file=tmp_path / "pushed_pers.json",
+        conn=crm_conn,
+    )
+    assert push_res["ok"] is True
+    assert push_res["enrolled_in_campaign"] == 3
+
+    rec_rows = crm_conn.execute(
+        "SELECT username, step1_text, status, current_step FROM campaign_recipients"
+    ).fetchall()
+    stored_by_u = {r["username"]: dict(r) for r in rec_rows}
+    assert stored_by_u["en_founder_alive"]["step1_text"] == by_id[301]["step1_text"]
+    assert stored_by_u["en_founder_alive"]["status"] == "pending"
+    assert stored_by_u["en_founder_alive"]["current_step"] == 0
+    assert stored_by_u["ru_founder_su"]["step1_text"] == by_id[302]["step1_text"]
+    assert stored_by_u["dead_site_rescued_lead"]["step1_text"] == by_id[303]["step1_text"]
+
+    cfg_after = get_leadgen_config(crm_conn)
+    assert cfg_after.get("outreach_autopilot_enabled") == autopilot_before
+    crm_conn.close()
+
+
+def test_tim_sync_cli_from_jsonl_dry_run_no_telethon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jsonl_in = tmp_path / "cli_in.jsonl"
+    leads_out = tmp_path / "cli_out.jsonl"
+    summary_out = tmp_path / "cli_summary.json"
+    jsonl_in.write_text(
+        json.dumps(
+            {
+                "id": 401,
+                "username": "cli_valid_ceo",
+                "name": "Nina",
+                "bio": "CEO at https://ninaapp.io B2B SaaS",
+                "personal_channel": "",
+                "sample": "Scaling growth",
+                "group": "CMO Chat",
+                "product_links": ["https://ninaapp.io"],
+                "filter_verdict": "passed",
+                "buyer_type": "saas_b2b",
+                "tier": "tier1_whale",
+                "intent_priority": "normal",
+                "icp_match": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Even under CRMTG_VPS_RUNTIME=1, --from-jsonl must run cleanly offline without Telethon
+    monkeypatch.setenv("CRMTG_VPS_RUNTIME", "1")
+    rc = tim_sync.main(
+        [
+            "--from-jsonl",
+            str(jsonl_in),
+            "--leads-out",
+            str(leads_out),
+            "--summary-out",
+            str(summary_out),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(summary_out.read_text(encoding="utf-8"))
+    assert summary["mode"] == "from_jsonl"
+    assert summary["final_icp_matched"] == 1
+    assert summary["push_report"] == {"dry_run": True, "pushed": 0}
+
+
+def test_tim_sync_dead_url_field_redaction_and_username_stubs(tmp_path: Path) -> None:
+    # 1) Username stubs must fail is_valid_tg_username & be dropped in --from-jsonl
+    for stub in ("LinkedIn", "@LinkedIn", "telegram", "none", "null", "unknown", "admin", "support", "http", "https"):
+        assert tim_sync.is_valid_tg_username(stub) is False, f"Expected stub {stub!r} invalid"
+    assert tim_sync.is_valid_tg_username("@real_founder_99") is True
+
+    jsonl_in = tmp_path / "stubs_and_url_in.jsonl"
+    rows = [
+        {
+            "id": 501,
+            "username": "LinkedIn",
+            "name": "Stub Handle",
+            "bio": "Founder at https://realapp.io SaaS",
+            "group": "CMO Chat",
+            "icp_match": True,
+        },
+        {
+            "id": 502,
+            "username": "dead_url_only_lead",
+            "name": "Alex Founder",
+            "bio": "Building consumer mobile app",
+            "personal_channel": "",
+            "sample": "Looking for UGC short-form reels and AI video production for our app",
+            "group": "Solo Founders",
+            "url": "https://deadonlyinurl.io",
+            "intent_priority": "high",
+            "buyer_type": "intent",
+            "tier": "tier2_mass",
+            "icp_match": True,
+        },
+    ]
+    jsonl_in.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    # 2) Verify deadonlyinurl.io via `url` field -> dead_rescued -> _dead_site_domains catches & validator rejects it
+    llm_attempts: list[list[dict[str, str]]] = []
+
+    def fake_llm(messages: list[dict[str, str]]):
+        llm_attempts.append(messages)
+        if len(llm_attempts) == 1:
+            # Cite the dead domain from `url` on attempt 1 -> must trigger rejection & retry!
+            return (
+                "Hey Alex, saw your post in Solo Founders and checked deadonlyinurl.io for your mobile app. "
+                "At SoftUGC we deliver 183.5M organic views over 90 days with zero shoots. Want 3 demo reels?",
+                "test-model",
+            )
+        assert "deadonlyinurl.io" in messages[-1]["content"]
+        return (
+            "Hey Alex, saw your request in Solo Founders for UGC short-form reels for your consumer mobile app. "
+            "At SoftUGC we run an owned account network delivering 183.5M organic views in 90 days across US/EU apps with zero shoots. "
+            "Want to see 3 sample reels tailored for your app?",
+            "test-model",
+        )
+
+    res = tim_sync.run_from_jsonl_pipeline(
+        jsonl_in,
+        verify_sites=True,
+        personalize_llm=True,
+        site_fetch_fn=lambda u: (404, u, "Not Found"),
+        llm_fn=fake_llm,
+    )
+
+    assert [r["id"] for r in res["records"]] == [502]
+    rescued = res["records"][0]
+    assert rescued["live_site_status"] == "dead_rescued"
+    assert rescued["live_site_title"] == ""
+    assert rescued["live_site_description"] == ""
+    assert tim_sync._dead_site_domains(rescued) == ("deadonlyinurl.io",)
+
+    ok_dead, reason_dead = tim_sync.validate_personalized_step1(
+        "Hey Alex, saw deadonlyinurl.io in Solo Founders and your mobile app growth push. "
+        "At SoftUGC we deliver 183.5M views over 90 days with zero shoots. Want 3 demo reels?",
+        "en",
+        forbidden_domains=tim_sync._dead_site_domains(rescued),
+    )
+    assert ok_dead is False
+    assert "deadonlyinurl.io" in reason_dead
+
+    assert len(llm_attempts) == 2
+    assert rescued["personalization_source"] == "llm"
+    assert "deadonlyinurl.io" not in rescued["step1_text"]
+
+    _camp, mcp_payload = tim_sync.build_mcp_lead_from_tim_record(rescued)  # type: ignore[misc]
+    assert mcp_payload["website"] is None
+    assert "deadonlyinurl.io" not in mcp_payload["step1_text"]
+
+

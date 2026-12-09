@@ -18,16 +18,25 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import html
+from html.parser import HTMLParser
+import http.client
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal, Mapping
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -49,17 +58,31 @@ from leadgen.language_router import (
     CAMPAIGN_WHALES_RU_TG,
     detect_lead_language,
 )
-from leadgen.outreach_copy import build_outreach_sequence
+from leadgen.outreach_copy import (
+    _LEGACY_BRAND_RE,
+    _REVSHARE_CPA_RE,
+    build_outreach_sequence,
+    check_copy_language,
+    sanitize_copy_text,
+)
+from leadgen.relay_route import chat_with_model
 from leadgen.supply_side import (
     NON_BUYER_ROLES,
     _clean_domain_brand,
     is_invalid_product_name,
+    is_platform_or_social_url,
     pick_best_product_url,
 )
 from leadgen.tg_enrich_leads import is_spam_shill
 from leadgen.tg_scrape_posters import (
+    AI_APP_SIGNAL_RE,
+    ECOM_SIGNAL_RE,
     HYBRID_MEMBERS_COOLDOWN_SEC,
+    _MARKETING_AGENCY_RE,
+    PRODUCT_BUYER_SIGNAL_RE,
+    _SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE,
     _TRADER_COMMERCIAL_OVERRIDE_RE,
+    WEB3_ALIVE_SIGNAL_RE,
     categorize,
     classify_tier,
     detect_buyer_type,
@@ -240,7 +263,154 @@ HARD_DROP_KEYS = [
     "solo_consultant_course",
     "spam_shill",
     "empty_no_signal",
+    "non_lpr_role",
+    "github_only_pet_project",
+    "empty_no_product_no_intent",
+    "non_client_agency",
+    "rejected_dead_site",
 ]
+
+TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+_USERNAME_STUBS = frozenset(
+    {
+        "linkedin",
+        "telegram",
+        "whatsapp",
+        "instagram",
+        "twitter",
+        "facebook",
+        "youtube",
+        "tiktok",
+        "github",
+        "gitlab",
+        "discord",
+        "slack",
+        "email",
+        "none",
+        "null",
+        "na",
+        "n/a",
+        "nan",
+        "nil",
+        "void",
+        "empty",
+        "unknown",
+        "undefined",
+        "anonymous",
+        "anon",
+        "confidential",
+        "test",
+        "testing",
+        "demo",
+        "sample",
+        "example",
+        "admin",
+        "administrator",
+        "support",
+        "help",
+        "info",
+        "contact",
+        "sales",
+        "user",
+        "username",
+        "handle",
+        "tg",
+        "tme",
+        "link",
+        "url",
+        "website",
+        "http",
+        "https",
+        "www",
+        "bot",
+        "channel",
+        "group",
+        "placeholder",
+        "stub",
+        "default",
+        "n_a",
+        "not_set",
+        "no_username",
+        "not_available",
+        "phone",
+    }
+)
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+_RU_DOMAIN_SUFFIXES: tuple[str, ...] = (".ru", ".su", ".рф", ".by", ".kz", ".xn--p1ai")
+
+_LPR_DECISION_MAKER_RE = re.compile(
+    r"(?:\b(?:"
+    r"founder\w*|co[- ]?founder\w*|cofounder\w*|ceo|cmo|coo|cpo|cro|"
+    r"(?<!product\s)(?<!project\s)owner|"
+    r"managing\s+partner|general\s+partner|partner\s+at|"
+    r"vp\s+(?:of\s+)?(?:growth|marketing|sales|product|revenue)|"
+    r"head\s+of\b|\bdirector\b|"
+    r"основател\w*|соосновател\w*|владелец\w*|собственник\w*|гендиректор\w*|директор\w*|"
+    r"руководител\w*|фаундер\w*|сео|цмо"
+    r")\b)",
+    re.IGNORECASE,
+)
+_HIRING_ROLE_PHRASE_RE = re.compile(
+    r"\b(?:hiring|looking\s+for|seeking|need|recruiting|ищем|нужен|нужна|нужны|требуется)\s+"
+    r"(?:a\s+|an\s+|senior\s+|middle\s+|junior\s+|lead\s+)?"
+    r"(?:[a-zа-яё\-/]+\s+){0,2}"
+    r"(?:pm|prodlead|product\s+manager|project\s+manager|full[\s-]*stack|developer|engineer|designer|analyst|"
+    r"разработчик\w*|программист\w*|дизайнер\w*|аналитик\w*)\b",
+    re.IGNORECASE,
+)
+_NON_LPR_EXECUTION_ROLE_RE = re.compile(
+    r"(?:"
+    r"(?<!dm/)(?<!\d\s)(?<!\d)(?<!to\s)(?<!in\s)(?<!via\s)\bpm\b(?!\s+(?:me|for|open|to|if|us|please|pls|anytime)\b)(?!\.me\b)"
+    r"|\b(?:p\.m\.|prodlead|prod\s+lead|product\s+lead|product\s+manager|project\s+manager|"
+    r"program\s+manager|delivery\s+manager|scrum\s+master|product\s+owner|"
+    r"full[\s-]*stack(?:\s+(?:dev|developer|engineer))?|fullstack|"
+    r"(?:(?:software|web|backend|frontend|front[\s-]*end|back[\s-]*end|mobile|ios|android|ml|ai|blockchain|solidity|rust|python|go|java|js|ts|react|node)\s+)*"
+    r"(?:developer|engineer|programmer|coder)|"
+    r"dev\b|swe|sde|devops|sre|qa\b|qa\s+engineer|tester|"
+    r"(?:(?:ui/ux|ux/ui|ui|ux|product|graphic|motion|web|3d|brand|visual)\s+)*designer|"
+    r"(?:(?:data|business|product|bi|financial|system|marketing|growth|web)\s+)*analyst|"
+    r"copywriter|illustrator|animator|video\s+editor|smm\s+manager|community\s+manager)\b"
+    r"|\b(?:продакт[\s-]*(?:менеджер\w*|лид\w*)|проджект[\s-]*менеджер\w*|проект[\s-]*менеджер\w*|"
+    r"продюсер\s+продукта|фулл[\s-]*стек|фулстек|"
+    r"разработчик\w*|программист\w*|кодер\w*|верстальщик\w*|тестировщик\w*|"
+    r"дизайнер\w*|аналитик\w*|копирайтер\w*|контент[\s-]*менеджер\w*)\b"
+    r")",
+    re.IGNORECASE,
+)
+_GITHUB_OR_PET_RE = re.compile(
+    r"(?:(?:https?://)?(?:gist\.)?github\.com/[^\s]+|"
+    r"(?:https?://)?[a-z0-9-]+\.github\.io\b[^\s]*|"
+    r"(?:https?://)?gitlab\.com/[^\s]+|"
+    r"\b(?:pet[\s-]*project|пет[\s-]*проект|hobby[\s-]*project|side[\s-]*project)\b)",
+    re.IGNORECASE,
+)
+_CONCRETE_PRODUCT_OR_NICHE_RE = re.compile(
+    r"(?:\b(?:"
+    r"saas|b2b|b2c|d2c|dtc|ecom|e-com|e-commerce|shopify|wildberries|ozon|wb\b|вб\b|озон|"
+    r"mobile\s+app|ios\s+app|android\s+app|web\s+app|ai\s+app|subscription\s+app|consumer\s+app|"
+    r"ai[\s-]*agent\w*|agentic|fintech|healthtech|edtech|martech|adtech|proptech|insurtech|legaltech|"
+    r"defi|web3|exchange|wallet|protocol|miniapp\w*|mini\s*app\w*|prop\s*trad\w*|igaming|"
+    r"mrr|arr|gmv|paid\s+users|signups|roas|cac|ltv|"
+    r"our\s+(?:app|product|platform|startup|tool|protocol|exchange|agency|studio|brand|service|store|shop)|"
+    r"my\s+(?:app|product|platform|startup|tool|agency|studio|brand|store|shop)|"
+    r"building\s+[a-z0-9@]|launched\s+[a-z0-9@]|maker\s+of|creator\s+of|"
+    r"приложени\w*|сервис\w*|платформ\w*|продукт\w*|стартап\w*|магазин\w*|бренд\w*|селле[рр]\w*|"
+    r"маркетплейс\w*|финтех|нейросет\w*|ии[\s-]*(?:сервис|продукт|агент)|"
+    r"агентств\w*|медиаба[йи]\w*|трафик\w*|арбитраж\w*\s+команд\w*"
+    r")\b)",
+    re.IGNORECASE,
+)
+_PARKED_OR_DEAD_SITE_RE = re.compile(
+    r"(?:"
+    r"domain\s+(?:is\s+)?for\s+sale|buy\s+this\s+domain|this\s+domain\s+(?:has\s+)?expired|"
+    r"domain\s+expired|домен\s+прода[её]тся|купить\s+домен|срок\s+регистрации\s+домена\s+ист[её]к|"
+    r"godaddy|sedoparking|parkingcrew|dan\.com|hugedomains|afternic|bodis\.com|undeveloped\.com|"
+    r"parked\s+free|courtesy\s+of\s+godaddy|domain\s+parking"
+    r")",
+    re.IGNORECASE,
+)
+_EXPIRED_WORD_RE = re.compile(r"\bexpired\b", re.IGNORECASE)
+_VISIBLE_TAG_RE = re.compile(r"<[^>]+>")
 
 _EXTRA_BUSINESS_ALLOW_RE = re.compile(
     r"(?:\b(?:founder\w*|co[- ]?founder\w*|startup\w*|saas|b2b|d2c|dtc|ecom|e-com|e-commerce|"
@@ -336,6 +506,206 @@ class GuardedChannelClientProxy:
             if self._delay > 0:
                 await asyncio.sleep(self._delay)
             return await self._client.get_messages(*args, **kwargs)
+
+
+def load_dotenv_if_allowed(env_path: Path | None = None) -> None:
+    """Load key=value pairs from repo `.env` without overwriting set env vars or violating CRMTG_SKIP_DOTENV."""
+    skip_dotenv = False
+    try:
+        from app.runtime_config import should_skip_dotenv
+
+        skip_dotenv = bool(should_skip_dotenv())
+    except ImportError:
+        skip_dotenv = (os.environ.get("CRMTG_SKIP_DOTENV") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    if skip_dotenv:
+        return
+
+    target = env_path or (ROOT / ".env")
+    if not target.is_file():
+        return
+    try:
+        for raw_line in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+                val = val[1:-1]
+            if key and not os.environ.get(key):
+                os.environ[key] = val
+    except OSError as exc:
+        logger.debug("Could not read dotenv file %s: %s", target, exc)
+
+
+def is_valid_tg_username(username: Any) -> bool:
+    clean = str(username or "").strip().lstrip("@")
+    if not clean or clean.casefold() in _USERNAME_STUBS:
+        return False
+    return bool(TG_USERNAME_RE.match(clean))
+
+
+def _normalize_http_url(raw_url: Any) -> str:
+    s = str(raw_url or "").strip().rstrip(".,;:!?)>\"']")
+    if not s or s.startswith("@") or any(ch.isspace() for ch in s):
+        return ""
+    low = s.lower()
+    if low in {"n/a", "na", "none", "null", "-", "unknown", "tbd"}:
+        return ""
+    if re.match(r"^(?:mailto|tel|javascript|data|tg):", low):
+        return ""
+    if "://" in s and not re.match(r"^https?://", low):
+        return ""
+    cand = s if "://" in s else f"https://{s}"
+    try:
+        parsed = urlparse(cand)
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or "." not in host or host.startswith(".") or host.endswith("."):
+        return ""
+    return cand
+
+
+def _url_hostname(raw_url: Any) -> str:
+    norm = _normalize_http_url(raw_url)
+    if not norm:
+        return ""
+    try:
+        return (urlparse(norm).hostname or "").lower().removeprefix("www.").rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _is_github_or_platform_url(raw_url: Any) -> bool:
+    norm = _normalize_http_url(raw_url)
+    if not norm:
+        return True
+    host = _url_hostname(norm)
+    if not host:
+        return True
+    if host in {"github.com", "gist.github.com", "github.io", "gitlab.com"}:
+        return True
+    if host.endswith((".github.io", ".github.com", ".gitlab.com")):
+        return True
+    return bool(is_platform_or_social_url(norm))
+
+
+def _extract_commercial_product_links(*sources: Any) -> list[str]:
+    out: list[str] = []
+    seen_hosts: set[str] = set()
+    candidates: list[str] = []
+
+    def _collect(item: Any) -> None:
+        if item is None:
+            return
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                return
+            norm_direct = _normalize_http_url(text)
+            if norm_direct:
+                candidates.append(norm_direct)
+            for extracted in extract_product_links(text):
+                norm_ex = _normalize_http_url(extracted)
+                if norm_ex:
+                    candidates.append(norm_ex)
+        elif isinstance(item, (list, tuple, set)):
+            for sub in item:
+                _collect(sub)
+
+    for src in sources:
+        _collect(src)
+
+    for cand in candidates:
+        if _is_github_or_platform_url(cand):
+            continue
+        host = _url_hostname(cand)
+        if not host or host in seen_hosts:
+            continue
+        seen_hosts.add(host)
+        out.append(cand)
+    return out
+
+
+def strict_anti_noise_reason(record: Mapping[str, Any], sample: str = "") -> str:
+    """Return anti-noise rejection key if lead is non-LPR, github-only pet project, or empty/no-intent."""
+    bio = str(record.get("bio") or "").strip()
+    pc_text = str(record.get("personal_channel") or "").strip()
+    effective_bio = "\n".join(p for p in (bio, pc_text) if p).strip()
+    eff_sample = (sample or str(record.get("sample") or "")).strip()
+    first_name = str(record.get("first_name") or "").strip()
+    last_name = str(record.get("last_name") or "").strip()
+    name = str(record.get("name") or " ".join(p for p in (first_name, last_name) if p)).strip()
+    buyer_type = str(record.get("buyer_type") or "").strip().lower() or detect_buyer_type(
+        effective_bio, eff_sample
+    )
+    role = str(record.get("role") or "").strip() or categorize(effective_bio)
+
+    real_commercial_urls = _extract_commercial_product_links(
+        record.get("product_links"),
+        record.get("website"),
+        record.get("project_url"),
+        record.get("site"),
+        record.get("url"),
+        record.get("live_site_url"),
+        bio,
+        pc_text,
+        eff_sample,
+        record.get("links"),
+    )
+
+    profile_role_blob = "\n".join(p for p in (name, bio, pc_text) if p).strip()
+    cleaned_role_blob = _HIRING_ROLE_PHRASE_RE.sub(" ", profile_role_blob)
+    if not _LPR_DECISION_MAKER_RE.search(profile_role_blob):
+        if _NON_LPR_EXECUTION_ROLE_RE.search(cleaned_role_blob) or (
+            role in {"Dev", "Community", "Creator/KOL"} and buyer_type != "agency"
+        ):
+            return "non_lpr_role"
+
+    if buyer_type == "agency" and _SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE.search(
+        f"{effective_bio}\n{eff_sample}".strip()
+    ):
+        return "non_client_agency"
+
+    all_links_blob = "\n".join(
+        p
+        for p in (
+            bio,
+            pc_text,
+            eff_sample,
+            str(record.get("website") or ""),
+            str(record.get("project_url") or ""),
+            str(record.get("site") or ""),
+            str(record.get("url") or ""),
+            " ".join(str(x) for x in (record.get("links") or [])),
+            " ".join(str(x) for x in (record.get("product_links") or [])),
+        )
+        if p
+    )
+    if _GITHUB_OR_PET_RE.search(all_links_blob) and not real_commercial_urls:
+        return "github_only_pet_project"
+
+    if (
+        not real_commercial_urls
+        and not has_buyer_intent(eff_sample)
+        and buyer_type != "agency"
+        and not _MARKETING_AGENCY_RE.search(effective_bio)
+    ):
+        if not effective_bio or not _CONCRETE_PRODUCT_OR_NICHE_RE.search(effective_bio):
+            return "empty_no_product_no_intent"
+
+    return ""
 
 
 def load_tg_credentials() -> tuple[int, str]:
@@ -606,6 +976,7 @@ def evaluate_profile(
 
     buyer_type = detect_buyer_type(effective_bio, snippet)
     intent_priority = "high" if has_buyer_intent(snippet) else "normal"
+    product_links = _extract_commercial_product_links(effective_bio, snippet)
 
     if spam_shill:
         icp_matched = False
@@ -630,6 +1001,27 @@ def evaluate_profile(
             normalized_drop = "empty_no_signal"
             hard_drop_reason = "hard_drop:empty_no_signal"
             hard_dropped = True
+        elif icp_matched:
+            anti_noise_key = strict_anti_noise_reason(
+                {
+                    "name": name,
+                    "first_name": first_name,
+                    "last_name": last_name,
+                    "bio": bio,
+                    "personal_channel": pc_text,
+                    "sample": snippet,
+                    "role": role_with_pc,
+                    "buyer_type": buyer_type,
+                    "product_links": product_links,
+                    "links": extract_links(effective_bio) or extract_links(snippet),
+                },
+                sample=snippet,
+            )
+            if anti_noise_key:
+                icp_matched = False
+                normalized_drop = anti_noise_key
+                hard_drop_reason = f"hard_drop:{anti_noise_key}"
+                hard_dropped = True
 
     icp_without_pc = False
     if icp_matched and pc_text.strip() and not bio.strip():
@@ -677,6 +1069,8 @@ def evaluate_profile(
         else:
             non_icp_reason = "insufficient_buyer_signal"
 
+    filter_verdict = "passed" if icp_matched else (non_icp_reason or "rejected")
+
     return {
         "source": "tg_groups",
         "lead_source": "tg_groups",
@@ -697,6 +1091,8 @@ def evaluate_profile(
         "personal_channel_rescued": pc_rescued,
         "sample": snippet,
         "links": extract_links(effective_bio) or extract_links(snippet),
+        "product_links": product_links,
+        "filter_verdict": filter_verdict,
         "role": role_with_pc,
         "buyer_type": buyer_type,
         "tier": tier,
@@ -730,9 +1126,9 @@ def choose_better_lead_record(existing: dict[str, Any], candidate: dict[str, Any
     loser = existing if winner is candidate else candidate
     seen_list = list(existing.get("groups_seen") or [])
     new_entry = {
-        "cluster_id": candidate["cluster_id"],
-        "cluster_name": candidate["cluster_name"],
-        "group": candidate["group"],
+        "cluster_id": candidate.get("cluster_id"),
+        "cluster_name": candidate.get("cluster_name"),
+        "group": candidate.get("group") or "",
         "sample": candidate.get("sample") or "",
         "icp_match": bool(candidate.get("icp_match")),
     }
@@ -742,6 +1138,9 @@ def choose_better_lead_record(existing: dict[str, Any], candidate: dict[str, Any
     merged["groups_seen"] = seen_list
     if not merged.get("sample") and loser.get("sample"):
         merged["sample"] = loser["sample"]
+    for preserve_key in ("product_links", "personal_channel", "bio", "group"):
+        if not merged.get(preserve_key) and loser.get(preserve_key):
+            merged[preserve_key] = loser[preserve_key]
     return merged
 
 
@@ -1385,6 +1784,971 @@ async def collect_tim_groups(
     }
 
 
+class _MetaHTMLParser(HTMLParser):
+    """Lightweight stdlib HTML parser extracting `<title>`, meta description, and OpenGraph tags."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_title = False
+        self._title_parts: list[str] = []
+        self.meta_description = ""
+        self.og_title = ""
+        self.og_description = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = True
+        elif t == "meta":
+            attr_map = {str(k).lower(): str(v or "") for k, v in attrs if k}
+            name_val = attr_map.get("name", "").strip().lower()
+            prop_val = attr_map.get("property", "").strip().lower()
+            content = attr_map.get("content", "").strip()
+            if not content:
+                return
+            if name_val == "description" and not self.meta_description:
+                self.meta_description = content
+            elif (prop_val == "og:title" or name_val == "og:title") and not self.og_title:
+                self.og_title = content
+            elif (prop_val == "og:description" or name_val == "og:description") and not self.og_description:
+                self.og_description = content
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title and data:
+            self._title_parts.append(data)
+
+
+def _clean_html_text(raw: str, max_len: int) -> str:
+    unescaped = html.unescape(str(raw or ""))
+    collapsed = re.sub(r"\s+", " ", unescaped).strip()
+    return collapsed[:max_len].strip()
+
+
+def _extract_site_metadata(html_text: str) -> tuple[str, str]:
+    if not html_text:
+        return "", ""
+    parser = _MetaHTMLParser()
+    try:
+        parser.feed(html_text[:200_000])
+        parser.close()
+    except (ValueError, AssertionError) as exc:
+        logger.debug("HTML metadata parse warning: %s", exc)
+    title = _clean_html_text("".join(parser._title_parts) or parser.og_title, 280)
+    desc = _clean_html_text(parser.meta_description or parser.og_description, 480)
+    return title, desc
+
+
+class _MaxRedirectsHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+
+def _site_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+
+        ctx.load_verify_locations(certifi.where())
+    except (ImportError, OSError, ssl.SSLError) as exc:
+        logger.debug("Using system default SSL store for site check: %s", exc)
+    return ctx
+
+
+def _default_site_fetch(
+    url: str,
+    *,
+    timeout: float = 5.0,
+    max_redirects: int = 5,
+) -> tuple[int, str, str]:
+    norm = _normalize_http_url(url)
+    if not norm:
+        return 0, str(url or ""), ""
+
+    class _CappedRedirectHandler(_MaxRedirectsHandler):
+        max_redirections = max(0, int(max_redirects))
+
+    req = urllib.request.Request(
+        norm,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(
+        _CappedRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_site_ssl_context()),
+    )
+    try:
+        with opener.open(req, timeout=float(timeout)) as resp:
+            status = int(getattr(resp, "status", None) or resp.getcode() or 200)
+            final_url = str(resp.geturl() or norm)
+            raw_bytes = resp.read(200_000)
+            return status, final_url, raw_bytes.decode("utf-8", "ignore")
+    except urllib.error.HTTPError as exc:
+        if 300 <= int(exc.code) < 400:
+            logger.debug("Redirect loop or unresolved redirect (%s) for %s", exc.code, norm)
+            return 0, str(exc.geturl() or norm), ""
+        body = ""
+        try:
+            body = exc.read(80_000).decode("utf-8", "ignore")
+        except (OSError, http.client.HTTPException) as read_exc:
+            logger.debug("HTTPError body read failed for %s: %s", norm, read_exc)
+        return int(exc.code), str(exc.geturl() or norm), body
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+    ) as exc:
+        logger.debug("Site fetch failed for %s: %s", norm, exc)
+        return 0, norm, ""
+
+
+def _coerce_site_fetch_result(raw: Any, fallback_url: str) -> tuple[int, str, str]:
+    if raw is None:
+        return 0, fallback_url, ""
+    if isinstance(raw, str):
+        return 200, fallback_url, raw
+    if isinstance(raw, (tuple, list)):
+        if len(raw) >= 3:
+            return int(raw[0] or 0), str(raw[1] or fallback_url), str(raw[2] or "")
+        if len(raw) == 2:
+            return int(raw[0] or 0), fallback_url, str(raw[1] or "")
+        if len(raw) == 1:
+            return int(raw[0] or 0), fallback_url, ""
+    if isinstance(raw, Mapping):
+        if raw.get("timeout") or raw.get("error"):
+            return int(raw.get("status") or raw.get("status_code") or 0), str(
+                raw.get("final_url") or raw.get("url") or fallback_url
+            ), str(raw.get("html") or raw.get("text") or raw.get("body") or "")
+        status = int(raw.get("status") if raw.get("status") is not None else (raw.get("status_code") or 200))
+        final_url = str(raw.get("final_url") or raw.get("url") or fallback_url)
+        html_body = str(raw.get("html") or raw.get("text") or raw.get("body") or "")
+        if not html_body and (raw.get("title") or raw.get("description")):
+            t = html.escape(str(raw.get("title") or ""))
+            d = html.escape(str(raw.get("description") or ""))
+            html_body = f"<html><head><title>{t}</title><meta name=\"description\" content=\"{d}\"></head></html>"
+        return status, final_url, html_body
+    if hasattr(raw, "status_code"):
+        return (
+            int(getattr(raw, "status_code") or 0),
+            str(getattr(raw, "url", None) or fallback_url),
+            str(getattr(raw, "text", None) or ""),
+        )
+    return 0, fallback_url, ""
+
+
+def _is_parked_or_dead_response(
+    status: int,
+    final_url: str,
+    html_text: str,
+    title: str,
+    description: str,
+) -> bool:
+    if status < 200 or status >= 400:
+        return True
+    probe = "\n".join((final_url, title, description, html_text[:6000]))
+    if _PARKED_OR_DEAD_SITE_RE.search(probe):
+        return True
+    if _EXPIRED_WORD_RE.search(f"{final_url}\n{title}\n{description}"):
+        return True
+    visible = re.sub(r"\s+", " ", _VISIBLE_TAG_RE.sub(" ", html_text[:12000])).strip()
+    if len(visible) < 1500 and _EXPIRED_WORD_RE.search(visible):
+        return True
+    return False
+
+
+def _pick_lead_site_url(rec: Mapping[str, Any]) -> str:
+    links = _extract_commercial_product_links(
+        rec.get("website"),
+        rec.get("project_url"),
+        rec.get("site"),
+        rec.get("url"),
+        rec.get("product_links"),
+        rec.get("bio"),
+        rec.get("personal_channel"),
+        rec.get("sample"),
+        rec.get("links"),
+    )
+    return links[0] if links else ""
+
+
+def _has_live_personal_channel(raw_pc: Any) -> bool:
+    pc = str(raw_pc or "").strip()
+    if not pc:
+        return False
+    return pc.lower() not in {"none", "null", "n/a", "-", "unknown"}
+
+
+def verify_single_lead_site(
+    rec: Mapping[str, Any],
+    *,
+    site_fetch_fn: Callable[..., Any] | None = None,
+    timeout: float = 5.0,
+    max_redirects: int = 5,
+) -> tuple[dict[str, Any], str]:
+    """Verify a single lead's website; return `(updated_record, outcome)`."""
+    out = dict(rec)
+    site_url = _pick_lead_site_url(out)
+    if not site_url:
+        out.setdefault("live_site_status", "")
+        out.setdefault("live_site_title", "")
+        out.setdefault("live_site_description", "")
+        return out, "no_site"
+
+    fetcher = site_fetch_fn or _default_site_fetch
+    try:
+        sig = inspect.signature(fetcher)
+        kw: dict[str, Any] = {}
+        if "timeout" in sig.parameters:
+            kw["timeout"] = timeout
+        if "max_redirects" in sig.parameters:
+            kw["max_redirects"] = max_redirects
+        raw_res = fetcher(site_url, **kw)
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        logger.debug("site_fetch_fn raised for %s: %s", site_url, exc)
+        raw_res = (0, site_url, "")
+
+    status, final_url, html_text = _coerce_site_fetch_result(raw_res, site_url)
+    title, description = _extract_site_metadata(html_text)
+    dead = _is_parked_or_dead_response(status, final_url, html_text, title, description)
+
+    if not dead:
+        out["live_site_url"] = final_url or site_url
+        out["live_site_title"] = title
+        out["live_site_description"] = description
+        out["live_site_status"] = "alive"
+        if not out.get("website"):
+            out["website"] = final_url or site_url
+        return out, "alive"
+
+    is_high_intent = str(out.get("intent_priority") or "").strip().lower() == "high"
+    has_pc = _has_live_personal_channel(out.get("personal_channel"))
+    if is_high_intent or has_pc:
+        out["live_site_status"] = "dead_rescued"
+        out["live_site_url"] = ""
+        out["live_site_title"] = ""
+        out["live_site_description"] = ""
+        return out, "dead_rescued"
+
+    out["live_site_status"] = "dead_dropped"
+    out["live_site_url"] = ""
+    out["live_site_title"] = ""
+    out["live_site_description"] = ""
+    out["icp_match"] = False
+    out["filter_verdict"] = "rejected_dead_site"
+    out["non_icp_reason"] = "rejected_dead_site"
+    out["hard_dropped"] = True
+    out["hard_drop_reason"] = "hard_drop:rejected_dead_site"
+    out["normalized_drop_reason"] = "rejected_dead_site"
+    return out, "dead_dropped"
+
+
+def verify_lead_sites(
+    records: list[dict[str, Any]],
+    *,
+    max_workers: int = 8,
+    site_fetch_fn: Callable[..., Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+    """Verify lead websites concurrently using ThreadPoolExecutor(max_workers=8).
+
+    Returns `(kept_records, all_annotated_records, stats)`.
+    """
+    if not records:
+        return [], [], {
+            "sites_checked": 0,
+            "sites_alive": 0,
+            "sites_dead_dropped": 0,
+            "sites_dead_rescued": 0,
+        }
+
+    annotated: list[dict[str, Any]] = [dict(r) for r in records]
+    outcomes: list[str] = ["no_site"] * len(records)
+
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        future_map = {
+            pool.submit(verify_single_lead_site, rec, site_fetch_fn=site_fetch_fn): idx
+            for idx, rec in enumerate(records)
+        }
+        for fut in future_map:
+            idx = future_map[fut]
+            updated_rec, outcome = fut.result()
+            annotated[idx] = updated_rec
+            outcomes[idx] = outcome
+
+    sites_alive = sum(1 for o in outcomes if o == "alive")
+    sites_dead_dropped = sum(1 for o in outcomes if o == "dead_dropped")
+    sites_dead_rescued = sum(1 for o in outcomes if o == "dead_rescued")
+    sites_checked = sites_alive + sites_dead_dropped + sites_dead_rescued
+    kept = [rec for rec, o in zip(annotated, outcomes) if o != "dead_dropped"]
+
+    return kept, annotated, {
+        "sites_checked": sites_checked,
+        "sites_alive": sites_alive,
+        "sites_dead_dropped": sites_dead_dropped,
+        "sites_dead_rescued": sites_dead_rescued,
+    }
+
+
+def _host_has_ru_suffix(raw: str) -> bool:
+    s = str(raw or "").strip()
+    if not s or s.startswith("@") or any(ch.isspace() for ch in s):
+        return False
+    if "://" not in s:
+        s = "https://" + s.lstrip("/")
+    try:
+        host = (urlparse(s).hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    candidates = [host]
+    try:
+        candidates.append(host.encode("ascii").decode("idna").casefold())
+    except UnicodeError as exc:
+        logger.debug("IDNA decode failed for host %r: %s", host, exc)
+    return any(cand.endswith(_RU_DOMAIN_SUFFIXES) for cand in candidates)
+
+
+def detect_tim_lead_language(rec: Mapping[str, Any]) -> Literal["ru", "en"]:
+    """Detect RU vs EN from name, bio, sample, group, live_site_* and .ru/.su/.рф/.by/.kz domains."""
+    is_dead_site = str(rec.get("live_site_status") or "") in {"dead_rescued", "dead_dropped"}
+    text_fields = (
+        rec.get("name"),
+        rec.get("first_name"),
+        rec.get("last_name"),
+        rec.get("bio"),
+        rec.get("personal_channel"),
+        rec.get("sample"),
+        rec.get("group"),
+        "" if is_dead_site else rec.get("live_site_title"),
+        "" if is_dead_site else rec.get("live_site_description"),
+    )
+    for val in text_fields:
+        if val and _CYRILLIC_RE.search(str(val)):
+            return "ru"
+
+    domain_candidates: list[str] = []
+    for key in ("website", "live_site_url", "project_url", "site", "url"):
+        val = str(rec.get(key) or "").strip()
+        if val:
+            domain_candidates.append(val)
+    for key in ("product_links", "links"):
+        vals = rec.get(key)
+        if isinstance(vals, (list, tuple, set)):
+            domain_candidates.extend(str(x) for x in vals if x)
+        elif isinstance(vals, str) and vals.strip():
+            domain_candidates.append(vals.strip())
+    for raw_text in (rec.get("bio"), rec.get("personal_channel"), rec.get("sample")):
+        if raw_text:
+            domain_candidates.extend(extract_links(str(raw_text)))
+            domain_candidates.extend(extract_product_links(str(raw_text)))
+
+    for cand in domain_candidates:
+        if _host_has_ru_suffix(cand):
+            return "ru"
+    return "en"
+
+
+def _dead_site_domains(rec: Mapping[str, Any]) -> tuple[str, ...]:
+    if str(rec.get("live_site_status") or "") != "dead_rescued":
+        return ()
+    hosts: list[str] = []
+    for url in _extract_commercial_product_links(
+        rec.get("website"),
+        rec.get("project_url"),
+        rec.get("site"),
+        rec.get("url"),
+        rec.get("live_site_url"),
+        rec.get("product_links"),
+        rec.get("bio"),
+        rec.get("personal_channel"),
+        rec.get("sample"),
+        rec.get("links"),
+    ):
+        host = _url_hostname(url)
+        if host and host not in hosts:
+            hosts.append(host)
+    return tuple(hosts)
+
+
+def _redact_domains_from_text(text: str, hosts: tuple[str, ...]) -> str:
+    cleaned = str(text or "")
+    for host in hosts:
+        pat = re.compile(
+            rf"(?:https?://)?(?:www\.)?{re.escape(host)}(?:/[^\s]*)?",
+            re.IGNORECASE,
+        )
+        cleaned = pat.sub("", cleaned)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
+def validate_personalized_step1(
+    text: str,
+    lang: Literal["ru", "en"],
+    *,
+    forbidden_domains: tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """Strict validator for LLM-personalized Step 1 outreach messages."""
+    s = str(text or "").strip()
+    if not s:
+        return False, "Empty message"
+    if _LEGACY_BRAND_RE.search(s):
+        return False, "Contains forbidden legacy brand name; use SoftUGC only"
+    if _REVSHARE_CPA_RE.search(s):
+        return False, "Contains forbidden revshare/CPA wording for Whales campaign"
+    if "—" in s:
+        return False, "Contains forbidden em-dash (—)"
+    if "--" in s:
+        return False, "Contains forbidden double hyphen (--)"
+    if "{{" in s:
+        return False, "Contains forbidden template brace ({{)"
+    for host in forbidden_domains:
+        if host and re.search(rf"(?<![a-z0-9-]){re.escape(host)}(?![a-z0-9-])", s, re.IGNORECASE):
+            return False, f"Must not cite dead/unavailable website domain ({host})"
+    ok_lang, lang_reason = check_copy_language(s, lang)
+    if not ok_lang:
+        return False, f"Language mismatch ({lang}): {lang_reason}"
+    if len(s) < 110:
+        return False, f"Too short ({len(s)} chars; required 110..560)"
+    if len(s) > 560:
+        return False, f"Too long ({len(s)} chars; required 110..560)"
+    return True, ""
+
+
+def _clean_llm_reply_text(raw_text: str) -> str:
+    s = str(raw_text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s).strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, Mapping):
+                extracted = obj.get("step1_text") or obj.get("text") or obj.get("message")
+                if isinstance(extracted, str) and extracted.strip():
+                    s = extracted.strip()
+        except ValueError as exc:
+            logger.debug("LLM response looked like JSON but failed to parse: %s", exc)
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {'"', "'"}:
+        s = s[1:-1].strip()
+    return s
+
+
+def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru", "en"]) -> str:
+    is_dead_rescued = str(rec.get("live_site_status") or "") == "dead_rescued"
+    dead_hosts = _dead_site_domains(rec)
+    bio = _redact_domains_from_text(str(rec.get("bio") or ""), dead_hosts)
+    pc_text = _redact_domains_from_text(str(rec.get("personal_channel") or ""), dead_hosts)
+    sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
+    effective_bio = "\n".join(p for p in (bio, pc_text) if p).strip()
+
+    website = "" if is_dead_rescued else _pick_lead_site_url(rec)
+    site_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
+    site_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
+    name = _redact_domains_from_text(str(rec.get("name") or rec.get("username") or ""), dead_hosts)
+
+    brand = ""
+    if website:
+        brand = _clean_domain_brand(website, effective_bio) or ""
+    if not brand and site_title:
+        brand = re.split(r"\s*[:|\-–—]\s*", site_title, maxsplit=1)[0].strip()[:40]
+    if not brand:
+        brand = clean_product_name(name, website, effective_bio)
+    if is_invalid_product_name(brand):
+        brand = ""
+
+    buyer_type = str(rec.get("buyer_type") or "").strip().lower()
+    if buyer_type == "agency":
+        copy_profile = "agency_whitelabel_ru" if lang == "ru" else "agency_whitelabel_en"
+    else:
+        copy_profile = "whale_mass_ru" if lang == "ru" else "whale_mass"
+
+    group_raw = str(rec.get("group") or rec.get("group_username") or "").strip()
+    if lang == "en" and _CYRILLIC_RE.search(group_raw):
+        group_raw = str(rec.get("group_username") or rec.get("cluster_name") or "").strip()
+    if lang == "en" and _CYRILLIC_RE.search(group_raw):
+        group_raw = ""
+
+    their_angle_parts = [p for p in (site_title, site_desc, effective_bio, sample) if p]
+    their_angle = ". ".join(their_angle_parts)[:500]
+    category = _map_buyer_type_to_category(buyer_type)
+
+    seq = build_outreach_sequence(
+        {
+            "name": name,
+            "company": brand or name,
+            "website": website,
+            "category": category,
+            "their_angle": their_angle,
+            "group": group_raw,
+            "source": "tg_groups",
+            "lead_source": "tg_groups",
+            "segment": "whale",
+            "language": lang,
+        },
+        copy_profile=copy_profile,
+        segment="whale",
+        language=lang,
+        provider="telegram",
+        use_llm=False,
+    )
+    candidate = sanitize_copy_text(seq.step1_text)
+    if len(candidate) > 560:
+        paragraphs = [p.strip() for p in candidate.split("\n\n") if p.strip()]
+        if len(paragraphs) > 2:
+            compact = f"{paragraphs[0]}\n\n{paragraphs[-1]}"
+            if len(compact) <= 560:
+                candidate = compact
+        if len(candidate) > 560:
+            candidate = candidate[:557].rstrip() + "?"
+    ok, _ = validate_personalized_step1(candidate, lang, forbidden_domains=dead_hosts)
+    if ok:
+        return candidate
+
+    if lang == "ru":
+        grp_note = f" из чата «{group_raw}»" if group_raw else ""
+        subj = brand or "вашего проекта"
+        safe_text = sanitize_copy_text(
+            f"Привет! Увидел твой профиль{grp_note}. "
+            f"Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов: "
+            f"183.5M органических просмотров за 90 дней на US/EU consumer apps и ecom без съёмок. "
+            f"Показать 3 коротких примера, как это может работать для {subj}?"
+        )
+    else:
+        grp_note = f" from {group_raw}" if group_raw else ""
+        subj = brand or "your product"
+        safe_text = sanitize_copy_text(
+            f"Hey! Saw your profile{grp_note} and what you're building. "
+            f"We run SoftUGC, producing AI short-form UGC on our owned account network "
+            f"(183.5M organic views over 90 days across US/EU consumer apps & ecom, zero shoots). "
+            f"Want to see 3 quick demo reels tailored for {subj}?"
+        )
+    return safe_text[:560].strip()
+
+
+def _build_personalization_messages(
+    rec: Mapping[str, Any],
+    lang: Literal["ru", "en"],
+) -> list[dict[str, str]]:
+    is_dead_rescued = str(rec.get("live_site_status") or "") == "dead_rescued"
+    dead_hosts = _dead_site_domains(rec)
+    buyer_type = str(rec.get("buyer_type") or "").strip().lower()
+    is_agency = buyer_type == "agency"
+
+    group_raw = str(rec.get("group") or rec.get("group_username") or "Telegram").strip()
+    if lang == "en" and _CYRILLIC_RE.search(group_raw):
+        group_raw = str(rec.get("group_username") or rec.get("cluster_name") or "Telegram group").strip()
+    if lang == "en" and _CYRILLIC_RE.search(group_raw):
+        group_raw = "Telegram founder group"
+
+    bio = _redact_domains_from_text(str(rec.get("bio") or ""), dead_hosts)
+    pc_text = _redact_domains_from_text(str(rec.get("personal_channel") or ""), dead_hosts)
+    sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
+    live_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
+    live_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
+    website = "" if is_dead_rescued else _pick_lead_site_url(rec)
+
+    if is_agency:
+        offer_angle = (
+            "SoftUGC white-label AI UGC engine + owned account network for agencies (183.5M organic short-form views over 90 days across US/EU consumer apps & ecom, zero shoots, wholesale retainer for client campaigns)"
+            if lang == "en"
+            else "SoftUGC как white-label движок AI UGC роликов + своя сетка аккаунтов для агентств под клиентские проекты (183.5M органических просмотров за 90 дней в US/EU consumer apps и ecom, без съёмок)"
+        )
+    else:
+        offer_angle = (
+            "SoftUGC organic short-form AI UGC engine on an owned account network (183.5M organic short-form views over 90 days across US/EU consumer apps & ecom, zero shoots, far cheaper than manual clippers)"
+            if lang == "en"
+            else "SoftUGC даёт поток органических AI UGC роликов на собственной сетке аккаунтов (183.5M просмотров за 90 дней на US/EU consumer apps и ecom, без съёмок, в разы дешевле ручных клипперов)"
+        )
+
+    if lang == "ru":
+        system_prompt = (
+            "Ты пишешь живое первое личное сообщение в Telegram от основателя SoftUGC на естественном русском языке.\n"
+            "Правила:\n"
+            "1. Строго 3-4 коротких естественных предложения, длина строго 110-560 символов.\n"
+            "2. Органично упомяни общий Telegram-чат (group) и конкретную деталь из их сообщения в чате (sample), bio, личного канала (personal_channel) и живого сайта (если передан).\n"
+            f"3. Ценность: {offer_angle}.\n"
+            "4. Закрой мягким вопросом (CTA), без давления.\n"
+            "5. ЗАПРЕЩЕНО: шаблонные вступления («Меня зовут...», «Надеюсь, у вас всё хорошо», «Пишу вам с предложением», «Доброго времени суток»), "
+            "длинные тире (—), двойные дефисы (--), фигурные скобки ({{), revshare/CPA, устаревшие названия бренда (строго SoftUGC). Верни ТОЛЬКО текст сообщения."
+        )
+    else:
+        system_prompt = (
+            "You write a natural, human first Telegram DM from SoftUGC in concise founder-to-founder English.\n"
+            "Rules:\n"
+            "1. Strictly 3-4 short, natural human sentences, length strictly 110-560 characters.\n"
+            "2. Naturally reference the shared Telegram group (`group`) plus specific concrete context from their `sample` chat message, `bio`, `personal_channel`, and live site title/description (if provided).\n"
+            f"3. Value prop: {offer_angle}.\n"
+            "4. End with a soft question CTA.\n"
+            "5. STRICTLY FORBIDDEN: cliche openers ('Hope this finds you well', 'I hope you are doing well', 'Just wanted to reach out', 'Touching base', 'Quick question'), "
+            "em-dashes (—), double hyphens (--), double curly braces ({{), revshare/CPA, or any legacy brand name (ONLY SoftUGC). Return ONLY the message text."
+        )
+
+    context_obj: dict[str, Any] = {
+        "language": lang,
+        "name": _redact_domains_from_text(str(rec.get("name") or rec.get("username") or ""), dead_hosts),
+        "group": group_raw,
+        "buyer_type": buyer_type or "buyer",
+        "tier": str(rec.get("tier") or "tier2_mass"),
+        "intent_priority": str(rec.get("intent_priority") or "normal"),
+        "bio": bio[:350],
+        "personal_channel": pc_text[:350],
+        "sample": sample[:350],
+    }
+    if not is_dead_rescued:
+        if website:
+            context_obj["website"] = website
+        if live_title:
+            context_obj["live_site_title"] = live_title
+        if live_desc:
+            context_obj["live_site_description"] = live_desc
+    else:
+        context_obj["site_note"] = (
+            "Website is dead/unavailable; DO NOT mention any website URL or domain. "
+            "Anchor on their sample chat message, personal_channel, bio, and shared group."
+        )
+
+    user_prompt = (
+        "Write one personalized first Telegram DM for this lead using the context JSON below:\n"
+        + json.dumps(context_obj, ensure_ascii=False, indent=2)
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def _invoke_llm_fn(llm_fn: Callable[..., Any], messages: list[dict[str, str]]) -> str:
+    sig = inspect.signature(llm_fn)
+    kw: dict[str, Any] = {}
+    if "max_tokens" in sig.parameters:
+        kw["max_tokens"] = 260
+    if "temperature" in sig.parameters:
+        kw["temperature"] = 0.5
+    if "timeout" in sig.parameters:
+        kw["timeout"] = 45
+    res = llm_fn(messages, **kw)
+    if isinstance(res, (tuple, list)):
+        raw = str(res[0] or "") if res else ""
+    elif isinstance(res, Mapping):
+        raw = str(res.get("content") or res.get("text") or res.get("step1_text") or "")
+    else:
+        raw = str(res or "")
+    return _clean_llm_reply_text(raw)
+
+
+def personalize_single_lead(
+    rec: Mapping[str, Any],
+    *,
+    llm_fn: Callable[..., Any] | None = None,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    """Generate and strictly validate personalized Step 1 for a single lead with retry + fallback."""
+    out = dict(rec)
+    lang = detect_tim_lead_language(out)
+    dead_hosts = _dead_site_domains(out)
+    messages = _build_personalization_messages(out, lang)
+    active_llm = llm_fn or chat_with_model
+
+    chosen_text = ""
+    personalization_source = "fallback"
+    attempts = max(1, int(max_attempts))
+
+    for attempt_idx in range(attempts):
+        try:
+            candidate = _invoke_llm_fn(active_llm, list(messages))
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+        ) as exc:
+            logger.debug(
+                "LLM personalization attempt %d failed for @%s: %s",
+                attempt_idx + 1,
+                out.get("username"),
+                exc,
+            )
+            candidate = ""
+
+        ok, reason = validate_personalized_step1(
+            candidate,
+            lang,
+            forbidden_domains=dead_hosts,
+        )
+        if ok:
+            chosen_text = candidate
+            personalization_source = "llm"
+            break
+
+        if attempt_idx + 1 < attempts:
+            messages.append({"role": "assistant", "content": candidate})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Rejected ({reason}). Rewrite fixing this exact issue. "
+                        f"Requirements: 3-4 short natural sentences, strict {lang} language, "
+                        "110-560 chars, SoftUGC only, ZERO — or -- or {{."
+                    ),
+                }
+            )
+
+    if not chosen_text:
+        chosen_text = _build_personalized_fallback_step1(out, lang)
+        personalization_source = "fallback"
+
+    out["step1_text"] = chosen_text
+    out["language"] = lang
+    out["live_site_title"] = str(out.get("live_site_title") or "")
+    out["live_site_description"] = str(out.get("live_site_description") or "")
+    out["personalization_source"] = personalization_source
+    return out
+
+
+def personalize_leads_llm(
+    records: list[dict[str, Any]],
+    *,
+    max_workers: int = 6,
+    llm_fn: Callable[..., Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Personalize Step 1 messages concurrently with ThreadPoolExecutor(max_workers=6)."""
+    if not records:
+        return [], {"personalized_llm_count": 0, "personalized_fallback_count": 0}
+
+    results: list[dict[str, Any]] = [dict(r) for r in records]
+    with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+        future_map = {
+            pool.submit(personalize_single_lead, rec, llm_fn=llm_fn): idx
+            for idx, rec in enumerate(records)
+        }
+        for fut in future_map:
+            idx = future_map[fut]
+            results[idx] = fut.result()
+
+    llm_count = sum(1 for r in results if r.get("personalization_source") == "llm")
+    fallback_count = sum(1 for r in results if r.get("personalization_source") == "fallback")
+    return results, {
+        "personalized_llm_count": llm_count,
+        "personalized_fallback_count": fallback_count,
+    }
+
+
+def load_jsonl_records(path: str | Path) -> list[dict[str, Any]]:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"JSONL input file not found: {p}")
+    rows: list[dict[str, Any]] = []
+    for lineno, raw_line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError as exc:
+            logger.warning("Skipping malformed JSONL line %d in %s: %s", lineno, p, exc)
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def filter_loaded_jsonl_records(
+    records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filter pre-collected JSONL records to qualified ICP leads + re-apply strict anti-noise."""
+    dedup_by_key: dict[str, dict[str, Any]] = {}
+    pre_filter_icp = 0
+    dropped_invalid_or_non_icp = 0
+    anti_noise_dropped = 0
+    drop_breakdown: dict[str, int] = {}
+
+    for raw_rec in records:
+        if not raw_rec.get("icp_match"):
+            dropped_invalid_or_non_icp += 1
+            continue
+        if raw_rec.get("bot") or raw_rec.get("deleted"):
+            dropped_invalid_or_non_icp += 1
+            continue
+        username = str(raw_rec.get("username") or "").strip().lstrip("@")
+        if not is_valid_tg_username(username):
+            dropped_invalid_or_non_icp += 1
+            continue
+        pre_filter_icp += 1
+
+        rec = dict(raw_rec)
+        rec["username"] = username
+        bio = str(rec.get("bio") or "").strip()
+        pc_text = str(rec.get("personal_channel") or "").strip()
+        sample = str(rec.get("sample") or "").strip()
+        effective_bio = "\n".join(p for p in (bio, pc_text) if p).strip()
+        first_name = str(rec.get("first_name") or "").strip()
+        last_name = str(rec.get("last_name") or "").strip()
+        name = str(rec.get("name") or " ".join(p for p in (first_name, last_name) if p)).strip()
+
+        rec["group"] = str(rec.get("group") or "")
+        rec["sample"] = sample
+        rec["bio"] = bio
+        rec["personal_channel"] = pc_text
+        rec["buyer_type"] = str(rec.get("buyer_type") or "").strip() or detect_buyer_type(
+            effective_bio, sample
+        )
+        rec["intent_priority"] = str(rec.get("intent_priority") or "").strip() or (
+            "high" if has_buyer_intent(sample) else "normal"
+        )
+        rec["tier"] = str(rec.get("tier") or "").strip() or classify_tier(
+            bio,
+            str(rec.get("role") or "") or categorize(effective_bio),
+            sample,
+            buyer_type=rec["buyer_type"],
+            intent_priority=rec["intent_priority"],
+            personal_channel_text=pc_text,
+        )
+        rec["product_links"] = _extract_commercial_product_links(
+            rec.get("product_links"),
+            rec.get("website"),
+            rec.get("project_url"),
+            rec.get("site"),
+            rec.get("url"),
+            bio,
+            pc_text,
+            sample,
+            rec.get("links"),
+        )
+        existing_verdict = str(rec.get("filter_verdict") or "").strip()
+        if existing_verdict.lower().startswith(("rejected", "hard_drop", "dropped")):
+            anti_noise_dropped += 1
+            drop_breakdown[existing_verdict] = drop_breakdown.get(existing_verdict, 0) + 1
+            continue
+
+        drop_key = ""
+        if is_spam_shill(
+            {"name": name, "username": username, "bio": effective_bio, "sample": sample}
+        ):
+            drop_key = "spam_shill"
+        else:
+            hard_dropped, hard_reason = is_hard_dropped_profile(bio, sample, pc_text)
+            if hard_dropped:
+                drop_key = normalize_hard_drop_key(hard_reason)
+            else:
+                drop_key = strict_anti_noise_reason(rec, sample=sample)
+
+        if drop_key:
+            anti_noise_dropped += 1
+            drop_breakdown[drop_key] = drop_breakdown.get(drop_key, 0) + 1
+            continue
+
+        rec["filter_verdict"] = existing_verdict or "passed"
+        dedup_key = (
+            f"id:{int(rec['id'])}"
+            if rec.get("id") not in (None, "", 0)
+            else f"u:{username.lower()}"
+        )
+        if dedup_key in dedup_by_key:
+            dedup_by_key[dedup_key] = choose_better_lead_record(dedup_by_key[dedup_key], rec)
+        else:
+            dedup_by_key[dedup_key] = rec
+
+    kept = sorted(
+        dedup_by_key.values(),
+        key=lambda r: (
+            1 if r.get("intent_priority") == "high" else 0,
+            1 if r.get("tier") == "tier1_whale" else 0,
+            int(r.get("profile_quality_score") or 0),
+        ),
+        reverse=True,
+    )
+    return kept, {
+        "loaded_total": len(records),
+        "pre_filter_icp": pre_filter_icp,
+        "dropped_invalid_or_non_icp": dropped_invalid_or_non_icp,
+        "anti_noise_dropped": anti_noise_dropped,
+        "anti_noise_drop_breakdown": drop_breakdown,
+        "qualified_after_filter": len(kept),
+    }
+
+
+def run_from_jsonl_pipeline(
+    jsonl_path: str | Path,
+    *,
+    leads_out: str | Path | None = None,
+    summary_out: str | Path | None = None,
+    verify_sites: bool = False,
+    personalize_llm: bool = False,
+    site_fetch_fn: Callable[..., Any] | None = None,
+    llm_fn: Callable[..., Any] | None = None,
+    site_workers: int = 8,
+    llm_workers: int = 6,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Offline JSONL re-qualification, site verification, and LLM personalization pipeline."""
+    ref_now = now_utc or datetime.now(timezone.utc)
+    raw_records = load_jsonl_records(jsonl_path)
+    kept_records, filter_stats = filter_loaded_jsonl_records(raw_records)
+
+    site_stats = {
+        "sites_checked": 0,
+        "sites_alive": 0,
+        "sites_dead_dropped": 0,
+        "sites_dead_rescued": 0,
+    }
+    if verify_sites and kept_records:
+        kept_records, _annotated, site_stats = verify_lead_sites(
+            kept_records,
+            max_workers=site_workers,
+            site_fetch_fn=site_fetch_fn,
+        )
+
+    pers_stats = {
+        "personalized_llm_count": 0,
+        "personalized_fallback_count": 0,
+    }
+    if personalize_llm and kept_records:
+        kept_records, pers_stats = personalize_leads_llm(
+            kept_records,
+            max_workers=llm_workers,
+            llm_fn=llm_fn,
+        )
+
+    if leads_out:
+        atomic_write_jsonl(leads_out, kept_records)
+
+    summary = {
+        "generated_at_utc": ref_now.isoformat(),
+        "mode": "from_jsonl",
+        "source_jsonl": str(jsonl_path),
+        "session_status": "ok",
+        **filter_stats,
+        **site_stats,
+        **pers_stats,
+        "final_icp_matched": len(kept_records),
+        "totals": compute_metrics_from_records(kept_records, 0),
+    }
+    if summary_out:
+        atomic_write_json(summary_out, summary)
+
+    return {
+        "summary": summary,
+        "records": kept_records,
+        "icp_records": kept_records,
+    }
+
+
 def _map_buyer_type_to_category(buyer_type: str) -> str:
     bt = (buyer_type or "").strip().lower()
     if bt == "ai_app":
@@ -1404,45 +2768,58 @@ def build_mcp_lead_from_tim_record(rec: dict[str, Any]) -> tuple[str, dict[str, 
     """Convert a qualified `tim.session` record (`icp_match=True` + `@username`) into a Whales EN/RU MCP payload."""
     if not rec.get("icp_match"):
         return None
+    if str(rec.get("live_site_status") or "") == "dead_dropped":
+        return None
     username = str(rec.get("username") or "").strip().lstrip("@")
-    if not username or username.lower().endswith("bot"):
+    if not is_valid_tg_username(username) or username.lower().endswith("bot"):
         return None
 
+    is_dead_rescued = str(rec.get("live_site_status") or "") == "dead_rescued"
+    dead_hosts = _dead_site_domains(rec)
     bio = str(rec.get("bio") or "").strip()
     pc_text = str(rec.get("personal_channel") or "").strip()
+    if is_dead_rescued:
+        bio = _redact_domains_from_text(bio, dead_hosts)
+        pc_text = _redact_domains_from_text(pc_text, dead_hosts)
     effective_bio = "\n".join(p for p in (bio, pc_text) if p)
     sample = str(rec.get("sample") or "").strip()
+    if is_dead_rescued:
+        sample = _redact_domains_from_text(sample, dead_hosts)
     name = str(rec.get("name") or username).strip()
 
-    links_raw = list(rec.get("links") or [])
-    prod_links = extract_product_links(effective_bio) or extract_product_links(sample)
-    website = pick_best_product_url(
-        {"website": prod_links[0] if prod_links else (links_raw[0] if links_raw else "")}
-    )
+    if is_dead_rescued:
+        website = ""
+    else:
+        website = str(rec.get("live_site_url") or "").strip() or _pick_lead_site_url(rec)
+        if website:
+            website = pick_best_product_url({"website": website}) or website
 
-    lang = detect_lead_language(
-        {
-            "name": name,
-            "first_name": rec.get("first_name") or "",
-            "last_name": rec.get("last_name") or "",
-            "bio": effective_bio,
-            "sample": sample,
-            "website": website,
-            "links": prod_links or links_raw,
-        }
-    )
-    is_ru = lang == "ru"
-    eff_lang = "ru" if is_ru else "en"
+    explicit_lang = str(rec.get("language") or "").strip().lower()
+    if explicit_lang in {"ru", "en"}:
+        eff_lang: Literal["ru", "en"] = explicit_lang  # type: ignore[assignment]
+    else:
+        eff_lang = detect_tim_lead_language(rec)
+    is_ru = eff_lang == "ru"
     target_campaign = CAMPAIGN_WHALES_RU_TG if is_ru else CAMPAIGN_WHALES_EN_TG
-    copy_profile = "whale_mass_ru" if is_ru else "whale_mass"
+    buyer_type = str(rec.get("buyer_type") or "").strip().lower()
+    if buyer_type == "agency":
+        copy_profile = "agency_whitelabel_ru" if is_ru else "agency_whitelabel_en"
+    else:
+        copy_profile = "whale_mass_ru" if is_ru else "whale_mass"
 
-    brand = _clean_domain_brand(website, effective_bio)
+    live_site_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
+    live_site_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
+
+    brand = _clean_domain_brand(website, effective_bio) if website else ""
+    if not brand and live_site_title:
+        brand = re.split(r"\s*[:|\-–—]\s*", live_site_title, maxsplit=1)[0].strip()[:40]
     if not brand:
         brand = clean_product_name(name, website, effective_bio)
     company = None if is_invalid_product_name(brand) else brand
 
-    category = _map_buyer_type_to_category(str(rec.get("buyer_type") or ""))
-    their_angle = (effective_bio or sample)[:500].strip()
+    category = _map_buyer_type_to_category(buyer_type)
+    angle_parts = [p for p in (live_site_title, live_site_desc, effective_bio, sample) if p]
+    their_angle = ". ".join(angle_parts)[:500].strip()
     if not their_angle:
         grp_lbl = str(rec.get("group_username") or rec.get("group") or "Telegram")
         their_angle = (
@@ -1469,6 +2846,7 @@ def build_mcp_lead_from_tim_record(rec: dict[str, Any]) -> tuple[str, dict[str, 
             "category": category,
             "their_angle": their_angle,
             "note": note,
+            "group": grp_ref,
             "source": "tg_groups",
             "lead_source": "tg_groups",
             "segment": "whale",
@@ -1478,22 +2856,43 @@ def build_mcp_lead_from_tim_record(rec: dict[str, Any]) -> tuple[str, dict[str, 
         segment="whale",
         language=eff_lang,
         provider="telegram",
+        use_llm=False,
     )
+
+    custom_s1 = str(rec.get("step1_text") or "").strip()
+    if custom_s1:
+        ok_custom, _ = validate_personalized_step1(
+            custom_s1,
+            eff_lang,
+            forbidden_domains=dead_hosts,
+        )
+        eff_step1 = sanitize_copy_text(custom_s1) if ok_custom else seq.step1_text
+    else:
+        eff_step1 = seq.step1_text
+
+    raw_uid = rec.get("id")
+    tg_uid: int | None = None
+    if raw_uid not in (None, "", 0):
+        try:
+            tg_uid = int(raw_uid)
+        except (TypeError, ValueError):
+            tg_uid = None
 
     payload: dict[str, Any] = {
         "username": username,
-        "telegram_user_id": int(rec["id"]),
+        "telegram_user_id": tg_uid,
         "name": name,
         "company": company,
         "website": website or None,
         "category": category,
         "their_angle": their_angle,
-        "our_angle": seq.step1_text,
+        "our_angle": eff_step1,
         "hook": seq.step2_text,
-        "step1_text": seq.step1_text,
+        "first_touch": eff_step1,
+        "step1_text": eff_step1,
         "step2_text": seq.step2_text,
         "step3_text": seq.step3_text,
-        "audience": seq.audience,
+        "audience": str(rec.get("audience") or seq.audience),
         "lead_source": "tg_groups",
         "source": "tg_groups",
         "segment": "whale",
@@ -1617,6 +3016,7 @@ def push_tim_leads_to_prod(
         "created_leads": 0,
         "enrolled_in_campaign": 0,
         "skipped_duplicates": 0,
+        "skipped_non_icp": 0,
     }
 
     use_mcp_direct = bool(conn is not None or db_path is not None or (mcp_url and mcp_url.strip()))
@@ -1631,6 +3031,7 @@ def push_tim_leads_to_prod(
             "updated_leads": 0,
             "enrolled_in_campaign": 0,
             "skipped_duplicates": 0,
+            "skipped_non_icp": 0,
         }
         for start in range(0, len(items), step):
             chunk = items[start : start + step]
@@ -1651,7 +3052,13 @@ def push_tim_leads_to_prod(
                     chunk,
                     ssh_runner=ssh_runner,
                 )
-            for k in ("created_leads", "updated_leads", "enrolled_in_campaign", "skipped_duplicates"):
+            for k in (
+                "created_leads",
+                "updated_leads",
+                "enrolled_in_campaign",
+                "skipped_duplicates",
+                "skipped_non_icp",
+            ):
                 camp_agg[k] += int((res or {}).get(k) or 0)
             for it in chunk:
                 tg_id_val = it.get("telegram_user_id")
@@ -1663,6 +3070,7 @@ def push_tim_leads_to_prod(
         report["created_leads"] += camp_agg["created_leads"]
         report["enrolled_in_campaign"] += camp_agg["enrolled_in_campaign"]
         report["skipped_duplicates"] += camp_agg["skipped_duplicates"]
+        report["skipped_non_icp"] += camp_agg["skipped_non_icp"]
 
     if pushed_file:
         atomic_write_json(
@@ -1683,6 +3091,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--session",
         default=os.environ.get("TIM_TG_SESSION") or DEFAULT_SESSION_PATH,
         help="Path to local macOS tim.session",
+    )
+    ap.add_argument(
+        "--from-jsonl",
+        default="",
+        help="Load already-collected JSONL records offline (without Telethon) and re-apply strict filtering",
+    )
+    ap.add_argument(
+        "--verify-sites",
+        action="store_true",
+        help="Verify lead websites/product_links concurrently (8 workers), extract metadata, drop dead sites unless high-intent or personal_channel",
+    )
+    ap.add_argument(
+        "--personalize-llm",
+        action="store_true",
+        help="Generate deeply personalized Step 1 copy concurrently (6 workers) via LLM with strict validation & fallback",
     )
     ap.add_argument(
         "--msg-limit",
@@ -1724,6 +3147,53 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _record_identity_key(rec: Mapping[str, Any]) -> str:
+    if rec.get("id") not in (None, "", 0):
+        return f"id:{rec['id']}"
+    return f"u:{str(rec.get('username') or '').strip().lstrip('@').lower()}"
+
+
+def _run_from_jsonl_cli(args: argparse.Namespace) -> int:
+    jsonl_path = Path(str(args.from_jsonl)).expanduser()
+    if not jsonl_path.is_file():
+        logger.error("JSONL input file not found: %s", jsonl_path)
+        return 2
+
+    result = run_from_jsonl_pipeline(
+        jsonl_path,
+        leads_out=args.leads_out,
+        summary_out=args.summary_out,
+        verify_sites=bool(args.verify_sites),
+        personalize_llm=bool(args.personalize_llm),
+    )
+    summary = result.get("summary") or {}
+    if args.push_prod and not args.dry_run:
+        push_report = push_tim_leads_to_prod(
+            result.get("icp_records") or [],
+            pushed_file=args.pushed_file,
+            ssh_host=args.ssh_host,
+            mcp_url=args.mcp_url or None,
+        )
+        summary["push_report"] = push_report
+        if args.summary_out:
+            atomic_write_json(args.summary_out, summary)
+    else:
+        summary["push_report"] = {"dry_run": True, "pushed": 0}
+        if args.summary_out:
+            atomic_write_json(args.summary_out, summary)
+
+    logger.info(
+        "tim_session_daily_sync --from-jsonl loaded=%d qualified=%d sites_checked=%d llm=%d fallback=%d push=%s",
+        int(summary.get("loaded_total") or 0),
+        int(summary.get("final_icp_matched") or 0),
+        int(summary.get("sites_checked") or 0),
+        int(summary.get("personalized_llm_count") or 0),
+        int(summary.get("personalized_fallback_count") or 0),
+        summary.get("push_report"),
+    )
+    return 0
+
+
 async def _run_live_cli(args: argparse.Namespace) -> int:
     if os.environ.get("CRMTG_VPS_RUNTIME") == "1" or sys.platform != "darwin":
         logger.error(
@@ -1763,9 +3233,34 @@ async def _run_live_cli(args: argparse.Namespace) -> int:
         await client.disconnect()
 
     summary = result.get("summary") or {}
+    icp_records = list(result.get("icp_records") or [])
+    all_records = list(result.get("records") or [])
+
+    if (args.verify_sites or args.personalize_llm) and icp_records:
+        if args.verify_sites:
+            kept_icp, annotated_icp, site_stats = verify_lead_sites(icp_records)
+            summary.update(site_stats)
+            ann_map = {_record_identity_key(r): r for r in annotated_icp}
+            all_records = [ann_map.get(_record_identity_key(r), r) for r in all_records]
+            icp_records = kept_icp
+        if args.personalize_llm and icp_records:
+            icp_records, pers_stats = personalize_leads_llm(icp_records)
+            summary.update(pers_stats)
+            pers_map = {_record_identity_key(r): r for r in icp_records}
+            all_records = [pers_map.get(_record_identity_key(r), r) for r in all_records]
+
+        summary["totals"] = compute_metrics_from_records(
+            all_records,
+            int((summary.get("totals") or {}).get("bots_or_deleted_skipped") or 0),
+        )
+        if args.leads_out:
+            atomic_write_jsonl(args.leads_out, all_records)
+        if args.summary_out:
+            atomic_write_json(args.summary_out, summary)
+
     if args.push_prod and not args.dry_run:
         push_report = push_tim_leads_to_prod(
-            result.get("icp_records") or [],
+            icp_records,
             pushed_file=args.pushed_file,
             ssh_host=args.ssh_host,
             mcp_url=args.mcp_url or None,
@@ -1795,7 +3290,10 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+    load_dotenv_if_allowed()
     args = _build_arg_parser().parse_args(argv)
+    if str(args.from_jsonl or "").strip():
+        return _run_from_jsonl_cli(args)
     return asyncio.run(_run_live_cli(args))
 
 
