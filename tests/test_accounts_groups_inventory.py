@@ -12,11 +12,14 @@ from app.telegram_gateway import FakeGateway, GatewayError, TelethonGateway
 
 
 class _FakeIterClient:
-    def __init__(self, dialogs: list[object]) -> None:
+    def __init__(self, dialogs: list[object], archived_dialogs: list[object] | None = None) -> None:
         self._dialogs = dialogs
+        self._archived = archived_dialogs or []
 
-    async def iter_dialogs(self, limit: int = 300):
-        for item in self._dialogs[:limit]:
+    async def iter_dialogs(self, limit: int | None = None, archived: bool | None = None):
+        pool = self._archived if archived else self._dialogs
+        sliced = pool if limit is None else pool[:limit]
+        for item in sliced:
             yield item
 
 
@@ -93,12 +96,32 @@ def test_telethon_iter_groups_excludes_personal_users_and_classifies_kinds() -> 
         ),
     ]
 
-    res = asyncio.run(gw._iter_groups(_FakeIterClient(dialogs), limit=300))
-    assert [r["peer_id"] for r in res] == [-1007001, -1005001, -1006001, -4001]
+    archived_dialogs = [
+        SimpleNamespace(
+            is_user=False,
+            is_group=True,
+            is_channel=False,
+            id=-4999,
+            name="Archived Niche Club",
+            entity=SimpleNamespace(
+                id=4999,
+                title="Archived Niche Club",
+                username=None,
+                participants_count=650,
+                megagroup=False,
+                broadcast=False,
+            ),
+        ),
+    ]
+
+    res = asyncio.run(gw._iter_groups(_FakeIterClient(dialogs, archived_dialogs), limit=0))
+    assert [r["peer_id"] for r in res] == [-1007001, -1005001, -1006001, -4999, -4001]
     assert all(r["peer_id"] != 111 for r in res)
     by_id = {r["peer_id"]: r for r in res}
     assert by_id[-4001]["kind"] == "private_group"
-    assert by_id[-4001]["username"] is None
+    assert by_id[-4001]["archived"] is False
+    assert by_id[-4999]["kind"] == "private_group"
+    assert by_id[-4999]["archived"] is True
     assert by_id[-1005001]["kind"] == "public_group"
     assert by_id[-1005001]["username"] == "app_growth_chat"
     assert by_id[-1006001]["kind"] == "private_channel"
@@ -110,11 +133,12 @@ class _InventoryGateway(FakeGateway):
         super().__init__()
         self._groups_by_session = groups_by_session
 
-    async def list_groups(self, session_path: str, limit: int = 300) -> list[dict]:
+    async def list_groups(self, session_path: str, limit: int = 0) -> list[dict]:
         entry = self._groups_by_session.get(session_path, [])
         if isinstance(entry, Exception):
             raise entry
-        return [dict(x) for x in entry[:limit]]
+        items = entry if limit is None or int(limit) <= 0 else entry[:limit]
+        return [dict(x) for x in items]
 
 
 def _insert_account(
@@ -194,22 +218,22 @@ def test_groups_inventory_endpoint_aggregates_filters_and_isolates_errors(tmp_pa
         )
         app = create_app(conn=conn, gateway=gw)
         with TestClient(app) as client:
-            resp = client.get("/api/accounts/groups-inventory?limit=300")
-            assert resp.status_code == 200
-            data = resp.json()
-            assert data["ok"] is True
-            assert data["total"] == 2
-            assert len(data["accounts_scanned"]) == 1
-            assert data["accounts_scanned"][0]["account_id"] == id1
-            assert data["accounts_scanned"][0]["account_username"] == "@tim_korznikov"
-            assert data["errors"][str(id2)] == "FloodWait 60s"
-            assert data["groups"][0]["title"] == "AI Channel"
-
-            resp_groups_only = client.get("/api/accounts/groups-inventory?groups_only=1")
-            assert resp_groups_only.status_code == 200
-            gonly = resp_groups_only.json()
+            # Default groups_only=True excludes channels
+            resp_default = client.get("/api/accounts/groups-inventory")
+            assert resp_default.status_code == 200
+            gonly = resp_default.json()
             assert gonly["total"] == 1
             assert gonly["groups"][0]["kind"] == "private_group"
+            assert gonly["accounts_scanned"][0]["account_id"] == id1
+            assert gonly["accounts_scanned"][0]["account_username"] == "@tim_korznikov"
+            assert gonly["errors"][str(id2)] == "FloodWait 60s"
+
+            resp_all = client.get("/api/accounts/groups-inventory?limit=0&groups_only=0")
+            assert resp_all.status_code == 200
+            data = resp_all.json()
+            assert data["ok"] is True
+            assert data["total"] == 2
+            assert data["groups"][0]["title"] == "AI Channel"
 
             resp_filtered = client.get(f"/api/accounts/groups-inventory?account_ids={id2}")
             assert resp_filtered.status_code == 200

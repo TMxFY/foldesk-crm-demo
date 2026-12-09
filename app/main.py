@@ -3891,10 +3891,10 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     async def accounts_groups_inventory(
         request: Request,
         account_ids: str = "",
-        limit: int = 300,
-        groups_only: bool = False,
+        limit: int = 0,
+        groups_only: bool = True,
     ):
-        eff_limit = max(1, min(int(limit), 500))
+        eff_limit = 0 if int(limit) <= 0 else max(1, min(int(limit), 5000))
         wanted_ids: set[int] = set()
         if str(account_ids or "").strip():
             for tok in str(account_ids).split(","):
