@@ -250,14 +250,16 @@ def test_check_balances_and_alert_warn_stop_and_dedup(tmp_path) -> None:
     assert len(alerts) == 2
     assert "STOP" in alerts[1]
 
-    # Low-balance stop blocks paid check_and_reserve_budget, but free ($0) continues
-    ok_paid, stop_msg = check_and_reserve_budget(conn, provider="treg", estimated_cost=0.04, day="2026-11-22")
-    assert ok_paid is False
+    # Low-balance stop blocks low provider ('monid'), while healthy provider ('treg') and free ($0) continue
+    ok_monid_paid, stop_msg = check_and_reserve_budget(conn, provider="monid", estimated_cost=0.04, day="2026-11-22")
+    assert ok_monid_paid is False
     assert "low_balance_stop" in stop_msg
-    ok_free, _ = check_and_reserve_budget(conn, provider="treg", estimated_cost=0.0, day="2026-11-22")
+    ok_treg_healthy, _ = check_and_reserve_budget(conn, provider="treg", estimated_cost=0.04, day="2026-11-22")
+    assert ok_treg_healthy is True
+    ok_free, _ = check_and_reserve_budget(conn, provider="monid", estimated_cost=0.0, day="2026-11-22")
     assert ok_free is True
 
-    # 5. Repeated stop check same day -> deduplicated
+    # 5. Repeated stop check same day -> deduplicated; when BOTH are low, both providers stop
     s5 = check_balances_and_alert(
         conn,
         treg_balance_fn=lambda: 0.20,
@@ -268,6 +270,10 @@ def test_check_balances_and_alert_warn_stop_and_dedup(tmp_path) -> None:
     assert s5.paid_allowed is False
     assert s5.alert_sent is False
     assert len(alerts) == 2
+    ok_both_treg, _ = check_and_reserve_budget(conn, provider="treg", estimated_cost=0.04, day="2026-11-22")
+    ok_both_monid, _ = check_and_reserve_budget(conn, provider="monid", estimated_cost=0.04, day="2026-11-22")
+    assert ok_both_treg is False
+    assert ok_both_monid is False
 
     # 6. Top-up clears low-balance stop so paid calls resume
     s6 = check_balances_and_alert(

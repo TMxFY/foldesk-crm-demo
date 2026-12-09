@@ -11,14 +11,19 @@ Usage:
 """
 import argparse
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 import re
 import sys
 import time
 
+logger = logging.getLogger(__name__)
+
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
+from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import Channel, InputPeerChannel, PeerChannel
 
@@ -129,32 +134,194 @@ async def resolve_entity(client, group, entity_cache):
     return entity
 
 ROLE_PATTERNS = [
-    ("Founder", r"\b(founder|co[- ]?founder|ceo|owner|основател\w*|соосновател\w*)\b"),
-    ("Marketing", r"\b(marketing|growth|cmo|brand|performance|traffic|pr\b|маркет\w*|арбитраж\w*)\b"),
+    ("Founder", r"\b(founder|co[- ]?founder|ceo|owner|основател\w*|соосновател\w*|создател\w*|предпринимател\w*|бизнесмен\w*)\b"),
+    (
+        "Marketing",
+        r"\b(marketing|growth|cmo|brand|performance|traffic|pr\b|media\s*buy\w*|mediabuy\w*|affiliate|seo\b|"
+        r"маркет\w*|арбитраж\w*|медиаба[йи]\w*|трафик\w*|продюсер\w*|рекламн\w+\s+агентств\w*)\b",
+    ),
     ("Community", r"\b(community|moderator|модератор\w*|комьюнити)\b"),
-    ("Dev", r"\b(developer|dev\b|engineer|solidity|blockchain dev|разработ\w*|fullstack|cto)\b"),
+    ("Dev", r"\b(developer|dev\b|engineer|solidity|blockchain dev|разработ\w*|программист\w*|fullstack|cto)\b"),
     ("Investor", r"\b(investor|vc\b|venture|fund\b|инвестор\w*|фонд)\b"),
     ("Creator/KOL", r"\b(creator|kol\b|influencer|блогер\w*|контент\w*|ambassador)\b"),
     ("Trader", r"\b(trader|trading|трейдер\w*)\b"),
 ]
 ICP_KEYWORDS = re.compile(
     r"\b(web3|crypto|blockchain|token|defi|nft|gamefi|gaming|launchpad|exchange|"
-    r"wallet|dao|dapp|metaverse|airdrop|memecoin|staking|"
-    r"крипт\w*|токен\w*|блокчейн\w*|бирж\w*|кошел\w*)\b",
+    r"wallet|dao|dapp|metaverse|airdrop|memecoin|staking|ton\b|miniapp\w*|mini\s*app\w*|"
+    r"saas|b2b|d2c|ecom\w*|e-com\w*|shopify|wildberries|ozon|wb\b|вб\b|озон|"
+    r"prop\s*trad\w*|funded\s+trad\w*|igaming|gambl\w*|betting|"
+    r"ai\s*app\w*|ai\s*agent\w*|agentic|нейросет\w*|ии[\s-]агент\w*|"
+    r"крипт\w*|токен\w*|блокчейн\w*|бирж\w*|кошел\w*|проп\w*|маркетплейс\w*)\b",
     re.IGNORECASE,
 )
 LINK_RE = re.compile(r"(https?://[^\s]+|t\.me/[^\s]+|www\.[^\s]+)")
 SELL_ROLES = {"Founder", "Marketing"}
 PRODUCT_BUYER_SIGNAL_RE = re.compile(
-    r"\b("
-    r"founder|co[- ]?founder|ceo|cmo|head\s+of\s+(?:growth|marketing)|"
+    r"(?:\b(?:"
+    r"founder|co[- ]?founder|ceo|cmo|coo|cto|owner|managing\s+partner|partner\s+at|"
+    r"head\s+of\s+(?:growth|marketing|ua|performance|digital|user\s+acquisition)|"
+    r"vp\s+(?:growth|marketing)|growth\s+lead|marketing\s+director|"
     r"building|built|maker\s+of|creator\s+of|launched|launching|"
-    r"saas|b2b|mobile\s+app|ios\s+app|android\s+app|web\s+app|chrome\s+extension|"
-    r"our\s+(?:app|product|platform|startup|tool|protocol|exchange)|"
-    r"mrr|arr|paid\s+users|signups|"
-    r"основател\w*|соосновател\w*|строю|строим|запустил\w*|"
-    r"наш\s+(?:сервис|продукт|стартап)|наше\s+приложени\w*"
-    r")\b",
+    r"saas|b2b|d2c|dtc|ecom|e-com|shopify|wildberries|ozon|"
+    r"mobile\s+app|ios\s+app|android\s+app|web\s+app|chrome\s+extension|"
+    r"our\s+(?:app|product|platform|startup|tool|protocol|exchange|agency|studio|brand)|"
+    r"mrr|arr|paid\s+users|signups|roas|roi|cac|ltv|"
+    r"defi|ton|web3|prop\s*trading|igaming|"
+    r"основател\w*|соосновател\w*|владелец\w*|руководител\w*|директор\s+по\s+маркетинг\w*|"
+    r"строю|строим|делаю\s+продукт|делаем\s+продукт|запустил\w*|развили|"
+    r"наш\s+(?:сервис|продукт|стартап|бренд|магазин)|наше\s+приложени\w*|мое\s+агентств\w*|"
+    r"трафик\s+под\s+ключ|арбитраж\w*\s+команд\w*|медиабай\w*\s+команд\w*"
+    r")\b)",
+    re.IGNORECASE,
+)
+
+# Stage 1 Pre-LLM Hard Drop ($0)
+_HARD_DROP_OFM_RE = re.compile(
+    r"\b(?:onlyfans|ofm|ofm\s*agenc\w*|модельн\w*\s+агентств\w*\s+onlyfans|онлифанс)\b",
+    re.IGNORECASE,
+)
+_HARD_DROP_JOB_SEEKER_RE = re.compile(
+    r"(?:\[for\s*hire\]|\bfor\s+hire\b|\bopen\s+to\s+work\b|\blooking\s+for\s+(?:a\s+)?(?:job|work|role|position)\b|"
+    r"\bseeking\s+(?:a\s+)?(?:job|role|internship)\b|#резюме|#ищу_?работу|"
+    r"\bищу\s+работу\b|\bв\s+поиске\s+работ\w*\b|\bищу\s+стажировк\w*\b|\bрезюме\b|\bcv\s*[:\-]|"
+    r"\bjunior\s+(?:dev|developer|qa|analyst|designer|marketer)\b|\bintern\b|\bстудент\w*\b|\bstudent\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_CRYPTO_RE = re.compile(
+    r"(?:\bкрипто[\s-]*сигнал\w*\b|\bсигнал\w*\s+(?:крипт\w*|фьюч\w*|трейд\w*)\b|\btrading\s+signals\b|"
+    r"\bcrypto\s+signals\b|\bfutures\s+trader\b|\bscalp(?:er|ing)\b|\bскальпинг\w*\b|\bфьючерс\w*\b|"
+    r"\bобменник\w*\b|\bобмен\s+(?:крипт\w*|валют\w*|usdt)\b|\bp2p[\s-]*(?:обмен|арбитраж|трейд)\w*\b|"
+    r"\bлонг\s*/\s*шорт\b|\blong\s*/\s*short\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_SUPPORT_RE = re.compile(
+    r"(?:\bcustomer\s+support\b|\btech\s+support\b|\bсаппорт\b|\bтехподдержк\w*\b|"
+    r"\bменеджер\s+поддержк\w*\b|\bоператор\s+чат\w*\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_FREELANCER_RE = re.compile(
+    r"(?:\bмонтаж[её]р\w*\b|\bсценарист\w*\b|\bugc[\s-]*креатор\w*\b|\bрилсмейкер\w*\b|"
+    r"\bfreelance\s+(?:video|editor|creator|writer|designer|marketer|dev|developer)\b|"
+    r"\bfreelancer\b|\bфрилансер\b|\bтаргетолог\w*\b|\bвидеомонтаж\w*\s+на\s+заказ\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_NONBIZ_DEV_RE = re.compile(
+    r"(?:\b(?:software|ml|ai|backend|frontend|full[\s-]*stack|mobile|ios|android|devops|qa|test)\s+(?:engineer|developer|dev)\b|"
+    r"\b(?:swe|sde|devops|qa\s*engineer|coder|programmer)\b|"
+    r"\b(?:программист\w*|разработчик\w*|верстальщик\w*|тестировщик\w*|дизайнер\w*|аналитик\s+данных)\b)",
+    re.IGNORECASE,
+)
+_COMMERCIAL_OVERRIDE_RE = re.compile(
+    r"(?:\b(?:founder|co[- ]?founder|ceo|cmo|coo|owner|indie\s*hacker|solopreneur|"
+    r"building|built|launched|saas|my\s+product|our\s+product|my\s+app|our\s+app|"
+    r"startup|agency|studio|company|brand|"
+    r"основател\w*|соосновател\w*|владелец|предпринимател\w*|руководител\w*|"
+    r"агентств\w*|студи[яи]|команд\w*|продукт|сервис|стартап|бизнес|интернет[\s-]магазин|"
+    r"селле[рр]\w*|wb|ozon|shopify|ecom|арбитраж\w*\s+команд\w*|медиаба[йи]\w*)\b)",
+    re.IGNORECASE,
+)
+_DIRECT_UGC_COMPETITOR_RE = re.compile(
+    r"\b(?:arcads|makeugc|creatify|reelfarm|heygen|synthesia|captions\.ai)\b",
+    re.IGNORECASE,
+)
+_AGENCY_HANDLE_RE = re.compile(
+    r"(?<![.\w])@[a-z0-9_]*(?:agency|media|traffic|studio)[a-z0-9_]*\b",
+    re.IGNORECASE,
+)
+_MARKETING_AGENCY_RE = re.compile(
+    r"(?:\b(?:marketing|digital|seo|performance|growth|traffic|media\s*buy\w*|mediabuy\w*|leadgen|outreach|pr)\s+"
+    r"(?:agenc\w*|studio|group|team|company)\b|"
+    r"\b(?:mb\s+team|we\s+are\s+mb)\b|"
+    r"\b(?:media\s*buy(?:er|ing)|mediabuy(?:er|ing))\b|"
+    r"\b(?:рекламн\w*|маркетингов\w*|диджитал|digital|seo|перформанс|performance|трафик|см[мm])\s*"
+    r"(?:агентств\w*|студи[яи]|команд\w*|клуб\w*)\b|"
+    r"\b(?:трафик\s+и\s+маркетинг\w*|маркетинг\w*\s+и\s+трафик\w*)\b|"
+    r"\b(?:медиаба[йи]нг\w*\s+(?:агентств\w*|команд\w*)|арбитражн\w*\s+команд\w*|продюсерск\w*\s+центр\w*)\b|"
+    r"(?<![.\w])@[a-z0-9_]*(?:agency|media|traffic|studio)[a-z0-9_]*\b)",
+    re.IGNORECASE,
+)
+_SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE = re.compile(
+    r"(?:\bfreelancer\b|\bтолько\s+ugc\b|\bugc\s+agenc\w*\b|\bclipping\s+agenc\w*\b|\brecruiting\s+agenc\w*\b)",
+    re.IGNORECASE,
+)
+INTENT_BUYER_RE = re.compile(
+    r"(?:\b(?:ищу|ищем|нужен|нужна|нужны|нужно|посоветуйте|кто\s+делает|кто\s+ль[её]т|подскажите\s+подрядчика)\b"
+    r"[\s\S]{0,60}"
+    r"\b(?:ugc|югс|рилс|reels|shorts|шортс|тикток|tiktok|трафик\w*|креатив\w*|таргетолог\w*|лид\w*|контент[\s-]*завод\w*|видеопродакшн\w*|ai[\s-]*видео|нейровидео)\b"
+    r"|\bкто\s+делает\b.{0,45}\b(?:видео|ролик\w*|клип\w*|рилс|ugc|креатив\w*)"
+    r"|\bпосоветуйте\b.{0,45}(?:агентств\w*|продакшн\w*|креатив\w*|смm\w*|смм\w*|маркетинг\w*)"
+    r"|\bпродвижен\w*\s+апк\w*"
+    r"|\bphone\s+farm\b[\s\S]{0,65}\b(?:tiktok|instagram|reels|usa)\b"
+    r"|\brun\b.{0,30}\b(?:tiktok|instagram|reels)\s+accounts?\b"
+    r"|\b(?:looking\s+for|need|hiring|seeking|anyone\s+doing|recommend)\b[\s\S]{0,50}"
+    r"\b(?:ugc|short[\s-]*form|reels|tiktok|creative\s+strategist|ai\s+video|media\s+buy\w*|paid\s+social|user\s+acquisition)\b)",
+    re.IGNORECASE,
+)
+WHALE_SCALE_SIGNAL_RE = re.compile(
+    r"(?:\b(?:cmo|ceo|vp|head\s+of\s+(?:growth|marketing)|co[- ]?founder|founder|owner|managing\s+partner)\b|"
+    r"\b(?:exchange|wallet|defi|protocol|raised|series\s+[a-c]|seed\s+round|arr|mrr|\$\d+[mk]|(?:7|8|9)[\s-]+figures?)\b|"
+    r"\b(?:маркетинг[\s-]*директор|директор\s+по\s+маркетинг\w*|владелец|соосновател\w*|бирж\w*|кошел\w*)\b)",
+    re.IGNORECASE,
+)
+ECOM_SIGNAL_RE = re.compile(r"\b(?:ecom|e-com|d2c|dtc|shopify|wildberries|ozon|wb|вб|озон|селлер\w*|бренд)\b", re.I)
+WEB3_ALIVE_SIGNAL_RE = re.compile(r"\b(?:web3|defi|ton|miniapp\w*|mini\s*app\w*|blockchain|crypto|exchange|wallet|bybit|okx)\b", re.I)
+AI_APP_SIGNAL_RE = re.compile(r"\b(?:saas|ai\s*app\w*|ai[\s-]*agent\w*|agentic|mobile\s*app|ios|android|subscription\s*app)\b", re.I)
+
+_BARE_DOMAIN_RE = re.compile(
+    r"\b(?<![@\w.-])[a-z0-9][a-z0-9-]{1,62}\.(?:com|io|ai|app|co|ru|net|org|gg|xyz|pro|dev|so|tech|group)\b",
+    re.IGNORECASE,
+)
+_BARE_DOMAIN_EXCLUDED = frozenset(
+    {
+        "t.me",
+        "telegram.me",
+        "instagram.com",
+        "tiktok.com",
+        "youtube.com",
+        "linkedin.com",
+        "facebook.com",
+        "x.com",
+        "twitter.com",
+        "gmail.com",
+        "mail.ru",
+        "yandex.ru",
+    }
+)
+_TRADER_COMMERCIAL_OVERRIDE_RE = re.compile(
+    r"\b(?:ecom|e-com|d2c|dtc|shopify|(?:7|8|9)[\s-]+figures?|phone\s+farm|tiktok|instagram|smm|"
+    r"media\s*buy\w*|founder|ceo|owner|agenc\w*)\b",
+    re.IGNORECASE,
+)
+_HARD_DROP_RELOCATION_CONSULTING_OFFLINE_RE = re.compile(
+    r"(?:\b(?:startup\s+relocation|relocation\s+to|внж|стартап[\s-]+виз\w*)\b"
+    r"|\b(?:yacht\s+charters?|maldives|tourism|mice)\b"
+    r"|\bserbinovy\s+consulting\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_GENERIC_CONSULTING_RE = re.compile(r"\bconsulting\b", re.IGNORECASE)
+_CONSULTING_ALLOW_TECH_MARKETING_RE = re.compile(
+    r"\b(?:marketing|growth|seo|ai|saas|ecom|e-com|e-?commerce|d2c|dtc|ugc|media\s*buy\w*|traffic|performance|fintech|маркетинг\w*)\b",
+    re.IGNORECASE,
+)
+_HARD_DROP_OOO_SALE_RE = re.compile(
+    r"(?:\bнужно\s+ооо\b|\bпродам\s+ооо\b|\bготовое\s+ооо\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_FARM_INFRA_VENDOR_RE = re.compile(
+    r"\b(?:remote\s+iphone\s+rental|iphone\s+rental|phone\s+farm\s+rental|genboxphone\s+vendor|sell(?:ing)?\s+phone\s+farms?)\b",
+    re.IGNORECASE,
+)
+_FARM_BUYER_ASK_RE = re.compile(
+    r"\b(?:need|looking\s+for|set\s+up|want\s+to\s+(?:buy|rent)|before\s+ordering)\b",
+    re.IGNORECASE,
+)
+_HARD_DROP_FREE_PET_PROJECT_RE = re.compile(
+    r"(?:\bfree\s+(?:tts\s+)?always\b|\bto\s+be\s+paid\s+by\s+sponsors\b)",
+    re.IGNORECASE,
+)
+_HARD_DROP_SOLO_CONSULTANT_COURSE_RE = re.compile(
+    r"(?:обучение\s+по\s+нейросетям|пользоваться\s+нейронками\s+научу|о\s+росте\s+без\s+хаоса|канал\s+.{0,25}\s+о\s+росте)",
     re.IGNORECASE,
 )
 
@@ -164,15 +331,369 @@ def extract_links(text):
 
 
 def extract_product_links(text):
+    if not text:
+        return []
     out = []
+    seen_low = set()
     for raw in extract_links(text):
         cleaned = raw.rstrip(".,;:!?)\"'>]")
-        if cleaned.lower().startswith("t.me/"):
+        low = cleaned.lower()
+        if low.startswith("t.me/") or is_platform_or_social_url(cleaned):
             continue
-        if is_platform_or_social_url(cleaned):
+        host = low.split("://", 1)[-1].split("/", 1)[0].removeprefix("www.")
+        if host in _BARE_DOMAIN_EXCLUDED:
             continue
-        out.append(cleaned)
+        if low not in seen_low:
+            seen_low.add(low)
+            seen_low.add(host)
+            out.append(cleaned)
+    masked = LINK_RE.sub(" ", text)
+    for dom in _BARE_DOMAIN_RE.findall(masked):
+        low_dom = dom.lower()
+        if low_dom in _BARE_DOMAIN_EXCLUDED or is_platform_or_social_url(low_dom):
+            continue
+        if low_dom not in seen_low:
+            seen_low.add(low_dom)
+            out.append(dom)
     return out
+
+
+def has_buyer_intent(sample: str) -> bool:
+    """Detect explicit demand for UGC / traffic / creatives / reels / video production in chat message."""
+    s = (sample or "").strip()
+    if not s or len(s) < 10:
+        return False
+    return bool(INTENT_BUYER_RE.search(s))
+
+
+def detect_buyer_type(bio: str, sample: str = "") -> str:
+    """Classify business buyer archetype (agency / web3 / ecom / ai_app / saas_b2b / intent / buyer)."""
+    combined = f"{bio or ''}\n{sample or ''}".strip()
+    if not combined:
+        return "buyer"
+    if _MARKETING_AGENCY_RE.search(combined) and not _SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE.search(combined):
+        return "agency"
+    if has_buyer_intent(sample):
+        return "intent"
+    if WEB3_ALIVE_SIGNAL_RE.search(combined):
+        return "web3"
+    if ECOM_SIGNAL_RE.search(combined):
+        return "ecom"
+    if AI_APP_SIGNAL_RE.search(combined):
+        return "ai_app"
+    if re.search(r"\b(?:b2b|saas|startup|стартап|сервис)\b", combined, re.I):
+        return "saas_b2b"
+    return "buyer"
+
+
+_HARD_DROP_OFM_CONTEXT_RE = re.compile(
+    r"\b(?:onlyfans|ofm|онлифанс|офм)\b",
+    re.IGNORECASE,
+)
+_HARD_DROP_OF_EXACT_RE = re.compile(r"\b(?:OF|ОФ)\b")
+_HARD_DROP_OFM_VA_ROLE_RE = re.compile(
+    r"\b(?:va|v\.a\.|virtual\s+assistant|chatter\w*|чаттер\w*|account\s+manager|"
+    r"model\s+manager|chat\s+operator|виртуальн\w*\s+ассистент\w*|"
+    r"менеджер\w*\s+(?:модел\w*|анкет\w*|аккаунт\w*|ofm|onlyfans)|"
+    r"оператор\w*\s+(?:чат\w*|анкет\w*)|manager)\b",
+    re.IGNORECASE,
+)
+_HARD_DROP_OF_LOWER_PROXIMAL_RE = re.compile(
+    r"(?:\b(?:of|оф)\s+(?:va|v\.a\.|chatter\w*|чаттер\w*|account\s+manager|agenc\w*|модел\w*)"
+    r"|\b(?:va|v\.a\.|chatter\w*|чаттер\w*|account\s+manager)\s+(?:for|at|in|для)\s+(?:of|оф)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_REVSHARE_ONLY_RE = re.compile(
+    r"(?:\b(?:only\s+(?:on\s+|for\s+|via\s+)?(?:rev[\s-]?share|revenue\s+share|cpa|commission)|"
+    r"(?:rev[\s-]?share|revenue\s+share|cpa|commission)\s+only|"
+    r"pure\s+rev[\s-]?share|100%\s*rev[\s-]?share)\b"
+    r"|(?:только\s+(?:за\s+|на\s+|по\s+)?(?:процент\w*|%|rev[\s-]?share|revenue\s+share|cpa|комисси\w*))"
+    r"|(?:\bбез\s+(?:фикса|фиксированной\s+оплаты)\b)"
+    r"|(?:\b(?:no\s+(?:fixed\s+(?:fee|budget|pay|price)|retainer)|without\s+(?:fixed\s+fee|retainer))\b"
+    r"[\s\S]{0,60}\b(?:rev[\s-]?share|revenue\s+share|cpa|commission)\b)"
+    r"|(?:\b(?:rev[\s-]?share|revenue\s+share|cpa|commission)\b[\s\S]{0,60}"
+    r"\b(?:no\s+(?:fixed\s+(?:fee|budget|pay|price)|retainer|upfront)|without\s+(?:fixed\s+fee|retainer))\b))",
+    re.IGNORECASE,
+)
+_INDIE_OR_SOLO_DEV_RE = re.compile(
+    r"\b(?:indie\s*(?:dev|developer|hacker|maker)|solo\s*(?:dev|developer|founder|maker)|"
+    r"инди[\s-]*(?:разработ\w*|хакер\w*)|соло[\s-]*(?:разработ\w*|фаундер\w*))\b",
+    re.IGNORECASE,
+)
+_REVSHARE_MENTION_RE = re.compile(
+    r"(?:\b(?:rev[\s-]?share|revenue\s+share|commission\s+basis)\b|(?:\bза\s+(?:процент\w*|%))|(?:\bтолько\s+процент\w*\b))",
+    re.IGNORECASE,
+)
+_EXPLICIT_PAID_BUDGET_RE = re.compile(
+    r"(?:"
+    r"\$\s*[1-9]\d{2,}(?:,\d{3})*(?:\s*[kк])?"
+    r"|(?:\$\s*[1-9](?:\.\d+)?\s*[kк]\b)"
+    r"|\b[1-9]\d*(?:[\s.,]\d+)?\s*[kк]\s*(?:\$|usd|руб|rub|₽)"
+    r"|\b[1-9]\d{4,}\s*(?:руб\w*|rub|₽)"
+    r"|(?<!no\s)(?<!without\s)(?<!not\s)(?<!без\s)\b(?:retainer|ретейнер)\b\s*(?:\+|plus|and|и)"
+    r"|(?<!no\s)(?<!without\s)(?<!not\s)(?<!без\s)\b(?:fixed\s+(?:fee|pay|budget)|фикс)\s*\+"
+    r"|\bpaid\s+budget\b|\bплатный\s+бюджет\b"
+    r")",
+    re.IGNORECASE,
+)
+_NIGERIA_GEO_RE = re.compile(
+    r"(?:\b(?:nigeria|nigerian|lagos|abuja)\b|🇳🇬)",
+    re.IGNORECASE,
+)
+_NIGERIA_FREELANCE_ROLE_RE = re.compile(
+    r"\b(?:freelanc\w*|smm|social\s+media\s+(?:manager|market\w*)|graphic\s+design\w*|"
+    r"designer|video\s+edit\w*|content\s+creat\w*|ugc\s+creat\w*|copywrit\w*|"
+    r"virtual\s+assistant|\bva\b|dm\s+for\s+work|open\s+to\s+work|looking\s+for\s+work|"
+    r"digital\s+market\w*|community\s+manager|moderator|shill\w*|фриланс\w*|дизайнер\w*)\b",
+    re.IGNORECASE,
+)
+_HARD_ZERO_BUDGET_RE = re.compile(
+    r"(?:\bno\s+budget\b|\bzero\s+budget\b|\$0\s+budget\b|\bbudget\s*[:=]?\s*\$?0\b|"
+    r"\bна\s+халяву\b|\bнет\s+бюджета\b|\bбез\s+бюджета\b|\bнулевой\s+бюджет\b)",
+    re.IGNORECASE,
+)
+_FREEBIE_ASK_RE = re.compile(
+    r"(?:\blooking\s+for\s+free\b(?!\s+(?:tier|plan|trial|users?|accounts?))|"
+    r"\bwork\s+for\s+free\b(?!\s+(?:tier|plan|users?|accounts?|trials?))|"
+    r"\bdo\s+it\s+for\s+free\b|\bfor\s+free\s+(?:promo|ugc|reels|marketing|traffic)\b|"
+    r"\bбесплатно\b|\bищу\s+бесплатн\w*\b|\bработа\w*\s+бесплатно\b)",
+    re.IGNORECASE,
+)
+_OWN_PAID_PRODUCT_RE = re.compile(
+    r"(?:\b(?:saas|b2b|d2c|dtc|ecom|e-com|shopify|wildberries|ozon|mrr|arr|paid\s+users|"
+    r"agency|agenc\w*|интернет[\s-]магазин\w*|агентств\w*|наш\s+(?:сервис|продукт|бренд))\b"
+    r"|\$\s*[1-9]\d{2,}|[1-9]\d{4,}\s*(?:руб\w*|rub|₽))",
+    re.IGNORECASE,
+)
+
+_PROFILE_EMOJI_RE = re.compile(
+    r"[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]"
+)
+_NON_HUMAN_NAME_WORD_RE = re.compile(
+    r"(?:\b(?:agency|studio|official|channel|signals?|crypto|shop|store|bot|manager|"
+    r"pr|support|admin|news|media|club|group|team|service|services|marketing|trading|"
+    r"exchange|wallet|casino|betting|escrow|garant|гарант|канал|агентство|студия|"
+    r"крипто|сигналы|магазин|бот|поддержка|менеджер|официальн\w*|реклам\w*|обменник)\b|"
+    r"24\s*/\s*7)",
+    re.IGNORECASE,
+)
+_NAME_DOMAIN_OR_URL_RE = re.compile(
+    r"(?:https?://|t\.me/|www\.|@[a-z0-9_]{3,}|"
+    r"\b[a-z0-9-]+\.(?:com|io|ai|app|ru|org|net|co|me|xyz|pro|dev|shop|store|gg)\b)",
+    re.IGNORECASE,
+)
+_STRONG_WHALE_EVIDENCE_RE = re.compile(
+    r"\b(?:raised|series\s+[a-c]|seed\s+round|arr|mrr|\$\d+[mk]|exchange|wallet|protocol|бирж\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def anti_icp_hard_drop_reason(
+    profile_text: str,
+    sample: str = "",
+    *,
+    commercial_text: str = "",
+) -> str:
+    """Detect Timofei's 3 hard anti-ICP patterns ($0 drop before LLM)."""
+    combined = "\n".join(p.strip() for p in (profile_text or "", sample or "") if p and p.strip()).strip()
+    if not combined:
+        return ""
+    if (
+        (_HARD_DROP_OFM_CONTEXT_RE.search(combined) or _HARD_DROP_OF_EXACT_RE.search(combined))
+        and _HARD_DROP_OFM_VA_ROLE_RE.search(combined)
+    ) or _HARD_DROP_OF_LOWER_PROXIMAL_RE.search(combined):
+        return "hard_drop:ofm_va"
+
+    comm_blob = commercial_text or combined
+    has_paid_product_or_agency = bool(
+        extract_product_links(comm_blob)
+        or (_OWN_PAID_PRODUCT_RE.search(comm_blob) and _COMMERCIAL_OVERRIDE_RE.search(comm_blob))
+        or _MARKETING_AGENCY_RE.search(comm_blob)
+    )
+    if _NIGERIA_GEO_RE.search(combined) and _NIGERIA_FREELANCE_ROLE_RE.search(combined):
+        return "hard_drop:freebie_freelancer"
+    if _HARD_ZERO_BUDGET_RE.search(combined) and not _EXPLICIT_PAID_BUDGET_RE.search(combined):
+        return "hard_drop:freebie_freelancer"
+    if _FREEBIE_ASK_RE.search(combined) and not has_paid_product_or_agency:
+        return "hard_drop:freebie_freelancer"
+
+    has_revshare_only = bool(_EXPLICIT_REVSHARE_ONLY_RE.search(combined)) or (
+        bool(_INDIE_OR_SOLO_DEV_RE.search(combined)) and bool(_REVSHARE_MENTION_RE.search(combined))
+    )
+    if has_revshare_only and not _EXPLICIT_PAID_BUDGET_RE.search(combined):
+        return "hard_drop:revshare_cpa_only"
+    return ""
+
+
+def _is_real_human_name(first_name: str = "", last_name: str = "") -> bool:
+    full_name = " ".join(p.strip() for p in (first_name or "", last_name or "") if p and p.strip()).strip()
+    if len(full_name) < 2:
+        return False
+    letters = [ch for ch in full_name if ch.isalpha()]
+    if len(letters) < 2:
+        return False
+    if _NAME_DOMAIN_OR_URL_RE.search(full_name):
+        return False
+    if _NON_HUMAN_NAME_WORD_RE.search(full_name):
+        return False
+    special_or_emoji = sum(
+        1
+        for ch in full_name
+        if _PROFILE_EMOJI_RE.match(ch) or (not ch.isalnum() and ch not in " -'’.")
+    )
+    if special_or_emoji > 2:
+        return False
+    upper_count = sum(1 for ch in letters if ch.isupper())
+    if all(ch.isupper() for ch in letters):
+        return False
+    if len(letters) >= 6 and (upper_count / len(letters)) >= 0.80:
+        return False
+    return True
+
+
+def score_tg_profile_signals(
+    first_name: str = "",
+    last_name: str = "",
+    bio: str = "",
+    premium: bool = False,
+) -> dict[str, object]:
+    """Evaluate profile green flags and 0..100 quality score for TG lead qualification."""
+    flags: list[str] = []
+    score = 35
+
+    if _is_real_human_name(first_name, last_name):
+        flags.append("real_human_name")
+        score += 25
+    else:
+        score -= 20
+
+    if bool(premium):
+        flags.append("tg_premium")
+        score += 20
+
+    bio_text = (bio or "").strip()
+    if bio_text:
+        bio_letters = [ch for ch in bio_text if ch.isalpha()]
+        if len(bio_letters) >= 5:
+            upper_ratio = sum(1 for ch in bio_letters if ch.isupper()) / len(bio_letters)
+            if upper_ratio < 0.40:
+                flags.append("bio_not_caps")
+                score += 10
+            else:
+                score -= 20
+
+        emoji_hits = _PROFILE_EMOJI_RE.findall(bio_text)
+        if not emoji_hits:
+            flags.append("bio_no_emoji")
+            score += 10
+        else:
+            score -= min(20, 10 + 5 * max(0, len(emoji_hits) - 1))
+
+    score = max(0, min(100, int(score)))
+    return {
+        "profile_green_flags": flags,
+        "profile_quality_score": score,
+        "avatar_visual_check_note": "check_no_lightning_fire_effects",
+    }
+
+
+def is_hard_dropped_profile(
+    bio: str,
+    sample: str = "",
+    personal_channel_text: str = "",
+) -> tuple[bool, str]:
+    """Deterministic $0 pre-LLM hard drop for non-buyers before scoring."""
+    profile_text = f"{bio or ''}\n{personal_channel_text or ''}".strip()
+    combined = f"{profile_text}\n{sample or ''}".strip()
+    if not combined:
+        return False, ""
+    anti_icp_reason = anti_icp_hard_drop_reason(profile_text, sample or "", commercial_text=combined)
+    if anti_icp_reason:
+        return True, anti_icp_reason
+    if _HARD_DROP_OFM_RE.search(combined):
+        return True, "hard_drop:ofm"
+    if _HARD_DROP_JOB_SEEKER_RE.search(combined) and not has_buyer_intent(sample):
+        return True, "hard_drop:job_seeker"
+    if _HARD_DROP_CRYPTO_RE.search(combined):
+        return True, "hard_drop:retail_crypto_signals"
+    if _HARD_DROP_SUPPORT_RE.search(profile_text):
+        return True, "hard_drop:support"
+    if _DIRECT_UGC_COMPETITOR_RE.search(profile_text) and _COMMERCIAL_OVERRIDE_RE.search(profile_text):
+        # Founder/employee at a direct AI UGC SaaS tool -> competitor, unless buying traffic
+        if not has_buyer_intent(sample):
+            return True, "hard_drop:direct_competitor"
+
+    if not has_buyer_intent(sample):
+        if (
+            _HARD_DROP_RELOCATION_CONSULTING_OFFLINE_RE.search(profile_text)
+            or _HARD_DROP_OOO_SALE_RE.search(combined)
+            or (
+                _HARD_DROP_GENERIC_CONSULTING_RE.search(profile_text)
+                and not _CONSULTING_ALLOW_TECH_MARKETING_RE.search(combined)
+            )
+        ):
+            return True, "hard_drop:relocation_consulting_offline"
+        if _HARD_DROP_FARM_INFRA_VENDOR_RE.search(profile_text) or (
+            _HARD_DROP_FARM_INFRA_VENDOR_RE.search(combined)
+            and not _FARM_BUYER_ASK_RE.search(sample or "")
+        ):
+            return True, "hard_drop:farm_infra_vendor"
+        if _HARD_DROP_FREE_PET_PROJECT_RE.search(combined):
+            return True, "hard_drop:free_pet_project"
+        if _HARD_DROP_SOLO_CONSULTANT_COURSE_RE.search(combined):
+            return True, "hard_drop:solo_consultant_course"
+
+    has_commercial = bool(
+        _COMMERCIAL_OVERRIDE_RE.search(profile_text)
+        or extract_product_links(profile_text)
+        or _MARKETING_AGENCY_RE.search(profile_text)
+        or has_buyer_intent(sample)
+    )
+    if _HARD_DROP_FREELANCER_RE.search(profile_text):
+        non_handle_agency = bool(
+            _MARKETING_AGENCY_RE.search(_AGENCY_HANDLE_RE.sub("", profile_text))
+        )
+        is_team_or_buyer = bool(non_handle_agency or has_buyer_intent(sample))
+        if not is_team_or_buyer:
+            return True, "hard_drop:solo_freelancer"
+    if _HARD_DROP_NONBIZ_DEV_RE.search(profile_text) and not has_commercial:
+        return True, "hard_drop:non_commercial_dev"
+    return False, ""
+
+
+def classify_tier(
+    bio: str,
+    role: str,
+    sample: str = "",
+    *,
+    buyer_type: str = "",
+    intent_priority: str = "normal",
+    personal_channel_text: str = "",
+    profile_quality_score: int | None = None,
+) -> str:
+    """Split passed leads into tier1_whale (>= $5k/mo potential) vs tier2_mass ($1.5-2.5k/mo & mid)."""
+    combined = f"{bio or ''}\n{personal_channel_text or ''}\n{sample or ''}".strip()
+    btype = buyer_type or detect_buyer_type(f"{bio or ''}\n{personal_channel_text or ''}", sample)
+    if profile_quality_score is not None and profile_quality_score < 40:
+        has_hard_scale = bool(
+            _STRONG_WHALE_EVIDENCE_RE.search(combined) and extract_product_links(combined)
+        )
+        if not has_hard_scale:
+            return "tier2_mass"
+    if intent_priority == "high" and WHALE_SCALE_SIGNAL_RE.search(combined):
+        return "tier1_whale"
+    if btype == "agency" and (
+        re.search(r"\b(?:founder|ceo|owner|partner|основател\w*|владелец|директор)\b", combined, re.I)
+        or WHALE_SCALE_SIGNAL_RE.search(combined)
+    ):
+        return "tier1_whale"
+    if role == "Founder" and (WHALE_SCALE_SIGNAL_RE.search(combined) or extract_product_links(combined)):
+        return "tier1_whale"
+    if role == "Trader" and _TRADER_COMMERCIAL_OVERRIDE_RE.search(combined) and WHALE_SCALE_SIGNAL_RE.search(combined):
+        return "tier1_whale"
+    if btype == "web3" and re.search(r"\b(?:exchange|wallet|defi|ton|protocol|ceo|founder|cmo)\b", combined, re.I):
+        return "tier1_whale"
+    return "tier2_mass"
 
 
 def categorize(bio):
@@ -187,26 +708,100 @@ def categorize(bio):
     return "Other"
 
 
-def is_match(bio, role, sample=""):
-    """Strict buyer/product admission gate.
-
-    Bare social links (t.me / x.com) or long generic bios/messages are rejected.
-    Requires non-supply-side text plus a real Founder/Marketing/product signal.
-    """
-    if role in {"Investor", "Community", "Creator/KOL", "Dev", "Trader"}:
-        return False
-    text = (bio or "").strip()
+def is_match(
+    bio,
+    role,
+    sample="",
+    *,
+    personal_channel_text="",
+    allow_marketing_agencies: bool = True,
+):
+    """3-stage buyer/product admission gate (Hard Drop -> Intent/Personal Channel -> Universal Buyer Fit)."""
+    effective_bio = "\n".join(p.strip() for p in [bio or "", personal_channel_text or ""] if p and p.strip())
     snippet = (sample or "").strip()
-    combined = f"{text}\n{snippet}".strip()
-    if not combined or is_spam_shill(combined) or is_supply_side(combined):
+    combined = f"{effective_bio}\n{snippet}".strip()
+    if not combined or is_spam_shill(combined):
         return False
-    product_links = extract_product_links(text) or extract_product_links(snippet)
-    has_signal = bool(PRODUCT_BUYER_SIGNAL_RE.search(combined))
-    if role in SELL_ROLES and (product_links or has_signal) and (len(text) >= 12 or len(snippet) >= 24):
+    dropped, _drop_reason = is_hard_dropped_profile(bio or "", snippet, personal_channel_text or "")
+    if dropped:
+        return False
+
+    buyer_type = detect_buyer_type(effective_bio, snippet)
+    intent_hit = has_buyer_intent(snippet)
+    if intent_hit:
         return True
-    if product_links and has_signal:
+
+    trader_override = role == "Trader" and bool(_TRADER_COMMERCIAL_OVERRIDE_RE.search(combined))
+    if role in {"Investor", "Community", "Creator/KOL", "Dev", "Trader"} and buyer_type != "agency" and not trader_override:
+        return False
+
+    # Allow legitimate marketing / SEO / performance / mediabuy agencies (white-label SoftUGC ICP),
+    # while blocking solo freelancers, clippers, and other supply-side patterns.
+    if not (allow_marketing_agencies and buyer_type == "agency"):
+        if is_supply_side(combined):
+            return False
+    elif _SOLO_OR_EXPLICIT_NON_CLIENT_AGENCY_RE.search(combined):
+        return False
+
+    product_links = extract_product_links(effective_bio) or extract_product_links(snippet)
+    has_signal = bool(PRODUCT_BUYER_SIGNAL_RE.search(combined))
+    eff_role = "Marketing" if (allow_marketing_agencies and buyer_type == "agency") else role
+
+    if (
+        eff_role in SELL_ROLES
+        or (trader_override and (has_signal or bool(product_links) or buyer_type in {"ecom", "ai_app", "saas_b2b", "agency"}))
+    ) and (
+        product_links or has_signal or buyer_type in {"agency", "web3", "ecom", "ai_app", "saas_b2b"}
+    ) and (len(effective_bio) >= 12 or len(snippet) >= 24):
+        return True
+    if product_links and (has_signal or bool(ICP_KEYWORDS.search(combined))):
+        return True
+    if (personal_channel_text or "").strip() and (has_signal or bool(product_links)):
         return True
     return False
+
+
+async def fetch_personal_channel_context(
+    client,
+    personal_chat_id: int | None,
+    *,
+    max_posts: int = 3,
+) -> str:
+    """Fetch title, description, and recent posts from a user's linked personal Telegram channel."""
+    if not client or not personal_chat_id:
+        return ""
+    parts: list[str] = []
+    try:
+        ch_ent = await client.get_entity(PeerChannel(int(personal_chat_id)))
+    except FloodWaitError:
+        return ""
+    except Exception:
+        return ""
+    title = (getattr(ch_ent, "title", None) or "").strip()
+    if title:
+        parts.append(title)
+    try:
+        if hasattr(client, "__call__"):
+            full_ch = await client(GetFullChannelRequest(ch_ent))
+            about = (getattr(getattr(full_ch, "full_chat", None), "about", None) or "").strip()
+            if about:
+                parts.append(about)
+    except FloodWaitError:
+        about = ""
+    except Exception:
+        about = ""
+    if max_posts > 0 and hasattr(client, "get_messages"):
+        try:
+            recent_msgs = await client.get_messages(ch_ent, limit=max_posts)
+            for msg in recent_msgs or []:
+                txt = (getattr(msg, "message", None) or "").strip()
+                if txt:
+                    parts.append(txt[:200])
+        except FloodWaitError:
+            recent_msgs = []
+        except Exception:
+            recent_msgs = []
+    return " | ".join(parts)[:700]
 
 
 def _enforce_rule5_no_direct_send(send: bool, allow_rule5_bypass: bool = False) -> None:
@@ -221,7 +816,8 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                        mode="members", member_limit=100,
                        send=False, send_delay=45.0, max_send=0, send_state=None,
                        entity_cache=None, profile_cache=None, cursors=None,
-                       allow_rule5_bypass=False, max_runtime_deadline=None):
+                       allow_rule5_bypass=False, max_runtime_deadline=None,
+                       days_back=None):
     _enforce_rule5_no_direct_send(bool(send), bool(allow_rule5_bypass))
     if entity_cache is None:
         entity_cache = {}
@@ -339,6 +935,31 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             [previous_cursor]
         )
 
+        cutoff_dt = (
+            datetime.now(timezone.utc) - timedelta(days=int(days_back))
+            if days_back is not None and int(days_back) > 0
+            else None
+        )
+        if cutoff_dt is not None:
+            fresh_messages = []
+            for message in messages:
+                raw_m_dt = getattr(message, "date", None)
+                m_dt = None
+                if isinstance(raw_m_dt, datetime):
+                    m_dt = raw_m_dt if raw_m_dt.tzinfo is not None else raw_m_dt.replace(tzinfo=timezone.utc)
+                elif isinstance(raw_m_dt, (int, float)):
+                    m_dt = datetime.fromtimestamp(float(raw_m_dt), tz=timezone.utc)
+                elif isinstance(raw_m_dt, str) and raw_m_dt.strip():
+                    try:
+                        parsed_dt = datetime.fromisoformat(raw_m_dt.strip().replace("Z", "+00:00"))
+                        m_dt = parsed_dt if parsed_dt.tzinfo is not None else parsed_dt.replace(tzinfo=timezone.utc)
+                    except ValueError as exc:
+                        logger.debug("scrape_group: ignoring unparseable message date %r: %s", raw_m_dt, exc)
+                if m_dt is not None and m_dt < cutoff_dt:
+                    continue
+                fresh_messages.append(message)
+            messages = fresh_messages
+
         # Keep the message IDs behind each *user* sender.  Channel/anonymous
         # posts are not person leads and can never be resolved with
         # GetFullUserRequest; treating them as retryable would pin the cursor
@@ -450,11 +1071,20 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                 if user is None:
                     failed_message_ids.update(message_ids_by_sender.get(sid, []))
                     continue
+                raw_bio = getattr(full.full_user, "about", None) or ""
+                personal_chat_id = (
+                    getattr(full.full_user, "personal_channel_id", None)
+                    or getattr(full.full_user, "personal_chat_id", None)
+                )
+                personal_channel_txt = ""
+                if not raw_bio.strip() and personal_chat_id:
+                    personal_channel_txt = await fetch_personal_channel_context(client, personal_chat_id)
                 profile = {
                     "id": sid, "username": getattr(user, "username", None),
                     "first_name": getattr(user, "first_name", None),
                     "last_name": getattr(user, "last_name", None),
-                    "bio": full.full_user.about or "",
+                    "bio": raw_bio,
+                    "personal_channel": personal_channel_txt,
                     "bot": bool(getattr(user, "bot", False)),
                     "deleted": bool(getattr(user, "deleted", False)),
                     "verified": bool(getattr(user, "verified", False)),
@@ -486,14 +1116,43 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
         if profile.get("bot") or profile.get("deleted"):
             continue
         bio = profile.get("bio", "")
+        pc_text = str(profile.get("personal_channel") or "")
+        effective_bio = "\n".join(p.strip() for p in [bio, pc_text] if p and p.strip())
         name = " ".join(p for p in [profile.get("first_name"), profile.get("last_name")] if p)
         username = profile.get("username")
-        role = categorize(bio)
+        role = categorize(effective_bio)
         sample = ""
         if mode in ("posters", "hybrid"):
             sample = sample_by_sender.get(sid, (0, ""))[1]
-        if is_spam_shill({"name": name, "username": username, "bio": bio, "sample": sample}):
+        if is_spam_shill({"name": name, "username": username, "bio": effective_bio, "sample": sample}):
             continue
+        hard_dropped, hard_drop_reason = is_hard_dropped_profile(bio, sample, pc_text)
+        if hard_dropped:
+            continue
+        buyer_type = detect_buyer_type(effective_bio, sample)
+        intent_priority = "high" if has_buyer_intent(sample) else "normal"
+        icp_matched = is_match(
+            bio,
+            role,
+            sample,
+            personal_channel_text=pc_text,
+            allow_marketing_agencies=True,
+        )
+        profile_signals = score_tg_profile_signals(
+            first_name=str(profile.get("first_name") or ""),
+            last_name=str(profile.get("last_name") or ""),
+            bio=bio,
+            premium=bool(profile.get("premium", False)),
+        )
+        tier = classify_tier(
+            bio,
+            role,
+            sample,
+            buyer_type=buyer_type,
+            intent_priority=intent_priority,
+            personal_channel_text=pc_text,
+            profile_quality_score=int(profile_signals["profile_quality_score"]),
+        )
         row = {
             "source": "tg_groups",
             "lead_source": "tg_groups",
@@ -502,12 +1161,19 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             "username": username,
             "name": name,
             "bio": bio,
+            "personal_channel": pc_text,
             "sample": sample,
-            "links": extract_links(bio) or extract_links(sample),
+            "links": extract_links(effective_bio) or extract_links(sample),
             "role": role,
-            "icp_match": is_match(bio, role, sample),
+            "buyer_type": buyer_type,
+            "tier": tier,
+            "intent_priority": intent_priority,
+            "hard_drop_reason": hard_drop_reason,
+            "icp_match": icp_matched,
             "verified": profile.get("verified", False),
             "premium": profile.get("premium", False),
+            "profile_green_flags": profile_signals["profile_green_flags"],
+            "profile_quality_score": profile_signals["profile_quality_score"],
         }
         rows.append(row)
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -593,6 +1259,8 @@ async def main():
     p.add_argument("--max-runtime-sec", type=float,
                    default=float(os.getenv("TG_SCRAPE_BUDGET_SEC", "0")),
                    help="Soft wall-clock budget in seconds across all groups (0 = unlimited)")
+    p.add_argument("--days-back", type=int, default=0,
+                   help="Only keep messages within last N days (0 = unlimited)")
     args = p.parse_args()
 
     _enforce_rule5_no_direct_send(bool(args.send), bool(args.i_ran_rule5_dry_run))
@@ -638,7 +1306,8 @@ async def main():
                                           mode=args.mode,
                                           member_limit=args.member_limit,
                                           allow_rule5_bypass=args.i_ran_rule5_dry_run,
-                                          max_runtime_deadline=deadline)
+                                          max_runtime_deadline=deadline,
+                                          days_back=args.days_back or None)
                 matched = sum(1 for r in rows if r["icp_match"])
                 print(f"# {g}: {len(rows)} users, {matched} ICP-match", file=sys.stderr)
                 total += len(rows)

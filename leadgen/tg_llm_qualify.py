@@ -153,6 +153,17 @@ except ImportError:
             whale_icp_reject_reason,
         )
 
+try:
+    from tg_scrape_posters import anti_icp_hard_drop_reason
+except ImportError:
+    try:
+        from leadgen.tg_scrape_posters import anti_icp_hard_drop_reason
+    except ImportError:
+        try:
+            from scripts.tg_scrape_posters import anti_icp_hard_drop_reason
+        except ImportError:
+            anti_icp_hard_drop_reason = None  # type: ignore[assignment]
+
 if os.environ.get("CRMTG_SKIP_DOTENV") != "1":
     try:
         from dotenv import load_dotenv
@@ -196,12 +207,39 @@ Paid Scale Evidence rule (CRITICAL):
 - Active paid video advertising (source in ["meta_ads", "tiktok_ads", "tiktok_shop", "whop_content_rewards", "d2c_whatsapp"]), proven store traction (source="app_stores" with rating_count >= 300), active hiring for UGC/Short-Form/Paid Social (source="ats_hiring"), or monetized YC/PH consumer/prosumer products (subscription, app IAP, paid product) ALREADY prove commercial budget and monetization. Do NOT lower icp_score below 70 solely because an ad snippet or short bio does not print explicit MRR or LTV dollar numbers.
 - Real consumer/prosumer/fintech/trading/AI/D2C advertisers running video ads with monetized plans/apps and short_form_fit=true should score icp_score 70..95 with is_lead=true.
 
+Pricing & Budget Floor (SoftUGC packages):
+- Starter / minimum package: 500 videos = $1,500/mo (~150,000 RUB/mo or 150k RUB/mo).
+- Target package (primary scale tier): 1,000 videos = $2,000/mo (~200,000 RUB/mo or 200k RUB/mo).
+- Reject (is_lead=false, icp_score < 70) any lead with stated budget explicitly below $1,000/mo or zero marketing budget.
+
+Hard Anti-ICP (MUST return is_lead=false, icp_score=0, monetization="none"):
+1. Freebie freelancers & zero-budget hopefuls: Nigerian/freelance SMM or design profiles hoping for freebies, "looking for free", "work for free", "no budget", "zero budget", "на халяву", "бесплатно" without an own paid product/agency.
+2. OF / OnlyFans / OFM virtual assistants (VAs), chatters, and OFM account managers (OFM share must stay 0%).
+3. Indie / solo developers or creators looking for revenue-share only, CPA-only, or commission-only without a fixed monthly retainer ("только за процент", "без фикса", "no fixed fee").
+
+Profile Green Flags (positive context when evaluating Telegram profiles):
+1. Real human first/last name (not a channel title, store spam, or ALL CAPS brand ad).
+2. TG Premium active.
+3. Bio not written in ALL CAPS.
+4. Zero emojis in bio.
+5. Avatar without lightning, fire, or cringe visual effects (visual calibration review).
+
+Mature Buyer High-Priority Signals ("will buy", favor icp_score 80..95 when paired with monetized product):
+1. Realist: already ran acquisition (ads, SEO, influencers, UGC) and knows organic needs time beyond month 1.
+2. Has real marketing budget (>= $1,500/mo starter or $2,000/mo target; >= 150k-200k RUB/mo) and treats testing rationally ("the only guarantee is the number of attempts").
+3. Thinks in outcome metrics (clicks, views, signups, users, purchases) rather than "price per 1 video".
+4. Driven by numbers and unit economics, not FOMO or fear.
+
 REJECT (is_lead=false, icp_score < 70, or monetization="none"):
 - Gaming / Roblox / Fortnite / FiveM / UEFN, mobile & PC games, low-CPM gaming studios, game servers, hobby browser games, and 3D modeler / Roblox builder recruitment threads.
 - Solopreneurs, indie hackers without revenue (no verified MRR/paying scale and no active paid video ads), hobby/weekend/side projects without budget (monetization="none"), micro-arbitrage, and cheap low-margin e-com (cheap dropshipping gadgets, low-AOV trinkets under $50 LTV).
 - Agencies, PR firms (e.g. FINPR, Marketacross), GTM/marketing/SEO/dev consultancies, outsource studios, recruiters, B2B sales agencies, targetologists, mentors, storymakers ("Сервис / агентство").
 - Bot hosting / managed server hosting, pure B2D dev-only CLI/SDKs/APIs/infra with no consumer/prosumer short-form angle, open-source repos/tools without paid product monetization, ethical hacking/recovery APIs, coding quizzes.
 - Forum job seekers, freelancers, pure traders/investors without a product, community mods.
+
+Calibration Few-Shot Anchors (30-lead human audit):
+- STRONG YES archetypes (is_lead=true, icp_score 72..95): AI/Trading SaaS marketing (walbi.com, EmployUs.ai), 8-figure E-com + TikTok/IG phone farm operators, CEOs/ex-CEOs of major IT/E-com products (Orbo.ru, inSales.ru), iGaming / FB / TikTok media buying and MB teams, SEO/Reels/performance marketing agencies buying white-label UGC scale, D2C consumer brand leaders, and direct requests for high-converting ad videos, VK clips, or app promotion.
+- STRONG NO archetypes (reject: is_lead=false, icp_score < 70): visa/startup relocation consultants and Ex-Founders without a live product, offline yacht charters / tourism / MICE / ready-made OOO company sellers, iPhone/phone-farm rental infrastructure vendors (e.g., NodeTheory.io remote iPhone rental), free sponsor-funded indie pet projects ("FREE TTS ALWAYS! To be paid by sponsors"), solo "teach you neural networks" courses, and personal growth-consulting blogs without an own SaaS/E-com product.
 
 For EACH lead in the input array decide:
 - is_lead: true ONLY if Founder/CEO/CMO/Marketing/Growth/Advertiser of an own monetized product with short-form viral potential and commercial budget/ads/store evidence — NEVER Gaming/Roblox/Fortnite/FiveM, agencies, consultancies, pure B2D dev-only CLI/SDK/infra, robotics/hardware makers, universities, or free hobbies
@@ -237,6 +275,9 @@ def lead_view(i, r):
         "has_monetization_signal": bool(r.get("has_monetization_signal")),
         "has_agency_signal": bool(r.get("has_agency_signal")),
         "links": [l for l in (r.get("links") or []) if isinstance(l, str)][:5],
+        "profile_green_flags": [f for f in (r.get("profile_green_flags") or []) if isinstance(f, str)][:5],
+        "profile_quality_score": r.get("profile_quality_score"),
+        "premium": bool(r.get("premium")) if "premium" in r else None,
     }
 
 
@@ -444,7 +485,37 @@ def annotate_whale_segment(row: dict[str, Any], *, min_icp_score: int = MIN_ICP_
     return tag_whale_lead(row, min_icp_score=min_icp_score, require_qualified=False)
 
 
+def _anti_icp_reason_for_row(row: dict[str, Any]) -> str:
+    if anti_icp_hard_drop_reason is None or not isinstance(row, dict):
+        return ""
+    profile_text = "\n".join(
+        str(row.get(k) or "").strip()
+        for k in ("name", "username", "bio", "personal_channel", "what_they_do", "their_angle", "project", "company")
+        if isinstance(row.get(k), str) and str(row.get(k)).strip()
+    )
+    sample_text = "\n".join(
+        str(row.get(k) or "").strip()
+        for k in ("sample", "text")
+        if isinstance(row.get(k), str) and str(row.get(k)).strip()
+    )
+    commercial_parts = [p for p in (profile_text, sample_text) if p]
+    for url_key in ("project_url", "website", "site", "url"):
+        val = str(row.get(url_key) or "").strip()
+        if val:
+            commercial_parts.append(val)
+    if row.get("has_monetization_signal"):
+        commercial_parts.append("paid_product")
+    return anti_icp_hard_drop_reason(
+        profile_text,
+        sample_text,
+        commercial_text="\n".join(commercial_parts),
+    )
+
+
 def _product_reality_reject_reason(row: dict) -> str:
+    anti_icp_err = _anti_icp_reason_for_row(row)
+    if anti_icp_err:
+        return anti_icp_err
     cat = str(row.get("category") or "").strip()
     if is_rejected_buyer_category(cat):
         return f"rejected_category:{cat}"
@@ -467,11 +538,11 @@ def _product_reality_reject_reason(row: dict) -> str:
 
 
 def gate_before_model(rows):
-    """Drop supply-side, volunteer/[FOR HIRE], and known agency/dev-OSS rows across ALL sources."""
+    """Drop supply-side, volunteer/[FOR HIRE], anti-ICP, and known agency/dev-OSS rows across ALL sources."""
     kept, notes = [], []
     for row in rows or []:
         blob = lead_text(row)
-        reason = sniper_reject_reason(row) or supply_reason(blob)
+        reason = _anti_icp_reason_for_row(row) or sniper_reject_reason(row) or supply_reason(blob)
         if not reason:
             vm = _VOLUNTEER_OR_FOR_HIRE_RE.search(blob)
             if vm:

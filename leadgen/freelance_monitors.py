@@ -35,6 +35,7 @@ from bs4 import BeautifulSoup
 import requests
 
 SUPPORTED_SOURCES: tuple[str, ...] = ("profi_ru", "kwork", "upwork")
+EXTENDED_SOURCES: tuple[str, ...] = ("profi_ru", "kwork", "upwork", "habr_career", "habr_freelance")
 DEFAULT_SHOWCASE_URL = "https://tmxfy.github.io/"
 DEFAULT_USER_AGENT = "SoftUGC-Leadgen/1.0 (+https://softugc.com)"
 
@@ -42,18 +43,24 @@ DEFAULT_FEED_URLS: dict[str, str] = {
     "profi_ru": "https://profi.ru/zakazy/",
     "kwork": "https://kwork.ru/projects",
     "upwork": "https://www.upwork.com/nx/search/jobs/?q=UGC+Reels+AI+video",
+    "habr_career": "https://career.habr.com/vacancies/rss",
+    "habr_freelance": "https://freelance.habr.com/tasks.rss",
 }
 
 _SOURCE_ENV_KEYS: dict[str, str] = {
     "profi_ru": "PROFI_RU_FEED_URL",
     "kwork": "KWORK_FEED_URL",
     "upwork": "UPWORK_FEED_URL",
+    "habr_career": "HABR_CAREER_FEED_URL",
+    "habr_freelance": "HABR_FREELANCE_FEED_URL",
 }
 
 _SOURCE_LANGUAGE: dict[str, str] = {
     "profi_ru": "ru",
     "kwork": "ru",
     "upwork": "en",
+    "habr_career": "ru",
+    "habr_freelance": "ru",
 }
 
 ANTIBOT_MARKERS: tuple[str, ...] = (
@@ -151,6 +158,8 @@ _SOURCE_URL_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "kwork": re.compile(r"kwork\.ru/(?:projects|wants)/[^/?#]+", re.I),
     "upwork": re.compile(r"upwork\.com/(?:nx/|ab/)?(?:jobs|freelance-jobs)/[^/?#]+", re.I),
+    "habr_career": re.compile(r"career\.habr\.com/vacancies/[^/?#]+", re.I),
+    "habr_freelance": re.compile(r"freelance\.habr\.com/tasks/[^/?#]+", re.I),
 }
 
 _GENERIC_CTA_TEXT_RE = re.compile(
@@ -199,8 +208,8 @@ def _clean_text(value: Any) -> str:
 
 def _validate_source(source: str) -> str:
     norm = str(source or "").strip().lower()
-    if norm not in SUPPORTED_SOURCES:
-        raise ValueError(f"Unsupported freelance monitor source {source!r}; expected one of {SUPPORTED_SOURCES}")
+    if norm not in EXTENDED_SOURCES:
+        raise ValueError(f"Unsupported freelance monitor source {source!r}; expected one of {EXTENDED_SOURCES}")
     return norm
 
 
@@ -311,13 +320,11 @@ def parse_rss_or_atom_xml(xml_text: str, source: str) -> list[FreelanceFeedItem]
     seen_urls: set[str] = set()
     root_name = _xml_local_name(root.tag)
 
-    candidates: list[ET.Element] = []
-    if root_name == "rss" or root.find(".//item") is not None:
-        candidates = list(root.findall(".//item"))
+    item_elems = [elem for elem in root.iter() if _xml_local_name(elem.tag) == "item"]
+    if item_elems:
+        candidates = item_elems
     else:
-        for elem in root.iter():
-            if _xml_local_name(elem.tag) == "entry":
-                candidates.append(elem)
+        candidates = [elem for elem in root.iter() if _xml_local_name(elem.tag) == "entry"]
 
     for node in candidates:
         title = ""
@@ -550,6 +557,10 @@ def _detect_source_from_text(text: str) -> str | None:
         return "kwork"
     if "upwork.com" in low:
         return "upwork"
+    if "career.habr.com" in low:
+        return "habr_career"
+    if "freelance.habr.com" in low:
+        return "habr_freelance"
     return None
 
 
@@ -887,10 +898,22 @@ def _unpack_http_response(resp: Any) -> tuple[int, str, dict[str, str]]:
         return 200, resp, {}
     if isinstance(resp, tuple):
         if len(resp) == 2:
-            return int(resp[0]), str(resp[1] or ""), {}
+            raw_body = resp[1]
+            body_str = raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, (bytes, bytearray)) else str(raw_body or "")
+            return int(resp[0]), body_str, {}
         if len(resp) >= 3:
-            hdrs = resp[1] if isinstance(resp[1], Mapping) else {}
-            return int(resp[0]), str(resp[2] or ""), {str(k): str(v) for k, v in hdrs.items()}
+            if isinstance(resp[1], Mapping) and not isinstance(resp[2], Mapping):
+                hdrs, raw_body = resp[1], resp[2]
+            elif isinstance(resp[2], Mapping) and not isinstance(resp[1], Mapping):
+                raw_body, hdrs = resp[1], resp[2]
+            elif isinstance(resp[1], Mapping):
+                hdrs, raw_body = resp[1], resp[2]
+            elif resp[1] is None and isinstance(resp[2], (str, bytes, bytearray)):
+                hdrs, raw_body = {}, resp[2]
+            else:
+                raw_body, hdrs = resp[1], {}
+            body_str = raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, (bytes, bytearray)) else str(raw_body or "")
+            return int(resp[0]), body_str, {str(k): str(v) for k, v in hdrs.items()}
     if isinstance(resp, Mapping):
         status = int(resp.get("status_code") or resp.get("status") or 200)
         body = resp.get("text") if resp.get("text") is not None else resp.get("body")
@@ -942,7 +965,7 @@ def _resolve_showcase_and_template(
 
 
 def _parse_body_for_source(body: str, source: str, base_url: str) -> list[FreelanceFeedItem]:
-    stripped = str(body or "").lstrip()
+    stripped = str(body or "").lstrip("\ufeff \t\r\n")
     if not stripped:
         return []
     if stripped.startswith(("{", "[")):
@@ -951,7 +974,8 @@ def _parse_body_for_source(body: str, source: str, base_url: str) -> list[Freela
             return parse_json_feed(payload, source)
         except json.JSONDecodeError:
             pass
-    if stripped.startswith("<") and ("<rss" in stripped[:400].lower() or "<feed" in stripped[:400].lower() or "<?xml" in stripped[:200].lower()):
+    head_low = stripped[:1000].lower()
+    if stripped.startswith("<") and ("<rss" in head_low or "<feed" in head_low or "<rdf:rdf" in head_low or "<?xml" in head_low[:300]):
         xml_items = parse_rss_or_atom_xml(stripped, source)
         if xml_items:
             return xml_items
@@ -1152,7 +1176,7 @@ def monitor_all_sources(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Monitor Profi.ru / Kwork / Upwork public feeds for Reels/UGC orders.")
-    parser.add_argument("--source", default="all", choices=("all", *SUPPORTED_SOURCES))
+    parser.add_argument("--source", default="all", choices=("all", *EXTENDED_SOURCES))
     parser.add_argument("--output", required=True, help="Output JSONL path")
     parser.add_argument("--feed-url", default="", help="Optional feed/RSS URL when running a single source")
     parser.add_argument("--eml", action="append", default=[], help="Optional .eml email digest path(s)")

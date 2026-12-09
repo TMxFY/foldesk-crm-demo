@@ -180,12 +180,13 @@ _READ_ONLY_SQL_PREFIXES = ("select", "pragma", "explain", "begin")
 _SQL_LEADING_COMMENT_RE = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)+")
 _SQL_WRITE_KEYWORD_RE = re.compile(r"\b(?:insert|update|delete|replace|create|drop|alter|vacuum|reindex|attach|detach)\b", re.IGNORECASE)
 _SQLITE_BUSY_SNAPSHOT_CODE = 517
+_SQLITE_TRANSIENT_LOCK_CODES = frozenset({5, 6, 261, _SQLITE_BUSY_SNAPSHOT_CODE})
 
 
 def _is_sqlite_busy_snapshot(exc: sqlite3.OperationalError) -> bool:
     ext_code = getattr(exc, "sqlite_errorcode", None)
     if ext_code is not None:
-        return int(ext_code) == _SQLITE_BUSY_SNAPSHOT_CODE
+        return int(ext_code) in _SQLITE_TRANSIENT_LOCK_CODES
     msg = str(exc).lower()
     return "locked" in msg or "busy" in msg
 
@@ -226,15 +227,14 @@ class ThreadSafeCursor(sqlite3.Cursor):
         conn = self.connection
         explicit_depth = int(getattr(conn, "_explicit_tx_depth", 0) or 0)
         has_dirty_write = bool(getattr(conn, "_has_uncommitted_write", False))
-        in_tx = sqlite3.Connection.in_transaction.__get__(conn, sqlite3.Connection)
-        return explicit_depth == 0 and not has_dirty_write and in_tx
+        return explicit_depth == 0 and not has_dirty_write
 
     def execute(self, sql, parameters=()):
         with locked_conn(self.connection):
             self._buffered_rows = None
             self._buf_pos = 0
             conn = self.connection
-            max_attempts = 4
+            max_attempts = 8
             for attempt in range(max_attempts):
                 try:
                     res = super().execute(sql, parameters)
@@ -245,11 +245,12 @@ class ThreadSafeCursor(sqlite3.Cursor):
                 except sqlite3.OperationalError as exc:
                     if attempt >= max_attempts - 1 or not self._can_recover_busy_snapshot(exc):
                         raise
-                    try:
-                        sqlite3.Connection.rollback(conn)
-                    except sqlite3.Error:
-                        pass
-                    time.sleep(0.015 * (attempt + 1))
+                    if sqlite3.Connection.in_transaction.__get__(conn, sqlite3.Connection):
+                        try:
+                            sqlite3.Connection.rollback(conn)
+                        except sqlite3.Error:
+                            pass
+                    time.sleep(min(0.8, 0.025 * (2**attempt)))
                     continue
 
     def executemany(self, sql, seq_of_parameters):
@@ -258,7 +259,7 @@ class ThreadSafeCursor(sqlite3.Cursor):
             self._buf_pos = 0
             conn = self.connection
             params_list = list(seq_of_parameters)
-            max_attempts = 4
+            max_attempts = 8
             for attempt in range(max_attempts):
                 try:
                     res = super().executemany(sql, params_list)
@@ -267,11 +268,12 @@ class ThreadSafeCursor(sqlite3.Cursor):
                 except sqlite3.OperationalError as exc:
                     if attempt >= max_attempts - 1 or not self._can_recover_busy_snapshot(exc):
                         raise
-                    try:
-                        sqlite3.Connection.rollback(conn)
-                    except sqlite3.Error:
-                        pass
-                    time.sleep(0.015 * (attempt + 1))
+                    if sqlite3.Connection.in_transaction.__get__(conn, sqlite3.Connection):
+                        try:
+                            sqlite3.Connection.rollback(conn)
+                        except sqlite3.Error:
+                            pass
+                    time.sleep(min(0.8, 0.025 * (2**attempt)))
                     continue
 
     def executescript(self, sql_script):
@@ -399,7 +401,14 @@ class ThreadSafeConnection(sqlite3.Connection):
                     else:
                         super().execute(f"RELEASE SAVEPOINT {sp_name}")
                 else:
-                    super().execute("BEGIN IMMEDIATE")
+                    for _tx_try in range(6):
+                        try:
+                            super().execute("BEGIN IMMEDIATE")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if _tx_try >= 5 or not _is_sqlite_busy_snapshot(exc):
+                                raise
+                            time.sleep(min(0.4, 0.02 * (2**_tx_try)))
                     try:
                         yield self
                     except BaseException:

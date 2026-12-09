@@ -993,7 +993,7 @@ def test_paid_discovery_stages_skipped_when_budget_low_in_real_runner_mode(
         conn,
         runner=None,
         budget_treg_balance_fn=lambda: 0.12,
-        budget_monid_balance_fn=lambda: 12.0,
+        budget_monid_balance_fn=lambda: 0.10,
         scraper_sessions_dir=sessions_dir,
         hh_collector_fn=fake_hh,
         freelance_monitor_fn=lambda **kw: {"status": "ok", "rows": [], "sources": {}},
@@ -1085,7 +1085,7 @@ def test_budget_guard_fails_closed_when_probes_unavailable_in_real_runner_mode(
         conn,
         runner=None,
         budget_treg_balance_fn=lambda: None,
-        budget_monid_balance_fn=lambda: 15.0,
+        budget_monid_balance_fn=lambda: None,
         scraper_sessions_dir=sessions_dir,
         hh_collector_fn=lambda **kw: {"status": "ok", "rows": [], "stats": {}},
         freelance_monitor_fn=lambda **kw: {"status": "ok", "rows": [], "sources": {}},
@@ -1142,25 +1142,47 @@ def test_tier1_tg_identity_bridge_respects_budget_guard_via_replenish(
     def offline_http_get(url, **_kw):
         return SimpleNamespace(status_code=200, text="<html></html>", url=url)
 
-    low_budget = budget_guard.check_balances_and_alert(
+    both_low = budget_guard.check_balances_and_alert(
         conn,
         treg_balance_fn=lambda: 0.20,
-        monid_balance_fn=lambda: 10.0,
+        monid_balance_fn=lambda: 0.20,
     )
-    assert low_budget.paid_allowed is False
-    out_blocked, _st_low = vps_autonomous_replenish.run_contact_waterfall_with_budget(
+    assert both_low.paid_allowed is False
+    out_both_blocked, _st_both_low = vps_autonomous_replenish.run_contact_waterfall_with_budget(
         conn,
         [dict(row_no_tg)],
-        budget_state=low_budget,
+        budget_state=both_low,
         http_get_fn=offline_http_get,
         treg_fn=spy_treg,
         monid_fn=spy_monid,
         tg_bridge_fn=None,
     )
-    assert len(out_blocked) == 1
+    assert len(out_both_blocked) == 1
     assert paid_treg_calls == []
     assert paid_monid_calls == []
     assert budget_guard.get_daily_enrichment_spend(conn) == 0.0
+
+    treg_low_monid_ok = budget_guard.check_balances_and_alert(
+        conn,
+        treg_balance_fn=lambda: 0.20,
+        monid_balance_fn=lambda: 10.0,
+    )
+    assert treg_low_monid_ok.paid_allowed is False
+    assert budget_guard.is_provider_paid_allowed(treg_low_monid_ok, "treg") is False
+    assert budget_guard.is_provider_paid_allowed(treg_low_monid_ok, "monid") is True
+    out_treg_blocked, _st_treg_low = vps_autonomous_replenish.run_contact_waterfall_with_budget(
+        conn,
+        [dict(row_no_tg)],
+        budget_state=treg_low_monid_ok,
+        http_get_fn=offline_http_get,
+        treg_fn=spy_treg,
+        monid_fn=spy_monid,
+        tg_bridge_fn=None,
+    )
+    assert len(out_treg_blocked) == 1
+    assert paid_treg_calls == []
+    assert len(paid_monid_calls) >= 1
+    paid_monid_calls.clear()
 
     ok_budget = budget_guard.check_balances_and_alert(
         conn,
