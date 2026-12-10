@@ -1683,18 +1683,18 @@ def _invoke_llm_fn(
 ) -> tuple[str, str]:
     if llm_fn is None:
         return chat_with_model(
-            messages, max_tokens=320, temperature=0.45, timeout=30
+            messages, max_tokens=2400, temperature=0.45, timeout=45
         )
     sig = inspect.signature(llm_fn)
     params = sig.parameters
     accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs: dict[str, Any] = {}
     if accepts_kwargs or "max_tokens" in params:
-        kwargs["max_tokens"] = 320
+        kwargs["max_tokens"] = 2400
     if accepts_kwargs or "temperature" in params:
         kwargs["temperature"] = 0.45
     if accepts_kwargs or "timeout" in params:
-        kwargs["timeout"] = 30
+        kwargs["timeout"] = 45
     res = llm_fn(messages, **kwargs)
     if isinstance(res, tuple):
         content = str(res[0] or "") if len(res) >= 1 else ""
@@ -1751,6 +1751,7 @@ def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]
         + ("; white-label UGC engine for client retainers" if buyer_type == "agency" else "")
         + ").\n"
         "- End with a soft, low-friction CTA question (e.g. offering 3 demo reels tailored to their brand).\n"
+        "- Never expand, transliterate, or guess a different/gendered name from a short or Latin first name (e.g. keep 'Madi' as 'Madi' or omit the name, never turn 'Madi' into 'Мадина').\n"
         "- FORBIDDEN: cliché openers ('I hope this finds you well', 'I hope you are doing great', 'My name is...', "
         "'Меня зовут... я из компании...', 'Доброго времени суток', 'just checking in', 'sorry to bother').\n"
         "- FORBIDDEN characters/tokens: em-dash '—', double-hyphen '--', braces '{{' or '}}', or any legacy brand name.\n"
@@ -1804,6 +1805,8 @@ def _validate_llm_personalized_step1(
         return False, "contains insufficient info refusal", txt
     if len(txt) < 110 or len(txt) > 560:
         return False, f"length {len(txt)} must be within 110..560 chars", txt
+    if not re.search(r'[.?!][)"»\']*$', txt):
+        return False, "truncated output (missing terminal punctuation .?!)", txt
     ok_lang, lang_reason = check_copy_language(txt, expected_language)  # type: ignore[arg-type]
     if not ok_lang:
         return False, f"language check failed ({expected_language}): {lang_reason}", txt
@@ -1862,7 +1865,7 @@ def _personalize_single_candidate_llm(
                     "role": "user",
                     "content": (
                         f"Validation failed: {reason}. Rewrite strictly fixing that issue: "
-                        f"length 110-560 chars, language={language}, ZERO '—', ZERO '--', "
+                        f"length 110-560 chars, end cleanly with punctuation (.?!), language={language}, ZERO '—', ZERO '--', "
                         "ZERO '{{', and NO forbidden old brand name. Output ONLY the message text."
                     ),
                 }

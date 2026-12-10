@@ -1840,3 +1840,110 @@ def test_non_decision_maker_ignores_pm_colloquial_and_hiring_phrases(tmp_path: P
     passed_ids = {x["recipient_id"] for x in report["qualified_never_sent"]}
     assert passed_ids == {61, 62}
     assert report["anti_noise_counters"]["non_decision_maker"] == 1
+
+
+def test_personalize_llm_rejects_truncated_output_and_passes_high_max_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    truncated_msg = (
+        "Hey Madi, saw MadiApp scaling US consumer growth right now. "
+        "We scaled organic UGC views to 183.5M across US apps and would love to show"
+    )
+    assert len(truncated_msg) >= 110
+    ok_trunc, reason_trunc, _ = mod._validate_llm_personalized_step1(
+        truncated_msg, expected_language="en"
+    )
+    assert ok_trunc is False
+    assert "terminal punctuation" in reason_trunc.lower()
+
+    quoted_valid = (
+        'Hey Madi, saw MadiApp scaling consumer growth right now. '
+        'SoftUGC delivers 183.5M organic views over 90 days across US/EU apps. '
+        '"Want to see 3 demo reels?"'
+    )
+    ok_quoted, reason_quoted, _ = mod._validate_llm_personalized_step1(
+        quoted_valid, expected_language="en"
+    )
+    assert ok_quoted is True, reason_quoted
+
+    item = {
+        "recipient_id": 701,
+        "language": "en",
+        "buyer_type": "ai_app",
+        "name": "Madi",
+        "company": "MadiApp",
+        "website": "https://madiapp.io",
+        "live_site_title": "MadiApp",
+        "live_site_description": "Consumer habit tracker",
+        "live_tg_bio": "Founder at MadiApp",
+        "product_desc": "iOS consumer app",
+        "their_angle": "Scaling consumer app growth",
+    }
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_llm_explicit(
+        messages: list[dict[str, str]],
+        max_tokens: int | None = None,
+        timeout: int | None = None,
+    ) -> tuple[str, str]:
+        calls.append({"messages": messages, "max_tokens": max_tokens, "timeout": timeout})
+        assert "Never expand, transliterate, or guess a different/gendered name" in messages[0]["content"]
+        if len(calls) == 1:
+            return truncated_msg, "gemini-test"
+        assert "Validation failed" in messages[-1]["content"]
+        assert "terminal punctuation" in messages[-1]["content"].lower()
+        return (
+            "Hey Madi, saw MadiApp scaling consumer habit tracking right now. "
+            "SoftUGC drives 183.5M organic short-form views over 90 days across US/EU consumer apps with zero shoots. "
+            "Want to see 3 demo reels for MadiApp?",
+            "gemini-test",
+        )
+
+    res = mod._personalize_single_candidate_llm(item, llm_fn=fake_llm_explicit)
+    assert res["ok"] is True
+    assert res["attempts"] == 2
+    assert res["step1_text"].endswith("?")
+    assert len(calls) == 2
+    assert all(c["max_tokens"] is not None and c["max_tokens"] >= 2000 for c in calls)
+    assert all(c["max_tokens"] == 2400 for c in calls)
+    assert all(c["timeout"] == 45 for c in calls)
+
+    kwargs_calls: list[dict[str, Any]] = []
+
+    def fake_llm_kwargs(messages: list[dict[str, str]], **kwargs: Any) -> tuple[str, str]:
+        kwargs_calls.append(dict(kwargs))
+        return (
+            "Hey Madi, saw MadiApp scaling consumer habit tracking right now. "
+            "SoftUGC drives 183.5M organic short-form views over 90 days across US/EU consumer apps with zero shoots. "
+            "Want to see 3 demo reels for MadiApp?",
+            "gemini-test",
+        )
+
+    res_kw = mod._personalize_single_candidate_llm(item, llm_fn=fake_llm_kwargs)
+    assert res_kw["ok"] is True
+    assert kwargs_calls == [{"max_tokens": 2400, "temperature": 0.45, "timeout": 45}]
+
+    direct_calls: list[dict[str, Any]] = []
+
+    def fake_chat_with_model(
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 400,
+        temperature: float = 0.4,
+        timeout: int = 45,
+        **extra: Any,
+    ) -> tuple[str, str]:
+        direct_calls.append({"max_tokens": max_tokens, "temperature": temperature, "timeout": timeout})
+        return (
+            "Hey Madi, saw MadiApp scaling consumer habit tracking right now. "
+            "SoftUGC drives 183.5M organic short-form views over 90 days across US/EU consumer apps with zero shoots. "
+            "Want to see 3 demo reels for MadiApp?",
+            "gemini-direct",
+        )
+
+    monkeypatch.setattr(mod, "chat_with_model", fake_chat_with_model)
+    res_direct = mod._personalize_single_candidate_llm(item, llm_fn=None)
+    assert res_direct["ok"] is True
+    assert direct_calls == [{"max_tokens": 2400, "temperature": 0.45, "timeout": 45}]
+
