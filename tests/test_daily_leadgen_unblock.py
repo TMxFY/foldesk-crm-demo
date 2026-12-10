@@ -1671,4 +1671,305 @@ def test_tim_sync_rejects_truncated_output_and_passes_high_max_tokens() -> None:
     assert all(c["timeout"] == 45 for c in calls)
 
 
+def test_tim_sync_business_relevant_sample_guard_and_context_omission() -> None:
+    rejected_samples = (
+        "Мама - это святое! Мама врать не будет",
+        "где запись эфира?",
+        "подскажите пожалуйста, где запись эфира?",
+        "поиск спикеров в менторскую гостиную",
+        "кто в белграде сейчас, подскажите ресторан на вечер?",
+        "кто сейчас в сербии? скиньте ссылку на созвон",
+        "с днем рождения, успехов во всех начинаниях!",
+        "agree +1",
+    )
+    for bad in rejected_samples:
+        assert tim_sync._is_business_relevant_sample(bad) is False, f"Expected reject for {bad!r}"
+
+    accepted_samples = (
+        "Looking for a creative producer to scale TikTok reels for our app",
+        "Ищем продвижение и лидогенерацию для нашего продукта",
+        "Нужны ролики и креативы для магазина на маркетплейсе",
+        "Запускаем воронку продаж и таргет на бренд",
+    )
+    for good in accepted_samples:
+        assert tim_sync._is_business_relevant_sample(good) is True, f"Expected accept for {good!r}"
+
+    joke_msgs = tim_sync._build_personalization_messages(
+        {
+            "name": "Katrin",
+            "group": "CMO Chat",
+            "bio": "Founder at https://coolbrand.io D2C skincare",
+            "personal_channel": "",
+            "sample": "Мама - это святое! Мама врать не будет",
+        },
+        "ru",
+    )
+    assert '"sample"' not in joke_msgs[1]["content"]
+    assert "Мама - это святое" not in joke_msgs[1]["content"]
+
+    logistics_msgs = tim_sync._build_personalization_messages(
+        {
+            "name": "Oleg",
+            "group": "CMO Chat",
+            "bio": "CEO at https://appgrowth.io",
+            "personal_channel": "",
+            "sample": "где запись эфира?",
+        },
+        "ru",
+    )
+    assert '"sample"' not in logistics_msgs[1]["content"]
+    assert "запись эфира" not in logistics_msgs[1]["content"]
+
+    biz_msgs = tim_sync._build_personalization_messages(
+        {
+            "name": "Alex",
+            "group": "Solo Founders",
+            "bio": "Founder at https://appgrowth.io",
+            "personal_channel": "",
+            "sample": "Looking for a creative producer to scale TikTok reels for our app",
+        },
+        "en",
+    )
+    assert '"sample": "Looking for a creative producer to scale TikTok reels for our app"' in biz_msgs[1]["content"]
+
+    fallback_text = tim_sync._build_personalized_fallback_step1(
+        {
+            "name": "Katrin",
+            "group": "CMO Chat",
+            "bio": "Founder at https://coolbrand.io D2C skincare",
+            "sample": "Мама - это святое! Мама врать не будет",
+        },
+        "ru",
+    )
+    assert "Мама" not in fallback_text
+    assert tim_sync.validate_personalized_step1(fallback_text, "ru")[0] is True
+
+
+def test_tim_sync_normalize_greeting_name_and_context_fields() -> None:
+    assert tim_sync._normalize_greeting_name("🐊Oleg Rasskazov Реклама") == "Oleg"
+    assert tim_sync._normalize_greeting_name("Юлия Магась PR | Личный бренд") == "Юлия"
+    assert tim_sync._normalize_greeting_name("KATRIN") == "Katrin"
+    assert tim_sync._normalize_greeting_name("NOUFAL") == "Noufal"
+    assert tim_sync._normalize_greeting_name("EHSANI") == "Ehsani"
+    assert tim_sync._normalize_greeting_name("Madi") == "Madi"
+    assert tim_sync._normalize_greeting_name("NM") == ""
+    assert tim_sync._normalize_greeting_name("A.") == ""
+
+    msgs_emoji = tim_sync._build_personalization_messages(
+        {
+            "name": "🐊Oleg Rasskazov Реклама",
+            "group": "CMO Chat",
+            "bio": "Founder at https://olegads.io",
+        },
+        "ru",
+    )
+    ctx_emoji = json.loads(msgs_emoji[1]["content"].split(":\n", 1)[1])
+    assert ctx_emoji["first_name"] == "Oleg"
+    assert ctx_emoji["name"] == "Oleg Rasskazov Реклама"
+    assert "ВСЕГДА начинай сообщение с короткого естественного приветствия" in msgs_emoji[0]["content"]
+    assert "НИКОГДА не цитируй шутки" in msgs_emoji[0]["content"]
+
+    msgs_caps = tim_sync._build_personalization_messages(
+        {
+            "name": "KATRIN",
+            "group": "Solo Founders",
+            "bio": "Building consumer mobile app at https://katrin.app",
+        },
+        "en",
+    )
+    ctx_caps = json.loads(msgs_caps[1]["content"].split(":\n", 1)[1])
+    assert ctx_caps["first_name"] == "Katrin"
+    assert ctx_caps["name"] == "Katrin"
+    assert "ALWAYS open with a short natural Telegram greeting" in msgs_caps[0]["content"]
+    assert "NEVER quote jokes" in msgs_caps[0]["content"]
+
+    msgs_initials = tim_sync._build_personalization_messages(
+        {
+            "name": "NM",
+            "group": "Solo Founders",
+            "bio": "Building consumer mobile app at https://nmapp.io",
+        },
+        "en",
+    )
+    ctx_initials = json.loads(msgs_initials[1]["content"].split(":\n", 1)[1])
+    assert ctx_initials["first_name"] == ""
+    assert ctx_initials["name"] == ""
+
+
+def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> None:
+    no_greeting_en = (
+        "Saw your post in Solo Founders about scaling your consumer app. "
+        "At SoftUGC we deliver 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+        "Want to see 3 quick demo reels?"
+    )
+    ok_ng, reason_ng = tim_sync.validate_personalized_step1(no_greeting_en, "en")
+    assert ok_ng is False
+    assert "Missing opening greeting" in reason_ng
+
+    heywood_en = (
+        "Heywood looks like a strong SaaS product in Solo Founders. "
+        "At SoftUGC we deliver 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+        "Want to see 3 quick demo reels?"
+    )
+    ok_hw, reason_hw = tim_sync.validate_personalized_step1(heywood_en, "en")
+    assert ok_hw is False
+    assert "Missing opening greeting" in reason_hw
+
+    no_greeting_ru = (
+        "Видел тебя в чате CMO Chat и изучил твой проект в нише ecom. "
+        "Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке, уже 183.5M просмотров за 90 дней. "
+        "Скинуть 3 коротких примера?"
+    )
+    ok_ng_ru, reason_ng_ru = tim_sync.validate_personalized_step1(no_greeting_ru, "ru")
+    assert ok_ng_ru is False
+    assert "Missing opening greeting" in reason_ng_ru
+
+    all_caps_ru = (
+        "KATRIN, привет! Видел тебя в чате CMO Chat и изучил ваш бренд. "
+        "Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов, 183.5M просмотров за 90 дней. "
+        "Скинуть 3 примера?"
+    )
+    ok_caps_ru, reason_caps_ru = tim_sync.validate_personalized_step1(all_caps_ru, "ru")
+    assert ok_caps_ru is False
+    assert "ALL CAPS name in greeting" in reason_caps_ru
+
+    all_caps_en = (
+        "Hey NOUFAL, saw your post in Solo Founders about your consumer app launch. "
+        "At SoftUGC we drive 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+        "Want to see 3 demo reels?"
+    )
+    ok_caps_en, reason_caps_en = tim_sync.validate_personalized_step1(all_caps_en, "en")
+    assert ok_caps_en is False
+    assert "ALL CAPS name in greeting" in reason_caps_en
+
+    body_acronyms_ok = (
+        "Hey, saw your post in SAAS Founders about improving ROAS for your consumer app. "
+        "At SoftUGC we drive 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+        "Want to see 3 quick demo reels?"
+    )
+    assert tim_sync.validate_personalized_step1(body_acronyms_ok, "en") == (True, "")
+
+    ru_calls: list[list[dict[str, str]]] = []
+
+    def fake_llm_caps_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
+        ru_calls.append(messages)
+        if len(ru_calls) == 1:
+            return all_caps_ru, "test-model"
+        assert "ALL CAPS" in messages[-1]["content"]
+        return (
+            "Katrin, привет! Видел тебя в чате CMO Chat и изучил ваш бренд. "
+            "Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов, 183.5M просмотров за 90 дней. "
+            "Скинуть 3 примера?",
+            "test-model",
+        )
+
+    res_ru = tim_sync.personalize_single_lead(
+        {
+            "id": 701,
+            "username": "katrin_brand",
+            "name": "KATRIN",
+            "bio": "Founder at https://katrinbrand.ru ecom brand",
+            "group": "CMO Chat",
+            "buyer_type": "ecom",
+        },
+        llm_fn=fake_llm_caps_retry,
+    )
+    assert len(ru_calls) == 2
+    assert res_ru["personalization_source"] == "llm"
+    assert res_ru["step1_text"].startswith("Katrin, привет!")
+
+    en_calls: list[list[dict[str, str]]] = []
+
+    def fake_llm_greeting_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
+        en_calls.append(messages)
+        if len(en_calls) == 1:
+            return no_greeting_en, "test-model"
+        assert "Missing opening greeting" in messages[-1]["content"]
+        assert "Hey <Name>," in messages[-1]["content"]
+        return (
+            "Hey Noufal, saw your post in Solo Founders about scaling your consumer app. "
+            "At SoftUGC we deliver 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+            "Want to see 3 quick demo reels?",
+            "test-model",
+        )
+
+    res_en = tim_sync.personalize_single_lead(
+        {
+            "id": 702,
+            "username": "noufal_app",
+            "name": "NOUFAL",
+            "bio": "Founder at https://noufalapp.io mobile app",
+            "group": "Solo Founders",
+            "buyer_type": "ai_app",
+        },
+        llm_fn=fake_llm_greeting_retry,
+    )
+    assert len(en_calls) == 2
+    assert res_en["personalization_source"] == "llm"
+    assert res_en["step1_text"].startswith("Hey Noufal,")
+
+
+def test_tim_sync_greeting_and_all_caps_regressions_with_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1) _EN_GREETING_RE must reject "hi-" / "hi " inside non-greeting openers
+    for bad_en in (
+        "Saw your hi-intent post in Founders about scaling mobile apps with SoftUGC and 183.5M views. Want 3 demo reels?",
+        "Saw your hi tech app launch in Founders and how fast you ship organic growth with SoftUGC. Want 3 demo reels?",
+    ):
+        assert tim_sync._has_natural_greeting(bad_en, "en") is False
+        ok_bad, reason_bad = tim_sync.validate_personalized_step1(bad_en, "en")
+        assert ok_bad is False
+        assert "Missing opening greeting" in reason_bad
+
+    # 2) _has_all_caps_greeting_name must ONLY inspect first-line greeting name slot
+    assert tim_sync._has_all_caps_greeting_name("KATRIN, привет! Видел тебя в чате.") is True
+    assert tim_sync._has_all_caps_greeting_name("Hey ZAYD, saw your post in Founders.") is True
+    assert tim_sync._has_all_caps_greeting_name("Hey,\n\nSaw FMCPAY. You are scaling fast.") is False
+    assert tim_sync._has_all_caps_greeting_name("Hey,\n\nSaw INXY. You are scaling fast.") is False
+    assert tim_sync._has_all_caps_greeting_name("Hey, saw FMCPAY. Scaling crypto fast.") is False
+
+    # Valid EN messages with uppercase brand names on line 2 or after verb pass validator
+    for ok_msg in (
+        "Hey,\n\nSaw FMCPAY. You are scaling fast in Founders Chat, and at SoftUGC we drive 183.5M organic views over 90 days. Want 3 demo reels?",
+        "Hey, saw FMCPAY. Scaling crypto fast takes fresh creative; at SoftUGC we drive 183.5M organic views over 90 days. Want 3 demo reels?",
+    ):
+        assert tim_sync.validate_personalized_step1(ok_msg, "en") == (True, "")
+
+    # 3) Fallback for `Founder at FMCPAY` must NOT drop to generic safe_text due to ALL CAPS false positive
+    fmcpay_fb = tim_sync._build_personalized_fallback_step1(
+        {"name": "Sam", "bio": "Founder at FMCPAY", "group": "Founders", "buyer_type": "buyer"},
+        "en",
+    )
+    assert fmcpay_fb.startswith("Hey,\n\n")
+    assert "Saw your profile" not in fmcpay_fb
+    assert tim_sync.validate_personalized_step1(fmcpay_fb, "en") == (True, "")
+
+    # 4) Very long group name in fallback safe_text branch must keep terminal '?' and <= 560 chars
+    long_group = "FoundersClub_" * 35
+    monkeypatch.setattr(
+        tim_sync,
+        "build_outreach_sequence",
+        lambda *a, **kw: SimpleNamespace(step1_text="invalid {{placeholder}}"),
+    )
+    long_fb_en = tim_sync._build_personalized_fallback_step1(
+        {"name": "Sam", "bio": "Founder at FMCPAY", "group": long_group, "buyer_type": "buyer"},
+        "en",
+    )
+    assert len(long_fb_en) <= 560
+    assert long_fb_en.endswith("?")
+    assert tim_sync.validate_personalized_step1(long_fb_en, "en") == (True, "")
+
+    long_group_ru = "КлубОснователей_" * 28
+    long_fb_ru = tim_sync._build_personalized_fallback_step1(
+        {"name": "Олег", "bio": "Основатель бренда", "group": long_group_ru, "buyer_type": "buyer"},
+        "ru",
+    )
+    assert len(long_fb_ru) <= 560
+    assert long_fb_ru.endswith("?")
+    assert tim_sync.validate_personalized_step1(long_fb_ru, "ru") == (True, "")
+
+
+
+
 
