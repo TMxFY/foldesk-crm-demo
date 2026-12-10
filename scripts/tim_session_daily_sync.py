@@ -2225,6 +2225,8 @@ def validate_personalized_step1(
         return False, f"Too short ({len(s)} chars; required 110..560)"
     if len(s) > 560:
         return False, f"Too long ({len(s)} chars; required 110..560)"
+    if not re.search(r'[.?!][)"»\']*$', s):
+        return False, "Truncated message (missing terminal punctuation .?!)"
     return True, ""
 
 
@@ -2383,7 +2385,8 @@ def _build_personalization_messages(
             f"3. Ценность: {offer_angle}.\n"
             "4. Закрой мягким вопросом (CTA), без давления.\n"
             "5. ЗАПРЕЩЕНО: шаблонные вступления («Меня зовут...», «Надеюсь, у вас всё хорошо», «Пишу вам с предложением», «Доброго времени суток»), "
-            "длинные тире (—), двойные дефисы (--), фигурные скобки ({{), revshare/CPA, устаревшие названия бренда (строго SoftUGC). Верни ТОЛЬКО текст сообщения."
+            "длинные тире (—), двойные дефисы (--), фигурные скобки ({{), revshare/CPA, устаревшие названия бренда (строго SoftUGC).\n"
+            "6. Never expand, transliterate, or guess a different/gendered name from a short or Latin first name (e.g. keep 'Madi' as 'Madi' or omit the name, never turn 'Madi' into 'Мадина'). Верни ТОЛЬКО текст сообщения."
         )
     else:
         system_prompt = (
@@ -2394,7 +2397,8 @@ def _build_personalization_messages(
             f"3. Value prop: {offer_angle}.\n"
             "4. End with a soft question CTA.\n"
             "5. STRICTLY FORBIDDEN: cliche openers ('Hope this finds you well', 'I hope you are doing well', 'Just wanted to reach out', 'Touching base', 'Quick question'), "
-            "em-dashes (—), double hyphens (--), double curly braces ({{), revshare/CPA, or any legacy brand name (ONLY SoftUGC). Return ONLY the message text."
+            "em-dashes (—), double hyphens (--), double curly braces ({{), revshare/CPA, or any legacy brand name (ONLY SoftUGC).\n"
+            "6. Never expand, transliterate, or guess a different/gendered name from a short or Latin first name (e.g. keep 'Madi' as 'Madi' or omit the name, never turn 'Madi' into 'Мадина'). Return ONLY the message text."
         )
 
     context_obj: dict[str, Any] = {
@@ -2435,7 +2439,7 @@ def _invoke_llm_fn(llm_fn: Callable[..., Any], messages: list[dict[str, str]]) -
     sig = inspect.signature(llm_fn)
     kw: dict[str, Any] = {}
     if "max_tokens" in sig.parameters:
-        kw["max_tokens"] = 260
+        kw["max_tokens"] = 2400
     if "temperature" in sig.parameters:
         kw["temperature"] = 0.5
     if "timeout" in sig.parameters:
@@ -2503,8 +2507,8 @@ def personalize_single_lead(
                     "role": "user",
                     "content": (
                         f"Rejected ({reason}). Rewrite fixing this exact issue. "
-                        f"Requirements: 3-4 short natural sentences, strict {lang} language, "
-                        "110-560 chars, SoftUGC only, ZERO — or -- or {{."
+                        f"Requirements: 3-4 short natural sentences ending cleanly with terminal punctuation (.?!), "
+                        f"strict {lang} language, 110-560 chars, SoftUGC only, ZERO — or -- or {{."
                     ),
                 }
             )

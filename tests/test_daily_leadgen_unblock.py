@@ -1606,3 +1606,69 @@ def test_tim_sync_dead_url_field_redaction_and_username_stubs(tmp_path: Path) ->
     assert "deadonlyinurl.io" not in mcp_payload["step1_text"]
 
 
+def test_tim_sync_rejects_truncated_output_and_passes_high_max_tokens() -> None:
+    truncated_msg = (
+        "Hey Madi, saw your post in Founders Chat about consumer app growth. "
+        "We scaled organic UGC views to 183.5M across US apps and would love to show"
+    )
+    assert len(truncated_msg) >= 110
+    ok_trunc, reason_trunc = tim_sync.validate_personalized_step1(truncated_msg, "en")
+    assert ok_trunc is False
+    assert "terminal punctuation" in reason_trunc.lower()
+
+    quoted_valid = (
+        'Hey Madi, saw your post in Founders Chat about consumer app growth. '
+        'At SoftUGC we deliver 183.5M organic views over 90 days across US/EU apps. '
+        '"Want to see 3 demo reels?"'
+    )
+    ok_quoted, reason_quoted = tim_sync.validate_personalized_step1(quoted_valid, "en")
+    assert ok_quoted is True, reason_quoted
+
+    ru_msgs = tim_sync._build_personalization_messages(
+        {"name": "Madi", "group": "Чат основателей", "bio": "Строю мобильный AI-сервис"},
+        "ru",
+    )
+    assert "Never expand, transliterate, or guess a different/gendered name" in ru_msgs[0]["content"]
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_llm_with_limits(
+        messages: list[dict[str, str]],
+        max_tokens: int | None = None,
+        timeout: int | None = None,
+    ) -> tuple[str, str]:
+        calls.append({"messages": messages, "max_tokens": max_tokens, "timeout": timeout})
+        assert "Never expand, transliterate, or guess a different/gendered name" in messages[0]["content"]
+        if len(calls) == 1:
+            return truncated_msg, "gemini-test"
+        assert "terminal punctuation" in messages[-1]["content"].lower()
+        assert ".?!" in messages[-1]["content"]
+        return (
+            "Hey Madi, saw your note in Founders Chat about scaling your consumer app. "
+            "At SoftUGC we drive 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+            "Want to see 3 quick demo reels?",
+            "gemini-test",
+        )
+
+    rec = {
+        "id": 601,
+        "username": "madi_app",
+        "name": "Madi",
+        "bio": "Building consumer mobile app at https://madiapp.io",
+        "personal_channel": "",
+        "sample": "Scaling short-form UGC for our iOS launch",
+        "group": "Founders Chat",
+        "buyer_type": "ai_app",
+        "tier": "tier1_whale",
+        "intent_priority": "high",
+    }
+    res = tim_sync.personalize_single_lead(rec, llm_fn=fake_llm_with_limits)
+    assert res["personalization_source"] == "llm"
+    assert res["step1_text"].endswith("?")
+    assert len(calls) == 2
+    assert all(c["max_tokens"] is not None and c["max_tokens"] >= 2000 for c in calls)
+    assert all(c["max_tokens"] == 2400 for c in calls)
+    assert all(c["timeout"] == 45 for c in calls)
+
+
+
