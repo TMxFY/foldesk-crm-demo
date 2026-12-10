@@ -1306,7 +1306,7 @@ def test_tim_sync_personalize_llm_lang_validation_retry_fallback_and_mcp_push(
         joined = "\n".join(m["content"] for m in messages)
         for uname in ("en_founder_alive", "ru_founder_su", "dead_site_rescued_lead", "agency_fallback_lead"):
             if uname in joined or (
-                ("Elena Vance" in joined and uname == "en_founder_alive")
+                ("pulsenote.ai" in joined and uname == "en_founder_alive")
                 or ("marketboost.su" in joined and uname == "ru_founder_su")
                 or ("Anton Builder Channel" in joined and uname == "dead_site_rescued_lead")
                 or ("salesmaker_agency" in joined and uname == "agency_fallback_lead")
@@ -1747,11 +1747,15 @@ def test_tim_sync_business_relevant_sample_guard_and_context_omission() -> None:
 
 def test_tim_sync_normalize_greeting_name_and_context_fields() -> None:
     assert tim_sync._normalize_greeting_name("🐊Oleg Rasskazov Реклама") == "Oleg"
-    assert tim_sync._normalize_greeting_name("Юлия Магась PR | Личный бренд") == "Юлия"
+    assert tim_sync._normalize_greeting_name("🐊Oleg Rasskazov Реклама", "ru") == "Олег"
+    assert tim_sync._normalize_greeting_name("Юлия Магась PR | Личный бренд", "ru") == "Юлия"
+    assert tim_sync._normalize_greeting_name("Юлия Магась PR | Личный бренд") == ""
     assert tim_sync._normalize_greeting_name("KATRIN") == "Katrin"
+    assert tim_sync._normalize_greeting_name("KATRIN", "ru") == ""
     assert tim_sync._normalize_greeting_name("NOUFAL") == "Noufal"
     assert tim_sync._normalize_greeting_name("EHSANI") == "Ehsani"
     assert tim_sync._normalize_greeting_name("Madi") == "Madi"
+    assert tim_sync._normalize_greeting_name("Madi", "ru") == "Мади"
     assert tim_sync._normalize_greeting_name("NM") == ""
     assert tim_sync._normalize_greeting_name("A.") == ""
 
@@ -1764,10 +1768,11 @@ def test_tim_sync_normalize_greeting_name_and_context_fields() -> None:
         "ru",
     )
     ctx_emoji = json.loads(msgs_emoji[1]["content"].split(":\n", 1)[1])
-    assert ctx_emoji["first_name"] == "Oleg"
-    assert ctx_emoji["name"] == "Oleg Rasskazov Реклама"
+    assert "name" not in ctx_emoji
+    assert ctx_emoji["first_name"] == "Олег"
     assert "ВСЕГДА начинай сообщение с короткого естественного приветствия" in msgs_emoji[0]["content"]
     assert "НИКОГДА не цитируй шутки" in msgs_emoji[0]["content"]
+    assert "НИКОГДА не пиши латинские буквы в русском приветствии" in msgs_emoji[0]["content"]
 
     msgs_caps = tim_sync._build_personalization_messages(
         {
@@ -1778,8 +1783,8 @@ def test_tim_sync_normalize_greeting_name_and_context_fields() -> None:
         "en",
     )
     ctx_caps = json.loads(msgs_caps[1]["content"].split(":\n", 1)[1])
+    assert "name" not in ctx_caps
     assert ctx_caps["first_name"] == "Katrin"
-    assert ctx_caps["name"] == "Katrin"
     assert "ALWAYS open with a short natural Telegram greeting" in msgs_caps[0]["content"]
     assert "NEVER quote jokes" in msgs_caps[0]["content"]
 
@@ -1792,8 +1797,8 @@ def test_tim_sync_normalize_greeting_name_and_context_fields() -> None:
         "en",
     )
     ctx_initials = json.loads(msgs_initials[1]["content"].split(":\n", 1)[1])
+    assert "name" not in ctx_initials
     assert ctx_initials["first_name"] == ""
-    assert ctx_initials["name"] == ""
 
 
 def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> None:
@@ -1804,7 +1809,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
     )
     ok_ng, reason_ng = tim_sync.validate_personalized_step1(no_greeting_en, "en")
     assert ok_ng is False
-    assert "Missing opening greeting" in reason_ng
+    assert "missing natural opening greeting" in reason_ng
 
     heywood_en = (
         "Heywood looks like a strong SaaS product in Solo Founders. "
@@ -1813,7 +1818,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
     )
     ok_hw, reason_hw = tim_sync.validate_personalized_step1(heywood_en, "en")
     assert ok_hw is False
-    assert "Missing opening greeting" in reason_hw
+    assert "missing natural opening greeting" in reason_hw
 
     no_greeting_ru = (
         "Видел тебя в чате CMO Chat и изучил твой проект в нише ecom. "
@@ -1822,14 +1827,23 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
     )
     ok_ng_ru, reason_ng_ru = tim_sync.validate_personalized_step1(no_greeting_ru, "ru")
     assert ok_ng_ru is False
-    assert "Missing opening greeting" in reason_ng_ru
+    assert "missing natural opening greeting" in reason_ng_ru
 
-    all_caps_ru = (
+    latin_caps_ru = (
         "KATRIN, привет! Видел тебя в чате CMO Chat и изучил ваш бренд. "
         "Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов, 183.5M просмотров за 90 дней. "
         "Скинуть 3 примера?"
     )
-    ok_caps_ru, reason_caps_ru = tim_sync.validate_personalized_step1(all_caps_ru, "ru")
+    ok_lat_ru, reason_lat_ru = tim_sync.validate_personalized_step1(latin_caps_ru, "ru")
+    assert ok_lat_ru is False
+    assert "latin name in Russian greeting" in reason_lat_ru
+
+    all_caps_cyr_ru = (
+        "ЕКАТЕРИНА, привет! Видел тебя в чате CMO Chat и изучил ваш бренд. "
+        "Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов, 183.5M просмотров за 90 дней. "
+        "Скинуть 3 примера?"
+    )
+    ok_caps_ru, reason_caps_ru = tim_sync.validate_personalized_step1(all_caps_cyr_ru, "ru")
     assert ok_caps_ru is False
     assert "ALL CAPS name in greeting" in reason_caps_ru
 
@@ -1854,10 +1868,10 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
     def fake_llm_caps_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
         ru_calls.append(messages)
         if len(ru_calls) == 1:
-            return all_caps_ru, "test-model"
+            return all_caps_cyr_ru, "test-model"
         assert "ALL CAPS" in messages[-1]["content"]
         return (
-            "Katrin, привет! Видел тебя в чате CMO Chat и изучил ваш бренд. "
+            "Екатерина, привет! Видел тебя в чате CMO Chat и изучил ваш бренд. "
             "Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов, 183.5M просмотров за 90 дней. "
             "Скинуть 3 примера?",
             "test-model",
@@ -1866,8 +1880,8 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
     res_ru = tim_sync.personalize_single_lead(
         {
             "id": 701,
-            "username": "katrin_brand",
-            "name": "KATRIN",
+            "username": "ekaterina_brand",
+            "name": "ЕКАТЕРИНА",
             "bio": "Founder at https://katrinbrand.ru ecom brand",
             "group": "CMO Chat",
             "buyer_type": "ecom",
@@ -1876,7 +1890,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
     )
     assert len(ru_calls) == 2
     assert res_ru["personalization_source"] == "llm"
-    assert res_ru["step1_text"].startswith("Katrin, привет!")
+    assert res_ru["step1_text"].startswith("Екатерина, привет!")
 
     en_calls: list[list[dict[str, str]]] = []
 
@@ -1884,7 +1898,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
         en_calls.append(messages)
         if len(en_calls) == 1:
             return no_greeting_en, "test-model"
-        assert "Missing opening greeting" in messages[-1]["content"]
+        assert "missing natural opening greeting" in messages[-1]["content"]
         assert "Hey <Name>," in messages[-1]["content"]
         return (
             "Hey Noufal, saw your post in Solo Founders about scaling your consumer app. "
@@ -1912,7 +1926,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 def test_tim_sync_greeting_and_all_caps_regressions_with_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1) _EN_GREETING_RE must reject "hi-" / "hi " inside non-greeting openers
+    # 1) Greeting check must reject "hi-" / "hi " inside non-greeting openers
     for bad_en in (
         "Saw your hi-intent post in Founders about scaling mobile apps with SoftUGC and 183.5M views. Want 3 demo reels?",
         "Saw your hi tech app launch in Founders and how fast you ship organic growth with SoftUGC. Want 3 demo reels?",
@@ -1920,7 +1934,7 @@ def test_tim_sync_greeting_and_all_caps_regressions_with_fallback(
         assert tim_sync._has_natural_greeting(bad_en, "en") is False
         ok_bad, reason_bad = tim_sync.validate_personalized_step1(bad_en, "en")
         assert ok_bad is False
-        assert "Missing opening greeting" in reason_bad
+        assert "missing natural opening greeting" in reason_bad
 
     # 2) _has_all_caps_greeting_name must ONLY inspect first-line greeting name slot
     assert tim_sync._has_all_caps_greeting_name("KATRIN, привет! Видел тебя в чате.") is True
@@ -1970,6 +1984,247 @@ def test_tim_sync_greeting_and_all_caps_regressions_with_fallback(
     assert tim_sync.validate_personalized_step1(long_fb_ru, "ru") == (True, "")
 
 
+def test_tim_sync_greeting_names_resolution_prompts_validation_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1) resolve_greeting_first_name: NFKC, RU translit map, prefix skips, and strict non-person rejects
+    assert tim_sync.resolve_greeting_first_name("𝐑𝐨𝐦𝐚𝐧 𝐒.", "ru") == "Роман"
+    assert tim_sync.resolve_greeting_first_name("Oleg Mazunin", "ru") == "Олег"
+    assert tim_sync.resolve_greeting_first_name("Madi", "ru") == "Мади"
+    assert tim_sync.resolve_greeting_first_name("KLGR Yan", "ru") == "Ян"
+    assert tim_sync.resolve_greeting_first_name("Sviatoslav Dvoretskii", "ru") == "Святослав"
+    assert tim_sync.resolve_greeting_first_name("BIT | Anastasia", "en") == "Anastasia"
 
+    for non_person_raw, target_lang in (
+        ("CRMedia", "ru"),
+        ("CRMedia", "en"),
+        ("Thermophoto", "ru"),
+        ("Thermophoto", "en"),
+        ("Shaplin", "ru"),
+        ("KATRIN", "ru"),
+        ("BTC Jeon", "en"),
+        ("aaq bbb", "en"),
+        ("🐤GarnetGra-Gra", "en"),
+        ("WenAltSeason | CEO", "en"),
+        ("Skywalker", "en"),
+    ):
+        assert (
+            tim_sync.resolve_greeting_first_name(non_person_raw, target_lang) == ""
+        ), f"Expected empty first_name for {non_person_raw!r} ({target_lang})"
 
+    # 2) _build_personalization_messages omits raw "name" and sets deterministic first_name
+    oleg_msgs = tim_sync._build_personalization_messages(
+        {
+            "name": "Oleg Mazunin",
+            "group": "CMO Chat",
+            "bio": "Founder consumer app",
+        },
+        "ru",
+    )
+    oleg_ctx = json.loads(oleg_msgs[1]["content"].split(":\n", 1)[1])
+    assert "name" not in oleg_ctx
+    assert oleg_ctx["first_name"] == "Олег"
+    assert "Oleg Mazunin" not in oleg_msgs[1]["content"]
+    assert "НИКОГДА не пиши латинские буквы в русском приветствии" in oleg_msgs[0]["content"]
+    assert "Привет!" in oleg_msgs[0]["content"]
+
+    crmedia_msgs = tim_sync._build_personalization_messages(
+        {
+            "name": "CRMedia",
+            "group": "CMO Chat",
+            "bio": "Маркетинговое агентство",
+            "buyer_type": "agency",
+        },
+        "ru",
+    )
+    crmedia_ctx = json.loads(crmedia_msgs[1]["content"].split(":\n", 1)[1])
+    assert "name" not in crmedia_ctx
+    assert crmedia_ctx["first_name"] == ""
+    assert "CRMedia" not in crmedia_msgs[1]["content"]
+
+    btc_msgs = tim_sync._build_personalization_messages(
+        {
+            "name": "BTC Jeon",
+            "group": "Founders Chat",
+            "bio": "Building Web3 analytics",
+        },
+        "en",
+    )
+    btc_ctx = json.loads(btc_msgs[1]["content"].split(":\n", 1)[1])
+    assert "name" not in btc_ctx
+    assert btc_ctx["first_name"] == ""
+    assert "BTC Jeon" not in btc_msgs[1]["content"]
+    assert "NEVER greet with a company, brand, role, or handle" in btc_msgs[0]["content"]
+    assert "Hey," in btc_msgs[0]["content"]
+
+    # 3) validate_personalized_step1 rejects Latin RU greetings and non-person EN greetings
+    ru_body = (
+        "Видел ваш проект в чате CMO Chat и изучил нишу. "
+        "В SoftUGC мы делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов, 183.5M просмотров за 90 дней. "
+        "Показать 3 коротких примера?"
+    )
+    for bad_ru in (
+        f"Oleg, привет! {ru_body}",
+        f"Madi, привет! {ru_body}",
+        f"Привет, Sviatoslav! {ru_body}",
+        f"CRMedia, привет! {ru_body}",
+    ):
+        ok_ru, reason_ru = tim_sync.validate_personalized_step1(bad_ru, "ru")
+        assert ok_ru is False, f"Expected reject for {bad_ru!r}"
+        assert "latin name in Russian greeting" in reason_ru
+
+    en_body = (
+        "saw your post in Founders Chat about scaling your consumer app. "
+        "At SoftUGC we deliver 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+        "Want to see 3 demo reels?"
+    )
+    for bad_en in (
+        f"Hey Btc, {en_body}",
+        f"Hey Aaq, {en_body}",
+        f"Hey GarnetGra-Gra, {en_body}",
+        f"Hey Skywalker, {en_body}",
+    ):
+        ok_en, reason_en = tim_sync.validate_personalized_step1(bad_en, "en")
+        assert ok_en is False, f"Expected reject for {bad_en!r}"
+        assert "non-person token used as greeting name" in reason_en
+
+    assert tim_sync.validate_personalized_step1(f"Олег, привет! {ru_body}", "ru") == (True, "")
+    assert tim_sync.validate_personalized_step1(f"Привет! {ru_body}", "ru") == (True, "")
+    assert tim_sync.validate_personalized_step1(f"Hey Zayd, {en_body}", "en") == (True, "")
+    assert tim_sync.validate_personalized_step1(
+        "Hey,\n\nSaw FMCPAY. Scaling crypto fast takes fresh creative; "
+        "at SoftUGC we drive 183.5M organic views over 90 days with zero shoots. Want to see 3 demo reels?",
+        "en",
+    ) == (True, "")
+
+    # 4) personalize_single_lead retry hint for Latin RU greeting & non-person EN greeting
+    ru_retry_calls: list[list[dict[str, str]]] = []
+
+    def fake_llm_ru_latin_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
+        ru_retry_calls.append(messages)
+        if len(ru_retry_calls) == 1:
+            return f"Oleg, привет! {ru_body}", "test-model"
+        retry_prompt = messages[-1]["content"]
+        assert "latin name in Russian greeting" in retry_prompt
+        assert "Олег" in retry_prompt
+        assert "Привет!" in retry_prompt
+        return f"Олег, привет! {ru_body}", "test-model"
+
+    res_oleg = tim_sync.personalize_single_lead(
+        {
+            "id": 801,
+            "username": "oleg_ru_lead",
+            "name": "Oleg Mazunin",
+            "bio": "Основатель consumer app",
+            "group": "CMO Chat",
+        },
+        llm_fn=fake_llm_ru_latin_retry,
+    )
+    assert len(ru_retry_calls) == 2
+    assert res_oleg["personalization_source"] == "llm"
+    assert res_oleg["step1_text"].startswith("Олег, привет!")
+
+    en_retry_calls: list[list[dict[str, str]]] = []
+
+    def fake_llm_en_non_person_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
+        en_retry_calls.append(messages)
+        if len(en_retry_calls) == 1:
+            return f"Hey Skywalker, {en_body}", "test-model"
+        retry_prompt = messages[-1]["content"]
+        assert "non-person token" in retry_prompt
+        assert "omit the name completely" in retry_prompt
+        assert "Hey," in retry_prompt
+        return f"Hey, {en_body}", "test-model"
+
+    res_sky = tim_sync.personalize_single_lead(
+        {
+            "id": 802,
+            "username": "skywalker_app",
+            "name": "Skywalker",
+            "bio": "Founder at consumer app",
+            "group": "Founders Chat",
+        },
+        llm_fn=fake_llm_en_non_person_retry,
+    )
+    assert len(en_retry_calls) == 2
+    assert res_sky["personalization_source"] == "llm"
+    assert res_sky["step1_text"].startswith("Hey,")
+
+    # 5) Deterministic fallback for Oleg Mazunin (ru), CRMedia (ru), BTC Jeon (en)
+    fb_oleg = tim_sync._build_personalized_fallback_step1(
+        {
+            "name": "Oleg Mazunin",
+            "bio": "Основатель SaaS сервиса",
+            "group": "CMO Chat",
+            "buyer_type": "saas_b2b",
+        },
+        "ru",
+    )
+    assert fb_oleg.startswith("Привет, Олег!")
+    assert tim_sync.has_latin_name_in_ru_greeting(fb_oleg) is False
+    assert tim_sync.has_non_person_greeting_name(fb_oleg, "ru") is False
+    assert tim_sync.validate_personalized_step1(fb_oleg, "ru") == (True, "")
+
+    fb_crmedia = tim_sync._build_personalized_fallback_step1(
+        {
+            "name": "CRMedia",
+            "bio": "Маркетинговое агентство для ecom брендов",
+            "group": "CMO Chat",
+            "buyer_type": "agency",
+        },
+        "ru",
+    )
+    assert fb_crmedia.startswith("Привет!")
+    assert tim_sync.has_latin_name_in_ru_greeting(fb_crmedia) is False
+    assert tim_sync.has_non_person_greeting_name(fb_crmedia, "ru") is False
+    assert tim_sync.validate_personalized_step1(fb_crmedia, "ru") == (True, "")
+
+    fb_btc = tim_sync._build_personalized_fallback_step1(
+        {
+            "name": "BTC Jeon",
+            "bio": "Founder at Web3 consumer studio",
+            "group": "Founders Chat",
+            "buyer_type": "agency",
+        },
+        "en",
+    )
+    assert fb_btc.startswith("Hey,")
+    assert tim_sync.has_non_person_greeting_name(fb_btc, "en") is False
+    assert tim_sync.validate_personalized_step1(fb_btc, "en") == (True, "")
+
+    # 6) Fallback guard strips unsafe greeting prefix if build_outreach_sequence returns bad greeting
+    monkeypatch.setattr(
+        tim_sync,
+        "build_outreach_sequence",
+        lambda *a, **kw: SimpleNamespace(
+            step1_text=(
+                "Oleg, привет!\n\n"
+                "Мы в одном чате CMO Chat, посмотрел ваш проект. "
+                "В SoftUGC делаем AI UGC ролики на своей сетке аккаунтов (183.5M просмотров за 90 дней без съёмок). "
+                "Скинуть 3 демо-примера?"
+            )
+            if kw.get("language") == "ru"
+            else (
+                "Hey Skywalker,\n\n"
+                "Saw your consumer app launch in Founders Chat. "
+                "At SoftUGC we deliver 183.5M organic views over 90 days across US/EU apps with zero shoots. "
+                "Want 3 demo reels?"
+            )
+        ),
+    )
+    repaired_ru = tim_sync._build_personalized_fallback_step1(
+        {"name": "Oleg Mazunin", "bio": "Основатель", "group": "CMO Chat"},
+        "ru",
+    )
+    assert repaired_ru.startswith("Привет!\n\n")
+    assert tim_sync.has_latin_name_in_ru_greeting(repaired_ru) is False
+    assert tim_sync.validate_personalized_step1(repaired_ru, "ru") == (True, "")
+
+    repaired_en = tim_sync._build_personalized_fallback_step1(
+        {"name": "Skywalker", "bio": "Founder", "group": "Founders Chat"},
+        "en",
+    )
+    assert repaired_en.startswith("Hey,\n\n")
+    assert tim_sync.has_non_person_greeting_name(repaired_en, "en") is False
+    assert tim_sync.validate_personalized_step1(repaired_en, "en") == (True, "")
 

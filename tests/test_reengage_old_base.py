@@ -13,6 +13,7 @@ import pytest
 from app.db import connect, init_db, utc_now
 from app.funnel_analytics import ensure_funnel_columns
 from leadgen import reengage_old_base as mod
+from leadgen.greeting_names import resolve_greeting_first_name, validate_greeting
 from leadgen.outreach_copy import check_copy_language
 
 
@@ -1658,8 +1659,13 @@ def test_cli_flags_verify_live_and_personalize_llm() -> None:
     assert args.verify_live is True
     assert args.personalize_llm is True
     assert args.dry_run is True
+    assert args.only_invalid is False
     args_refresh = parser.parse_args(["--refresh-paused-copy"])
     assert args_refresh.refresh_paused_copy is True
+    assert args_refresh.only_invalid is False
+    args_refresh_only = parser.parse_args(["--refresh-paused-copy", "--only-invalid"])
+    assert args_refresh_only.refresh_paused_copy is True
+    assert args_refresh_only.only_invalid is True
 
 
 def test_dead_rescued_high_intent_purges_parked_title_and_dead_website_no_leaks(tmp_path: Path) -> None:
@@ -1955,8 +1961,10 @@ def test_normalize_greeting_first_name_and_greeting_guards() -> None:
     assert mod._normalize_greeting_first_name("NOUFAL") == "Noufal"
     assert mod._normalize_greeting_first_name("EHSANI") == "Ehsani"
     assert mod._normalize_greeting_first_name("ZAYD") == "Zayd"
-    assert mod._normalize_greeting_first_name("КАТРИН") == "Катрин"
+    assert mod._normalize_greeting_first_name("КАТРИН", "ru") == "Катрин"
+    assert mod._normalize_greeting_first_name("КАТРИН", "en") == ""
     assert mod._normalize_greeting_first_name("Madi") == "Madi"
+    assert mod._normalize_greeting_first_name("Madi", "ru") == "Мади"
     assert mod._normalize_greeting_first_name("McDonald") == "McDonald"
     assert mod._normalize_greeting_first_name("🚀 KATRIN | Founder") == "Katrin"
     assert mod._normalize_greeting_first_name("✨Madi✨") == "Madi"
@@ -1964,9 +1972,31 @@ def test_normalize_greeting_first_name_and_greeting_guards() -> None:
     assert mod._normalize_greeting_first_name("A") == ""
     assert mod._normalize_greeting_first_name("J.K.") == ""
     assert mod._normalize_greeting_first_name("Founder") == ""
-    assert mod._normalize_greeting_first_name("CEO | Alex") == ""
+    assert mod._normalize_greeting_first_name("CEO | Alex") == "Alex"
+    assert mod._normalize_greeting_first_name("CEO | Founder") == ""
     assert mod._normalize_greeting_first_name("@katrin") == ""
     assert mod._normalize_greeting_first_name("🚀") == ""
+
+    assert resolve_greeting_first_name("𝐑𝐨𝐦𝐚𝐧 𝐒.", "ru") == "Роман"
+    assert resolve_greeting_first_name("Sviatoslav Dvoretskii", "ru") == "Святослав"
+    assert resolve_greeting_first_name("Oleg Mazunin", "ru") == "Олег"
+    assert resolve_greeting_first_name("Madi", "ru") == "Мади"
+    assert resolve_greeting_first_name("KLGR Yan", "ru") == "Ян"
+    assert resolve_greeting_first_name("BIT | Anastasia", "en") == "Anastasia"
+    assert resolve_greeting_first_name("BIT | Anastasia", "ru") == "Анастасия"
+    for bad_token in (
+        "CRMedia",
+        "Thermophoto",
+        "BTC Jeon",
+        "aaq bbb",
+        "🐤GarnetGra-Gra",
+        "WenAltSeason | CEO",
+        "Skywalker",
+    ):
+        assert resolve_greeting_first_name(bad_token, "en") == "", bad_token
+        assert resolve_greeting_first_name(bad_token, "ru") == "", bad_token
+    assert resolve_greeting_first_name("Shaplin", "ru") == ""
+    assert resolve_greeting_first_name("KATRIN", "ru") == ""
 
     assert mod._has_natural_greeting("Hey Madi, saw MadiApp scaling right now.", "en") is True
     assert mod._has_natural_greeting("Hi, saw your app.", "en") is True
@@ -1997,7 +2027,7 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
     )
     ok_en, reason_en, _ = mod._validate_llm_personalized_step1(en_no_greet, expected_language="en")
     assert ok_en is False
-    assert "missing opening greeting" in reason_en
+    assert "missing natural opening greeting" in reason_en
 
     ru_no_greet = (
         "Вижу, как INXY развивает криптоплатежи и эквайринг для международных компаний. "
@@ -2006,16 +2036,25 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
     )
     ok_ru, reason_ru, _ = mod._validate_llm_personalized_step1(ru_no_greet, expected_language="ru")
     assert ok_ru is False
-    assert "missing opening greeting" in reason_ru
+    assert "missing natural opening greeting" in reason_ru
 
     ru_all_caps = (
-        "KATRIN, привет! Вижу, как ваш проект развивает криптоплатежи для бизнеса. "
+        "КАТРИН, привет! Вижу, как ваш проект развивает криптоплатежи для бизнеса. "
         "В SoftUGC мы даем 183.5M органических просмотров за 90 дней без съемок и клипперов. "
         "Скинуть 3 демо-рилса?"
     )
     ok_caps, reason_caps, _ = mod._validate_llm_personalized_step1(ru_all_caps, expected_language="ru")
     assert ok_caps is False
     assert "ALL CAPS name in greeting" in reason_caps
+
+    ru_latin_caps = (
+        "KATRIN, привет! Вижу, как ваш проект развивает криптоплатежи для бизнеса. "
+        "В SoftUGC мы даем 183.5M органических просмотров за 90 дней без съемок и клипперов. "
+        "Скинуть 3 демо-рилса?"
+    )
+    ok_lat_ru, reason_lat_ru, _ = mod._validate_llm_personalized_step1(ru_latin_caps, expected_language="ru")
+    assert ok_lat_ru is False
+    assert "latin name in Russian greeting" in reason_lat_ru
 
     en_item = {
         "recipient_id": 801,
@@ -2070,14 +2109,20 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
         "product_desc": "Crypto payments for B2B",
         "their_angle": "Развитие платежной платформы",
     }
+    msgs_ru = mod._build_personalize_messages(ru_item)
+    payload_ru = json.loads(msgs_ru[1]["content"])
+    assert payload_ru["first_name"] == ""
+    assert "name" not in payload_ru
+    assert "live_tg_name" not in payload_ru
+
     ru_calls: list[list[dict[str, str]]] = []
 
     def retry_ru_llm(messages: list[dict[str, str]]) -> tuple[str, str]:
         ru_calls.append(messages)
         if len(ru_calls) == 1:
-            return ru_all_caps, "test-model"
+            return ru_latin_caps, "test-model"
         return (
-            "Katrin, привет! Вижу, как INXY развивает криптоплатежи для бизнеса. "
+            "Привет! Вижу, как INXY развивает криптоплатежи для бизнеса. "
             "В SoftUGC мы запускаем короткие ролики на собственной сетке аккаунтов и даем 183.5M просмотров за 90 дней. "
             "Скинуть 3 демо-рилса под INXY?",
             "test-model",
@@ -2086,13 +2131,17 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
     res_ru = mod._personalize_single_candidate_llm(ru_item, llm_fn=retry_ru_llm)
     assert res_ru["ok"] is True
     assert res_ru["attempts"] == 2
-    assert res_ru["step1_text"].startswith("Katrin, привет!")
+    assert res_ru["step1_text"].startswith("Привет!")
 
-    # Deterministic fallback MUST pass _has_natural_greeting and use normalized name case
+    # Deterministic fallback MUST pass validate_greeting and drop ambiguous Latin KATRIN in RU
     fb_ru = mod.generate_clean_recipient_copy(ru_item, buyer_type="buyer", language_override="ru")
-    assert mod._has_natural_greeting(fb_ru["step1_text"], "ru") is True
-    assert mod._has_all_caps_greeting_name(fb_ru["step1_text"]) is False
-    assert "Привет, Katrin!" in fb_ru["step1_text"]
+    assert validate_greeting(fb_ru["step1_text"], "ru")[0] is True
+    assert fb_ru["step1_text"].startswith("Привет!")
+
+    ru_oleg_item = dict(ru_item, live_tg_name="Oleg Mazunin", name="Oleg Mazunin")
+    fb_ru_oleg = mod.generate_clean_recipient_copy(ru_oleg_item, buyer_type="buyer", language_override="ru")
+    assert validate_greeting(fb_ru_oleg["step1_text"], "ru")[0] is True
+    assert fb_ru_oleg["step1_text"].startswith("Привет, Олег!")
 
     fb_en_agency = mod.generate_clean_recipient_copy(
         {"live_tg_name": "ZAYD", "name": "ZAYD", "company": "HorizonMedia", "website": "https://horizonmedia.io"},
@@ -2288,16 +2337,20 @@ def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
     assert seen_first_names == {
         "GoldPay": "Katrin",
         "ScaleAgency": "Noufal",
-        "INXY": "Madi",
+        "INXY": "Мади",
     }
     assert report["mode"] == "refresh_paused_copy"
+    assert report["only_invalid"] is False
+    assert report["skipped_valid_count"] == 0
     assert report["refreshed_count"] == 3
     assert report["personalized_llm_count"] == 2
     assert report["personalized_fallback_count"] == 1
     assert report["per_campaign"]["27"]["refreshed_count"] == 2
+    assert report["per_campaign"]["27"]["skipped_valid_count"] == 0
     assert report["per_campaign"]["27"]["personalized_llm_count"] == 1
     assert report["per_campaign"]["27"]["personalized_fallback_count"] == 1
     assert report["per_campaign"]["28"]["refreshed_count"] == 1
+    assert report["per_campaign"]["28"]["skipped_valid_count"] == 0
     assert report["per_campaign"]["28"]["personalized_llm_count"] == 1
     assert len(report["skipped_non_paused_campaigns"]) == 1
     assert report["skipped_non_paused_campaigns"][0]["campaign_id"] == 29
@@ -2331,7 +2384,7 @@ def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
 
         assert rows[103]["step1_text"] == "DO NOT TOUCH STEP1"
 
-        assert rows[201]["step1_text"].startswith("Madi, привет!")
+        assert rows[201]["step1_text"].startswith("Мади, привет!")
         extra_201 = json.loads(rows[201]["extra_json"])
         assert extra_201["personalization_source"] == "llm"
         assert extra_201["llm_model"] == "gemini-refresh-test"
@@ -2389,4 +2442,497 @@ def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
     cli_report = json.loads(cli_report_path.read_text(encoding="utf-8"))
     assert cli_report["personalized_llm_count"] == 3
     assert cli_report["personalized_fallback_count"] == 0
+
+
+def test_validate_and_retry_rejects_latin_ru_and_non_person_greeting_names() -> None:
+    ru_invalid_samples = [
+        (
+            "Oleg, привет! Изучили вашу платформу автоматизации и роста продаж для бизнеса. "
+            "В SoftUGC даем 183.5M органических просмотров за 90 дней без съемок. Скинуть 3 демо-рилса?"
+        ),
+        (
+            "Sviatoslav, привет! Вижу, как ваш сервис масштабирует продукт для международных клиентов. "
+            "SoftUGC делает 183.5M просмотров за 90 дней на своей сетке. Показать 3 примера?"
+        ),
+        (
+            "Привет, Madi! Вижу, как ваш финтех-проект развивает платежные решения для команд. "
+            "В SoftUGC делаем 183.5M органических просмотров за 90 дней без съемок. Отправить демо?"
+        ),
+        (
+            "CRMedia, привет! Вижу, как вы ведете клиентские проекты и трафик на коротких видео. "
+            "SoftUGC дает white-label поток роликов с кейсом 183.5M просмотров. Скинуть 3 примера?"
+        ),
+    ]
+    for bad_ru in ru_invalid_samples:
+        ok_ru, reason_ru, _ = mod._validate_llm_personalized_step1(bad_ru, expected_language="ru")
+        assert ok_ru is False, f"Expected RU rejection for: {bad_ru}"
+        assert reason_ru
+
+    en_invalid_samples = [
+        (
+            "Hey Btc, saw your exchange scaling consumer onboarding and global spot trading right now. "
+            "SoftUGC drives 183.5M organic short-form views over 90 days with zero shoots. Want 3 demo reels?"
+        ),
+        (
+            "Hey Aaq, saw your SaaS workflow helping product teams ship faster across mobile and web. "
+            "SoftUGC drives 183.5M organic short-form views over 90 days without clippers. Want 3 demo reels?"
+        ),
+        (
+            "Hey GarnetGra-Gra, saw your consumer brand scaling retention and acquisition across social. "
+            "SoftUGC hits 183.5M organic views over 90 days via owned accounts. Want to see 3 demo reels?"
+        ),
+        (
+            "Hey Skywalker, saw your crypto app growing retail deposits across US and EU markets. "
+            "SoftUGC delivers 183.5M organic short-form views over 90 days with zero shoots. Want 3 demo reels?"
+        ),
+    ]
+    for bad_en in en_invalid_samples:
+        ok_en, reason_en, _ = mod._validate_llm_personalized_step1(bad_en, expected_language="en")
+        assert ok_en is False, f"Expected EN rejection for: {bad_en}"
+        assert reason_en
+
+    ru_valid_samples = [
+        (
+            "Олег, привет! Изучили вашу платформу автоматизации и роста продаж для бизнеса. "
+            "В SoftUGC даем 183.5M органических просмотров за 90 дней без съемок. Скинуть 3 демо-рилса?"
+        ),
+        (
+            "Святослав, привет! Вижу, как ваш сервис масштабирует продукт для международных клиентов. "
+            "SoftUGC делает 183.5M просмотров за 90 дней на своей сетке. Показать 3 примера?"
+        ),
+        (
+            "Привет! Вижу, как ваш финтех-проект развивает платежные решения для команд. "
+            "В SoftUGC делаем 183.5M органических просмотров за 90 дней без съемок. Отправить демо?"
+        ),
+    ]
+    for good_ru in ru_valid_samples:
+        ok_ru, reason_ru, _ = mod._validate_llm_personalized_step1(good_ru, expected_language="ru")
+        assert ok_ru is True, f"Expected RU pass, got {reason_ru}: {good_ru}"
+
+    en_valid_samples = [
+        (
+            "Hey Zayd, saw HorizonMedia scaling acquisition for US consumer apps without adding headcount. "
+            "SoftUGC drives 183.5M organic views over 90 days via owned accounts. Want 3 demo reels?"
+        ),
+        (
+            "Hey,\n\nSaw FMCPAY scaling spot and futures liquidity across mobile users right now. "
+            "SoftUGC delivers 183.5M organic short-form views over 90 days with zero shoots. Want 3 demo reels?"
+        ),
+    ]
+    for good_en in en_valid_samples:
+        ok_en, reason_en, _ = mod._validate_llm_personalized_step1(good_en, expected_language="en")
+        assert ok_en is True, f"Expected EN pass, got {reason_en}: {good_en}"
+
+    # Verify retry feedback verbatim instructions on latin_name_in_ru_greeting & non_person_greeting_name
+    ru_oleg = {
+        "recipient_id": 901,
+        "language": "ru",
+        "buyer_type": "buyer",
+        "live_tg_name": "Oleg Mazunin",
+        "company": "FinPlatform",
+        "website": "https://finplatform.ru",
+        "live_site_title": "FinPlatform",
+        "live_site_description": "Платформа для бизнеса",
+        "live_tg_bio": "Founder FinPlatform",
+        "product_desc": "Финтех-сервис",
+        "their_angle": "Автоматизация продаж",
+    }
+    ru_retry_msgs: list[list[dict[str, str]]] = []
+
+    def llm_ru_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
+        ru_retry_msgs.append(messages)
+        if len(ru_retry_msgs) == 1:
+            return ru_invalid_samples[0], "retry-test"
+        feedback = messages[-1]["content"]
+        assert "latin_name_in_ru_greeting" in feedback
+        assert "Олег" in feedback
+        assert "Привет!" in feedback
+        return ru_valid_samples[0], "retry-test"
+
+    res_ru = mod._personalize_single_candidate_llm(ru_oleg, llm_fn=llm_ru_retry)
+    assert res_ru["ok"] is True
+    assert res_ru["attempts"] == 2
+    assert res_ru["step1_text"].startswith("Олег, привет!")
+
+    en_btc = {
+        "recipient_id": 902,
+        "language": "en",
+        "buyer_type": "buyer",
+        "live_tg_name": "BTC Jeon",
+        "company": "FMCPAY",
+        "website": "https://fmcpay.com",
+        "live_site_title": "FMCPAY",
+        "live_site_description": "Crypto exchange",
+        "live_tg_bio": "Growth at FMCPAY",
+        "product_desc": "Global crypto exchange",
+        "their_angle": "Exchange growth",
+    }
+    en_retry_msgs: list[list[dict[str, str]]] = []
+
+    def llm_en_retry(messages: list[dict[str, str]]) -> tuple[str, str]:
+        en_retry_msgs.append(messages)
+        if len(en_retry_msgs) == 1:
+            return en_invalid_samples[0], "retry-test"
+        feedback = messages[-1]["content"]
+        assert "non_person_greeting_name" in feedback
+        assert "Hey," in feedback
+        return en_valid_samples[1], "retry-test"
+
+    res_en = mod._personalize_single_candidate_llm(en_btc, llm_fn=llm_en_retry)
+    assert res_en["ok"] is True
+    assert res_en["attempts"] == 2
+    assert res_en["step1_text"].startswith("Hey,")
+
+
+def test_build_personalize_messages_omits_raw_name_and_enforces_greeting_rules() -> None:
+    cases = [
+        ("ru", "𝐑𝐨𝐦𝐚𝐧 𝐒.", "FinCo", "Роман"),
+        ("ru", "Sviatoslav Dvoretskii", "ScaleRu", "Святослав"),
+        ("ru", "Shaplin", "ShaplinTech", ""),
+        ("ru", "CRMedia", "CRMedia", ""),
+        ("en", "BIT | Anastasia", "BitLab", "Anastasia"),
+        ("en", "🐤GarnetGra-Gra", "GarnetCo", ""),
+        ("en", "BTC Jeon", "TokenX", ""),
+    ]
+    for lang, raw_name, company, expected_first in cases:
+        msgs = mod._build_personalize_messages(
+            {
+                "language": lang,
+                "buyer_type": "buyer",
+                "live_tg_name": raw_name,
+                "name": raw_name,
+                "company": company,
+                "website": "https://example.com",
+                "live_site_title": company,
+                "live_site_description": "Product description",
+                "live_tg_bio": "Founder",
+                "product_desc": "Consumer app",
+                "their_angle": "Growth",
+            }
+        )
+        sys_msg = msgs[0]["content"]
+        payload = json.loads(msgs[1]["content"])
+        assert payload["first_name"] == expected_first
+        assert "name" not in payload
+        assert "raw_name" not in payload
+        assert "live_tg_name" not in payload
+        assert "NEVER write Latin letters in the Russian greeting" in sys_msg
+        assert "NEVER guess, transliterate, or invent a name" in sys_msg
+
+
+def test_generate_clean_recipient_copy_validates_greetings_and_sanitizes_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ru_roman = mod.generate_clean_recipient_copy(
+        {"live_tg_name": "𝐑𝐨𝐦𝐚𝐧 𝐒.", "company": "FinTechRu", "website": "https://fintech.ru"},
+        buyer_type="buyer",
+        language_override="ru",
+    )
+    assert validate_greeting(ru_roman["step1_text"], "ru")[0] is True
+    assert ru_roman["step1_text"].startswith("Привет, Роман!")
+
+    ru_sviat = mod.generate_clean_recipient_copy(
+        {"live_tg_name": "Sviatoslav Dvoretskii", "company": "ScaleRu", "website": "https://scaleru.ru"},
+        buyer_type="buyer",
+        language_override="ru",
+    )
+    assert validate_greeting(ru_sviat["step1_text"], "ru")[0] is True
+    assert ru_sviat["step1_text"].startswith("Привет, Святослав!")
+
+    for bad_ru_name in ("Shaplin", "KATRIN", "CRMedia"):
+        res_ru = mod.generate_clean_recipient_copy(
+            {"live_tg_name": bad_ru_name, "company": "ProjectRu", "website": "https://project.ru"},
+            buyer_type="buyer",
+            language_override="ru",
+        )
+        assert validate_greeting(res_ru["step1_text"], "ru")[0] is True
+        assert res_ru["step1_text"].startswith("Привет!")
+
+    for bad_en_name in ("BTC Jeon", "🐤GarnetGra-Gra", "Skywalker", "CRMedia"):
+        res_en = mod.generate_clean_recipient_copy(
+            {"live_tg_name": bad_en_name, "company": "ScaleAgency", "website": "https://scaleagency.io"},
+            buyer_type="agency",
+            language_override="en",
+        )
+        assert validate_greeting(res_en["step1_text"], "en")[0] is True
+        assert res_en["step1_text"].startswith("Hey,")
+
+    # Even if build_outreach_sequence emits a bad greeting name, generate_clean_recipient_copy strips it cleanly
+    class _FakeSeq:
+        def __init__(self, step1_text: str, step2_text: str, step3_text: str) -> None:
+            self.step1_text = step1_text
+            self.step2_text = step2_text
+            self.step3_text = step3_text
+
+    monkeypatch.setattr(
+        mod,
+        "build_outreach_sequence",
+        lambda *a, **kw: _FakeSeq(
+            "Hey Btc,\n\nSaw ScaleAgency scaling growth for consumer apps.\n\nWant 3 demo reels?",
+            "Following up.",
+            "Closing the loop.",
+        ),
+    )
+    sanitized_en = mod.generate_clean_recipient_copy(
+        {"live_tg_name": "BTC Jeon", "company": "ScaleAgency", "website": "https://scaleagency.io"},
+        buyer_type="agency",
+        language_override="en",
+    )
+    assert validate_greeting(sanitized_en["step1_text"], "en")[0] is True
+    assert sanitized_en["step1_text"].startswith("Hey,\n\nSaw ScaleAgency")
+
+    monkeypatch.setattr(
+        mod,
+        "build_outreach_sequence",
+        lambda *a, **kw: _FakeSeq(
+            "Привет, Shaplin!\n\nУвидел ваш проект и нишу.\n\nСкинуть 3 демо-примера?",
+            "Поднимаю сообщение.",
+            "На связи!",
+        ),
+    )
+    sanitized_ru = mod.generate_clean_recipient_copy(
+        {"live_tg_name": "Shaplin", "company": "ProjectRu", "website": "https://project.ru"},
+        buyer_type="buyer",
+        language_override="ru",
+    )
+    assert validate_greeting(sanitized_ru["step1_text"], "ru")[0] is True
+    assert sanitized_ru["step1_text"].startswith("Привет!\n\nУвидел ваш проект")
+
+
+def test_refresh_paused_reengage_copy_only_invalid_skips_valid_and_refreshes_bad(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _make_db(tmp_path)
+    report_path = tmp_path / "refresh_only_invalid.json"
+
+    valid_en_step1 = (
+        "Hey Zayd, saw HorizonMedia scaling paid and organic growth for D2C consumer apps right now. "
+        "SoftUGC delivers 183.5M organic views over 90 days via owned accounts without shoots. "
+        "Want to see 3 demo reels?"
+    )
+    valid_ru_step1 = (
+        "Святослав, привет! Вижу, как ScaleRu развивает потребительские сервисы и трафик. "
+        "В SoftUGC мы делаем 183.5M органических просмотров за 90 дней без съемок и подрядчиков. "
+        "Скинуть 3 демо-рилса?"
+    )
+
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=27, name=mod.TARGET_CAMPAIGN_EN, status="paused")
+        _seed_campaign(conn, campaign_id=28, name=mod.TARGET_CAMPAIGN_RU, status="paused")
+
+        # Valid EN row -> must be skipped when only_invalid=True
+        _seed_recipient(
+            conn,
+            rec_id=401,
+            campaign_id=27,
+            username="zayd_valid",
+            name="Zayd",
+            company="HorizonMedia",
+            website="https://horizonmedia.io",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps({"language": "en", "buyer_type": "agency", "live_tg_name": "ZAYD"}),
+        )
+        conn.execute("UPDATE campaign_recipients SET step1_text = ? WHERE id = 401", (valid_en_step1,))
+
+        # Invalid EN rows -> must be refreshed
+        invalid_en_rows = [
+            (
+                402,
+                "btc_invalid",
+                "BTC Jeon",
+                "BtcApp",
+                "Hey Btc, saw BtcApp scaling consumer crypto onboarding across US and EU right now. "
+                "SoftUGC delivers 183.5M organic views over 90 days with zero shoots. Want 3 demo reels?",
+            ),
+            (
+                403,
+                "aaq_invalid",
+                "aaq bbb",
+                "AaqSaaS",
+                "Hey Aaq, saw AaqSaaS helping product teams automate onboarding workflows faster. "
+                "SoftUGC drives 183.5M organic views over 90 days with zero shoots. Want 3 demo reels?",
+            ),
+            (
+                404,
+                "garnet_invalid",
+                "🐤GarnetGra-Gra",
+                "GarnetBrand",
+                "Hey GarnetGra-Gra, saw GarnetBrand growing D2C skincare sales across social channels. "
+                "SoftUGC drives 183.5M organic views over 90 days with zero shoots. Want 3 demo reels?",
+            ),
+        ]
+        for rid, uname, tg_name, comp, bad_txt in invalid_en_rows:
+            _seed_recipient(
+                conn,
+                rec_id=rid,
+                campaign_id=27,
+                username=uname,
+                name=tg_name,
+                company=comp,
+                website=f"https://{uname}.io",
+                current_step=0,
+                status="pending",
+                extra_json=json.dumps({"language": "en", "buyer_type": "buyer", "live_tg_name": tg_name}),
+            )
+            conn.execute("UPDATE campaign_recipients SET step1_text = ? WHERE id = ?", (bad_txt, rid))
+
+        # Valid RU row -> must be skipped when only_invalid=True
+        _seed_recipient(
+            conn,
+            rec_id=501,
+            campaign_id=28,
+            username="sviat_valid",
+            name="Sviatoslav Dvoretskii",
+            company="ScaleRu",
+            website="https://scaleru.ru",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps(
+                {"language": "ru", "buyer_type": "buyer", "live_tg_name": "Sviatoslav Dvoretskii"}
+            ),
+        )
+        conn.execute("UPDATE campaign_recipients SET step1_text = ? WHERE id = 501", (valid_ru_step1,))
+
+        # Invalid RU rows (Latin name in RU greeting + empty step1) -> must be refreshed
+        _seed_recipient(
+            conn,
+            rec_id=502,
+            campaign_id=28,
+            username="oleg_latin_ru",
+            name="Oleg Mazunin",
+            company="FinRu",
+            website="https://finru.ru",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps({"language": "ru", "buyer_type": "buyer", "live_tg_name": "Oleg Mazunin"}),
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ? WHERE id = 502",
+            (
+                "Oleg, привет! Вижу, как FinRu развивает финансовый продукт для предпринимателей. "
+                "В SoftUGC делаем 183.5M органических просмотров за 90 дней без съемок. Скинуть 3 демо?",
+            ),
+        )
+        _seed_recipient(
+            conn,
+            rec_id=503,
+            campaign_id=28,
+            username="madi_latin_ru",
+            name="Madi",
+            company="InxyRu",
+            website="https://inxy.ru",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps({"language": "ru", "buyer_type": "buyer", "live_tg_name": "Madi"}),
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ? WHERE id = 503",
+            (
+                "Привет, Madi! Вижу, как InxyRu развивает эквайринг для международных команд. "
+                "В SoftUGC делаем 183.5M органических просмотров за 90 дней без съемок. Скинуть 3 демо?",
+            ),
+        )
+        _seed_recipient(
+            conn,
+            rec_id=504,
+            campaign_id=28,
+            username="empty_ru",
+            name="CRMedia",
+            company="BrandRu",
+            website="https://brand.ru",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps({"language": "ru", "buyer_type": "buyer", "live_tg_name": "CRMedia"}),
+        )
+        conn.execute("UPDATE campaign_recipients SET step1_text = '' WHERE id = 504")
+        conn.commit()
+    finally:
+        conn.close()
+
+    called_companies: list[str] = []
+
+    def selective_llm(messages: list[dict[str, str]]) -> tuple[str, str]:
+        payload = json.loads(messages[1]["content"])
+        comp = payload["company"]
+        called_companies.append(comp)
+        fn = payload["first_name"]
+        if payload["target_language"] == "ru":
+            greet = f"{fn}, привет!" if fn else "Привет!"
+            return (
+                f"{greet} Вижу, как {comp} развивает клиентский продукт и органический рост. "
+                "В SoftUGC даем 183.5M просмотров за 90 дней на своей сетке без съемок. Скинуть 3 демо?",
+                "only-invalid-model",
+            )
+        greet = f"Hey {fn}," if fn else "Hey,"
+        return (
+            f"{greet} saw {comp} growing customer acquisition across short-form social channels. "
+            "SoftUGC drives 183.5M organic views over 90 days via owned accounts without shoots. Want 3 demo reels?",
+            "only-invalid-model",
+        )
+
+    report = mod.refresh_paused_reengage_copy(
+        db_path,
+        llm_fn=selective_llm,
+        max_workers=2,
+        report_out=report_path,
+        only_invalid=True,
+    )
+
+    assert report["only_invalid"] is True
+    assert report["skipped_valid_count"] == 2
+    assert report["refreshed_count"] == 6
+    assert report["personalized_llm_count"] == 6
+    assert report["personalized_fallback_count"] == 0
+    assert report["per_campaign"]["27"]["skipped_valid_count"] == 1
+    assert report["per_campaign"]["27"]["refreshed_count"] == 3
+    assert report["per_campaign"]["28"]["skipped_valid_count"] == 1
+    assert report["per_campaign"]["28"]["refreshed_count"] == 3
+    assert set(called_companies) == {"BtcApp", "AaqSaaS", "GarnetBrand", "FinRu", "InxyRu", "BrandRu"}
+
+    conn_chk = connect(db_path)
+    try:
+        db_rows = {
+            r["id"]: r
+            for r in conn_chk.execute("SELECT id, step1_text FROM campaign_recipients").fetchall()
+        }
+        assert db_rows[401]["step1_text"] == valid_en_step1
+        assert db_rows[501]["step1_text"] == valid_ru_step1
+        for rid in (402, 403, 404):
+            assert db_rows[rid]["step1_text"].startswith("Hey,")
+            assert validate_greeting(db_rows[rid]["step1_text"], "en")[0] is True
+        assert db_rows[502]["step1_text"].startswith("Олег, привет!")
+        assert db_rows[503]["step1_text"].startswith("Мади, привет!")
+        assert db_rows[504]["step1_text"].startswith("Привет!")
+        for rid in (502, 503, 504):
+            assert validate_greeting(db_rows[rid]["step1_text"], "ru")[0] is True
+    finally:
+        conn_chk.close()
+
+    # Second pass via CLI --refresh-paused-copy --only-invalid should skip all 8 valid rows with 0 LLM calls
+    second_pass_calls: list[int] = []
+    monkeypatch.setattr(mod, "_load_dotenv_if_needed", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        mod,
+        "chat_with_model",
+        lambda *a, **kw: second_pass_calls.append(1) or ("should not be called", "unused"),
+    )
+    rc = mod.main(
+        [
+            "--db",
+            str(db_path),
+            "--refresh-paused-copy",
+            "--only-invalid",
+            "--report-out",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    assert second_pass_calls == []
+    cli_rep = json.loads(report_path.read_text(encoding="utf-8"))
+    assert cli_rep["only_invalid"] is True
+    assert cli_rep["skipped_valid_count"] == 8
+    assert cli_rep["refreshed_count"] == 0
+
 

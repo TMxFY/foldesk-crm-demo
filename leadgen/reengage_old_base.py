@@ -49,6 +49,14 @@ from app.db import DEFAULT_DB, as_dict, connect, locked_conn, safe_int, utc_now
 from app.hygiene import is_ofm_campaign_name
 
 try:
+    from leadgen.greeting_names import (
+        has_all_caps_greeting_name,
+        has_latin_name_in_ru_greeting,
+        has_natural_greeting,
+        has_non_person_greeting_name,
+        resolve_greeting_first_name,
+        validate_greeting,
+    )
     from leadgen.language_router import detect_lead_language
     from leadgen.outreach_copy import (
         _LEGACY_BRAND_RE,
@@ -83,6 +91,14 @@ try:
     )
     from leadgen.tg_web_client import probe_tme_handle_web
 except ImportError:
+    from greeting_names import (
+        has_all_caps_greeting_name,
+        has_latin_name_in_ru_greeting,
+        has_natural_greeting,
+        has_non_person_greeting_name,
+        resolve_greeting_first_name,
+        validate_greeting,
+    )
     from language_router import detect_lead_language
     from outreach_copy import (
         _LEGACY_BRAND_RE,
@@ -457,93 +473,12 @@ def _split_human_name(full_name: str) -> tuple[str, str]:
     return parts[0], " ".join(parts[1:])
 
 
-_GREETING_NON_PERSON_LABELS = frozenset(
-    {
-        "admin", "administrator", "advisory", "agency", "ai", "anon", "anonymous",
-        "app", "bank", "bd", "blog", "bot", "brand", "broker", "capital", "ceo",
-        "cfo", "chain", "channel", "chief", "cio", "clinic", "cloud", "club",
-        "cmo", "coin", "company", "community", "consulting", "contact", "coo",
-        "corp", "crm", "crypto", "cto", "dao", "data", "default", "defi", "demo",
-        "dev", "digital", "director", "dr", "ecom", "ecommerce", "example",
-        "exchange", "finance", "fintech", "founder", "cofounder", "friend",
-        "game", "games", "gaming", "ghost", "global", "gmbh", "group", "growth",
-        "guest", "head", "hello", "help", "hey", "hi", "holdings", "hr", "hub",
-        "inc", "info", "infra", "investor", "io", "it", "kol", "lab", "labs",
-        "lead", "llc", "ltd", "management", "manager", "market", "marketing",
-        "marketplace", "media", "mr", "mrs", "ms", "na", "nan", "network",
-        "news", "nft", "nil", "none", "null", "official", "ofm", "owner",
-        "partner", "partners", "partnership", "pay", "placeholder", "platform",
-        "play", "pm", "pr", "prod", "product", "prof", "project", "protocol",
-        "qa", "sales", "sample", "service", "shop", "smm", "soft", "software",
-        "softugc", "solo", "solutions", "sports", "store", "stub", "studio",
-        "support", "systems", "team", "tech", "test", "testing", "tg", "the",
-        "there", "token", "trade", "trading", "undefined", "unknown", "user",
-        "username", "ventures", "vip", "void", "vp", "wa", "wallet", "web3",
-        "ws", "xyz",
-        "агентство", "админ", "администратор", "академия", "бизнес", "блог",
-        "бот", "бренд", "вакансия", "видео", "владелец", "группа", "директор",
-        "здравствуйте", "ищем", "канал", "клиент", "клиника", "коллега",
-        "команда", "контент", "курс", "лид", "магазин", "маркетинг", "менеджер",
-        "нет", "новости", "нужен", "нужна", "нужны", "онлайн", "основатель",
-        "отдел", "партнер", "партнёр", "поддержка", "подработка", "пользователь",
-        "привет", "продюсер", "проект", "работа", "редакция", "реклама", "рилс",
-        "руководитель", "сервис", "сообщество", "студия", "тест", "требуется",
-        "уважаемая", "уважаемый", "чат", "школа",
-    }
-)
-
-
-def _normalize_greeting_first_name(raw_name: str) -> str:
+def _normalize_greeting_first_name(raw_name: str, language: str = "en") -> str:
     """Extract and normalize a clean first name token for Telegram greetings."""
     cleaned = strip_broken_placeholders(raw_name)
     if not cleaned:
         return ""
-    low_whole = cleaned.casefold()
-    if low_whole in _EMPTY_STRINGS:
-        return ""
-    if cleaned.startswith("@") or "://" in cleaned or "t.me/" in low_whole:
-        return ""
-
-    chunks = [
-        c
-        for c in re.split(r"[\s|,;/•·()\[\]{}<>\"«»\u2014\u2013]+", cleaned)
-        if c
-    ]
-    first_tok = ""
-    for chunk in chunks:
-        if chunk.startswith("@") or "://" in chunk or "t.me/" in chunk.casefold():
-            return ""
-        tok = re.sub(r"^[^\w@.]+|[^\w@]+$", "", chunk, flags=re.UNICODE)
-        if not tok:
-            continue
-        if (
-            tok.startswith("@")
-            or "_" in tok
-            or "." in tok
-            or any(ch.isdigit() for ch in tok)
-        ):
-            return ""
-        first_tok = tok
-        break
-
-    if not first_tok:
-        return ""
-    letters = [ch for ch in first_tok if ch.isalpha()]
-    if len(letters) < 2 or len(first_tok) > 24:
-        return ""
-    if not all(ch.isalpha() or ch in "-'’" for ch in first_tok):
-        return ""
-    if first_tok.casefold() in _GREETING_NON_PERSON_LABELS:
-        return ""
-    if len(letters) <= 2 and first_tok.isupper():
-        return ""
-    if len(letters) >= 3 and first_tok.isupper():
-        return first_tok.title()
-    if len(letters) == 2 and first_tok.islower():
-        return ""
-    if first_tok.islower():
-        return first_tok.title()
-    return first_tok
+    return resolve_greeting_first_name(cleaned, language)
 
 
 def _looks_like_any_person_name(text: str) -> bool:
@@ -1393,6 +1328,62 @@ def _assert_clean_copy(text: str, *, expected_language: str, step_label: str) ->
     return cleaned
 
 
+_GREETING_KW_STRIP_PATTERN = (
+    r"(?:привет|приветствую|здравствуй(?:те)?|"
+    r"добрый[ \t]+(?:день|вечер)|доброе[ \t]+утро|hey|hi|hello)"
+)
+_LEADING_GREETING_STRIP_RE = re.compile(
+    rf"^(?:"
+    rf"[^\s,!:;?]+[ \t]*,?[ \t]+{_GREETING_KW_STRIP_PATTERN}[!.,]*"
+    rf"|{_GREETING_KW_STRIP_PATTERN}(?:[ \t]*,?[ \t]+(?:"
+    rf"[^\s,!:;?]+(?:[ \t]+[^\s,!:;?]+)?(?=[ \t]*[,!.]|[ \t]*$)|[^\s,!:;?]+"
+    rf"))?[!.,]*"
+    rf")",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_fallback_step1_greeting(
+    step1_text: str,
+    *,
+    language: str,
+    first_name: str,
+) -> str:
+    """Ensure deterministic fallback copy always passes validate_greeting."""
+    ok_greet, _ = validate_greeting(step1_text, language)
+    if ok_greet:
+        return step1_text
+
+    def _make_prefix(name: str) -> str:
+        if language == "ru":
+            return f"Привет, {name}!" if name else "Привет!"
+        return f"Hey {name}," if name else "Hey,"
+
+    if not has_natural_greeting(step1_text, language):
+        for cand_name in (first_name, ""):
+            candidate = f"{_make_prefix(cand_name)}\n\n{step1_text}".strip()
+            ok_cand, _ = validate_greeting(candidate, language)
+            if ok_cand:
+                return candidate
+        return f"{_make_prefix('')}\n\n{step1_text}".strip()
+
+    lines = step1_text.split("\n", 1)
+    first_line = lines[0]
+    rest = lines[1] if len(lines) > 1 else ""
+    stripped_first = _LEADING_GREETING_STRIP_RE.sub("", first_line, count=1).lstrip()
+    for cand_name in (first_name, ""):
+        prefix = _make_prefix(cand_name)
+        if stripped_first:
+            rebuilt_first = f"{prefix} {stripped_first}"
+            candidate = f"{rebuilt_first}\n{rest}".strip() if rest else rebuilt_first
+        else:
+            candidate = f"{prefix}\n{rest}".strip() if rest else prefix
+        ok_cand, _ = validate_greeting(candidate, language)
+        if ok_cand:
+            return candidate
+    return f"{_make_prefix('')}\n\n{step1_text}".strip()
+
+
 def generate_clean_recipient_copy(
     rec: Mapping[str, Any],
     *,
@@ -1410,15 +1401,15 @@ def generate_clean_recipient_copy(
     eff_bio = _effective_bio(rec)
     eff_name = strip_broken_placeholders(rec.get("live_tg_name") or rec.get("name"))
     eff_company = strip_broken_placeholders(rec.get("company"))
-    norm_first_name = _normalize_greeting_first_name(eff_name)
-    if norm_first_name and eff_company:
+    first_name = resolve_greeting_first_name(eff_name, language)
+    if first_name and eff_company:
         raw_norm = re.sub(r"[^a-zа-яё0-9]+", "", eff_name.casefold())
         comp_norm = re.sub(r"[^a-zа-яё0-9]+", "", eff_company.casefold())
-        if comp_norm and raw_norm == comp_norm:
-            norm_first_name = ""
-    seq_name = norm_first_name or ("" if eff_company else eff_name)
+        fn_norm = re.sub(r"[^a-zа-яё0-9]+", "", first_name.casefold())
+        if comp_norm and (raw_norm == comp_norm or fn_norm == comp_norm):
+            first_name = ""
     clean_lead = {
-        "name": seq_name,
+        "name": first_name,
         "company": eff_company,
         "website": _clean_field(rec.get("website") or rec.get("lead_url")),
         "category": strip_broken_placeholders(rec.get("category") or rec.get("lead_niche")),
@@ -1442,15 +1433,13 @@ def generate_clean_recipient_copy(
     step1_text = _assert_clean_copy(
         seq.step1_text, expected_language=language, step_label="step1_text"
     )
-    if step1_text and not _has_natural_greeting(step1_text, language):
-        greeting_prefix = (
-            (f"Привет, {norm_first_name}!" if norm_first_name else "Привет!")
-            if language == "ru"
-            else (f"Hey {norm_first_name}," if norm_first_name else "Hey,")
+    if step1_text:
+        step1_text = _sanitize_fallback_step1_greeting(
+            step1_text, language=language, first_name=first_name
         )
-        step1_text = f"{greeting_prefix}\n\n{step1_text}".strip()
-    if step1_text and _has_all_caps_greeting_name(step1_text):
-        raise ValueError("step1_text contains ALL CAPS name in greeting")
+        ok_greet, greet_reason = validate_greeting(step1_text, language)
+        if not ok_greet:
+            raise ValueError(f"step1_text failed greeting check ({language}): {greet_reason}")
     step2_text = _assert_clean_copy(
         seq.step2_text, expected_language=language, step_label="step2_text"
     )
@@ -1818,51 +1807,33 @@ def _invoke_llm_fn(
     return str(res or ""), "custom"
 
 
-_NATURAL_GREETING_EN_RE = re.compile(r"^(?:hey|hi|hello)\b", re.IGNORECASE)
-_NATURAL_GREETING_RU_RE = re.compile(
-    r"^(?:"
-    r"(?:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро)\b"
-    r"|[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9._-]{1,28},?\s+"
-    r"(?:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро)\b"
-    r")",
-    re.IGNORECASE,
-)
-_ALL_CAPS_GREETING_NAME_RE = re.compile(
-    r"^(?:"
-    r"[A-ZА-ЯЁ]{4,}[,!]\s*(?i:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро|hey|hi|hello)\b"
-    r"|(?i:hey|hi|hello|привет|здравствуй(?:те)?)[, \t]+[A-ZА-ЯЁ]{4,}\b"
-    r")"
-)
-
-
 def _has_natural_greeting(text: str, expected_language: str) -> bool:
-    s = (text or "").strip()
-    if not s:
-        return False
-    if expected_language == "ru":
-        return bool(_NATURAL_GREETING_RU_RE.match(s))
-    if expected_language == "en":
-        return bool(_NATURAL_GREETING_EN_RE.match(s))
-    return False
+    return has_natural_greeting(text, expected_language)
 
 
 def _has_all_caps_greeting_name(text: str) -> bool:
-    s = (text or "").lstrip()
-    if not s:
-        return False
-    return bool(_ALL_CAPS_GREETING_NAME_RE.match(s))
+    return has_all_caps_greeting_name(text)
+
+
+def _has_latin_name_in_ru_greeting(text: str) -> bool:
+    return has_latin_name_in_ru_greeting(text)
+
+
+def _has_non_person_greeting_name(text: str, expected_language: str) -> bool:
+    return has_non_person_greeting_name(text, expected_language)
 
 
 def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]:
     language = "ru" if item.get("language") == "ru" else "en"
     buyer_type = str(item.get("buyer_type") or "buyer")
-    raw_name = str(item.get("live_tg_name") or item.get("name") or "").strip()
-    first_name = _normalize_greeting_first_name(raw_name)
+    raw_name = strip_broken_placeholders(item.get("live_tg_name") or item.get("name"))
+    first_name = resolve_greeting_first_name(raw_name, language)
     company = str(item.get("company") or "").strip()
     if first_name and company:
         raw_norm = re.sub(r"[^a-zа-яё0-9]+", "", raw_name.casefold())
         comp_norm = re.sub(r"[^a-zа-яё0-9]+", "", company.casefold())
-        if comp_norm and raw_norm == comp_norm:
+        fn_norm = re.sub(r"[^a-zа-яё0-9]+", "", first_name.casefold())
+        if comp_norm and (raw_norm == comp_norm or fn_norm == comp_norm):
             first_name = ""
     website = str(item.get("website") or "").strip()
     live_site_title = str(item.get("live_site_title") or "").strip()
@@ -1893,10 +1864,15 @@ def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]
         "You write ultra-concise, high-signal B2B Telegram outreach messages for SoftUGC.\n"
         f"{lang_instruction}\n"
         "Requirements:\n"
-        "- ALWAYS start with a short, natural Telegram greeting "
-        "('Hey <first_name>,' or 'Hey,' when first_name is empty in English; "
-        "'<first_name>, привет!' or 'Привет!' when first_name is empty in Russian). "
-        "Never start directly with a pitch without a greeting, and never write the name in ALL CAPS.\n"
+        "- ALWAYS start with a short, natural Telegram greeting:\n"
+        "  * If first_name is non-empty, use that exact first_name in the greeting: "
+        "'<first_name>, привет!' or 'Привет, <first_name>!' in Russian (target_language == 'ru'); "
+        "'Hey <first_name>,' in English (target_language == 'en').\n"
+        "  * For Russian (target_language == 'ru'): NEVER write Latin letters in the Russian greeting "
+        "(use Cyrillic only!).\n"
+        "  * If first_name == '', NEVER guess, transliterate, or invent a name, and NEVER greet with a "
+        "brand, company, or handle name - start naturally with 'Привет!' (ru) or 'Hey,' (en).\n"
+        "  * Never start directly with a pitch without a greeting, and never write the name in ALL CAPS.\n"
         "- Write 3 to 4 crisp, human sentences.\n"
         "- Total length MUST be strictly between 110 and 560 characters.\n"
         "- Reference concrete real facts from the prospect's site title/description, TG bio, company, or product.\n"
@@ -1904,7 +1880,8 @@ def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]
         + ("; white-label UGC engine for client retainers" if buyer_type == "agency" else "")
         + ").\n"
         "- End with a soft, low-friction CTA question (e.g. offering 3 demo reels tailored to their brand).\n"
-        "- Never expand, transliterate, or guess a different/gendered name from a short or Latin first name (e.g. keep 'Madi' as 'Madi' or omit the name, never turn 'Madi' into 'Мадина').\n"
+        "- Never expand, transliterate, or guess a different/gendered name from a short or Latin first name; "
+        "use the exact provided first_name or omit the name ('Привет!' / 'Hey,').\n"
         "- FORBIDDEN: cliché openers ('I hope this finds you well', 'I hope you are doing great', 'My name is...', "
         "'Меня зовут... я из компании...', 'Доброго времени суток', 'just checking in', 'sorry to bother').\n"
         "- FORBIDDEN characters/tokens: em-dash '—', double-hyphen '--', braces '{{' or '}}', or any legacy brand name.\n"
@@ -1960,14 +1937,9 @@ def _validate_llm_personalized_step1(
         return False, f"length {len(txt)} must be within 110..560 chars", txt
     if not re.search(r'[.?!][)"»\']*$', txt):
         return False, "truncated output (missing terminal punctuation .?!)", txt
-    if not _has_natural_greeting(txt, expected_language):
-        return (
-            False,
-            "missing opening greeting (start with 'Hey <Name>,'/'Hey,' for en or '<Name>, привет!'/'Привет!' for ru)",
-            txt,
-        )
-    if _has_all_caps_greeting_name(txt):
-        return False, "ALL CAPS name in greeting", txt
+    ok_greet, greet_reason = validate_greeting(txt, expected_language)
+    if not ok_greet:
+        return False, greet_reason, txt
     ok_lang, lang_reason = check_copy_language(txt, expected_language)  # type: ignore[arg-type]
     if not ok_lang:
         return False, f"language check failed ({expected_language}): {lang_reason}", txt
@@ -1982,6 +1954,11 @@ def _personalize_single_candidate_llm(
     """Run LLM personalization with strict validator and 1 retry (max_attempts=2)."""
     language = "ru" if item.get("language") == "ru" else "en"
     messages = _build_personalize_messages(item)
+    first_name_hint = ""
+    try:
+        first_name_hint = str(json.loads(messages[1]["content"]).get("first_name") or "")
+    except (ValueError, TypeError, IndexError) as exc:
+        logger.debug("Could not parse first_name hint for retry feedback: %s", exc)
     last_reason = ""
     model_used = ""
 
@@ -2021,15 +1998,35 @@ def _personalize_single_candidate_llm(
             }
         last_reason = reason
         if attempt == 1:
+            is_latin_ru_err = language == "ru" and has_latin_name_in_ru_greeting(clean_txt)
+            is_non_person_err = has_non_person_greeting_name(clean_txt, language)
+            if first_name_hint:
+                greeting_guidance = (
+                    f"Either use the exact provided Cyrillic/clean first_name '{first_name_hint}' "
+                    "(Cyrillic only for ru, normal-cased, never ALL CAPS) or omit the name ('Привет!' / 'Hey,')."
+                )
+            else:
+                greeting_guidance = (
+                    "Either use the exact provided Cyrillic/clean first_name (none provided here) "
+                    "or omit the name completely and start with 'Привет!' (ru) / 'Hey,' (en) - "
+                    "NEVER invent, transliterate, or use a brand/company/handle/Latin name in the greeting."
+                )
+            err_tags = []
+            if is_latin_ru_err:
+                err_tags.append("latin_name_in_ru_greeting")
+            if is_non_person_err:
+                err_tags.append("non_person_greeting_name")
+            tag_prefix = f"[{', '.join(err_tags)}] " if err_tags else ""
             messages.append({"role": "assistant", "content": raw_out})
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        f"Validation failed: {reason}. Rewrite strictly fixing that issue: "
+                        f"Validation failed: {tag_prefix}{reason}. Rewrite strictly fixing that issue: "
                         f"ALWAYS start with a natural opening greeting ('Hey <Name>,' or 'Hey,' for en; "
-                        f"'<Name>, привет!' or 'Привет!' for ru) using a normal-cased name (never ALL CAPS), "
-                        f"length 110-560 chars, end cleanly with punctuation (.?!), language={language}, ZERO '—', ZERO '--', "
+                        f"'<Name>, привет!' or 'Привет!' for ru) using a normal-cased name (never ALL CAPS). "
+                        f"{greeting_guidance} "
+                        f"Length 110-560 chars, end cleanly with punctuation (.?!), language={language}, ZERO '—', ZERO '--', "
                         "ZERO '{{', and NO forbidden old brand name. Output ONLY the message text."
                     ),
                 }
@@ -3296,6 +3293,7 @@ def refresh_paused_reengage_copy(
     llm_fn: Callable[..., Any] | None = None,
     max_workers: int = 6,
     report_out: str | Path | None = None,
+    only_invalid: bool = False,
 ) -> dict[str, Any]:
     """Re-personalize Step 1 copy for paused EN/RU re-engagement campaigns (current_step=0 only)."""
     _load_dotenv_if_needed()
@@ -3364,6 +3362,7 @@ def refresh_paused_reengage_copy(
 
         items: list[dict[str, Any]] = []
         per_campaign_counts: dict[str, dict[str, Any]] = {}
+        skipped_valid_count = 0
         for camp in paused_camps:
             cid = int(camp["id"])
             cname = str(camp.get("name") or "")
@@ -3381,6 +3380,7 @@ def refresh_paused_reengage_copy(
                 "status": "paused",
                 "language": camp_lang,
                 "refreshed_count": 0,
+                "skipped_valid_count": 0,
                 "personalized_llm_count": 0,
                 "personalized_fallback_count": 0,
             }
@@ -3404,6 +3404,16 @@ def refresh_paused_reengage_copy(
                     language = "ru"
                 else:
                     language = camp_lang
+
+                existing_step1 = str(rdict.get("step1_text") or "")
+                if only_invalid:
+                    ok_existing, reason_existing, _ = _validate_llm_personalized_step1(
+                        existing_step1, expected_language=language
+                    )
+                    if ok_existing and reason_existing == "" and existing_step1.strip():
+                        skipped_valid_count += 1
+                        per_campaign_counts[str(cid)]["skipped_valid_count"] += 1
+                        continue
 
                 buyer_type = str(extra.get("buyer_type") or "").strip()
                 if not buyer_type:
@@ -3454,7 +3464,7 @@ def refresh_paused_reengage_copy(
                         "copy_profile": copy_profile,
                         "language": language,
                         "step2_text": str(rdict.get("step2_text") or ""),
-                        "_existing_step1_text": str(rdict.get("step1_text") or ""),
+                        "_existing_step1_text": existing_step1,
                         "_existing_extra": extra,
                     }
                 )
@@ -3551,9 +3561,11 @@ def refresh_paused_reengage_copy(
     sample_previews = _select_preview_samples(items, limit=10)
     report: dict[str, Any] = {
         "mode": "refresh_paused_copy",
+        "only_invalid": bool(only_invalid),
         "generated_at": utc_now(),
         "db_path": str(eff_db_path),
         "refreshed_count": len(items),
+        "skipped_valid_count": skipped_valid_count,
         "personalized_llm_count": personalized_llm_count,
         "personalized_fallback_count": personalized_fallback_count,
         "retried_count": llm_retried_count,
@@ -3634,6 +3646,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Re-personalize Step 1 copy via LLM for paused EN/RU re-engagement campaigns (current_step=0 only)",
     )
     parser.add_argument(
+        "--only-invalid",
+        action="store_true",
+        help="With --refresh-paused-copy: skip rows whose existing step1_text passes _validate_llm_personalized_step1",
+    )
+    parser.add_argument(
         "--delete-delay",
         type=float,
         default=0.5,
@@ -3679,10 +3696,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = refresh_paused_reengage_copy(
             db_path=args.db or DEFAULT_DB,
             report_out=args.report_out,
+            only_invalid=bool(args.only_invalid),
         )
         summary = {
             "mode": report["mode"],
+            "only_invalid": report["only_invalid"],
             "refreshed_count": report["refreshed_count"],
+            "skipped_valid_count": report["skipped_valid_count"],
             "personalized_llm_count": report["personalized_llm_count"],
             "personalized_fallback_count": report["personalized_fallback_count"],
             "retried_count": report["retried_count"],
