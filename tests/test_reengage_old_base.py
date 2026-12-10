@@ -129,6 +129,7 @@ def _seed_recipient(
     last_sent_at: str | None = None,
     error_text: str | None = None,
     read_at: str | None = None,
+    extra_json: str | None = None,
 ) -> None:
     now = utc_now()
     cols = mod._table_columns(conn, "campaign_recipients")
@@ -138,8 +139,44 @@ def _seed_recipient(
             INSERT INTO campaign_recipients (
                 id, campaign_id, lead_id, assigned_account_id, sent_account_id,
                 telegram_user_id, username, name, phone, company, note, website,
-                category, their_angle, hook, current_step, status, last_sent_at,
+                category, their_angle, hook, extra_json, current_step, status, last_sent_at,
                 error_text, read_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                campaign_id,
+                lead_id,
+                assigned_account_id,
+                sent_account_id,
+                telegram_user_id,
+                username,
+                name,
+                phone,
+                company,
+                note,
+                website,
+                category,
+                their_angle,
+                hook,
+                extra_json,
+                current_step,
+                status,
+                last_sent_at,
+                error_text,
+                read_at,
+                now,
+                now,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                id, campaign_id, lead_id, assigned_account_id, sent_account_id,
+                telegram_user_id, username, name, phone, company, note, website,
+                category, their_angle, hook, extra_json, current_step, status, last_sent_at,
+                error_text, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -158,41 +195,7 @@ def _seed_recipient(
                 category,
                 their_angle,
                 hook,
-                current_step,
-                status,
-                last_sent_at,
-                error_text,
-                read_at,
-                now,
-                now,
-            ),
-        )
-    else:
-        conn.execute(
-            """
-            INSERT INTO campaign_recipients (
-                id, campaign_id, lead_id, assigned_account_id, sent_account_id,
-                telegram_user_id, username, name, phone, company, note, website,
-                category, their_angle, hook, current_step, status, last_sent_at,
-                error_text, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                rec_id,
-                campaign_id,
-                lead_id,
-                assigned_account_id,
-                sent_account_id,
-                telegram_user_id,
-                username,
-                name,
-                phone,
-                company,
-                note,
-                website,
-                category,
-                their_angle,
-                hook,
+                extra_json,
                 current_step,
                 status,
                 last_sent_at,
@@ -1152,3 +1155,688 @@ def test_module_complies_with_static_gates() -> None:
         elif isinstance(node, ast.ExceptHandler) and len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
             if node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")):
                 pytest.fail(f"Bare except/pass found at line {node.lineno}")
+
+
+def test_five_strict_anti_noise_rules_and_counters(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+
+        # 1. empty_no_product_context (@meentechapi: no site, empty company/bio/product_desc, Russian CRM note)
+        _seed_recipient(
+            conn, rec_id=101, campaign_id=5, username="meentechapi", name="Meen",
+            company="", website="", category="SaaS",
+            their_angle="Основатель IT проекта, нужен трафик, уточнить детали продукта",
+            extra_json=json.dumps({"bio": "", "product_desc": ""}),
+        )
+        # 1b. short company + bio < 15 alnum chars, no website
+        _seed_recipient(
+            conn, rec_id=102, campaign_id=5, username="empty_short", name="User",
+            company="ShortCo", website="", category="SaaS",
+            their_angle="Лид из чата, возможно SaaS, нужен трафик",
+            extra_json=json.dumps({"bio": "hi", "product_desc": ""}),
+        )
+
+        # 2. github_pet_project (@nelsonjohn + gitlab + gist without commercial domain)
+        _seed_recipient(
+            conn, rec_id=103, campaign_id=5, username="nelsonjohn", name="Nelson John",
+            company="NelsonTool", website="https://github.com/nelsonjohn/pet-ai",
+            category="SaaS", their_angle="Founder building AI CLI tool",
+        )
+        _seed_recipient(
+            conn, rec_id=104, campaign_id=5, username="gitlab_pet", name="Alex",
+            company="GitlabApp", website="https://gitlab.com/team/tool",
+            category="SaaS", their_angle="Founder building dev tool",
+        )
+        _seed_recipient(
+            conn, rec_id=105, campaign_id=5, username="gist_pet", name="Sam",
+            company="GistApp", website="", category="SaaS",
+            their_angle="Founder", extra_json=json.dumps({"bio": "Check https://gist.github.com/sam/123"}),
+        )
+
+        # 3. non_decision_maker (@productive_target, @deniseur, RU dev)
+        _seed_recipient(
+            conn, rec_id=106, campaign_id=5, username="productive_target", name="Chris",
+            company="AcmeSaaS", website="https://acmesaas.io", category="SaaS",
+            their_angle="Product Manager at AcmeSaaS",
+        )
+        _seed_recipient(
+            conn, rec_id=107, campaign_id=5, username="deniseur", name="Denis",
+            company="DevCloud", website="https://devcloud.io", category="SaaS",
+            their_angle="Fullstack developer & backend engineer",
+        )
+        _seed_recipient(
+            conn, rec_id=108, campaign_id=5, username="pm_prodlead", name="Mia",
+            company="FintechX", website="https://fintechx.io", category="Fintech",
+            their_angle="PM and Prod Lead at FintechX",
+        )
+        _seed_recipient(
+            conn, rec_id=109, campaign_id=5, username="ru_coder", name="Максим",
+            company="СофтЛаб", website="https://softlab.ru", category="SaaS",
+            their_angle="Разработчик и программист мобильных приложений",
+        )
+
+        # 4. hardware_infra_b2b (@jackagency + embedded IoT without B2C/SaaS/ecom/growth)
+        _seed_recipient(
+            conn, rec_id=110, campaign_id=5, username="jackagency", name="Jack",
+            company="Jack Robotics", website="https://jackrobotics.io", category="Hardware",
+            their_angle="Industrial automation, robotics & OTA firmware for PLC factories",
+        )
+        _seed_recipient(
+            conn, rec_id=111, campaign_id=5, username="embedded_iot", name="Tom",
+            company="SensorGrid", website="https://sensorgrid.io", category="Hardware",
+            their_angle="Embedded IoT hardware & SCADA controllers for manufacturing",
+        )
+
+        # 5. Valid TG username & stub check + phone-only WA skipping
+        _seed_recipient(
+            conn, rec_id=112, campaign_id=5, username="LinkedIn", name="John",
+            company="Avoca Systems", website="https://avoca.ai", category="SaaS",
+            their_angle="AI SaaS workflow platform",
+        )
+        _seed_recipient(
+            conn, rec_id=113, campaign_id=5, username="none", name="Bob",
+            company="StubCorp", website="https://stubcorp.io", category="SaaS",
+            their_angle="B2B SaaS platform",
+        )
+        _seed_recipient(
+            conn, rec_id=114, campaign_id=5, username="123_invalid", name="Tim",
+            company="BadHandle", website="https://badhandle.io", category="SaaS",
+            their_angle="B2B SaaS platform",
+        )
+        _seed_recipient(
+            conn, rec_id=115, campaign_id=5, username=None, telegram_user_id=None,
+            phone="+14155550177", name="Elena", company="WaOnlyStore",
+            website="https://waonlystore.com", category="E-com / D2C",
+            their_angle="D2C wellness brand",
+        )
+
+        # Valid controls that MUST pass all 5 anti-noise rules
+        _seed_recipient(
+            conn, rec_id=201, campaign_id=5, username="real_gh_founder", name="Leo",
+            company="RealProduct AI", website="https://realproduct.ai", category="SaaS",
+            their_angle="Founder building AI app",
+            extra_json=json.dumps({"bio": "Founder @ realproduct.ai | https://github.com/realproduct"}),
+        )
+        _seed_recipient(
+            conn, rec_id=202, campaign_id=5, username="lpr_fullstack", name="Dan",
+            company="BuildFast AI", website="https://buildfast.ai", category="SaaS",
+            their_angle="Co-founder & fullstack developer at BuildFast AI",
+        )
+        _seed_recipient(
+            conn, rec_id=203, campaign_id=5, username="consumer_iot", name="Maya",
+            company="PulseRing", website="https://pulsering.co", category="E-com / D2C",
+            their_angle="IoT hardware wearable + iOS consumer app, D2C Shopify wellness brand",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = mod.run_reengage_old_base(db_path=db_path, campaign_ids=(5,), apply=False)
+    passed_ids = {x["recipient_id"] for x in report["qualified_never_sent"]}
+    assert passed_ids == {201, 202, 203}
+
+    c = report["anti_noise_counters"]
+    assert c["empty_no_product_context"] == 2
+    assert c["github_pet_project"] == 3
+    assert c["non_decision_maker"] == 4
+    assert c["hardware_infra_b2b"] == 2
+    assert c["invalid_tg_username"] == 3
+    assert report["rejected_invalid_username"] == 3
+    assert report["wa_only_skipped_tg"] == 1
+    assert c["wa_only_skipped_tg"] == 1
+
+    reasons = report["rejection_reasons"]
+    assert reasons["rejected_anti_noise:empty_no_product_context"] == 2
+    assert reasons["rejected_anti_noise:github_pet_project"] == 3
+    assert reasons["rejected_anti_noise:non_decision_maker"] == 4
+    assert reasons["rejected_anti_noise:hardware_infra_b2b"] == 2
+    assert reasons["rejected_anti_noise:invalid_tg_username"] == 3
+    assert reasons["rejected_anti_noise:wa_only_skipped_tg"] == 1
+
+
+def test_language_detection_primary_identity_fields(tmp_path: Path) -> None:
+    # Foreign companies with Russian CRM analyst notes in their_angle/our_angle/category -> MUST be EN
+    assert (
+        mod._detect_recipient_language(
+            {
+                "name": "James",
+                "company": "FMCPAY",
+                "website": "https://fmcpay.com",
+                "category": "CEX / биржа",
+                "their_angle": "Биржа FMCPAY. Листинги, маркетинг и партнёрки.",
+                "our_angle": "Предложить трафик через короткие видео",
+            }
+        )
+        == "en"
+    )
+    assert (
+        mod._detect_recipient_language(
+            {
+                "username": "cryptoczr",
+                "name": "",
+                "company": "FWA Trade Club",
+                "website": "",
+                "their_angle": "Закрытый крипто-торговый клуб №1 в Азии/Китае (invite-only).",
+                "our_angle": "Русская заметка аналитика",
+            }
+        )
+        == "en"
+    )
+    assert (
+        mod._detect_recipient_language(
+            {
+                "name": "",
+                "company": "Avoca Systems",
+                "website": "https://avocasystems.com",
+                "their_angle": "Американский SaaS сервис, русская заметка",
+            }
+        )
+        == "en"
+    )
+    assert (
+        mod._detect_recipient_language(
+            {
+                "username": "josephinelee",
+                "name": "Josephine Lee",
+                "company": "Palette",
+                "website": "https://palette.so",
+                "their_angle": "AI продукт для дизайна, заметка на русском",
+                "our_angle": "Наш угол на русском",
+            }
+        )
+        == "en"
+    )
+
+    # RU signals from primary identity fields -> MUST be RU
+    for tld_site in (
+        "https://finbot.ru",
+        "https://brand.su",
+        "https://магазин.рф",
+        "https://shop.by",
+        "https://market.kz",
+    ):
+        assert mod._detect_recipient_language({"name": "Alex", "company": "Corp", "website": tld_site}) == "ru"
+
+    assert mod._detect_recipient_language({"name": "Иван Петров", "company": "Acme", "website": "https://acme.io"}) == "ru"
+    assert mod._detect_recipient_language({"name": "Alex", "company": "НейроСервис", "website": ""}) == "ru"
+    assert mod._detect_recipient_language({"name": "Alex", "company": "Acme", "bio": "Строю сервис для брендов"}) == "ru"
+    assert mod._detect_recipient_language({"name": "Alex", "company": "Acme", "live_tg_bio": "Основатель AI-платформы"}) == "ru"
+    assert mod._detect_recipient_language({"name": "Alex", "company": "Acme", "live_site_title": "Платформа для роста продаж"}) == "ru"
+
+    # Fallback to CRM notes only when ALL primary identity fields are empty
+    assert (
+        mod._detect_recipient_language(
+            {
+                "name": "",
+                "company": "",
+                "website": "",
+                "bio": "",
+                "their_angle": "Российский бренд косметики",
+            }
+        )
+        == "ru"
+    )
+
+
+def test_verify_live_tg_site_and_post_live_checks(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+
+        cases = [
+            (1, "dead_handle", "Alex", "DeadCo", "https://deadco.io", "AI SaaS platform", None),
+            (2, "helper_app", "Helper", "BotCo", "https://botco.io", "AI SaaS platform", None),
+            (3, "news_chan", "News", "ChanCo", "https://chanco.io", "AI SaaS platform", None),
+            (4, "turned_ofm", "Kate", "ModelApp", "https://modelapp.io", "SaaS platform", None),
+            (5, "turned_dev", "Den", "DevApp", "https://devapp.io", "Founder of DevApp SaaS", None),
+            (6, "turned_empty", "Meen", "Meen", "", "Основатель крипто-проекта, уточнить продукт", json.dumps({"bio": "Old cached bio about Crypto exchange SaaS"})),
+            (7, "dead_site_404", "Bob", "GoneApp", "https://goneapp.io", "AI SaaS platform", None),
+            (8, "parked_site", "Sue", "ParkedApp", "https://parkedapp.io", "AI SaaS platform", None),
+            (9, "high_intent_down", "Max", "UrgentApp", "https://urgentapp.io", "AI SaaS platform", json.dumps({"intent_priority": "high"})),
+            (10, "real_en_live", "James", "FMCPAY", "https://fmcpay.com", "Биржа FMCPAY, русская заметка", None),
+            (11, "switched_ru_live", "Alex", "GlobalApp", "https://globalapp.io", "SaaS platform", None),
+        ]
+        for rid, uname, name, comp, site, angle, extra in cases:
+            _seed_recipient(
+                conn, rec_id=rid, campaign_id=5, username=uname, name=name,
+                company=comp, website=site, category="SaaS / AI app",
+                their_angle=angle, extra_json=extra,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    tme_map = {
+        "dead_handle": {"handle": "dead_handle", "kind": "missing", "title": "", "bio": ""},
+        "helper_app": {"handle": "helper_app", "kind": "bot", "title": "Bot", "bio": "Bot"},
+        "news_chan": {"handle": "news_chan", "kind": "channel", "title": "News", "bio": "Channel", "subscribers": 500},
+        "turned_ofm": {"handle": "turned_ofm", "kind": "user", "title": "Kate", "bio": "OnlyFans model agency VA"},
+        "turned_dev": {"handle": "turned_dev", "kind": "user", "title": "Den", "bio": "Backend developer at DevApp"},
+        "turned_empty": {"handle": "turned_empty", "kind": "user", "title": "Meen", "bio": ""},
+        "dead_site_404": {"handle": "dead_site_404", "kind": "user", "title": "Bob", "bio": "Founder @ GoneApp"},
+        "parked_site": {"handle": "parked_site", "kind": "user", "title": "Sue", "bio": "Founder @ ParkedApp"},
+        "high_intent_down": {"handle": "high_intent_down", "kind": "user", "title": "Max", "bio": "Founder building UrgentApp"},
+        "real_en_live": {"handle": "real_en_live", "kind": "user", "title": "James H.", "bio": "Growth Lead @ FMCPAY"},
+        "switched_ru_live": {"handle": "switched_ru_live", "kind": "user", "title": "Алексей", "bio": "Основатель GlobalApp"},
+    }
+    site_map = {
+        "https://turned_ofm.io": {"status_code": 200, "text": "<title>ModelApp</title>"},
+        "https://modelapp.io": {"status_code": 200, "text": "<title>ModelApp</title>"},
+        "https://devapp.io": {"status_code": 200, "text": "<title>DevApp</title>"},
+        "https://goneapp.io": {"status_code": 404, "text": "Not Found"},
+        "https://parkedapp.io": {"status_code": 200, "text": "<title>Buy this domain</title><body>This domain is for sale via Sedo</body>"},
+        "https://urgentapp.io": {"status_code": 502, "text": "Bad Gateway"},
+        "https://fmcpay.com": {
+            "status_code": 200,
+            "text": (
+                "<html><head>"
+                "<title>FMCPAY &mdash; <b>Global</b> Crypto Exchange</title>"
+                '<meta content="Trade spot and futures with deep liquidity." name="description">'
+                "</head><body>Welcome</body></html>"
+            ),
+        },
+        "https://globalapp.io": {
+            "status_code": 200,
+            "text": (
+                "<html><head>"
+                '<meta property="og:title" content="ГлобалАпп сервис">'
+                '<meta property="og:description" content="Платформа автоматизации">'
+                "</head></html>"
+            ),
+        },
+    }
+
+    report = mod.run_reengage_old_base(
+        db_path=db_path,
+        campaign_ids=(5,),
+        apply=False,
+        verify_live=True,
+        tme_probe_fn=lambda u: tme_map[u],
+        site_fetch_fn=lambda url: site_map[url],
+    )
+
+    by_id = {x["recipient_id"]: x for x in report["qualified_never_sent"]}
+    assert set(by_id) == {9, 10, 11}
+
+    assert by_id[10]["language"] == "en"
+    assert by_id[10]["live_tg_name"] == "James H."
+    assert by_id[10]["live_tg_bio"] == "Growth Lead @ FMCPAY"
+    assert by_id[10]["live_site_title"] == "FMCPAY — Global Crypto Exchange"
+    assert by_id[10]["live_site_description"] == "Trade spot and futures with deep liquidity."
+    assert by_id[10]["live_site_status"] == 200
+
+    assert by_id[11]["language"] == "ru"
+    assert by_id[11]["live_site_title"] == "ГлобалАпп сервис"
+    assert by_id[11]["live_site_description"] == "Платформа автоматизации"
+
+    assert by_id[9]["live_site_status"] == "dead_rescued"
+    assert by_id[9]["website"] == ""
+    assert by_id[9]["dead_website"] == "https://urgentapp.io"
+    assert by_id[9]["live_site_title"] == ""
+    assert by_id[9]["live_site_description"] == ""
+
+    live_tg = report["rejected_live_tg"]
+    assert live_tg["missing"] == 1
+    assert live_tg["bot"] == 1
+    assert live_tg["channel"] == 1
+    assert live_tg["post_live_hard_drop"] == 1
+    assert live_tg["post_live_anti_noise"] == 2
+    assert report["rejected_live_site"] == 2
+    assert report["live_verification"]["enabled"] is True
+
+
+def test_personalize_llm_validation_retry_fallback_and_apply_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("RELAYFAST_API_KEY=test-relay-key\n", encoding="utf-8")
+    monkeypatch.delenv("RELAYFAST_API_KEY", raising=False)
+    monkeypatch.delenv("CRMTG_E2E_SANDBOX", raising=False)
+    monkeypatch.delenv("CRMTG_SKIP_DOTENV", raising=False)
+    mod._load_dotenv_if_needed(env_file)
+    assert mod.os.environ.get("RELAYFAST_API_KEY") == "test-relay-key"
+
+    db_path = _make_db(tmp_path)
+    report_path = tmp_path / "llm_report.json"
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('outreach_autopilot_enabled', '0', ?)",
+            (utc_now(),),
+        )
+        # 1. Valid on attempt 1 (EN)
+        _seed_recipient(
+            conn, rec_id=1, campaign_id=5, username="fmcpay_boss", name="James",
+            company="FMCPAY", website="https://fmcpay.com", category="CEX / биржа",
+            their_angle="Crypto exchange",
+        )
+        # 2. Fails attempt 1 (em-dash + legacy brand), succeeds on attempt 2 retry (RU)
+        _seed_recipient(
+            conn, rec_id=2, campaign_id=5, username="ru_saas_boss", name="Иван",
+            company="ФинБот", website="https://finbot.ru", category="SaaS / AI app",
+            their_angle="ИИ-сервис аналитики для бизнеса",
+        )
+        # 3. Fails twice (persists legacy brand + wrong length) -> falls back to deterministic copy cleanly
+        _seed_recipient(
+            conn, rec_id=3, campaign_id=5, username="fallback_co", name="Sam",
+            company="FallbackAI", website="https://fallback.ai", category="SaaS / AI app",
+            their_angle="AI video generation platform",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    call_log: dict[str, list[list[dict[str, str]]]] = {}
+
+    def fake_llm_fn(messages: list[dict[str, str]]) -> tuple[str, str]:
+        payload = json.loads(messages[1]["content"])
+        comp = payload["company"]
+        attempts = call_log.setdefault(comp, [])
+        attempts.append(messages)
+
+        if comp == "FMCPAY":
+            return (
+                "James, saw FMCPAY is scaling global crypto spot and futures liquidity. "
+                "We run SoftUGC, hitting 183.5M organic short-form views over 90 days across US/EU consumer apps and fintechs without manual shoots. "
+                "Want to see 3 demo reels tailored for FMCPAY?",
+                "claude-sonnet-5",
+            )
+        if comp == "ФинБот":
+            if len(attempts) == 1:
+                return (
+                    "Иван, мы в Creator" + "OS — делаем 183.5M просмотров на коротких видео. Хотите демо?",
+                    "claude-sonnet-5",
+                )
+            return (
+                "Иван, изучили сайт ФинБот и ваш ИИ-сервис аналитики для бизнеса. "
+                "В SoftUGC мы запускаем массовые органические короткие видео через сеть своих аккаунтов (183.5M просмотров за 90 дней без съемок и подрядчиков). "
+                "Скинуть 3 тестовых рилса под ФинБот?",
+                "claude-sonnet-5",
+            )
+        # FallbackAI fails both attempts
+        return ("Short bad Creator" + "OS — {{brand}}", "claude-sonnet-5")
+
+    report = mod.run_reengage_old_base(
+        db_path=db_path,
+        campaign_ids=(5,),
+        apply=True,
+        personalize_llm=True,
+        llm_fn=fake_llm_fn,
+        report_out=report_path,
+    )
+
+    assert report["personalized_llm_count"] == 2
+    assert report["personalized_fallback_count"] == 1
+    assert report["llm_personalization"]["retried_count"] == 2
+    assert len(call_log["FMCPAY"]) == 1
+    assert len(call_log["ФинБот"]) == 2
+    assert "Validation failed" in call_log["ФинБот"][1][-1]["content"]
+    assert len(call_log["FallbackAI"]) == 2
+    assert report_path.is_file()
+
+    by_id = {x["recipient_id"]: x for x in report["qualified_never_sent"]}
+    assert by_id[1]["personalization_source"] == "llm"
+    assert by_id[2]["personalization_source"] == "llm"
+    assert by_id[3]["personalization_source"] == "deterministic_fallback"
+    assert "SoftUGC" in by_id[3]["step1_text"]
+
+    conn_chk = connect(db_path)
+    try:
+        camp_en = conn_chk.execute(
+            "SELECT id, status FROM campaigns WHERE name = ?", (mod.TARGET_CAMPAIGN_EN,)
+        ).fetchone()
+        camp_ru = conn_chk.execute(
+            "SELECT id, status FROM campaigns WHERE name = ?", (mod.TARGET_CAMPAIGN_RU,)
+        ).fetchone()
+        assert camp_en is not None and camp_en["status"] == "paused"
+        assert camp_ru is not None and camp_ru["status"] == "paused"
+
+        en_rows = {
+            r["username"]: r
+            for r in conn_chk.execute(
+                "SELECT username, step1_text, extra_json FROM campaign_recipients WHERE campaign_id = ?",
+                (camp_en["id"],),
+            ).fetchall()
+        }
+        ru_rows = {
+            r["username"]: r
+            for r in conn_chk.execute(
+                "SELECT username, step1_text, extra_json FROM campaign_recipients WHERE campaign_id = ?",
+                (camp_ru["id"],),
+            ).fetchall()
+        }
+        assert "183.5M organic short-form views" in en_rows["fmcpay_boss"]["step1_text"]
+        assert json.loads(en_rows["fmcpay_boss"]["extra_json"])["personalization_source"] == "llm"
+        assert json.loads(en_rows["fallback_co"]["extra_json"])["personalization_source"] == "deterministic_fallback"
+        assert "ФинБот" in ru_rows["ru_saas_boss"]["step1_text"]
+        assert "—" not in ru_rows["ru_saas_boss"]["step1_text"]
+        assert (
+            conn_chk.execute("SELECT value FROM kv_settings WHERE key = 'outreach_autopilot_enabled'").fetchone()[0]
+            == "0"
+        )
+    finally:
+        conn_chk.close()
+
+    # Re-running apply with updated LLM copy updates pending current_step=0 paused recipient without duplicating
+    def fake_llm_v2(messages: list[dict[str, str]]) -> tuple[str, str]:
+        payload = json.loads(messages[1]["content"])
+        if payload["company"] == "FMCPAY":
+            return (
+                "James, saw FMCPAY expanding spot crypto markets and listings. "
+                "SoftUGC drives 183.5M organic short-form views over 90 days across US/EU consumer apps via automated owned accounts. "
+                "Happy to send 3 custom demo reels for FMCPAY, want to take a look?",
+                "claude-sonnet-5",
+            )
+        if payload["company"] == "ФинБот":
+            return (
+                "Иван, посмотрели сервис аналитики ФинБот. "
+                "SoftUGC дает 183.5M органических просмотров за 90 дней на коротких видео без съемок и ручного продакшена. "
+                "Отправить 3 демо-рилса под ФинБот?",
+                "claude-sonnet-5",
+            )
+        return ("bad", "claude-sonnet-5")
+
+    report_v2 = mod.run_reengage_old_base(
+        db_path=db_path,
+        campaign_ids=(5,),
+        apply=True,
+        personalize_llm=True,
+        llm_fn=fake_llm_v2,
+    )
+    assert report_v2["apply_results"]["inserted_en"] == 0
+    assert report_v2["apply_results"]["inserted_ru"] == 0
+    assert report_v2["apply_results"]["updated_personalized"] == 2
+
+
+def test_cli_flags_verify_live_and_personalize_llm() -> None:
+    parser = mod._build_arg_parser()
+    args = parser.parse_args(["--dry-run", "--verify-live", "--personalize-llm"])
+    assert args.verify_live is True
+    assert args.personalize_llm is True
+    assert args.dry_run is True
+
+
+def test_dead_rescued_high_intent_purges_parked_title_and_dead_website_no_leaks(tmp_path: Path) -> None:
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        _seed_lead(conn, lead_id=51, username="urgent_parked", name="Max", url="https://parked-urgent.ru", niche="SaaS / AI app")
+        _seed_recipient(
+            conn,
+            rec_id=51,
+            campaign_id=5,
+            lead_id=51,
+            username="urgent_parked",
+            name="Max",
+            company="UrgentApp",
+            website="https://parked-urgent.ru",
+            category="SaaS / AI app",
+            their_angle="AI SaaS platform",
+            extra_json=json.dumps({"intent_priority": "high"}),
+        )
+        _seed_recipient(
+            conn,
+            rec_id=52,
+            campaign_id=5,
+            username="urgent_404",
+            name="Sam",
+            company="DeadSiteCo",
+            website="https://deadsite404.io",
+            category="E-com / D2C",
+            their_angle="D2C brand",
+            extra_json=json.dumps({"intent_priority": "high"}),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    seen_llm_payloads: list[dict[str, Any]] = []
+
+    def inspect_llm(messages: list[dict[str, str]]) -> tuple[str, str]:
+        payload = json.loads(messages[1]["content"])
+        seen_llm_payloads.append(payload)
+        comp = payload["company"]
+        return (
+            f"Hey {payload['first_name'] or 'there'}, saw {comp} scaling right now. "
+            "We run SoftUGC, generating 183.5M organic short-form views over 90 days across US/EU consumer apps without manual shoots. "
+            f"Want to see 3 demo reels for {comp}?",
+            "claude-sonnet-5",
+        )
+
+    report = mod.run_reengage_old_base(
+        db_path=db_path,
+        campaign_ids=(5,),
+        apply=False,
+        verify_live=True,
+        personalize_llm=True,
+        tme_probe_fn=lambda u: {"handle": u, "kind": "user", "title": "Max", "bio": ""},
+        site_fetch_fn=lambda url: (
+            {
+                "status_code": 200,
+                "text": (
+                    "<html><head><title>Buy this domain - 404 Not Found</title>"
+                    '<meta name="description" content="This domain is for sale via Sedo">'
+                    "</head><body>Domain parked free</body></html>"
+                ),
+            }
+            if "parked-urgent.ru" in url
+            else {"status_code": 404, "text": "<title>404 Not Found</title>"}
+        ),
+        llm_fn=inspect_llm,
+    )
+
+    by_id = {x["recipient_id"]: x for x in report["qualified_never_sent"]}
+    assert set(by_id) == {51, 52}
+
+    # Verify rescued records have dead_rescued status, purged parked title/desc, and cleared website
+    for rid, expected_dead_url in ((51, "https://parked-urgent.ru"), (52, "https://deadsite404.io")):
+        item = by_id[rid]
+        assert item["live_site_status"] == "dead_rescued"
+        assert item["live_site_title"] == ""
+        assert item["live_site_description"] == ""
+        assert item["website"] == ""
+        assert item["dead_website"] == expected_dead_url
+        assert item["language"] == "en"
+        assert "Buy this domain" not in item["step1_text"]
+        assert "404 Not Found" not in item["step1_text"]
+        assert "parked-urgent.ru" not in item["step1_text"]
+        assert "deadsite404.io" not in item["step1_text"]
+
+    # Ensure dead_website / parked metadata did not leak into LLM prompt payloads
+    assert len(seen_llm_payloads) == 2
+    for payload in seen_llm_payloads:
+        assert payload["website"] == ""
+        assert payload["live_site_title"] == ""
+        assert payload["live_site_description"] == ""
+        blob = json.dumps(payload, ensure_ascii=False)
+        assert "parked-urgent.ru" not in blob
+        assert "deadsite404.io" not in blob
+        assert "Buy this domain" not in blob
+        assert "404 Not Found" not in blob
+
+    # Direct check on _detect_recipient_language and generate_clean_recipient_copy with dead_website
+    rescued_probe = {
+        "name": "Max",
+        "company": "UrgentApp",
+        "website": "",
+        "lead_url": "",
+        "dead_website": "https://parked-urgent.ru",
+        "live_site_title": "",
+        "live_site_description": "",
+        "live_site_status": "dead_rescued",
+        "their_angle": "AI SaaS platform",
+    }
+    assert mod._detect_recipient_language(rescued_probe) == "en"
+    copy_res = mod.generate_clean_recipient_copy(rescued_probe, buyer_type="saas_b2b")
+    assert copy_res["clean_website"] == ""
+    assert "parked-urgent.ru" not in copy_res["step1_text"]
+
+
+def test_non_decision_maker_ignores_pm_colloquial_and_hiring_phrases(tmp_path: Path) -> None:
+    # Direct checks on colloquial "PM me", "PM for", "4 PM", "pm/" and hiring phrases
+    assert mod._is_non_decision_maker_text("PM me for demo") is False
+    assert mod._is_non_decision_maker_text("PM for details, free after 4 PM EST, pm/dm") is False
+    assert mod._is_non_decision_maker_text("Hiring a developer for our app") is False
+    assert mod._is_non_decision_maker_text("Building SaaS, hiring a full stack developer") is False
+    assert mod._is_non_decision_maker_text("Looking for designer for our D2C brand") is False
+    assert mod._is_non_decision_maker_text("Ищем разработчика в команду") is False
+    assert mod._is_non_decision_maker_text("Нужен pm на продукт") is False
+
+    # True non-LPR execution roles still caught
+    assert mod._is_non_decision_maker_text("PM at AcmeSaaS") is True
+    assert mod._is_non_decision_maker_text("Product Manager at AcmeSaaS") is True
+
+    # End-to-end DB check via run_reengage_old_base
+    db_path = _make_db(tmp_path)
+    conn = connect(db_path)
+    try:
+        _seed_campaign(conn, campaign_id=5, name="SoftUGC — База Все2")
+        _seed_recipient(
+            conn,
+            rec_id=61,
+            campaign_id=5,
+            username="pm_me_brand",
+            name="Alex",
+            company="ClipBrand AI",
+            website="https://clipbrand.ai",
+            category="SaaS / AI app",
+            their_angle="AI SaaS platform, PM me for demo",
+            extra_json=json.dumps({"bio": "Building ClipBrand AI | PM me for demo or at 4 PM"}),
+        )
+        _seed_recipient(
+            conn,
+            rec_id=62,
+            campaign_id=5,
+            username="hiring_dev_brand",
+            name="Dana",
+            company="ScaleShop AI",
+            website="https://scaleshop.ai",
+            category="SaaS / AI app",
+            their_angle="SaaS app for Shopify, hiring a developer for our app",
+            extra_json=json.dumps({"bio": "Building ScaleShop | Hiring a developer for our app"}),
+        )
+        _seed_recipient(
+            conn,
+            rec_id=63,
+            campaign_id=5,
+            username="actual_pm",
+            name="Chris",
+            company="AcmeSaaS",
+            website="https://acmesaas.io",
+            category="SaaS / AI app",
+            their_angle="PM at AcmeSaaS",
+            extra_json=json.dumps({"bio": "PM at AcmeSaaS"}),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = mod.run_reengage_old_base(db_path=db_path, campaign_ids=(5,), apply=False)
+    passed_ids = {x["recipient_id"] for x in report["qualified_never_sent"]}
+    assert passed_ids == {61, 62}
+    assert report["anti_noise_counters"]["non_decision_maker"] == 1
