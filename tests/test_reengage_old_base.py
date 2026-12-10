@@ -1540,7 +1540,7 @@ def test_personalize_llm_validation_retry_fallback_and_apply_db(
 
         if comp == "FMCPAY":
             return (
-                "James, saw FMCPAY is scaling global crypto spot and futures liquidity. "
+                "Hey James, saw FMCPAY is scaling global crypto spot and futures liquidity. "
                 "We run SoftUGC, hitting 183.5M organic short-form views over 90 days across US/EU consumer apps and fintechs without manual shoots. "
                 "Want to see 3 demo reels tailored for FMCPAY?",
                 "claude-sonnet-5",
@@ -1552,7 +1552,7 @@ def test_personalize_llm_validation_retry_fallback_and_apply_db(
                     "claude-sonnet-5",
                 )
             return (
-                "Иван, изучили сайт ФинБот и ваш ИИ-сервис аналитики для бизнеса. "
+                "Иван, привет! Изучили сайт ФинБот и ваш ИИ-сервис аналитики для бизнеса. "
                 "В SoftUGC мы запускаем массовые органические короткие видео через сеть своих аккаунтов (183.5M просмотров за 90 дней без съемок и подрядчиков). "
                 "Скинуть 3 тестовых рилса под ФинБот?",
                 "claude-sonnet-5",
@@ -1626,14 +1626,14 @@ def test_personalize_llm_validation_retry_fallback_and_apply_db(
         payload = json.loads(messages[1]["content"])
         if payload["company"] == "FMCPAY":
             return (
-                "James, saw FMCPAY expanding spot crypto markets and listings. "
+                "Hey James, saw FMCPAY expanding spot crypto markets and listings. "
                 "SoftUGC drives 183.5M organic short-form views over 90 days across US/EU consumer apps via automated owned accounts. "
                 "Happy to send 3 custom demo reels for FMCPAY, want to take a look?",
                 "claude-sonnet-5",
             )
         if payload["company"] == "ФинБот":
             return (
-                "Иван, посмотрели сервис аналитики ФинБот. "
+                "Иван, привет! Посмотрели сервис аналитики ФинБот. "
                 "SoftUGC дает 183.5M органических просмотров за 90 дней на коротких видео без съемок и ручного продакшена. "
                 "Отправить 3 демо-рилса под ФинБот?",
                 "claude-sonnet-5",
@@ -1658,6 +1658,8 @@ def test_cli_flags_verify_live_and_personalize_llm() -> None:
     assert args.verify_live is True
     assert args.personalize_llm is True
     assert args.dry_run is True
+    args_refresh = parser.parse_args(["--refresh-paused-copy"])
+    assert args_refresh.refresh_paused_copy is True
 
 
 def test_dead_rescued_high_intent_purges_parked_title_and_dead_website_no_leaks(tmp_path: Path) -> None:
@@ -1946,4 +1948,445 @@ def test_personalize_llm_rejects_truncated_output_and_passes_high_max_tokens(
     res_direct = mod._personalize_single_candidate_llm(item, llm_fn=None)
     assert res_direct["ok"] is True
     assert direct_calls == [{"max_tokens": 2400, "temperature": 0.45, "timeout": 45}]
+
+
+def test_normalize_greeting_first_name_and_greeting_guards() -> None:
+    assert mod._normalize_greeting_first_name("KATRIN") == "Katrin"
+    assert mod._normalize_greeting_first_name("NOUFAL") == "Noufal"
+    assert mod._normalize_greeting_first_name("EHSANI") == "Ehsani"
+    assert mod._normalize_greeting_first_name("ZAYD") == "Zayd"
+    assert mod._normalize_greeting_first_name("КАТРИН") == "Катрин"
+    assert mod._normalize_greeting_first_name("Madi") == "Madi"
+    assert mod._normalize_greeting_first_name("McDonald") == "McDonald"
+    assert mod._normalize_greeting_first_name("🚀 KATRIN | Founder") == "Katrin"
+    assert mod._normalize_greeting_first_name("✨Madi✨") == "Madi"
+    assert mod._normalize_greeting_first_name("NM") == ""
+    assert mod._normalize_greeting_first_name("A") == ""
+    assert mod._normalize_greeting_first_name("J.K.") == ""
+    assert mod._normalize_greeting_first_name("Founder") == ""
+    assert mod._normalize_greeting_first_name("CEO | Alex") == ""
+    assert mod._normalize_greeting_first_name("@katrin") == ""
+    assert mod._normalize_greeting_first_name("🚀") == ""
+
+    assert mod._has_natural_greeting("Hey Madi, saw MadiApp scaling right now.", "en") is True
+    assert mod._has_natural_greeting("Hi, saw your app.", "en") is True
+    assert mod._has_natural_greeting("Hello there, saw your store.", "en") is True
+    assert mod._has_natural_greeting("Letting retail users buy tokenized gold right now.", "en") is False
+    assert mod._has_natural_greeting("James, saw FMCPAY scaling right now.", "en") is False
+
+    assert mod._has_natural_greeting("Привет! Вижу ваш проект.", "ru") is True
+    assert mod._has_natural_greeting("Katrin, привет! Вижу ваш проект.", "ru") is True
+    assert mod._has_natural_greeting("Иван, здравствуйте! Посмотрели ваш сервис.", "ru") is True
+    assert mod._has_natural_greeting("Добрый день! Посмотрели ваш проект.", "ru") is True
+    assert mod._has_natural_greeting("Вижу, как INXY развивает платежи.", "ru") is False
+
+    assert mod._has_all_caps_greeting_name("KATRIN, привет! Вижу ваш сервис.") is True
+    assert mod._has_all_caps_greeting_name("Hey KATRIN, saw your app.") is True
+    assert mod._has_all_caps_greeting_name("Привет, КАТРИН! Вижу ваш сервис.") is True
+    assert mod._has_all_caps_greeting_name("Katrin, привет! Вижу ваш сервис.") is False
+    assert mod._has_all_caps_greeting_name("Hey Madi, saw MadiApp.") is False
+    assert mod._has_all_caps_greeting_name("Hey,\n\nINXY builds payment rails.") is False
+    assert mod._has_all_caps_greeting_name("Привет!\n\nINXY развивает платежи.") is False
+
+
+def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> None:
+    en_no_greet = (
+        "Letting retail users buy tokenized gold right from their mobile wallet is a sharp wedge. "
+        "SoftUGC drives 183.5M organic views over 90 days across US/EU apps with zero manual shoots. "
+        "Want to see 3 demo reels?"
+    )
+    ok_en, reason_en, _ = mod._validate_llm_personalized_step1(en_no_greet, expected_language="en")
+    assert ok_en is False
+    assert "missing opening greeting" in reason_en
+
+    ru_no_greet = (
+        "Вижу, как INXY развивает криптоплатежи и эквайринг для международных компаний. "
+        "В SoftUGC мы даем 183.5M органических просмотров за 90 дней без съемок и подрядчиков. "
+        "Скинуть 3 демо-рилса под INXY?"
+    )
+    ok_ru, reason_ru, _ = mod._validate_llm_personalized_step1(ru_no_greet, expected_language="ru")
+    assert ok_ru is False
+    assert "missing opening greeting" in reason_ru
+
+    ru_all_caps = (
+        "KATRIN, привет! Вижу, как ваш проект развивает криптоплатежи для бизнеса. "
+        "В SoftUGC мы даем 183.5M органических просмотров за 90 дней без съемок и клипперов. "
+        "Скинуть 3 демо-рилса?"
+    )
+    ok_caps, reason_caps, _ = mod._validate_llm_personalized_step1(ru_all_caps, expected_language="ru")
+    assert ok_caps is False
+    assert "ALL CAPS name in greeting" in reason_caps
+
+    en_item = {
+        "recipient_id": 801,
+        "language": "en",
+        "buyer_type": "buyer",
+        "live_tg_name": "🚀 NOUFAL",
+        "name": "NOUFAL",
+        "company": "GoldPay",
+        "website": "https://goldpay.io",
+        "live_site_title": "GoldPay",
+        "live_site_description": "Tokenized gold wallet",
+        "live_tg_bio": "Founder @ GoldPay",
+        "product_desc": "Tokenized gold consumer wallet",
+        "their_angle": "Scaling consumer fintech",
+    }
+    msgs_en = mod._build_personalize_messages(en_item)
+    payload_en = json.loads(msgs_en[1]["content"])
+    assert payload_en["first_name"] == "Noufal"
+    assert "ALL CAPS" in msgs_en[0]["content"]
+
+    en_calls: list[list[dict[str, str]]] = []
+
+    def retry_en_llm(messages: list[dict[str, str]]) -> tuple[str, str]:
+        en_calls.append(messages)
+        if len(en_calls) == 1:
+            return en_no_greet, "test-model"
+        assert "opening greeting" in messages[-1]["content"].lower()
+        assert "all caps" in messages[-1]["content"].lower()
+        return (
+            "Hey Noufal, letting retail users buy tokenized gold right from GoldPay is a sharp wedge. "
+            "SoftUGC drives 183.5M organic views over 90 days across US/EU consumer fintech apps with zero shoots. "
+            "Want to see 3 demo reels for GoldPay?",
+            "test-model",
+        )
+
+    res_en = mod._personalize_single_candidate_llm(en_item, llm_fn=retry_en_llm)
+    assert res_en["ok"] is True
+    assert res_en["attempts"] == 2
+    assert res_en["step1_text"].startswith("Hey Noufal,")
+
+    ru_item = {
+        "recipient_id": 802,
+        "language": "ru",
+        "buyer_type": "buyer",
+        "live_tg_name": "KATRIN",
+        "name": "KATRIN",
+        "company": "INXY",
+        "website": "https://inxy.io",
+        "live_site_title": "INXY",
+        "live_site_description": "Crypto payments",
+        "live_tg_bio": "Growth Lead @ INXY",
+        "product_desc": "Crypto payments for B2B",
+        "their_angle": "Развитие платежной платформы",
+    }
+    ru_calls: list[list[dict[str, str]]] = []
+
+    def retry_ru_llm(messages: list[dict[str, str]]) -> tuple[str, str]:
+        ru_calls.append(messages)
+        if len(ru_calls) == 1:
+            return ru_all_caps, "test-model"
+        return (
+            "Katrin, привет! Вижу, как INXY развивает криптоплатежи для бизнеса. "
+            "В SoftUGC мы запускаем короткие ролики на собственной сетке аккаунтов и даем 183.5M просмотров за 90 дней. "
+            "Скинуть 3 демо-рилса под INXY?",
+            "test-model",
+        )
+
+    res_ru = mod._personalize_single_candidate_llm(ru_item, llm_fn=retry_ru_llm)
+    assert res_ru["ok"] is True
+    assert res_ru["attempts"] == 2
+    assert res_ru["step1_text"].startswith("Katrin, привет!")
+
+    # Deterministic fallback MUST pass _has_natural_greeting and use normalized name case
+    fb_ru = mod.generate_clean_recipient_copy(ru_item, buyer_type="buyer", language_override="ru")
+    assert mod._has_natural_greeting(fb_ru["step1_text"], "ru") is True
+    assert mod._has_all_caps_greeting_name(fb_ru["step1_text"]) is False
+    assert "Привет, Katrin!" in fb_ru["step1_text"]
+
+    fb_en_agency = mod.generate_clean_recipient_copy(
+        {"live_tg_name": "ZAYD", "name": "ZAYD", "company": "HorizonMedia", "website": "https://horizonmedia.io"},
+        buyer_type="agency",
+        language_override="en",
+    )
+    assert mod._has_natural_greeting(fb_en_agency["step1_text"], "en") is True
+    assert mod._has_all_caps_greeting_name(fb_en_agency["step1_text"]) is False
+    assert fb_en_agency["step1_text"].startswith("Hey Zayd,")
+
+
+def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = _make_db(tmp_path)
+    report_path = tmp_path / "refresh_report.json"
+    cli_report_path = tmp_path / "refresh_cli_report.json"
+
+    conn = connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('outreach_autopilot_enabled', '0', ?)",
+            (utc_now(),),
+        )
+        _seed_campaign(conn, campaign_id=27, name=mod.TARGET_CAMPAIGN_EN, status="paused")
+        _seed_campaign(conn, campaign_id=28, name=mod.TARGET_CAMPAIGN_RU, status="paused")
+        _seed_campaign(conn, campaign_id=29, name=mod.TARGET_CAMPAIGN_EN, status="running")
+
+        # #27 paused EN: current_step=0 (LLM success)
+        _seed_recipient(
+            conn,
+            rec_id=101,
+            campaign_id=27,
+            username="katrin_gold",
+            name="KATRIN",
+            company="GoldPay",
+            website="https://goldpay.io",
+            category="Fintech",
+            their_angle="Tokenized gold wallet",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps(
+                {
+                    "reengage_bucket": "never_sent_candidate",
+                    "live_tg_name": "KATRIN",
+                    "live_tg_bio": "Founder at GoldPay",
+                    "live_site_title": "GoldPay",
+                    "live_site_description": "Buy tokenized gold",
+                    "buyer_type": "buyer",
+                    "tier": "tier1_whale",
+                    "product_desc": "Tokenized gold consumer app",
+                    "language": "en",
+                    "personalization_source": "llm",
+                }
+            ),
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ?, step2_text = ? WHERE id = 101",
+            ("Letting retail users buy gold without greeting.", "Keep step2 untouched."),
+        )
+
+        # #27 paused EN: current_step=0 (LLM fails twice -> deterministic fallback with normalized name)
+        _seed_recipient(
+            conn,
+            rec_id=102,
+            campaign_id=27,
+            username="noufal_ag",
+            name="NOUFAL",
+            company="ScaleAgency",
+            website="https://scaleagency.io",
+            category="Agency",
+            their_angle="Performance agency for D2C",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps(
+                {
+                    "reengage_bucket": "unread_sent_candidate",
+                    "live_tg_name": "NOUFAL",
+                    "buyer_type": "agency",
+                    "tier": "tier2_mass",
+                    "language": "en",
+                    "llm_model": "stale-model",
+                }
+            ),
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ? WHERE id = 102",
+            ("Old agency step1.",),
+        )
+
+        # #27 paused EN: current_step=1 -> MUST NOT be touched
+        _seed_recipient(
+            conn,
+            rec_id=103,
+            campaign_id=27,
+            username="already_sent_user",
+            name="Alex",
+            company="SentCo",
+            website="https://sentco.io",
+            current_step=1,
+            status="completed",
+            last_sent_at="2026-10-10T00:00:00",
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ? WHERE id = 103",
+            ("DO NOT TOUCH STEP1",),
+        )
+
+        # #28 paused RU: current_step=0 (LLM success, Madi preserved verbatim)
+        _seed_recipient(
+            conn,
+            rec_id=201,
+            campaign_id=28,
+            username="madi_inxy",
+            name="Madi",
+            company="INXY",
+            website="https://inxy.io",
+            category="Fintech",
+            their_angle="Crypto payment gateway",
+            current_step=0,
+            status="pending",
+            extra_json=json.dumps(
+                {
+                    "reengage_bucket": "never_sent_candidate",
+                    "live_tg_name": "Madi",
+                    "live_tg_bio": "Основатель платежного сервиса INXY",
+                    "live_site_title": "INXY Payments",
+                    "live_site_description": "Крипто-эквайринг для бизнеса",
+                    "buyer_type": "buyer",
+                    "tier": "tier1_whale",
+                    "product_desc": "Платежная инфраструктура",
+                    "language": "ru",
+                }
+            ),
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ? WHERE id = 201",
+            ("Вижу, как INXY развивает платежи.",),
+        )
+
+        # #29 running campaign -> MUST be refused/skipped even with current_step=0
+        _seed_recipient(
+            conn,
+            rec_id=301,
+            campaign_id=29,
+            username="running_lead",
+            name="EHSANI",
+            company="RunCo",
+            website="https://runco.io",
+            current_step=0,
+            status="pending",
+        )
+        conn.execute(
+            "UPDATE campaign_recipients SET step1_text = ? WHERE id = 301",
+            ("RUNNING DO NOT TOUCH",),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    seen_first_names: dict[str, str] = {}
+
+    def refresh_llm(messages: list[dict[str, str]]) -> tuple[str, str]:
+        payload = json.loads(messages[1]["content"])
+        comp = payload["company"]
+        seen_first_names[comp] = payload["first_name"]
+        if comp == "GoldPay":
+            assert payload["live_tg_bio"] == "Founder at GoldPay"
+            assert payload["live_site_title"] == "GoldPay"
+            assert payload["product_desc"] == "Tokenized gold consumer app"
+            return (
+                f"Hey {payload['first_name']}, saw GoldPay helping retail users buy tokenized gold seamlessly. "
+                "We run SoftUGC, generating 183.5M organic short-form views over 90 days across US/EU consumer apps without shoots. "
+                "Want to see 3 demo reels for GoldPay?",
+                "gemini-refresh-test",
+            )
+        if comp == "INXY":
+            return (
+                f"{payload['first_name']}, привет! Вижу, как INXY развивает крипто-эквайринг для бизнеса. "
+                "В SoftUGC мы запускаем органические короткие ролики на своей сетке аккаунтов (183.5M просмотров за 90 дней без съемок). "
+                "Скинуть 3 демо-рилса под INXY?",
+                "gemini-refresh-test",
+            )
+        return ("Bad un-greeted short output", "gemini-refresh-test")
+
+    report = mod.refresh_paused_reengage_copy(
+        db_path,
+        llm_fn=refresh_llm,
+        max_workers=3,
+        report_out=report_path,
+    )
+
+    assert seen_first_names == {
+        "GoldPay": "Katrin",
+        "ScaleAgency": "Noufal",
+        "INXY": "Madi",
+    }
+    assert report["mode"] == "refresh_paused_copy"
+    assert report["refreshed_count"] == 3
+    assert report["personalized_llm_count"] == 2
+    assert report["personalized_fallback_count"] == 1
+    assert report["per_campaign"]["27"]["refreshed_count"] == 2
+    assert report["per_campaign"]["27"]["personalized_llm_count"] == 1
+    assert report["per_campaign"]["27"]["personalized_fallback_count"] == 1
+    assert report["per_campaign"]["28"]["refreshed_count"] == 1
+    assert report["per_campaign"]["28"]["personalized_llm_count"] == 1
+    assert len(report["skipped_non_paused_campaigns"]) == 1
+    assert report["skipped_non_paused_campaigns"][0]["campaign_id"] == 29
+    assert len(report["sample_previews"]) == 3
+    assert report_path.is_file()
+
+    disk_report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert disk_report["refreshed_count"] == 3
+
+    conn_chk = connect(db_path)
+    try:
+        rows = {
+            r["id"]: r
+            for r in conn_chk.execute(
+                "SELECT id, step1_text, step2_text, extra_json FROM campaign_recipients ORDER BY id"
+            ).fetchall()
+        }
+        assert rows[101]["step1_text"].startswith("Hey Katrin,")
+        assert rows[101]["step2_text"] == "Keep step2 untouched."
+        extra_101 = json.loads(rows[101]["extra_json"])
+        assert extra_101["personalization_source"] == "llm"
+        assert extra_101["llm_model"] == "gemini-refresh-test"
+        assert extra_101["live_tg_bio"] == "Founder at GoldPay"
+        assert extra_101["tier"] == "tier1_whale"
+
+        assert rows[102]["step1_text"].startswith("Hey Noufal,")
+        assert mod._has_natural_greeting(rows[102]["step1_text"], "en") is True
+        extra_102 = json.loads(rows[102]["extra_json"])
+        assert extra_102["personalization_source"] == "deterministic_fallback"
+        assert "llm_model" not in extra_102
+
+        assert rows[103]["step1_text"] == "DO NOT TOUCH STEP1"
+
+        assert rows[201]["step1_text"].startswith("Madi, привет!")
+        extra_201 = json.loads(rows[201]["extra_json"])
+        assert extra_201["personalization_source"] == "llm"
+        assert extra_201["llm_model"] == "gemini-refresh-test"
+
+        assert rows[301]["step1_text"] == "RUNNING DO NOT TOUCH"
+
+        camp_statuses = {
+            r["id"]: r["status"]
+            for r in conn_chk.execute("SELECT id, status FROM campaigns").fetchall()
+        }
+        assert camp_statuses == {27: "paused", 28: "paused", 29: "running"}
+        assert (
+            conn_chk.execute(
+                "SELECT value FROM kv_settings WHERE key = 'outreach_autopilot_enabled'"
+            ).fetchone()[0]
+            == "0"
+        )
+    finally:
+        conn_chk.close()
+
+    # Verify CLI --refresh-paused-copy loads dotenv and writes report JSON
+    dotenv_calls: list[int] = []
+    monkeypatch.setattr(mod, "_load_dotenv_if_needed", lambda *a, **kw: dotenv_calls.append(1))
+
+    def cli_chat(messages: list[dict[str, str]], **kwargs: Any) -> tuple[str, str]:
+        payload = json.loads(messages[1]["content"])
+        if payload["target_language"] == "ru":
+            return (
+                f"{payload['first_name']}, привет! Вижу развитие {payload['company']} в финтех-инфраструктуре. "
+                "SoftUGC делает 183.5M органических просмотров за 90 дней без съемок и подрядчиков. "
+                "Отправить 3 демо-рилса?",
+                "cli-model",
+            )
+        name_part = f" {payload['first_name']}" if payload["first_name"] else ""
+        return (
+            f"Hey{name_part}, saw {payload['company']} growing right now. "
+            "SoftUGC drives 183.5M organic short-form views over 90 days across US/EU consumer apps with zero shoots. "
+            f"Want 3 demo reels for {payload['company']}?",
+            "cli-model",
+        )
+
+    monkeypatch.setattr(mod, "chat_with_model", cli_chat)
+    rc = mod.main(
+        [
+            "--db",
+            str(db_path),
+            "--refresh-paused-copy",
+            "--report-out",
+            str(cli_report_path),
+        ]
+    )
+    assert rc == 0
+    assert len(dotenv_calls) >= 2
+    assert cli_report_path.is_file()
+    cli_report = json.loads(cli_report_path.read_text(encoding="utf-8"))
+    assert cli_report["personalized_llm_count"] == 3
+    assert cli_report["personalized_fallback_count"] == 0
 

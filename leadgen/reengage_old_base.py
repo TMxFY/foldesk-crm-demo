@@ -457,6 +457,95 @@ def _split_human_name(full_name: str) -> tuple[str, str]:
     return parts[0], " ".join(parts[1:])
 
 
+_GREETING_NON_PERSON_LABELS = frozenset(
+    {
+        "admin", "administrator", "advisory", "agency", "ai", "anon", "anonymous",
+        "app", "bank", "bd", "blog", "bot", "brand", "broker", "capital", "ceo",
+        "cfo", "chain", "channel", "chief", "cio", "clinic", "cloud", "club",
+        "cmo", "coin", "company", "community", "consulting", "contact", "coo",
+        "corp", "crm", "crypto", "cto", "dao", "data", "default", "defi", "demo",
+        "dev", "digital", "director", "dr", "ecom", "ecommerce", "example",
+        "exchange", "finance", "fintech", "founder", "cofounder", "friend",
+        "game", "games", "gaming", "ghost", "global", "gmbh", "group", "growth",
+        "guest", "head", "hello", "help", "hey", "hi", "holdings", "hr", "hub",
+        "inc", "info", "infra", "investor", "io", "it", "kol", "lab", "labs",
+        "lead", "llc", "ltd", "management", "manager", "market", "marketing",
+        "marketplace", "media", "mr", "mrs", "ms", "na", "nan", "network",
+        "news", "nft", "nil", "none", "null", "official", "ofm", "owner",
+        "partner", "partners", "partnership", "pay", "placeholder", "platform",
+        "play", "pm", "pr", "prod", "product", "prof", "project", "protocol",
+        "qa", "sales", "sample", "service", "shop", "smm", "soft", "software",
+        "softugc", "solo", "solutions", "sports", "store", "stub", "studio",
+        "support", "systems", "team", "tech", "test", "testing", "tg", "the",
+        "there", "token", "trade", "trading", "undefined", "unknown", "user",
+        "username", "ventures", "vip", "void", "vp", "wa", "wallet", "web3",
+        "ws", "xyz",
+        "агентство", "админ", "администратор", "академия", "бизнес", "блог",
+        "бот", "бренд", "вакансия", "видео", "владелец", "группа", "директор",
+        "здравствуйте", "ищем", "канал", "клиент", "клиника", "коллега",
+        "команда", "контент", "курс", "лид", "магазин", "маркетинг", "менеджер",
+        "нет", "новости", "нужен", "нужна", "нужны", "онлайн", "основатель",
+        "отдел", "партнер", "партнёр", "поддержка", "подработка", "пользователь",
+        "привет", "продюсер", "проект", "работа", "редакция", "реклама", "рилс",
+        "руководитель", "сервис", "сообщество", "студия", "тест", "требуется",
+        "уважаемая", "уважаемый", "чат", "школа",
+    }
+)
+
+
+def _normalize_greeting_first_name(raw_name: str) -> str:
+    """Extract and normalize a clean first name token for Telegram greetings."""
+    cleaned = strip_broken_placeholders(raw_name)
+    if not cleaned:
+        return ""
+    low_whole = cleaned.casefold()
+    if low_whole in _EMPTY_STRINGS:
+        return ""
+    if cleaned.startswith("@") or "://" in cleaned or "t.me/" in low_whole:
+        return ""
+
+    chunks = [
+        c
+        for c in re.split(r"[\s|,;/•·()\[\]{}<>\"«»\u2014\u2013]+", cleaned)
+        if c
+    ]
+    first_tok = ""
+    for chunk in chunks:
+        if chunk.startswith("@") or "://" in chunk or "t.me/" in chunk.casefold():
+            return ""
+        tok = re.sub(r"^[^\w@.]+|[^\w@]+$", "", chunk, flags=re.UNICODE)
+        if not tok:
+            continue
+        if (
+            tok.startswith("@")
+            or "_" in tok
+            or "." in tok
+            or any(ch.isdigit() for ch in tok)
+        ):
+            return ""
+        first_tok = tok
+        break
+
+    if not first_tok:
+        return ""
+    letters = [ch for ch in first_tok if ch.isalpha()]
+    if len(letters) < 2 or len(first_tok) > 24:
+        return ""
+    if not all(ch.isalpha() or ch in "-'’" for ch in first_tok):
+        return ""
+    if first_tok.casefold() in _GREETING_NON_PERSON_LABELS:
+        return ""
+    if len(letters) <= 2 and first_tok.isupper():
+        return ""
+    if len(letters) >= 3 and first_tok.isupper():
+        return first_tok.title()
+    if len(letters) == 2 and first_tok.islower():
+        return ""
+    if first_tok.islower():
+        return first_tok.title()
+    return first_tok
+
+
 def _looks_like_any_person_name(text: str) -> bool:
     s = (text or "").strip()
     if not s:
@@ -1308,16 +1397,29 @@ def generate_clean_recipient_copy(
     rec: Mapping[str, Any],
     *,
     buyer_type: str,
+    language_override: str | None = None,
 ) -> dict[str, str]:
     """Generate validated SoftUGC Step 1..3 texts without `{{...}}`, forbidden legacy brand, or em-dashes."""
-    language = _detect_recipient_language(rec)
+    language = (
+        language_override
+        if language_override in ("en", "ru")
+        else _detect_recipient_language(rec)
+    )
     copy_profile = _select_copy_profile(buyer_type, language)
 
     eff_bio = _effective_bio(rec)
     eff_name = strip_broken_placeholders(rec.get("live_tg_name") or rec.get("name"))
+    eff_company = strip_broken_placeholders(rec.get("company"))
+    norm_first_name = _normalize_greeting_first_name(eff_name)
+    if norm_first_name and eff_company:
+        raw_norm = re.sub(r"[^a-zа-яё0-9]+", "", eff_name.casefold())
+        comp_norm = re.sub(r"[^a-zа-яё0-9]+", "", eff_company.casefold())
+        if comp_norm and raw_norm == comp_norm:
+            norm_first_name = ""
+    seq_name = norm_first_name or ("" if eff_company else eff_name)
     clean_lead = {
-        "name": eff_name,
-        "company": strip_broken_placeholders(rec.get("company")),
+        "name": seq_name,
+        "company": eff_company,
         "website": _clean_field(rec.get("website") or rec.get("lead_url")),
         "category": strip_broken_placeholders(rec.get("category") or rec.get("lead_niche")),
         "their_angle": strip_broken_placeholders(rec.get("their_angle")),
@@ -1340,6 +1442,15 @@ def generate_clean_recipient_copy(
     step1_text = _assert_clean_copy(
         seq.step1_text, expected_language=language, step_label="step1_text"
     )
+    if step1_text and not _has_natural_greeting(step1_text, language):
+        greeting_prefix = (
+            (f"Привет, {norm_first_name}!" if norm_first_name else "Привет!")
+            if language == "ru"
+            else (f"Hey {norm_first_name}," if norm_first_name else "Hey,")
+        )
+        step1_text = f"{greeting_prefix}\n\n{step1_text}".strip()
+    if step1_text and _has_all_caps_greeting_name(step1_text):
+        raise ValueError("step1_text contains ALL CAPS name in greeting")
     step2_text = _assert_clean_copy(
         seq.step2_text, expected_language=language, step_label="step2_text"
     )
@@ -1355,7 +1466,7 @@ def generate_clean_recipient_copy(
         "step1_text": step1_text,
         "step2_text": step2_text,
         "step3_text": step3_text,
-        "clean_name": clean_lead["name"],
+        "clean_name": eff_name,
         "clean_company": clean_lead["company"],
         "clean_website": clean_lead["website"],
         "clean_category": clean_lead["category"],
@@ -1707,14 +1818,52 @@ def _invoke_llm_fn(
     return str(res or ""), "custom"
 
 
+_NATURAL_GREETING_EN_RE = re.compile(r"^(?:hey|hi|hello)\b", re.IGNORECASE)
+_NATURAL_GREETING_RU_RE = re.compile(
+    r"^(?:"
+    r"(?:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро)\b"
+    r"|[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9._-]{1,28},?\s+"
+    r"(?:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро)\b"
+    r")",
+    re.IGNORECASE,
+)
+_ALL_CAPS_GREETING_NAME_RE = re.compile(
+    r"^(?:"
+    r"[A-ZА-ЯЁ]{4,}[,!]\s*(?i:привет|здравствуй(?:те)?|добрый\s+(?:день|вечер)|доброе\s+утро|hey|hi|hello)\b"
+    r"|(?i:hey|hi|hello|привет|здравствуй(?:те)?)[, \t]+[A-ZА-ЯЁ]{4,}\b"
+    r")"
+)
+
+
+def _has_natural_greeting(text: str, expected_language: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if expected_language == "ru":
+        return bool(_NATURAL_GREETING_RU_RE.match(s))
+    if expected_language == "en":
+        return bool(_NATURAL_GREETING_EN_RE.match(s))
+    return False
+
+
+def _has_all_caps_greeting_name(text: str) -> bool:
+    s = (text or "").lstrip()
+    if not s:
+        return False
+    return bool(_ALL_CAPS_GREETING_NAME_RE.match(s))
+
+
 def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]:
     language = "ru" if item.get("language") == "ru" else "en"
     buyer_type = str(item.get("buyer_type") or "buyer")
     raw_name = str(item.get("live_tg_name") or item.get("name") or "").strip()
-    first_name, _ = _split_human_name(raw_name)
-    if not first_name or not _looks_like_any_person_name(first_name):
-        first_name = ""
+    first_name = _normalize_greeting_first_name(raw_name)
     company = str(item.get("company") or "").strip()
+    if first_name and company:
+        raw_norm = re.sub(r"[^a-zа-яё0-9]+", "", raw_name.casefold())
+        comp_norm = re.sub(r"[^a-zа-яё0-9]+", "", company.casefold())
+        if comp_norm and raw_norm == comp_norm:
+            first_name = ""
     website = str(item.get("website") or "").strip()
     live_site_title = str(item.get("live_site_title") or "").strip()
     live_site_desc = str(item.get("live_site_description") or "").strip()
@@ -1744,6 +1893,10 @@ def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]
         "You write ultra-concise, high-signal B2B Telegram outreach messages for SoftUGC.\n"
         f"{lang_instruction}\n"
         "Requirements:\n"
+        "- ALWAYS start with a short, natural Telegram greeting "
+        "('Hey <first_name>,' or 'Hey,' when first_name is empty in English; "
+        "'<first_name>, привет!' or 'Привет!' when first_name is empty in Russian). "
+        "Never start directly with a pitch without a greeting, and never write the name in ALL CAPS.\n"
         "- Write 3 to 4 crisp, human sentences.\n"
         "- Total length MUST be strictly between 110 and 560 characters.\n"
         "- Reference concrete real facts from the prospect's site title/description, TG bio, company, or product.\n"
@@ -1807,6 +1960,14 @@ def _validate_llm_personalized_step1(
         return False, f"length {len(txt)} must be within 110..560 chars", txt
     if not re.search(r'[.?!][)"»\']*$', txt):
         return False, "truncated output (missing terminal punctuation .?!)", txt
+    if not _has_natural_greeting(txt, expected_language):
+        return (
+            False,
+            "missing opening greeting (start with 'Hey <Name>,'/'Hey,' for en or '<Name>, привет!'/'Привет!' for ru)",
+            txt,
+        )
+    if _has_all_caps_greeting_name(txt):
+        return False, "ALL CAPS name in greeting", txt
     ok_lang, lang_reason = check_copy_language(txt, expected_language)  # type: ignore[arg-type]
     if not ok_lang:
         return False, f"language check failed ({expected_language}): {lang_reason}", txt
@@ -1841,7 +2002,8 @@ def _personalize_single_candidate_llm(
                         "role": "user",
                         "content": (
                             f"Previous attempt failed ({last_reason}). "
-                            "Output strictly the clean personalized outreach message (110-560 chars)."
+                            "Output strictly the clean personalized outreach message starting with a natural opening greeting "
+                            "(normal-cased name, never ALL CAPS), 110-560 chars."
                         ),
                     }
                 )
@@ -1865,6 +2027,8 @@ def _personalize_single_candidate_llm(
                     "role": "user",
                     "content": (
                         f"Validation failed: {reason}. Rewrite strictly fixing that issue: "
+                        f"ALWAYS start with a natural opening greeting ('Hey <Name>,' or 'Hey,' for en; "
+                        f"'<Name>, привет!' or 'Привет!' for ru) using a normal-cased name (never ALL CAPS), "
                         f"length 110-560 chars, end cleanly with punctuation (.?!), language={language}, ZERO '—', ZERO '--', "
                         "ZERO '{{', and NO forbidden old brand name. Output ONLY the message text."
                     ),
@@ -3126,6 +3290,288 @@ def run_reengage_old_base(
     return report
 
 
+def refresh_paused_reengage_copy(
+    db_path: str | Path,
+    *,
+    llm_fn: Callable[..., Any] | None = None,
+    max_workers: int = 6,
+    report_out: str | Path | None = None,
+) -> dict[str, Any]:
+    """Re-personalize Step 1 copy for paused EN/RU re-engagement campaigns (current_step=0 only)."""
+    _load_dotenv_if_needed()
+    eff_db_path = Path(db_path)
+    if not eff_db_path.is_file():
+        raise FileNotFoundError(f"CRM database not found: {eff_db_path}")
+
+    conn = connect(eff_db_path)
+    try:
+        camp_cols = _table_columns(conn, "campaigns")
+        lang_expr = "language" if "language" in camp_cols else "'' AS language"
+        cp_expr = "copy_profile" if "copy_profile" in camp_cols else "'' AS copy_profile"
+        camp_rows = conn.execute(
+            f"""
+            SELECT id, name, status, {lang_expr}, {cp_expr}
+            FROM campaigns
+            WHERE name IN (?, ?)
+            ORDER BY id ASC
+            """,
+            (TARGET_CAMPAIGN_EN, TARGET_CAMPAIGN_RU),
+        ).fetchall()
+
+        paused_camps: list[dict[str, Any]] = []
+        skipped_non_paused: list[dict[str, Any]] = []
+        for crow in camp_rows:
+            cdict = as_dict(crow)
+            cstatus = str(cdict.get("status") or "").strip().lower()
+            if cstatus != "paused":
+                logger.warning(
+                    "Refusing non-paused campaign id=%s name=%r status=%r",
+                    cdict.get("id"),
+                    cdict.get("name"),
+                    cdict.get("status"),
+                )
+                skipped_non_paused.append(
+                    {
+                        "campaign_id": int(cdict["id"]),
+                        "name": str(cdict.get("name") or ""),
+                        "status": str(cdict.get("status") or ""),
+                        "reason": "campaign_not_paused",
+                    }
+                )
+                continue
+            paused_camps.append(cdict)
+
+        rec_cols = _table_columns(conn, "campaign_recipients")
+        wanted_cols = (
+            "id",
+            "username",
+            "name",
+            "company",
+            "website",
+            "category",
+            "their_angle",
+            "our_angle",
+            "hook",
+            "note",
+            "step1_text",
+            "step2_text",
+            "step3_text",
+            "extra_json",
+        )
+        col_sql = ", ".join(
+            c if c in rec_cols else f"NULL AS {c}" for c in wanted_cols
+        )
+
+        items: list[dict[str, Any]] = []
+        per_campaign_counts: dict[str, dict[str, Any]] = {}
+        for camp in paused_camps:
+            cid = int(camp["id"])
+            cname = str(camp.get("name") or "")
+            camp_lang = (
+                "ru"
+                if (
+                    cname == TARGET_CAMPAIGN_RU
+                    or str(camp.get("language") or "").strip().lower() == "ru"
+                )
+                else "en"
+            )
+            per_campaign_counts[str(cid)] = {
+                "campaign_id": cid,
+                "name": cname,
+                "status": "paused",
+                "language": camp_lang,
+                "refreshed_count": 0,
+                "personalized_llm_count": 0,
+                "personalized_fallback_count": 0,
+            }
+            rows = conn.execute(
+                f"""
+                SELECT {col_sql}
+                FROM campaign_recipients
+                WHERE campaign_id = ? AND current_step = 0
+                ORDER BY id ASC
+                """,
+                (cid,),
+            ).fetchall()
+            for rr in rows:
+                rdict = as_dict(rr)
+                extra = _extract_extra_dict(rdict)
+                raw_lang = str(extra.get("language") or "").strip().lower()
+                copy_prof_extra = str(extra.get("copy_profile") or "").strip()
+                if raw_lang in ("en", "ru"):
+                    language = raw_lang
+                elif copy_prof_extra.lower().endswith("_ru"):
+                    language = "ru"
+                else:
+                    language = camp_lang
+
+                buyer_type = str(extra.get("buyer_type") or "").strip()
+                if not buyer_type:
+                    cp_hint = (
+                        copy_prof_extra or str(camp.get("copy_profile") or "")
+                    ).strip().lower()
+                    buyer_type = "agency" if "agency" in cp_hint else "buyer"
+                tier = str(extra.get("tier") or "tier2_mass").strip() or "tier2_mass"
+                copy_profile = copy_prof_extra or _select_copy_profile(
+                    buyer_type, language
+                )
+
+                live_tg_bio = strip_broken_placeholders(extra.get("live_tg_bio"))
+                live_tg_name = strip_broken_placeholders(extra.get("live_tg_name"))
+                live_site_title = strip_broken_placeholders(extra.get("live_site_title"))
+                live_site_desc = strip_broken_placeholders(
+                    extra.get("live_site_description")
+                )
+                product_desc = strip_broken_placeholders(
+                    extra.get("product_desc") or extra.get("what_they_do")
+                )
+                bio = live_tg_bio or strip_broken_placeholders(extra.get("bio"))
+
+                items.append(
+                    {
+                        "recipient_id": int(rdict["id"]),
+                        "campaign_id": cid,
+                        "campaign_name": cname,
+                        "bucket": str(extra.get("reengage_bucket") or "never_sent_candidate"),
+                        "username": _clean_field(rdict.get("username")),
+                        "name": strip_broken_placeholders(rdict.get("name")),
+                        "company": strip_broken_placeholders(rdict.get("company")),
+                        "website": _clean_field(rdict.get("website")),
+                        "category": strip_broken_placeholders(rdict.get("category")),
+                        "their_angle": strip_broken_placeholders(rdict.get("their_angle")),
+                        "our_angle": strip_broken_placeholders(rdict.get("our_angle")),
+                        "hook": strip_broken_placeholders(rdict.get("hook")),
+                        "note": strip_broken_placeholders(rdict.get("note")),
+                        "bio": bio,
+                        "live_tg_bio": live_tg_bio,
+                        "live_tg_name": live_tg_name,
+                        "live_site_title": live_site_title,
+                        "live_site_description": live_site_desc,
+                        "live_site_status": extra.get("live_site_status"),
+                        "product_desc": product_desc,
+                        "buyer_type": buyer_type,
+                        "tier": tier,
+                        "copy_profile": copy_profile,
+                        "language": language,
+                        "step2_text": str(rdict.get("step2_text") or ""),
+                        "_existing_step1_text": str(rdict.get("step1_text") or ""),
+                        "_existing_extra": extra,
+                    }
+                )
+
+        personalized_llm_count = 0
+        personalized_fallback_count = 0
+        llm_retried_count = 0
+        updates: list[dict[str, Any]] = []
+
+        if items:
+            llm_results: list[dict[str, Any] | None] = [None] * len(items)
+            workers = max(1, int(max_workers))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_to_idx = {
+                    pool.submit(
+                        _personalize_single_candidate_llm, item, llm_fn=llm_fn
+                    ): idx
+                    for idx, item in enumerate(items)
+                }
+                for fut in as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    llm_results[idx] = fut.result()
+
+            for item, p_res in zip(items, llm_results):
+                assert p_res is not None
+                if int(p_res.get("attempts") or 1) > 1:
+                    llm_retried_count += 1
+                cstat = per_campaign_counts[str(item["campaign_id"])]
+                cstat["refreshed_count"] += 1
+
+                if p_res["ok"]:
+                    step1_text = str(p_res["step1_text"])
+                    source_name = "llm"
+                    model_used = str(p_res.get("model") or "")
+                    fallback_reason = ""
+                    personalized_llm_count += 1
+                    cstat["personalized_llm_count"] += 1
+                else:
+                    copy_info = generate_clean_recipient_copy(
+                        item,
+                        buyer_type=str(item["buyer_type"]),
+                        language_override=str(item["language"]),
+                    )
+                    step1_text = copy_info["step1_text"]
+                    source_name = "deterministic_fallback"
+                    model_used = ""
+                    fallback_reason = str(p_res.get("reason") or "validation_failed")
+                    personalized_fallback_count += 1
+                    cstat["personalized_fallback_count"] += 1
+
+                item["step1_text"] = step1_text
+                item["personalization_source"] = source_name
+                item["llm_model"] = model_used
+                updates.append(
+                    {
+                        "step1_text": step1_text,
+                        "personalization_source": source_name,
+                        "llm_model": model_used,
+                        "llm_fallback_reason": fallback_reason,
+                    }
+                )
+
+            with locked_conn(conn):
+                now_ts = utc_now()
+                for item, upd in zip(items, updates):
+                    new_extra = dict(item["_existing_extra"])
+                    new_extra["personalization_source"] = upd["personalization_source"]
+                    if upd["llm_model"]:
+                        new_extra["llm_model"] = upd["llm_model"]
+                    else:
+                        new_extra.pop("llm_model", None)
+                    if upd["llm_fallback_reason"]:
+                        new_extra["llm_fallback_reason"] = upd["llm_fallback_reason"]
+                    else:
+                        new_extra.pop("llm_fallback_reason", None)
+                    conn.execute(
+                        """
+                        UPDATE campaign_recipients
+                        SET step1_text = ?, extra_json = ?, updated_at = ?
+                        WHERE id = ? AND campaign_id = ? AND current_step = 0
+                        """,
+                        (
+                            upd["step1_text"],
+                            json.dumps(new_extra, ensure_ascii=False),
+                            now_ts,
+                            int(item["recipient_id"]),
+                            int(item["campaign_id"]),
+                        ),
+                    )
+                conn.commit()
+    finally:
+        conn.close()
+
+    sample_previews = _select_preview_samples(items, limit=10)
+    report: dict[str, Any] = {
+        "mode": "refresh_paused_copy",
+        "generated_at": utc_now(),
+        "db_path": str(eff_db_path),
+        "refreshed_count": len(items),
+        "personalized_llm_count": personalized_llm_count,
+        "personalized_fallback_count": personalized_fallback_count,
+        "retried_count": llm_retried_count,
+        "per_campaign": per_campaign_counts,
+        "skipped_non_paused_campaigns": skipped_non_paused,
+        "sample_previews": sample_previews,
+    }
+
+    if report_out:
+        out_path = Path(report_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    return report
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Classify, re-filter, and safely re-engage old non-OFM CRM outreach campaigns."
@@ -3182,6 +3628,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Revoke eligible unread messages via HTTP DELETE and populate paused EN/RU campaigns",
     )
+    mode_group.add_argument(
+        "--refresh-paused-copy",
+        action="store_true",
+        help="Re-personalize Step 1 copy via LLM for paused EN/RU re-engagement campaigns (current_step=0 only)",
+    )
     parser.add_argument(
         "--delete-delay",
         type=float,
@@ -3223,6 +3674,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = _build_arg_parser().parse_args(argv)
+    if args.refresh_paused_copy:
+        _load_dotenv_if_needed()
+        report = refresh_paused_reengage_copy(
+            db_path=args.db or DEFAULT_DB,
+            report_out=args.report_out,
+        )
+        summary = {
+            "mode": report["mode"],
+            "refreshed_count": report["refreshed_count"],
+            "personalized_llm_count": report["personalized_llm_count"],
+            "personalized_fallback_count": report["personalized_fallback_count"],
+            "retried_count": report["retried_count"],
+            "per_campaign": report["per_campaign"],
+            "skipped_non_paused_campaigns": report["skipped_non_paused_campaigns"],
+            "preview_count": len(report["sample_previews"]),
+            "report_out": str(args.report_out) if args.report_out else None,
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
     report = run_reengage_old_base(
         db_path=args.db,
         campaign_ids=args.campaign_ids,

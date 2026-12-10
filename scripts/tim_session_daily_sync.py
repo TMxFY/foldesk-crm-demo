@@ -2195,6 +2195,225 @@ def _redact_domains_from_text(text: str, hosts: tuple[str, ...]) -> str:
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
+_SAMPLE_SMALLTALK_RE = re.compile(
+    r"(?:"
+    r"запис[ьи]\s+эфира"
+    r"|ссылк[ауи]\s+на\s+(?:созвон|зум|zoom|meet|звонок|эфир)"
+    r"|кто\s+в\s+белграде"
+    r"|кто\s+сейчас\s+в\b"
+    r"|подскажите\s+(?:ресторан|кафе|бар|обменник|клинику|где\s+поесть)"
+    r"|с\s+дн[её]м\s+рождени"
+    r"|поиск\s+спикер[а-яё]*\s+в\s+менторск"
+    r")",
+    re.IGNORECASE,
+)
+
+_SAMPLE_BUSINESS_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"marketing|growth|ugc|reels|tiktok|shorts|youtube|traffic|ads|cpa|cac|cpm|roas|seo|"
+    r"funnel|conversion|launch(?:ing|ed)?|product|saas|app|ecom|e-com|e-commerce|store|brand|"
+    r"agency|clients?|retainers?|content|video|creative|scale|scaling|leads?|users?|sales|"
+    r"farm(?:ing|s)?|proxy|proxies|sims?|phones?|hiring|producer|creators?|smm|performance|"
+    r"b2b|d2c|dtc|shopify|startup|revenue|mrr|arr|ltv|roi|"
+    r"трафик[а-яё]*|реклам[а-яё]*|маркетинг[а-яё]*|продвижен[а-яё]*|ролик[а-яё]*|"
+    r"видео[а-яё]*|креатив[а-яё]*|контент[а-яё]*|запуск[а-яё]*|запуст[а-яё]*|"
+    r"продукт[а-яё]*|бренд[а-яё]*|агентств[а-яё]*|клиент[а-яё]*|"
+    r"лид(?:а|у|ом|е|ы|ов|ам|ами|ах|огенерац[а-яё]*)?|"
+    r"продаж[а-яё]*|вороно?к[а-яё]*|охват[а-яё]*|монетиз[а-яё]*|"
+    r"рилс[а-яё]*|шортс[а-яё]*|ютуб[а-яё]*|тикток[а-яё]*|"
+    r"креатор[а-яё]*|продюсер[а-яё]*|таргет[а-яё]*|директ[а-яё]*|"
+    r"магазин[а-яё]*|приложен[а-яё]*|стартап[а-яё]*|сервис[а-яё]*"
+    r")(?!\w)",
+    re.IGNORECASE,
+)
+
+_NON_PERSON_GREETING_TOKENS = frozenset(
+    {
+        "admin",
+        "administrator",
+        "agency",
+        "bot",
+        "brand",
+        "ceo",
+        "cfo",
+        "channel",
+        "cmo",
+        "cofounder",
+        "company",
+        "contact",
+        "coo",
+        "cto",
+        "director",
+        "founder",
+        "group",
+        "head",
+        "help",
+        "info",
+        "labs",
+        "manager",
+        "marketing",
+        "official",
+        "owner",
+        "product",
+        "reklama",
+        "sales",
+        "shop",
+        "smm",
+        "store",
+        "studio",
+        "support",
+        "team",
+        "user",
+        "агентство",
+        "админ",
+        "блог",
+        "бренд",
+        "группа",
+        "канал",
+        "команда",
+        "магазин",
+        "маркетинг",
+        "менеджер",
+        "основатель",
+        "поддержка",
+        "проект",
+        "реклама",
+        "сервис",
+        "студия",
+    }
+)
+_HONORIFIC_TOKENS = frozenset({"mr", "mrs", "ms", "dr", "prof"})
+
+_EN_GREETING_RE = re.compile(r"^(?:hey|hi|hello)\b(?!-)", re.IGNORECASE)
+
+_RU_GREETING_RE = re.compile(
+    r"^(?:"
+    r"(?:привет|приветствую|здравствуй(?:те)?|добрый[ \t]+(?:день|вечер)|доброе[ \t]+утро)\b"
+    r"|[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9._-]{1,28},?[ \t]+"
+    r"(?:привет|приветствую|здравствуй(?:те)?|добрый[ \t]+(?:день|вечер)|доброе[ \t]+утро)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_ALL_CAPS_GREETING_NAME_RE = re.compile(
+    r"^(?:"
+    r"[A-ZА-ЯЁ]{4,}(?:[,!][ \t]*|[ \t]+)(?i:привет|приветствую|здравствуй(?:те)?|добрый[ \t]+(?:день|вечер)|доброе[ \t]+утро|hey|hi|hello)\b"
+    r"|(?i:hey|hi|hello|привет|приветствую|здравствуй(?:те)?|добрый[ \t]+(?:день|вечер)|доброе[ \t]+утро)[, \t]+[A-ZА-ЯЁ]{4,}\b"
+    r")"
+)
+
+
+def _is_business_relevant_sample(sample: str) -> bool:
+    """Return True only when a chat sample is commercial/business/marketing-relevant (never jokes/smalltalk)."""
+    cleaned = re.sub(r"\s+", " ", str(sample or "")).strip()
+    if len(cleaned) < 20:
+        return False
+    if _SAMPLE_SMALLTALK_RE.search(cleaned):
+        return False
+    return bool(_SAMPLE_BUSINESS_RE.search(cleaned))
+
+
+def _strip_pipe_and_symbols(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    if "|" in s:
+        parts = [p.strip() for p in s.split("|")]
+        chosen = ""
+        for part in parts:
+            if re.sub(r"[\W\d_]+", "", part):
+                chosen = part
+                break
+        s = chosen or parts[0]
+    cleaned = re.sub(r"[^\w\s'-]|[\d_]", " ", s)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _normalize_greeting_name(raw_name: str) -> str:
+    """Extract a clean, naturally capitalized first name for greetings (or '' if unusable)."""
+    raw = str(raw_name or "").strip()
+    if not raw or raw.startswith("@"):
+        return ""
+    if "|" in raw:
+        parts = [p.strip() for p in raw.split("|")]
+        head = ""
+        for part in parts:
+            if re.sub(r"[\W\d_]+", "", part):
+                head = part
+                break
+        if not head:
+            return ""
+    else:
+        head = raw
+    low_head = head.lower()
+    if head.startswith("@") or low_head.startswith(("http://", "https://", "t.me/", "www.")):
+        return ""
+
+    cleaned = re.sub(r"[^\w\s'-]|[\d_]", " ", head)
+    raw_tokens = [t.strip("-'") for t in cleaned.split() if t.strip("-'")]
+    if not raw_tokens:
+        return ""
+
+    idx = 0
+    while idx < len(raw_tokens) and raw_tokens[idx].lower() in _HONORIFIC_TOKENS:
+        idx += 1
+    if idx >= len(raw_tokens):
+        return ""
+
+    first = raw_tokens[idx]
+    if first.lower() in {"http", "https", "www"}:
+        return ""
+    alpha_only = "".join(ch for ch in first if ch.isalpha())
+    if len(alpha_only) < 3:
+        return ""
+    if first.casefold() in _NON_PERSON_GREETING_TOKENS:
+        return ""
+    if alpha_only.isupper() or alpha_only.islower():
+        return first.title()
+    return first
+
+
+def _clean_display_name(raw_name: str) -> str:
+    """Strip emojis/pipe metadata and de-shout ALL-CAPS words (>=3 letters) in display name."""
+    raw = str(raw_name or "").strip()
+    if not raw or raw.startswith("@"):
+        return ""
+    cleaned = _strip_pipe_and_symbols(raw)
+    if not cleaned:
+        return ""
+    tokens: list[str] = []
+    for tok in cleaned.split():
+        alpha = "".join(ch for ch in tok if ch.isalpha())
+        if len(alpha) >= 3 and alpha.isupper():
+            tokens.append(tok.title())
+        else:
+            tokens.append(tok)
+    joined = " ".join(tokens).strip()
+    alpha_all = "".join(ch for ch in joined if ch.isalpha())
+    if len(alpha_all) < 3:
+        return ""
+    return joined
+
+
+def _has_natural_greeting(text: str, lang: Literal["ru", "en"]) -> bool:
+    """Return True when the outreach message opens with a natural RU or EN Telegram greeting."""
+    s = str(text or "").strip().lstrip("\"'«„")
+    if not s:
+        return False
+    if lang == "ru":
+        return bool(_RU_GREETING_RE.match(s))
+    return bool(_EN_GREETING_RE.match(s))
+
+
+def _has_all_caps_greeting_name(text: str) -> bool:
+    """Return True when the first-line greeting addresses the recipient in ALL CAPS (>=4 chars)."""
+    s = str(text or "").lstrip().lstrip("\"'«„")
+    if not s:
+        return False
+    first_line = s.split("\n", 1)[0]
+    return bool(_ALL_CAPS_GREETING_NAME_RE.match(first_line))
+
+
 def validate_personalized_step1(
     text: str,
     lang: Literal["ru", "en"],
@@ -2221,6 +2440,13 @@ def validate_personalized_step1(
     ok_lang, lang_reason = check_copy_language(s, lang)
     if not ok_lang:
         return False, f"Language mismatch ({lang}): {lang_reason}"
+    if _has_all_caps_greeting_name(s):
+        return False, "ALL CAPS name in greeting; use normal capitalization"
+    if not _has_natural_greeting(s, lang):
+        return (
+            False,
+            "Missing opening greeting (start with 'Hey <Name>,'/'Hey,' for en or '<Name>, привет!'/'Привет!' for ru)",
+        )
     if len(s) < 110:
         return False, f"Too short ({len(s)} chars; required 110..560)"
     if len(s) > 560:
@@ -2254,13 +2480,18 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
     dead_hosts = _dead_site_domains(rec)
     bio = _redact_domains_from_text(str(rec.get("bio") or ""), dead_hosts)
     pc_text = _redact_domains_from_text(str(rec.get("personal_channel") or ""), dead_hosts)
-    sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
+    raw_sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
+    sample = raw_sample if _is_business_relevant_sample(raw_sample) else ""
     effective_bio = "\n".join(p for p in (bio, pc_text) if p).strip()
 
     website = "" if is_dead_rescued else _pick_lead_site_url(rec)
     site_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
     site_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
-    name = _redact_domains_from_text(str(rec.get("name") or rec.get("username") or ""), dead_hosts)
+    raw_name = _redact_domains_from_text(str(rec.get("name") or rec.get("username") or ""), dead_hosts)
+    clean_first = _normalize_greeting_name(
+        _redact_domains_from_text(str(rec.get("first_name") or raw_name), dead_hosts)
+    ) or _normalize_greeting_name(raw_name)
+    clean_name = _clean_display_name(raw_name)
 
     brand = ""
     if website:
@@ -2268,7 +2499,7 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
     if not brand and site_title:
         brand = re.split(r"\s*[:|\-–—]\s*", site_title, maxsplit=1)[0].strip()[:40]
     if not brand:
-        brand = clean_product_name(name, website, effective_bio)
+        brand = clean_product_name(raw_name, website, effective_bio)
     if is_invalid_product_name(brand):
         brand = ""
 
@@ -2290,8 +2521,9 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
 
     seq = build_outreach_sequence(
         {
-            "name": name,
-            "company": brand or name,
+            "name": clean_first or clean_name,
+            "first_name": clean_first,
+            "company": brand or clean_name,
             "website": website,
             "category": category,
             "their_angle": their_angle,
@@ -2338,7 +2570,10 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
             f"(183.5M organic views over 90 days across US/EU consumer apps & ecom, zero shoots). "
             f"Want to see 3 quick demo reels tailored for {subj}?"
         )
-    return safe_text[:560].strip()
+    safe_text = safe_text.strip()
+    if len(safe_text) > 560:
+        safe_text = safe_text[:557].rstrip() + "?"
+    return safe_text
 
 
 def _build_personalization_messages(
@@ -2380,8 +2615,13 @@ def _build_personalization_messages(
         system_prompt = (
             "Ты пишешь живое первое личное сообщение в Telegram от основателя SoftUGC на естественном русском языке.\n"
             "Правила:\n"
-            "1. Строго 3-4 коротких естественных предложения, длина строго 110-560 символов.\n"
-            "2. Органично упомяни общий Telegram-чат (group) и конкретную деталь из их сообщения в чате (sample), bio, личного канала (personal_channel) и живого сайта (если передан).\n"
+            "1. ВСЕГДА начинай сообщение с короткого естественного приветствия для Telegram "
+            "(«<Имя>, привет!» или «Привет!» если `first_name` пустой), никогда не начинай сразу с питча без приветствия "
+            "и НИКОГДА не пиши имя получателя КАПСОМ (используй нормальный регистр из `first_name`, например Katrin вместо KATRIN). "
+            "Всего строго 3-4 коротких естественных предложения, длина строго 110-560 символов.\n"
+            "2. Органично упомяни общий Telegram-чат (`group`) и конкретную бизнес-деталь из `bio`, `personal_channel` или живого сайта "
+            "(`live_site_title`/`live_site_description`, если переданы); поле `sample` используй ТОЛЬКО когда оно передано в JSON и относится к бизнесу. "
+            "НИКОГДА не цитируй шутки, поговорки, личные реплики или болтовню из чата.\n"
             f"3. Ценность: {offer_angle}.\n"
             "4. Закрой мягким вопросом (CTA), без давления.\n"
             "5. ЗАПРЕЩЕНО: шаблонные вступления («Меня зовут...», «Надеюсь, у вас всё хорошо», «Пишу вам с предложением», «Доброго времени суток»), "
@@ -2392,8 +2632,11 @@ def _build_personalization_messages(
         system_prompt = (
             "You write a natural, human first Telegram DM from SoftUGC in concise founder-to-founder English.\n"
             "Rules:\n"
-            "1. Strictly 3-4 short, natural human sentences, length strictly 110-560 characters.\n"
-            "2. Naturally reference the shared Telegram group (`group`) plus specific concrete context from their `sample` chat message, `bio`, `personal_channel`, and live site title/description (if provided).\n"
+            "1. ALWAYS open with a short natural Telegram greeting (`Hey <Name>,` using `first_name`, or `Hey,` if `first_name` is empty), "
+            "never jump straight into a pitch without a greeting, and NEVER write the recipient's name in ALL CAPS (use normal capitalization like `Katrin`). "
+            "Strictly 3-4 short, natural human sentences total, length strictly 110-560 characters.\n"
+            "2. Naturally reference the shared Telegram group (`group`) plus concrete business context from `bio`, `personal_channel`, or live site title/description (if provided); "
+            "use `sample` ONLY when present in the JSON and business-relevant. NEVER quote jokes, casual remarks, personal sayings, or smalltalk.\n"
             f"3. Value prop: {offer_angle}.\n"
             "4. End with a soft question CTA.\n"
             "5. STRICTLY FORBIDDEN: cliche openers ('Hope this finds you well', 'I hope you are doing well', 'Just wanted to reach out', 'Touching base', 'Quick question'), "
@@ -2401,17 +2644,28 @@ def _build_personalization_messages(
             "6. Never expand, transliterate, or guess a different/gendered name from a short or Latin first name (e.g. keep 'Madi' as 'Madi' or omit the name, never turn 'Madi' into 'Мадина'). Return ONLY the message text."
         )
 
+    raw_name_field = _redact_domains_from_text(str(rec.get("name") or ""), dead_hosts)
+    raw_first_field = _redact_domains_from_text(str(rec.get("first_name") or ""), dead_hosts)
+    normalized_first_name = (
+        _normalize_greeting_name(raw_first_field or raw_name_field)
+        or _normalize_greeting_name(raw_name_field)
+    )
+    clean_name = _clean_display_name(raw_name_field or raw_first_field)
+    sample_relevant = _is_business_relevant_sample(sample)
+
     context_obj: dict[str, Any] = {
         "language": lang,
-        "name": _redact_domains_from_text(str(rec.get("name") or rec.get("username") or ""), dead_hosts),
+        "name": clean_name,
+        "first_name": normalized_first_name,
         "group": group_raw,
         "buyer_type": buyer_type or "buyer",
         "tier": str(rec.get("tier") or "tier2_mass"),
         "intent_priority": str(rec.get("intent_priority") or "normal"),
         "bio": bio[:350],
         "personal_channel": pc_text[:350],
-        "sample": sample[:350],
     }
+    if sample_relevant:
+        context_obj["sample"] = sample[:350]
     if not is_dead_rescued:
         if website:
             context_obj["website"] = website
@@ -2422,7 +2676,7 @@ def _build_personalization_messages(
     else:
         context_obj["site_note"] = (
             "Website is dead/unavailable; DO NOT mention any website URL or domain. "
-            "Anchor on their sample chat message, personal_channel, bio, and shared group."
+            "Anchor on their personal_channel, bio, shared group, and business context (if sample is provided)."
         )
 
     user_prompt = (
@@ -2501,13 +2755,18 @@ def personalize_single_lead(
             break
 
         if attempt_idx + 1 < attempts:
+            greeting_hint = (
+                "start with a natural greeting ('<Имя>, привет!' or 'Привет!') with normal-cased name (NEVER ALL CAPS)"
+                if lang == "ru"
+                else "start with a natural greeting ('Hey <Name>,' or 'Hey,') with normal-cased name (NEVER ALL CAPS)"
+            )
             messages.append({"role": "assistant", "content": candidate})
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         f"Rejected ({reason}). Rewrite fixing this exact issue. "
-                        f"Requirements: 3-4 short natural sentences ending cleanly with terminal punctuation (.?!), "
+                        f"Requirements: {greeting_hint}, 3-4 short natural sentences ending cleanly with terminal punctuation (.?!), "
                         f"strict {lang} language, 110-560 chars, SoftUGC only, ZERO — or -- or {{."
                     ),
                 }
