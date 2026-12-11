@@ -236,6 +236,8 @@ def test_followup_reservation_capped_at_half_daily_limit_prevents_step1_starvati
 
 
 def test_autopilot_intraday_pacing_spreads_sends_across_schedule_window(tmp_path, monkeypatch):
+    # Isolate intraday schedule quota math from the 20-35m per-account TG cold anti-burst cooldown
+    monkeypatch.setenv("TG_MIN_COLD_INTERVAL_SECONDS", "0")
     conn = connect(tmp_path / "af_pacing.db")
     init_db(conn)
     _seed_account(conn, 21, daily_limit=20, sent_today=0, sent_date="2026-11-16")
