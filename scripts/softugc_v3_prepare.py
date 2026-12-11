@@ -1240,7 +1240,7 @@ def render_review_html(payload: Mapping[str, Any], *, max_cards: int = 80) -> st
 <body>
   <header>
     <h1>SoftUGC v3 — Финальное ревью: 4-слойное досье + Step 1 / Step 2 / Step 3</h1>
-    <p class="lead">Режим: <strong>{_esc(payload.get('mode'))}</strong> · Автопилот: <strong>ВЫКЛ ({_esc(payload.get('outreach_autopilot_enabled', '0'))})</strong> · Показано карточек: <strong>{len(shown_cards)} из {len(cards)}</strong> · 50-60% Tier-1 · RU строго на «вы»</p>
+    <p class="lead">Режим: <strong>{_esc(payload.get('mode'))}</strong> · Автопилот: <strong>ВЫКЛ ({_esc(payload.get('outreach_autopilot_enabled', '0'))})</strong> · Показано карточек: <strong>{len(shown_cards)} из {len(cards)}</strong> · Tier-1 органика · RU строго на «вы»</p>
   </header>
 
   <div class="kpi-row">

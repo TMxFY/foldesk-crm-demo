@@ -3,7 +3,7 @@
 
 Approved SoftUGC v3 positioning (2026-12-11):
   - Core model: "Pay for views, not videos" + "Clipping needs footage. We don't."
-  - Geo wording: strictly "50-60% Tier-1 audience" (never "50%+ US").
+  - Geo wording: strictly "Tier-1" without percentages (never "50%+ US", never "50-60%").
   - Pricing:
       Test:   500K views / 30 days -> $1,500 one-time ($3.00 CPM)
       Growth: 2M views/mo -> $5,000/mo ($2.50 CPM)
@@ -77,6 +77,7 @@ _FORBIDDEN_CLICHE_RE = re.compile(
     r"\byour\s+organic\s+(?:looks|is)\s+(?:pretty\s+)?thin\b|"
     r"\bdoing\s+me\s+dirty\b|"
     r"\b50\s*%\s*\+\s*US\b|"
+    r"\b50\s*[-–]\s*60\s*%|"
     r"доброго\s+времени\s+суток|"
     r"меня\s+зовут\b|"
     r"слаб(?:ая|ой|ую)\s+органик|"
@@ -157,7 +158,7 @@ _RU_INFORMAL_VY_RE = re.compile(
 POST_REPLY_PLAYBOOK: dict[str, dict[str, str]] = {
     "en": {
         "yes_interested": (
-            "Send a 60-sec Loom or clean screenshot of a live client dashboard (50-60% Tier-1 audience) "
+            "Send a 60-sec Loom or clean screenshot of a live client dashboard (Tier-1 audience) "
             "+ 1 line linking directly to their dossier angle + offer 2 time slots for a 15-min call "
             "(fallback link: https://cal.com/timorlenok/softugc)."
         ),
@@ -174,7 +175,7 @@ POST_REPLY_PLAYBOOK: dict[str, dict[str, str]] = {
     "ru": {
         "yes_interested": (
             "В течение 15-60 мин отправить 60-сек Loom или скрин живого клиентского дашборда "
-            "(50-60% Tier-1 аудитории) + 1 строку привязки из досье + 2 слота на 15-мин созвон "
+            "(Tier-1 аудитория) + 1 строку привязки из досье + 2 слота на 15-мин созвон "
             "(запасная ссылка: https://cal.com/timorlenok/softugc)."
         ),
         "how_much": (
@@ -359,7 +360,7 @@ def build_v3_step1_messages(
         branch_guidance = (
             "BRANCH A (Paid Ads + Meta Pixel Synergy): "
             "Anchor strictly on their verified active Meta Ads count / ad_angles or detected Meta Pixel + hero_offer. "
-            "Pitch layering 2M+ guaranteed Tier-1 organic views/mo (50-60% Tier-1 audience) on top of their winning ad angles "
+            "Pitch layering 2M+ guaranteed Tier-1 organic views/mo on top of their winning ad angles "
             "across our own TikTok/Reels/Shorts network (zero filming needed), so their existing Meta Pixel retargeting closes "
             "that extra warm website/app traffic. NEVER claim retargeting video viewers from our accounts."
         )
@@ -367,7 +368,7 @@ def build_v3_step1_messages(
         branch_guidance = (
             "BRANCH B (Mobile App): "
             "Anchor strictly on their verified app_name (and rating_count if >0). "
-            "Pitch layering 2M+ guaranteed Tier-1 organic views/mo (50-60% Tier-1 audience) on top of their app positioning "
+            "Pitch layering 2M+ guaranteed Tier-1 organic views/mo on top of their app positioning "
             "across our owned TikTok/Reels/Shorts network (no shoots, no clippers) to drive warm app installs."
         )
     else:
@@ -375,7 +376,7 @@ def build_v3_step1_messages(
             "BRANCH C (Product / Website Funnel): "
             "Anchor strictly on 1 concrete verified product detail from hero_offer, angle_hint, or bio_hint "
             "(NEVER invent details, NEVER mention dead domains). "
-            "Pitch layering 2M+ guaranteed Tier-1 organic views/mo (50-60% Tier-1 audience) on top of their current funnel "
+            "Pitch layering 2M+ guaranteed Tier-1 organic views/mo on top of their current funnel "
             "across our owned TikTok/Reels/Shorts network without shoots or clippers (pay for views, not videos)."
         )
 
@@ -417,7 +418,7 @@ def build_v3_step1_messages(
         "  * ZERO em-dashes (—) or double-hyphens (--) or braces ({{ / }})\n"
         "  * ZERO mention of 'refund', 'money-back', 'рефанд', 'возврат' (save guarantee for Step 3)\n"
         "  * ZERO mention of '3 demo reels', '3 free videos', '3 примера', 'бесплатных ролика'\n"
-        "  * ZERO revshare/CPA, ZERO '50%+ US' (always say '50-60% Tier-1'), ZERO '183.5M', ZERO legacy brand names\n"
+        "  * ZERO revshare/CPA, ZERO '50%+ US', ZERO '50-60%' (say 'Tier-1' without percentage splits), ZERO '183.5M', ZERO legacy brand names\n"
         "  * ZERO fake compliments ('Love how...') and ZERO criticism ('your organic looks thin')\n"
         "- Output ONLY the raw message text with no quotes or markdown."
     )
@@ -512,7 +513,7 @@ def build_v3_fallback_step1(
             body = (
                 f"{greet} Посмотрели портфель {subj}. "
                 "Мы в SoftUGC даём агентствам white-label поток органических AI-роликов на нашей сетке "
-                "TikTok, Reels и Shorts с гарантией от 2M просмотров в месяц (50-60% Tier-1 аудитории) "
+                "TikTok, Reels и Shorts с гарантией от 2M Tier-1 просмотров в месяц "
                 "под клиентские ретейнеры, без съёмок и клипперов. "
                 "Подсказать, как это встраивается в ваши клиентские проекты?"
             )
@@ -528,7 +529,7 @@ def build_v3_fallback_step1(
             anchor_cap = anchor[0].upper() + anchor[1:]
             body = (
                 f"{greet} {anchor_cap}. "
-                "Мы накладываем 2M+ гарантированных органических просмотров в месяц (50-60% Tier-1 аудитории) "
+                "Мы накладываем 2M+ гарантированных органических Tier-1 просмотров в месяц "
                 "поверх ваших рабочих рекламных связок на нашей сетке TikTok, Reels и Shorts без съёмок, "
                 "чтобы ваш Meta Pixel дожимал дополнительный тёплый трафик на сайте и в поиске. "
                 "Интересно посмотреть, как это встраивается в вашу воронку?"
@@ -539,7 +540,7 @@ def build_v3_fallback_step1(
             app_lbl = app_name or subj
             body = (
                 f"{greet} Изучили приложение {app_lbl}. "
-                "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц (50-60% Tier-1 аудитории) "
+                "Мы в SoftUGC даём 2M+ гарантированных органических Tier-1 просмотров в месяц "
                 "на нашей собственной сетке TikTok, Reels и Shorts без съёмок и клипперов, "
                 "чтобы приводить тёплый трафик и установки с оплатой только за просмотры. "
                 "Показать, как это работает на живых кейсах?"
@@ -557,7 +558,7 @@ def build_v3_fallback_step1(
             anchor = "Изучили ваш продукт и текущую воронку."
         body = (
             f"{greet} {anchor} "
-            "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц (50-60% Tier-1 аудитории) "
+            "Мы в SoftUGC даём 2M+ гарантированных органических Tier-1 просмотров в месяц "
             "на нашей сетке TikTok, Reels и Shorts без съёмок и ручного клиппинга: оплата только за реальные просмотры. "
             "Интересно посмотреть, как это встраивается в вашу воронку?"
         )
@@ -570,7 +571,7 @@ def build_v3_fallback_step1(
         body = (
             f"{greet} checked out {subj}. "
             "We run SoftUGC as a white-label engine delivering 2M+ guaranteed Tier-1 organic views/mo "
-            "(50-60% Tier-1 audience) across our owned TikTok/Reels/Shorts network for agency retainers, "
+            "across our owned TikTok/Reels/Shorts network for agency retainers, "
             "with zero filming or clipper overhead. Worth seeing how this plugs into your client roster?"
         )
         return _fit_560(body)
@@ -584,7 +585,7 @@ def build_v3_fallback_step1(
             anchor = f"noticed {subj} is running paid Meta campaigns"
         body = (
             f"{greet} {anchor}. "
-            "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) on top of your winning ad angles "
+            "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your winning ad angles "
             "across our owned TikTok, Reels and Shorts network with no filming needed, so your existing Meta Pixel "
             "retargeting can close that extra warm site traffic. Worth seeing how this plugs into your funnel?"
         )
@@ -594,7 +595,7 @@ def build_v3_fallback_step1(
         app_lbl = app_name or subj
         body = (
             f"{greet} looked at {app_lbl}. "
-            "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across our owned TikTok, Reels "
+            "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo across our owned TikTok, Reels "
             "and Shorts network with zero filming or manual clipping, so you pay for real views driving high-intent "
             "installs. Worth seeing how this plugs into your funnel?"
         )
@@ -611,7 +612,7 @@ def build_v3_fallback_step1(
         anchor = "checked out your product funnel."
     body = (
         f"{greet} {anchor} "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) on top of your funnel across our "
+        "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your funnel across our "
         "owned TikTok, Reels and Shorts network without shoots or clippers: you pay for views, not videos. "
         "Worth seeing how this plugs into your funnel?"
     )
@@ -634,7 +635,7 @@ def build_v3_step2(
             "Сразу уточню: это не боты и не биржа клипперов, мы сами делаем нативные ролики с нуля на своей "
             "сетке аккаунтов и перед стартом вы утверждаете 3-5 сэмплов.\n\n"
             "На живых кейсах уже дали XPLabs 8M просмотров за 90 дней (9,800 установок) и Animus 700K просмотров "
-            "за 30 дней (36 продаж). Могу скинуть скрин живого клиентского дашборда с 50-60% Tier-1 аудитории, актуально?"
+            "за 30 дней (36 продаж). Могу скинуть скрин живого клиентского дашборда с Tier-1 аудиторией, актуально?"
         )
     target = f"for {clean_brand}" if clean_brand else "for your team"
     return sanitize_v3_copy_text(
@@ -642,7 +643,7 @@ def build_v3_step2(
         "No bots and no clipper herding: we produce original native videos from scratch across our own network, "
         "and you approve 3-5 samples once before anything scales.\n\n"
         "Recent verified runs: XPLabs hit 8M views in 90d (9,800 installs) and Animus did 700K views in 30d (36 buyers). "
-        "Happy to drop a screenshot of a live client dashboard showing 50-60% Tier-1 reach, worth a look?"
+        "Happy to drop a screenshot of a live client dashboard showing Tier-1 reach, worth a look?"
     )
 
 
@@ -660,7 +661,7 @@ def build_v3_step3(
         return sanitize_v3_copy_text(
             f"Последний короткий фоллоуап {target}. "
             "Чтобы не заходить сразу в крупный пакет, можно начать с разового теста: 500K просмотров за 30 дней "
-            "за $1,500 с 50-60% Tier-1 аудитории. При недоборе сначала бесплатно докручиваем просмотры, а если "
+            "за $1,500 с Tier-1 аудиторией. При недоборе сначала бесплатно докручиваем просмотры, а если "
             "всё равно остаётся разница, возвращаем пропорциональную сумму.\n\n"
             "Если тема органики сейчас не в приоритете, не буду больше отвлекать. Удачного запуска!"
         )
@@ -668,7 +669,7 @@ def build_v3_step3(
     return sanitize_v3_copy_text(
         f"Closing the loop here {target}. "
         "If a full 2M monthly package is bigger than what you want to test right now, we offer a one-time Test "
-        "tier: 500K guaranteed views over 30 days for $1,500 (50-60% Tier-1 audience). If we ever fall short, we "
+        "tier: 500K guaranteed Tier-1 views over 30 days for $1,500. If we ever fall short, we "
         "over-deliver free first and refund proportionally for any missed views.\n\n"
         "If organic distribution isn't a focus right now, I'll leave it here. Wishing your team a great quarter."
     )

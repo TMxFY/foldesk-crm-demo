@@ -33,7 +33,7 @@ def test_ru_formal_vy_rejects_ty_and_allows_valid_cyrillic_words() -> None:
         assert "ты" in reason
 
     for good in (
-        "Привет, Иван! Заметили активную рекламу вашего бренда. Вы уже тестировали органику с гарантией 2M просмотров в месяц, 50-60% Tier-1 аудитории?",
+        "Привет, Иван! Заметили активную рекламу вашего бренда. Вы уже тестировали органику с гарантией 2M Tier-1 просмотров в месяц?",
         "Привет! Вы получаете открытый дашборд, высокий охват, тысячи переходов и оплату за просмотры. Интересно посмотреть на кейсах?",
     ):
         ok, reason = validate_ru_formal_vy(good)
@@ -43,14 +43,14 @@ def test_ru_formal_vy_rejects_ty_and_allows_valid_cyrillic_words() -> None:
 def test_v3_step1_validator_enforces_all_softugc_v3_rules() -> None:
     good_en = (
         "Hey Sam, noticed HydraFuel has 4 active ads in Meta Ad Library. "
-        "We layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across our own TikTok/Reels/Shorts "
+        "We layer 2M+ guaranteed Tier-1 organic views/mo across our own TikTok/Reels/Shorts "
         "network with no filming needed, so your Meta Pixel retargeting closes extra warm traffic. Worth seeing how this plugs in?"
     )
     assert validate_v3_step1(good_en, lang="en") == (True, "")
 
     good_ru = (
         "Привет, Иван! Заметили, что у ФинТех есть Meta Pixel и активный трафик. "
-        "Мы накладываем 2M+ гарантированных органических просмотров в месяц (50-60% Tier-1 аудитории) "
+        "Мы накладываем 2M+ гарантированных органических Tier-1 просмотров в месяц "
         "на нашей сетке TikTok/Reels/Shorts без съёмок, чтобы ваш Meta Pixel дожимал тёплый трафик. Интересно посмотреть?"
     )
     assert validate_v3_step1(good_ru, lang="ru") == (True, "")
@@ -62,12 +62,19 @@ def test_v3_step1_validator_enforces_all_softugc_v3_rules() -> None:
         ("em dash", good_en.replace(",", " —", 1)),
         ("fake flattery", "Hey Sam, love how HydraFuel looks! " + good_en[9:]),
         ("thin organic", "Hey Sam, your organic looks thin at HydraFuel. " + good_en[9:]),
-        ("50%+ US", good_en.replace("50-60% Tier-1", "50%+ US")),
+        ("50%+ US", good_en.replace("Tier-1 organic views/mo", "views/mo (50%+ US)")),
+        ("50-60% split", good_en.replace("Tier-1 organic views/mo", "views/mo (50-60% Tier-1)")),
         ("legacy 183.5M", good_en.replace("2M+", "183.5M")),
     ]
     for label, txt in bad_cases:
         ok, _ = validate_v3_step1(txt, lang="en")
         assert ok is False, f"Expected failure for {label}: {txt}"
+
+    ok_ru_pct, _ = validate_v3_step1(
+        good_ru.replace("Tier-1 просмотров в месяц", "просмотров в месяц (50-60% Tier-1)"),
+        lang="ru",
+    )
+    assert ok_ru_pct is False
 
 
 def test_fallbacks_and_step2_step3_across_branches_a_b_c_en_ru() -> None:
@@ -103,8 +110,11 @@ def test_fallbacks_and_step2_step3_across_branches_a_b_c_en_ru() -> None:
             seq = generate_v3_sequence_for_lead(lead, lang=lang, use_llm=False)  # type: ignore[arg-type]
             assert seq["branch"] == br
             assert validate_v3_step1(seq["step1_text"], lang=lang) == (True, "")  # type: ignore[arg-type]
-            assert "50-60% Tier-1" in seq["step1_text"]
-            assert "50-60% Tier-1" in seq["step2_text"]
+            assert "Tier-1" in seq["step1_text"]
+            assert "Tier-1" in seq["step2_text"]
+            assert "50-60%" not in seq["step1_text"]
+            assert "50-60%" not in seq["step2_text"]
+            assert "50-60%" not in seq["step3_text"]
             assert "XPLabs" in seq["step2_text"]
             assert "$1,500" in seq["step3_text"] and "500K" in seq["step3_text"] and "30" in seq["step3_text"]
             if lang == "ru":
@@ -323,7 +333,7 @@ def test_validate_v3_step1_rejects_ru_refund_and_free_demo() -> None:
     clean_ru = (
         "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
         "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц "
-        "с 50-60% Tier-1 аудитории поверх ваших связок без съёмок и клипперов. "
+        "с Tier-1 аудиторией поверх ваших связок без съёмок и клипперов. "
         "Показать, как это встраивается в вашу воронку?"
     )
     ok_clean, reason_clean = validate_v3_step1(clean_ru, lang="ru")

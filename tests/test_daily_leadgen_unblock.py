@@ -1339,7 +1339,7 @@ def test_tim_sync_personalize_llm_lang_validation_retry_fallback_and_mcp_push(
             return (
                 "Hey Elena, saw your note in CMO Chat about testing Reels hooks for PulseNote AI. "
                 "Turning automated meeting notes into short organic demos fits Reels well. "
-                "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+                "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo with zero shoots. "
                 "Worth seeing how this plugs into PulseNote?",
                 "test-model",
             )
@@ -1349,13 +1349,13 @@ def test_tim_sync_personalize_llm_lang_validation_retry_fallback_and_mcp_push(
                 # Wrong language (EN) for a .su RU lead -> must be rejected and retried!
                 return (
                     "Hey Sergey, saw MarketBoost in CMO Chat and your notes on scaling ecommerce stores. "
-                    "SoftUGC layers 2M+ guaranteed organic views/mo (50-60% Tier-1 audience). Worth seeing how this plugs in?",
+                    "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience). Worth seeing how this plugs in?",
                     "test-model",
                 )
             assert "Language mismatch" in messages[-1]["content"]
             return (
                 "Привет, Сергей! Видим ваш проект в чате CMO Chat и изучили MarketBoost с аналитикой карточек маркетплейсов. "
-                "В SoftUGC даем 2M+ гарантированных органических просмотров в месяц (50-60% Tier-1 аудитории) на нашей сетке без съемок. "
+                "В SoftUGC даем 2M+ гарантированных органических просмотров в месяц (Tier-1 аудитории) на нашей сетке без съемок. "
                 "Показать, как это встраивается в воронку?",
                 "test-model",
             )
@@ -1369,7 +1369,7 @@ def test_tim_sync_personalize_llm_lang_validation_retry_fallback_and_mcp_push(
                 return "Too short {{broken}} -- draft", "test-model"
             return (
                 "Hey Anton, saw your request in Solo Founders for UGC short-form reels and your Anton Builder Channel on B2B workflows. "
-                "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across our owned account network with zero shoots. "
+                "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) across our owned account network with zero shoots. "
                 "Worth seeing how this plugs into your workflow app?",
                 "test-model",
             )
@@ -1562,13 +1562,13 @@ def test_tim_sync_dead_url_field_redaction_and_username_stubs(tmp_path: Path) ->
             # Cite the dead domain from `url` on attempt 1 -> must trigger rejection & retry!
             return (
                 "Hey Alex, saw your post in Solo Founders and checked deadonlyinurl.io for your mobile app. "
-                "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. Worth a look?",
+                "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Worth a look?",
                 "test-model",
             )
         assert "deadonlyinurl.io" in messages[-1]["content"]
         return (
             "Hey Alex, saw your request in Solo Founders for UGC short-form reels for your consumer mobile app. "
-            "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across owned TikTok/Reels/Shorts with zero shoots. "
+            "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) across owned TikTok/Reels/Shorts with zero shoots. "
             "Worth seeing how this plugs into your app?",
             "test-model",
         )
@@ -1590,7 +1590,7 @@ def test_tim_sync_dead_url_field_redaction_and_username_stubs(tmp_path: Path) ->
 
     ok_dead, reason_dead = tim_sync.validate_personalized_step1(
         "Hey Alex, saw deadonlyinurl.io in Solo Founders and your mobile app growth push. "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. Worth a look?",
+        "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Worth a look?",
         "en",
         forbidden_domains=tim_sync._dead_site_domains(rescued),
     )
@@ -1609,7 +1609,7 @@ def test_tim_sync_dead_url_field_redaction_and_username_stubs(tmp_path: Path) ->
 def test_tim_sync_rejects_truncated_output_and_passes_high_max_tokens() -> None:
     truncated_msg = (
         "Hey Madi, saw your post in Founders Chat about consumer app growth. "
-        "We layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) and would love to show"
+        "We layer 2M+ guaranteed organic views/mo (Tier-1 audience) and would love to show"
     )
     assert len(truncated_msg) >= 110
     ok_trunc, reason_trunc = tim_sync.validate_personalized_step1(truncated_msg, "en")
@@ -1618,7 +1618,7 @@ def test_tim_sync_rejects_truncated_output_and_passes_high_max_tokens() -> None:
 
     quoted_valid = (
         'Hey Madi, saw your post in Founders Chat about consumer app growth. '
-        'At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across owned accounts. '
+        'At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) across owned accounts. '
         '"Worth seeing how this plugs in?"'
     )
     ok_quoted, reason_quoted = tim_sync.validate_personalized_step1(quoted_valid, "en")
@@ -1645,7 +1645,7 @@ def test_tim_sync_rejects_truncated_output_and_passes_high_max_tokens() -> None:
         assert ".?!" in messages[-1]["content"]
         return (
             "Hey Madi, saw your note in Founders Chat about scaling your consumer app. "
-            "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across owned accounts with zero shoots. "
+            "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) across owned accounts with zero shoots. "
             "Worth seeing how this plugs in?",
             "gemini-test",
         )
@@ -1804,7 +1804,7 @@ def test_tim_sync_normalize_greeting_name_and_context_fields() -> None:
 def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> None:
     no_greeting_en = (
         "Saw your post in Solo Founders about scaling your consumer app. "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+        "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
         "Worth seeing how this plugs in?"
     )
     ok_ng, reason_ng = tim_sync.validate_personalized_step1(no_greeting_en, "en")
@@ -1813,7 +1813,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 
     heywood_en = (
         "Heywood looks like a strong SaaS product in Solo Founders. "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+        "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
         "Worth seeing how this plugs in?"
     )
     ok_hw, reason_hw = tim_sync.validate_personalized_step1(heywood_en, "en")
@@ -1822,7 +1822,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 
     no_greeting_ru = (
         "Изучили ваш профиль в чате CMO Chat и ваш проект в нише ecom. "
-        "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (50-60% Tier-1 аудитории) на своей сетке без съемок. "
+        "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке без съемок. "
         "Показать, как это встраивается в воронку?"
     )
     ok_ng_ru, reason_ng_ru = tim_sync.validate_personalized_step1(no_greeting_ru, "ru")
@@ -1831,7 +1831,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 
     latin_caps_ru = (
         "KATRIN, привет! Изучили ваш профиль в чате CMO Chat и ваш бренд. "
-        "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (50-60% Tier-1 аудитории) на своей сетке. "
+        "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. "
         "Показать кейсы?"
     )
     ok_lat_ru, reason_lat_ru = tim_sync.validate_personalized_step1(latin_caps_ru, "ru")
@@ -1840,7 +1840,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 
     all_caps_cyr_ru = (
         "ЕКАТЕРИНА, привет! Изучили ваш профиль в чате CMO Chat и ваш бренд. "
-        "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (50-60% Tier-1 аудитории) на своей сетке. "
+        "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. "
         "Показать кейсы?"
     )
     ok_caps_ru, reason_caps_ru = tim_sync.validate_personalized_step1(all_caps_cyr_ru, "ru")
@@ -1849,7 +1849,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 
     all_caps_en = (
         "Hey NOUFAL, saw your post in Solo Founders about your consumer app launch. "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+        "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
         "Worth seeing how this plugs in?"
     )
     ok_caps_en, reason_caps_en = tim_sync.validate_personalized_step1(all_caps_en, "en")
@@ -1858,7 +1858,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
 
     body_acronyms_ok = (
         "Hey, saw your post in SAAS Founders about improving ROAS for your consumer app. "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+        "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
         "Worth seeing how this plugs in?"
     )
     assert tim_sync.validate_personalized_step1(body_acronyms_ok, "en") == (True, "")
@@ -1872,7 +1872,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
         assert "ALL CAPS" in messages[-1]["content"]
         return (
             "Екатерина, привет! Изучили ваш профиль в чате CMO Chat и ваш бренд. "
-            "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (50-60% Tier-1 аудитории) на своей сетке. "
+            "Мы в SoftUGC даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. "
             "Показать кейсы?",
             "test-model",
         )
@@ -1902,7 +1902,7 @@ def test_tim_sync_validates_opening_greeting_and_all_caps_name_with_retry() -> N
         assert "Hey <Name>," in messages[-1]["content"]
         return (
             "Hey Noufal, saw your post in Solo Founders about scaling your consumer app. "
-            "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+            "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
             "Worth seeing how this plugs in?",
             "test-model",
         )
@@ -1928,8 +1928,8 @@ def test_tim_sync_greeting_and_all_caps_regressions_with_fallback(
 ) -> None:
     # 1) Greeting check must reject "hi-" / "hi " inside non-greeting openers
     for bad_en in (
-        "Saw your hi-intent post in Founders about scaling mobile apps with SoftUGC (50-60% Tier-1). Worth seeing how this plugs in?",
-        "Saw your hi tech app launch in Founders and how fast you ship organic growth with SoftUGC (50-60% Tier-1). Worth a look?",
+        "Saw your hi-intent post in Founders about scaling mobile apps with SoftUGC (Tier-1). Worth seeing how this plugs in?",
+        "Saw your hi tech app launch in Founders and how fast you ship organic growth with SoftUGC (Tier-1). Worth a look?",
     ):
         assert tim_sync._has_natural_greeting(bad_en, "en") is False
         ok_bad, reason_bad = tim_sync.validate_personalized_step1(bad_en, "en")
@@ -1945,8 +1945,8 @@ def test_tim_sync_greeting_and_all_caps_regressions_with_fallback(
 
     # Valid EN messages with uppercase brand names on line 2 or after verb pass validator
     for ok_msg in (
-        "Hey,\n\nSaw FMCPAY. You are scaling fast in Founders Chat, and at SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1). Worth a look?",
-        "Hey, saw FMCPAY. Scaling crypto fast takes fresh creative; at SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1). Worth a look?",
+        "Hey,\n\nSaw FMCPAY. You are scaling fast in Founders Chat, and at SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1). Worth a look?",
+        "Hey, saw FMCPAY. Scaling crypto fast takes fresh creative; at SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1). Worth a look?",
     ):
         assert tim_sync.validate_personalized_step1(ok_msg, "en") == (True, "")
 
@@ -2054,7 +2054,7 @@ def test_tim_sync_greeting_names_resolution_prompts_validation_and_fallback(
     # 3) validate_personalized_step1 rejects Latin RU greetings and non-person EN greetings
     ru_body = (
         "Изучили ваш проект в чате CMO Chat и нишу продукта. "
-        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (50-60% Tier-1 аудитории) на своей сетке без съемок. "
+        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке без съемок. "
         "Показать кейсы?"
     )
     for bad_ru in (
@@ -2069,7 +2069,7 @@ def test_tim_sync_greeting_names_resolution_prompts_validation_and_fallback(
 
     en_body = (
         "saw your post in Founders Chat about scaling your consumer app. "
-        "At SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. "
+        "At SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
         "Worth seeing how this plugs in?"
     )
     for bad_en in (
@@ -2087,7 +2087,7 @@ def test_tim_sync_greeting_names_resolution_prompts_validation_and_fallback(
     assert tim_sync.validate_personalized_step1(f"Hey Zayd, {en_body}", "en") == (True, "")
     assert tim_sync.validate_personalized_step1(
         "Hey,\n\nSaw FMCPAY. Scaling crypto fast takes fresh creative; "
-        "at SoftUGC we layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) with zero shoots. Worth a look?",
+        "at SoftUGC we layer 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Worth a look?",
         "en",
     ) == (True, "")
 
