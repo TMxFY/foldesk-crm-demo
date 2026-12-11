@@ -7875,6 +7875,17 @@ async def run_campaign_batch(
                     conn.commit()
                     continue
                 # Guard 3a: Anti-duplicate across campaign_recipients (username, real telegram_user_id, lead_id, or normalized phone)
+                rec_extra = _extract_extra_fields(rec)
+                _allow_reengage_flag = (
+                    str(rec_extra.get("allow_reengage_unread") or "").strip().lower()
+                    in ("1", "true", "yes")
+                )
+                allow_reengage_cid = (
+                    (safe_int(rec_extra.get("allow_reengage_from_campaign_id"), 0) or 0)
+                    if _allow_reengage_flag
+                    else 0
+                )
+                reengage_unlocked_at = str(rec_extra.get("reengage_unlocked_at") or "").strip()
                 has_already_contacted_dup = False
                 norm_rec_phone_digits = re.sub(r"\D+", "", clean_rec_phone)
                 if dedup_scope_cids and (
@@ -7886,7 +7897,7 @@ async def run_campaign_batch(
                     ph_scope = ",".join("?" for _ in dedup_scope_cids)
                     cand_rows = conn.execute(
                         f"""
-                        SELECT id, username, phone, telegram_user_id, lead_id
+                        SELECT id, campaign_id, status, username, phone, telegram_user_id, lead_id
                         FROM campaign_recipients
                         WHERE id != ?
                           AND campaign_id IN ({ph_scope})
@@ -7916,6 +7927,12 @@ async def run_campaign_batch(
                             or (real_rec_peer_id is not None and other_real_tid == real_rec_peer_id)
                             or (rec_lead_id is not None and other_lid == rec_lead_id)
                         ):
+                            if (
+                                allow_reengage_cid > 0
+                                and int(crow["campaign_id"] or 0) == allow_reengage_cid
+                                and str(crow["status"] or "").strip().lower() != "replied"
+                            ):
+                                continue
                             has_already_contacted_dup = True
                             break
                 if has_already_contacted_dup:
@@ -7941,6 +7958,7 @@ async def run_campaign_batch(
                         FROM dialogs d
                         JOIN messages m ON m.dialog_id = d.id
                         WHERE m.direction = 'out'
+                          AND m.deleted_at IS NULL
                           AND (
                               (? != '' AND lower(trim(coalesce(d.username, ''), '@')) = lower(?))
                               OR (? != '' AND d.peer_id = ?)
@@ -7959,21 +7977,29 @@ async def run_campaign_batch(
                     ).fetchall()
                     camp_low = str(camp.get("name") or "").lower()
                     is_vac_camp = "ваканс" in camp_low or "vacanc" in camp_low
-                    dup_msg = next(
-                        (
-                            m
-                            for m in cand_msgs
-                            if str(m["text"] or "").strip() == stripped_rendered
-                            or (
-                                not is_vac_camp
-                                and any(
-                                    marker in str(m["text"] or "").lower()
-                                    for marker in ("softugc", "183.5m", "creatoros", "revshare or cpa")
-                                )
-                            )
-                        ),
-                        None,
-                    )
+
+                    def _is_guard3b_dup_msg(msg_row) -> bool:
+                        txt = str(msg_row["text"] or "").strip()
+                        if txt == stripped_rendered:
+                            return True
+                        if is_vac_camp:
+                            return False
+                        if not any(
+                            marker in txt.lower()
+                            for marker in ("softugc", "183.5m", "creatoros", "revshare or cpa")
+                        ):
+                            return False
+                        m_sent_at = str(msg_row["sent_at"] or "").strip()
+                        if (
+                            allow_reengage_cid > 0
+                            and reengage_unlocked_at
+                            and m_sent_at
+                            and m_sent_at < reengage_unlocked_at
+                        ):
+                            return False
+                        return True
+
+                    dup_msg = next((m for m in cand_msgs if _is_guard3b_dup_msg(m)), None)
                     if dup_msg is not None:
                         dup_acc = (
                             int(dup_msg["account_id"])
