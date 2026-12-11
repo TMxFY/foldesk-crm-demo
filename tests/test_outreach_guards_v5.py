@@ -1575,3 +1575,414 @@ def test_cloud_persistence_blocks_regressed_restore_and_unleased_background_back
     check_conn.close()
     assert steps_after == [3, 3]
 
+
+# ---------------------------------------------------------------------------
+# 14) Re-engage unread #5 cohort: Guard 3a/3b bypass & cleanup_and_unlock tests
+# ---------------------------------------------------------------------------
+def test_v5_reengage_unread_bypasses_guard3a_only_for_allowed_unreplied_campaign(tmp_path):
+    conn = connect(tmp_path / "reengage_guard3a.db")
+    init_db(conn)
+    _seed_two_accounts(conn)
+
+    # Campaign ID 5 (prior old base) and Campaign ID 22 (recent B2B)
+    now = "2026-12-11T12:00:00"
+    conn.execute(
+        "INSERT INTO campaigns (id, name, account_id, account_ids_json, daily_limit, status, created_at, updated_at) "
+        "VALUES (5, 'SoftUGC — База Все2', 21, '[21]', 40, 'paused', ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO campaigns (id, name, account_id, account_ids_json, daily_limit, status, created_at, updated_at) "
+        "VALUES (22, 'Whales EN — TG', 21, '[21]', 40, 'paused', ?, ?)",
+        (now, now),
+    )
+    conn.execute(
+        "INSERT INTO campaigns (id, name, account_id, account_ids_json, daily_limit, status, created_at, updated_at) "
+        "VALUES (27, 'SoftUGC — Реанимация EN (TG)', 21, '[21, 31]', 80, 'running', ?, ?)",
+        (now, now),
+    )
+    conn.executemany(
+        "INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at) VALUES (27, ?, ?, ?, ?)",
+        [(1, 0, "{step1_text}", now), (2, 72, "Following up.", now)],
+    )
+
+    pitch_ok = (
+        f"Hey,\n\nSaw CleanCo. Scaling content is slow.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+    pitch_replied = (
+        f"Hey,\n\nSaw ReplyCo. Paid ads get pricey.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+    pitch_c22 = (
+        f"Hey,\n\nSaw RecentCo. Creative fatigue hits fast.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+
+    # Prior #5 completed (unread/unreplied) -> allowed for @clean_co
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, step1_text,
+            current_step, status, last_sent_at, created_at, updated_at
+        ) VALUES (5, 501001, 'clean_co', 'Clean', 'CleanCo', ?, 1, 'completed', '2026-09-20T10:00:00', ?, ?)
+        """,
+        (pitch_ok, now, now),
+    )
+    # Prior #5 replied -> MUST STILL BE BLOCKED
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, step1_text,
+            current_step, status, last_sent_at, created_at, updated_at
+        ) VALUES (5, 501002, 'replied_co', 'Replied', 'ReplyCo', ?, 1, 'replied', '2026-09-20T10:00:00', ?, ?)
+        """,
+        (pitch_replied, now, now),
+    )
+    # Prior #5 completed AND #22 completed -> MUST STILL BE BLOCKED (touched in #22)
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, step1_text,
+            current_step, status, last_sent_at, created_at, updated_at
+        ) VALUES (?, 501003, 'recent_co', 'Recent', 'RecentCo', ?, 1, 'completed', ?, ?, ?)
+        """,
+        [
+            (5, pitch_c22, "2026-09-20T10:00:00", now, now),
+            (22, pitch_c22, "2026-12-05T10:00:00", now, now),
+        ],
+    )
+
+    unlock_extra = json.dumps(
+        {
+            "allow_reengage_unread": True,
+            "allow_reengage_from_campaign_id": 5,
+            "reengage_unlocked_at": "2026-12-11T11:00:00",
+        }
+    )
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, step1_text,
+            current_step, status, extra_json, created_at, updated_at
+        ) VALUES (27, ?, ?, ?, ?, ?, 0, 'pending', ?, ?, ?)
+        """,
+        [
+            (501001, "clean_co", "Clean", "CleanCo", pitch_ok, unlock_extra, now, now),
+            (501002, "replied_co", "Replied", "ReplyCo", pitch_replied, unlock_extra, now, now),
+            (501003, "recent_co", "Recent", "RecentCo", pitch_c22, unlock_extra, now, now),
+        ],
+    )
+    conn.commit()
+
+    gw = RecordingGateway()
+    res = asyncio.run(run_campaign_batch(conn, 27, gateway=gw, max_send=10))
+    assert res["sent"] == 1
+    assert len(gw.sent) == 1
+    assert "CleanCo" in gw.sent[0]["text"]
+
+    rows = {
+        r["username"]: dict(r)
+        for r in conn.execute(
+            "SELECT username, status, current_step, error_text FROM campaign_recipients WHERE campaign_id = 27"
+        ).fetchall()
+    }
+    assert rows["clean_co"]["status"] == "in_progress"
+    assert rows["clean_co"]["current_step"] == 1
+    assert rows["clean_co"]["error_text"] is None
+
+    assert rows["replied_co"]["status"] == "completed"
+    assert rows["replied_co"]["current_step"] == 0
+    assert rows["replied_co"]["error_text"] == "Пропущен дубль: контакт уже получал аутрич"
+
+    assert rows["recent_co"]["status"] == "completed"
+    assert rows["recent_co"]["current_step"] == 0
+    assert rows["recent_co"]["error_text"] == "Пропущен дубль: контакт уже получал аутрич"
+
+
+def test_v5_guard3b_ignores_soft_deleted_and_pre_unlock_legacy_msgs_only(tmp_path):
+    conn = connect(tmp_path / "reengage_guard3b.db")
+    init_db(conn)
+    _seed_two_accounts(conn)
+
+    now = "2026-12-11T12:00:00"
+    conn.execute(
+        "INSERT INTO campaigns (id, name, account_id, account_ids_json, daily_limit, status, created_at, updated_at) "
+        "VALUES (27, 'SoftUGC — Реанимация EN (TG)', 21, '[21, 31]', 80, 'running', ?, ?)",
+        (now, now),
+    )
+    conn.executemany(
+        "INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at) VALUES (27, ?, ?, ?, ?)",
+        [(1, 0, "{step1_text}", now), (2, 72, "Following up.", now)],
+    )
+
+    pitch_deleted = (
+        f"Hey,\n\nSaw SoftDel. Old message deleted.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+    pitch_frozen = (
+        f"Hey,\n\nSaw FrozenLegacy. Old frozen message kept in DB.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+    pitch_exact = (
+        f"Hey,\n\nSaw ExactDup. Exact new pitch already sent.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+    pitch_post_unlock = (
+        f"Hey,\n\nSaw PostUnlock. Post-unlock SoftUGC already sent.\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    )
+
+    # 1) Soft-deleted message -> ignored by Guard 3b
+    dlg1 = _seed_prior_outgoing_msg(
+        conn, account_id=21, peer_id=601001, username="soft_del_user", text=pitch_deleted, sent_at="2026-09-15T10:00:00"
+    )
+    conn.execute("UPDATE messages SET deleted_at = ?, deleted_by = 'reengage_cleanup' WHERE dialog_id = ?", (now, dlg1))
+
+    # 2) Frozen pre-unlock legacy message (different text, contains 'softugc') -> ignored before reengage_unlocked_at
+    _seed_prior_outgoing_msg(
+        conn,
+        account_id=31,
+        peer_id=601002,
+        username="frozen_leg_user",
+        text="Hello! Old SoftUGC outreach from September.",
+        sent_at="2026-09-15T10:00:00",
+    )
+
+    # 3) Pre-unlock message with EXACT same stripped_rendered text -> STILL BLOCKED
+    _seed_prior_outgoing_msg(
+        conn,
+        account_id=31,
+        peer_id=601003,
+        username="exact_dup_user",
+        text=f"  {pitch_exact}  ",
+        sent_at="2026-09-15T10:00:00",
+    )
+
+    # 4) Post-unlock legacy marker message -> STILL BLOCKED
+    _seed_prior_outgoing_msg(
+        conn,
+        account_id=31,
+        peer_id=601004,
+        username="post_unlock_user",
+        text="Hey! Quick follow up on SoftUGC today.",
+        sent_at="2026-12-11T11:30:00",
+    )
+
+    unlock_extra = json.dumps(
+        {
+            "allow_reengage_unread": True,
+            "allow_reengage_from_campaign_id": 5,
+            "reengage_unlocked_at": "2026-12-11T11:00:00",
+        }
+    )
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, step1_text,
+            current_step, status, extra_json, created_at, updated_at
+        ) VALUES (27, ?, ?, 'Founder', ?, ?, 0, 'pending', ?, ?, ?)
+        """,
+        [
+            (601001, "soft_del_user", "SoftDel", pitch_deleted, "", now, now),
+            (601002, "frozen_leg_user", "FrozenLegacy", pitch_frozen, unlock_extra, now, now),
+            (601003, "exact_dup_user", "ExactDup", pitch_exact, unlock_extra, now, now),
+            (601004, "post_unlock_user", "PostUnlock", pitch_post_unlock, unlock_extra, now, now),
+        ],
+    )
+    conn.commit()
+
+    gw = RecordingGateway()
+    res = asyncio.run(run_campaign_batch(conn, 27, gateway=gw, max_send=10))
+    assert res["sent"] == 2
+    sent_texts = [item["text"] for item in gw.sent]
+    assert any("SoftDel" in t for t in sent_texts)
+    assert any("FrozenLegacy" in t for t in sent_texts)
+    assert not any("ExactDup" in t for t in sent_texts)
+    assert not any("PostUnlock" in t for t in sent_texts)
+
+    rows = {
+        r["username"]: dict(r)
+        for r in conn.execute(
+            "SELECT username, status, current_step, sent_account_id FROM campaign_recipients WHERE campaign_id = 27"
+        ).fetchall()
+    }
+    assert rows["soft_del_user"]["current_step"] == 1
+    assert rows["frozen_leg_user"]["current_step"] == 1
+    # Guard 3b synced exact_dup_user and post_unlock_user without sending
+    assert rows["exact_dup_user"]["status"] == "in_progress"
+    assert rows["exact_dup_user"]["sent_account_id"] == 31
+    assert rows["post_unlock_user"]["status"] == "in_progress"
+    assert rows["post_unlock_user"]["sent_account_id"] == 31
+
+
+def test_select_unread_reengage_candidates_and_cleanup_apply(tmp_path):
+    from leadgen.reengage_cleanup_and_unlock import (
+        run_cleanup_and_unlock,
+        select_unread_reengage_candidates,
+    )
+
+    conn = connect(tmp_path / "reengage_cohort.db")
+    init_db(conn)
+    dlg_cols = {r[1] for r in conn.execute("PRAGMA table_info(dialogs)").fetchall()}
+    if "read_outbox_max_id" not in dlg_cols:
+        conn.execute("ALTER TABLE dialogs ADD COLUMN read_outbox_max_id INTEGER DEFAULT 0")
+    cr_cols = {r[1] for r in conn.execute("PRAGMA table_info(campaign_recipients)").fetchall()}
+    if "read_at" not in cr_cols:
+        conn.execute("ALTER TABLE campaign_recipients ADD COLUMN read_at TEXT")
+    now = "2026-12-11T12:00:00"
+    conn.executemany(
+        """
+        INSERT INTO accounts (
+            id, phone, session_path, status, health, access_scope, provider,
+            session_string, telegram_username, telegram_name,
+            daily_limit, sent_today, sent_date, created_at, updated_at
+        ) VALUES (?, ?, ?, 'connected', ?, 'workspace', 'telegram', 'dummy_ss', ?, 'Acc', 20, 0, '2026-12-11', ?, ?)
+        """,
+        [
+            (27, "+10000000027", "data/sessions/27.session", "active", "acc27", now, now),
+            (32, "+10000000032", "data/sessions/32.session", "frozen", "acc32", now, now),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO campaigns (id, name, account_id, account_ids_json, daily_limit, status, created_at, updated_at) "
+        "VALUES (?, ?, 27, '[27]', 40, 'paused', ?, ?)",
+        [
+            (5, "SoftUGC — База Все2", now, now),
+            (22, "Whales EN — TG", now, now),
+            (27, "SoftUGC — Реанимация EN (TG)", now, now),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at) VALUES (27, ?, ?, ?, ?)",
+        [(1, 0, "{step1_text}", now), (2, 72, "Following up.", now)],
+    )
+
+    # Prior CRs in #5 and #22
+    # 1. u_active_unread: in #5 only, unread dialog on active acc 27 -> INCLUDED
+    # 2. u_frozen_unread: in #5 only, dialog on frozen acc 32 -> INCLUDED
+    # 3. u_live_read: in #5 only, unread in DB, but live TG says read -> live_read_skip
+    # 4. u_live_replied: in #5 only, unread in DB, but live TG says replied -> live_replied_skip
+    # 5. u_read_ro: in #5 only, dialog read_outbox_max_id=50 -> EXCLUDED (db_read)
+    # 6. u_replied_in_msg: in #5 only, incoming message in messages -> EXCLUDED (db_replied)
+    # 7. u_c22: in #5 AND #22 -> EXCLUDED (other_prior_campaign)
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, username, name, company, step1_text, current_step, status,
+            sent_account_id, last_sent_at, created_at, updated_at
+        ) VALUES (?, ?, 'Name', 'Co', 'old pitch', 1, 'completed', ?, '2026-09-20T10:00:00', ?, ?)
+        """,
+        [
+            (5, "u_active_unread", 27, now, now),
+            (5, "u_frozen_unread", 32, now, now),
+            (5, "u_live_read", 27, now, now),
+            (5, "u_live_replied", 27, now, now),
+            (5, "u_read_ro", 27, now, now),
+            (5, "u_replied_in_msg", 27, now, now),
+            (5, "u_c22", 27, now, now),
+            (22, "u_c22", 27, now, now),
+        ],
+    )
+
+    # Dialogs
+    conn.executemany(
+        """
+        INSERT INTO dialogs (
+            id, account_id, peer_type, peer_id, username, title,
+            last_from_peer, read_outbox_max_id, last_message_at, last_message_preview, created_at, updated_at
+        ) VALUES (?, ?, 'user', ?, ?, ?, 0, ?, '2026-09-20T10:00:00', 'Hello', ?, ?)
+        """,
+        [
+            (1, 27, 701, "u_active_unread", "u_active_unread", 0, now, now),
+            (2, 32, 702, "u_frozen_unread", "u_frozen_unread", 0, now, now),
+            (3, 27, 703, "u_read_ro", "u_read_ro", 50, now, now),
+            (4, 27, 704, "u_replied_in_msg", "u_replied_in_msg", 0, now, now),
+        ],
+    )
+    conn.executemany(
+        """
+        INSERT INTO messages (
+            dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, '2026-09-20T10:00:00', ?, ?)
+        """,
+        [
+            (1, 10, "out", "old msg", now, now),
+            (2, 20, "out", "old msg frozen", now, now),
+            (4, 40, "out", "old msg", now, now),
+            (4, 41, "in", "Sure send deck", now, now),
+        ],
+    )
+
+    # #27 skipped rows
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, username, name, company, step1_text, current_step, status, error_text, created_at, updated_at
+        ) VALUES (27, ?, 'Name', ?, 'Hey, new SoftUGC v3 pitch', 0, 'completed', 'Пропущен дубль: контакт уже получал аутрич', ?, ?)
+        """,
+        [
+            ("u_active_unread", "ActiveCo", now, now),
+            ("u_frozen_unread", "FrozenCo", now, now),
+            ("u_live_read", "LiveReadCo", now, now),
+            ("u_live_replied", "LiveReplyCo", now, now),
+            ("u_read_ro", "ReadCo", now, now),
+            ("u_replied_in_msg", "ReplyCo", now, now),
+            ("u_c22", "C22Co", now, now),
+        ],
+    )
+    conn.commit()
+
+    sel = select_unread_reengage_candidates(conn, campaign_id=27, prior_campaign_id=5)
+    assert sel["total_skipped_in_campaign"] == 7
+    assert sel["selected_count"] == 4
+    assert {c["username"] for c in sel["candidates"]} == {
+        "u_active_unread",
+        "u_frozen_unread",
+        "u_live_read",
+        "u_live_replied",
+    }
+    assert sel["excluded_reasons"]["db_read"] == 1
+    assert sel["excluded_reasons"]["db_replied"] == 1
+    assert sel["excluded_reasons"]["other_prior_campaign"] == 1
+
+    async def fake_inspect_delete(aid, cand, *, apply_mode, cutoff_date):
+        assert aid == 27
+        if cand["username"] == "u_active_unread":
+            return {"outcome": "deleted_and_unlock", "deleted_count": 2}
+        if cand["username"] == "u_live_read":
+            return {"outcome": "live_read_skip", "deleted_count": 0}
+        if cand["username"] == "u_live_replied":
+            return {"outcome": "live_replied_skip", "deleted_count": 0}
+        raise AssertionError(f"Unexpected candidate: {cand}")
+
+    rep = asyncio.run(
+        run_cleanup_and_unlock(
+            conn,
+            campaign_id=27,
+            prior_campaign_id=5,
+            apply_mode=True,
+            inspect_delete_fn=fake_inspect_delete,
+        )
+    )
+    assert rep["unlocked_count"] == 2
+    assert rep["tg_messages_deleted_total"] == 2
+    assert rep["db_messages_soft_deleted"] == 2
+    assert rep["outcome_counts"] == {
+        "deleted_and_unlock": 1,
+        "frozen_sender_new_chat_unlock": 1,
+        "live_read_skip": 1,
+        "live_replied_skip": 1,
+    }
+
+    # Verify DB messages soft-deleted and live-skip error_text recorded while staying completed
+    del_rows = conn.execute("SELECT dialog_id, deleted_by FROM messages WHERE direction = 'out' AND dialog_id IN (1, 2)").fetchall()
+    assert len(del_rows) == 2 and all(r["deleted_by"] == "reengage_cleanup" for r in del_rows)
+    skip_rows = {
+        r["username"]: dict(r)
+        for r in conn.execute("SELECT username, status, error_text FROM campaign_recipients WHERE campaign_id = 27").fetchall()
+    }
+    assert skip_rows["u_live_read"]["status"] == "completed"
+    assert "прочитал в TG" in skip_rows["u_live_read"]["error_text"]
+    assert skip_rows["u_live_replied"]["status"] == "completed"
+    assert "ответил в TG" in skip_rows["u_live_replied"]["error_text"]
+
+    gw = RecordingGateway()
+    send_res = asyncio.run(run_campaign_batch(conn, 27, gateway=gw, max_send=10))
+    assert send_res["sent"] == 2
+    assert len(gw.sent) == 2
+
+
