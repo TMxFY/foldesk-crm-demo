@@ -424,3 +424,44 @@ def test_route_lead_end_to_end() -> None:
         provider="whatsapp",
         target_campaign=CAMPAIGN_WHALES_EN_WA,
     )
+
+
+def test_route_lead_en_whale_respects_configured_b2b_target_and_blocks_legacy_baza() -> None:
+    en_whale_tg = {
+        "source": "meta_ads",
+        "username": "saas_ceo",
+        "company": "FlowStack",
+        "bio": "Founder @ FlowStack B2B SaaS",
+    }
+    routed_custom = route_lead(
+        en_whale_tg,
+        cfg={"b2b": {"target_campaign_tg": "SoftUGC — Реанимация EN (TG)"}},
+    )
+    assert routed_custom == LeadRoute(
+        language="en",
+        segment="whale",
+        provider="telegram",
+        target_campaign="SoftUGC — Реанимация EN (TG)",
+    )
+    assert (
+        route_lead(
+            en_whale_tg,
+            cfg={"b2b": {"target_campaign_tg": "SoftUGC — База Все2 (2 045 лидов)"}},
+        ).target_campaign
+        == CAMPAIGN_WHALES_EN_TG
+    )
+    assert route_lead(en_whale_tg).target_campaign == CAMPAIGN_WHALES_EN_TG
+
+    ru_whale_tg = {
+        "source": "meta_ads",
+        "username": "ru_saas_ceo",
+        "company": "СтартАпп",
+        "bio": "Основатель мобильного приложения для бизнеса",
+    }
+    assert (
+        route_lead(
+            ru_whale_tg,
+            cfg={"b2b": {"target_campaign_tg": "SoftUGC — Реанимация EN (TG)"}},
+        ).target_campaign
+        == CAMPAIGN_WHALES_RU_TG
+    )

@@ -550,7 +550,12 @@ def resolve_target_campaign(
     if seg == "whale":
         if prov == "whatsapp":
             return CAMPAIGN_WHALES_EN_WA
-        return CAMPAIGN_WHALES_RU_TG if lang == "ru" else CAMPAIGN_WHALES_EN_TG
+        if lang == "ru":
+            return CAMPAIGN_WHALES_RU_TG
+        configured = _cfg_nested_str(cfg, "b2b", "target_campaign_tg")
+        if configured and "база все2" not in configured.casefold():
+            return configured
+        return CAMPAIGN_WHALES_EN_TG
     if seg in {"vacancy", "client_reels"}:
         if lang == "ru":
             return CAMPAIGN_VACANCY_RU_WA if prov == "whatsapp" else CAMPAIGN_VACANCY_RU_TG

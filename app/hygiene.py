@@ -1419,6 +1419,8 @@ def _audit_per_campaign_leadgen_status(
             low_name = cname.lower()
             if "(wa)" in low_name or "whatsapp" in low_name:
                 raw_ch = "whatsapp"
+            elif "(tg)" in low_name or "telegram" in low_name:
+                raw_ch = "telegram"
             else:
                 wa_row = conn.execute(
                     """
