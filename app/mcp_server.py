@@ -3208,11 +3208,11 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
 
                 expected_copy_lang: str = (
                     "ru"
-                    if resolved_profile in ("vacancy_ru", "ru_expert", "whale_mass_ru", "agency_whitelabel_ru")
+                    if resolved_profile in ("vacancy_ru", "ru_expert", "whale_mass_ru", "agency_whitelabel_ru", "softugc_v3_ru")
                     else "ar"
                     if resolved_profile == "gcc_mena_ar"
                     else "en"
-                    if resolved_profile in ("whale_mass", "vacancy_en", "gcc_mena_en")
+                    if resolved_profile in ("whale_mass", "vacancy_en", "gcc_mena_en", "softugc_v3")
                     else (target_camp_lang if target_camp_lang in ("ru", "en", "ar") else effective_language)
                 )
                 seq = build_outreach_sequence(

@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Tests for SoftUGC v3 copy SSOT, RU formal 'vy' validator, Variant B bypass & prepare CLI."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from app.db import connect, init_db
+from app.leadgen_settings import DEFAULT_LEADGEN_CONFIG, get_leadgen_config, sync_leadgen_campaigns
+from app.outreach import _is_ab_stratified_campaign, _render_step_text
+from leadgen.outreach_copy import build_outreach_sequence, resolve_copy_profile
+from leadgen.softugc_v3_copy import (
+    build_v3_fallback_step1,
+    build_v3_step2,
+    build_v3_step3,
+    generate_v3_sequence_for_lead,
+    validate_ru_formal_vy,
+    validate_v3_step1,
+)
+from scripts import softugc_v3_prepare
+
+
+def test_ru_formal_vy_rejects_ty_and_allows_valid_cyrillic_words() -> None:
+    for bad in (
+        "Привет, Иван! Увидел твой проект и хочу подсказать идею?",
+        "Привет! Ты крутишь трафик на приложение сейчас?",
+        "Привет! Подскажи, как развиваешь бренд сейчас?",
+        "Привет! Можешь глянуть кейсы по органике?",
+        "Привет! Скинуть тебе подробности в чат?",
+    ):
+        ok, reason = validate_ru_formal_vy(bad)
+        assert ok is False, f"Expected informal 'ты' rejection for: {bad!r}"
+        assert "ты" in reason
+
+    for good in (
+        "Привет, Иван! Заметили активную рекламу вашего бренда. Вы уже тестировали органику с гарантией 2M просмотров в месяц, 50-60% Tier-1 аудитории?",
+        "Привет! Вы получаете открытый дашборд, высокий охват, тысячи переходов и оплату за просмотры. Интересно посмотреть на кейсах?",
+    ):
+        ok, reason = validate_ru_formal_vy(good)
+        assert ok is True, f"Unexpected false positive on {good!r}: {reason}"
+
+
+def test_v3_step1_validator_enforces_all_softugc_v3_rules() -> None:
+    good_en = (
+        "Hey Sam, noticed HydraFuel has 4 active ads in Meta Ad Library. "
+        "We layer 2M+ guaranteed organic views/mo (50-60% Tier-1 audience) across our own TikTok/Reels/Shorts "
+        "network with no filming needed, so your Meta Pixel retargeting closes extra warm traffic. Worth seeing how this plugs in?"
+    )
+    assert validate_v3_step1(good_en, lang="en") == (True, "")
+
+    good_ru = (
+        "Привет, Иван! Заметили, что у ФинТех есть Meta Pixel и активный трафик. "
+        "Мы накладываем 2M+ гарантированных органических просмотров в месяц (50-60% Tier-1 аудитории) "
+        "на нашей сетке TikTok/Reels/Shorts без съёмок, чтобы ваш Meta Pixel дожимал тёплый трафик. Интересно посмотреть?"
+    )
+    assert validate_v3_step1(good_ru, lang="ru") == (True, "")
+
+    bad_cases = [
+        ("refund in step1", good_en.replace("Worth seeing how this plugs in?", "Full refund if views miss?")),
+        ("3 demo reels", good_en.replace("Worth seeing how this plugs in?", "Want 3 demo reels for HydraFuel?")),
+        ("url leak", good_en + " https://softugc.com"),
+        ("em dash", good_en.replace(",", " —", 1)),
+        ("fake flattery", "Hey Sam, love how HydraFuel looks! " + good_en[9:]),
+        ("thin organic", "Hey Sam, your organic looks thin at HydraFuel. " + good_en[9:]),
+        ("50%+ US", good_en.replace("50-60% Tier-1", "50%+ US")),
+        ("legacy 183.5M", good_en.replace("2M+", "183.5M")),
+    ]
+    for label, txt in bad_cases:
+        ok, _ = validate_v3_step1(txt, lang="en")
+        assert ok is False, f"Expected failure for {label}: {txt}"
+
+
+def test_fallbacks_and_step2_step3_across_branches_a_b_c_en_ru() -> None:
+    dossier_a = {
+        "site": {"ok": True, "domain": "hydra.co", "hero_offer": "Zero sugar hydration"},
+        "pixels": {"meta_pixel": True},
+        "meta_ads": {"active_ads_count": 5, "ad_angles": ["Stay hydrated daily"]},
+        "app_store": {},
+        "branch": "A",
+    }
+    dossier_b = {
+        "site": {"ok": True, "domain": "fitpulse.app", "hero_offer": "AI workout coach"},
+        "pixels": {"meta_pixel": False},
+        "meta_ads": {"active_ads_count": 0, "ad_angles": []},
+        "app_store": {"app_name": "FitPulse AI", "rating_count": 310},
+        "branch": "B",
+    }
+    dossier_c = {
+        "site": {"ok": True, "domain": "lumina.ai", "hero_offer": "Automated sales notes"},
+        "pixels": {"meta_pixel": False},
+        "meta_ads": {"active_ads_count": 0, "ad_angles": []},
+        "app_store": {},
+        "branch": "C",
+    }
+
+    for lang in ("en", "ru"):
+        for br, dos in (("A", dossier_a), ("B", dossier_b), ("C", dossier_c)):
+            lead = {
+                "name": "Олег" if lang == "ru" else "Alex",
+                "company": "TestBrand",
+                "dossier": dos,
+            }
+            seq = generate_v3_sequence_for_lead(lead, lang=lang, use_llm=False)  # type: ignore[arg-type]
+            assert seq["branch"] == br
+            assert validate_v3_step1(seq["step1_text"], lang=lang) == (True, "")  # type: ignore[arg-type]
+            assert "50-60% Tier-1" in seq["step1_text"]
+            assert "50-60% Tier-1" in seq["step2_text"]
+            assert "XPLabs" in seq["step2_text"]
+            assert "$1,500" in seq["step3_text"] and "500K" in seq["step3_text"] and "30" in seq["step3_text"]
+            if lang == "ru":
+                assert validate_ru_formal_vy(seq["step1_text"]) == (True, "")
+                assert validate_ru_formal_vy(seq["step2_text"]) == (True, "")
+                assert validate_ru_formal_vy(seq["step3_text"]) == (True, "")
+
+    # Ensure build_v3_fallback_step1 keeps "Meta Ads" capitalization
+    ru_a = build_v3_fallback_step1({"name": "Иван", "company": "FinCo", "dossier": dossier_a}, lang="ru")
+    assert "Meta" in ru_a
+
+
+def test_outreach_copy_and_app_outreach_disable_variant_b_and_preserve_v3(tmp_path: Path) -> None:
+    assert resolve_copy_profile("softugc_v3", language="en") == "softugc_v3"
+    assert resolve_copy_profile("softugc_v3_ru", language="ru") == "softugc_v3_ru"
+    seq = build_outreach_sequence(
+        {"name": "Sam", "company": "AcmeApp", "website": "https://acme.app"},
+        copy_profile="softugc_v3",
+        language="en",
+    )
+    assert [s.delay_hours for s in seq.steps] == [0, 72, 96]
+    assert seq.step3_image_url is None
+    assert "doing me dirty" not in seq.step3_text.lower()
+
+    # _is_ab_stratified_campaign must NEVER return True for softugc_v3 even on whale segment/name
+    assert _is_ab_stratified_campaign({"name": "Whales EN — TG", "segment": "whale", "language": "en", "copy_profile": "softugc_v3"}) is False
+    assert _is_ab_stratified_campaign({"name": "SoftUGC — Реанимация EN (TG)", "segment": "b2b", "language": "en", "copy_profile": "softugc_v3"}) is False
+
+    # _render_step_text outputs softugc_v3 recipient step1_text verbatim without legacy upgrade
+    step_ctx = {
+        "template_text": "{first_touch}",
+        "_campaign_meta": {"segment": "b2b", "language": "en", "copy_profile": "softugc_v3", "provider": "telegram"},
+    }
+    rec = {"step1_text": "Hey Sam, checked out AcmeApp. Want to see how this plugs in?", "company": "AcmeApp"}
+    assert _render_step_text(step_ctx, 0, rec, campaign_name="SoftUGC — Реанимация EN (TG)") == rec["step1_text"]
+
+    # sync_leadgen_campaigns preserves existing softugc_v3 copy_profile on target_campaign_tg
+    db_path = tmp_path / "sync_preserve.db"
+    conn = connect(db_path)
+    init_db(conn)
+    try:
+        conn.execute(
+            """
+            INSERT INTO campaigns (id, name, daily_limit, status, leadgen_enabled, segment, language, copy_profile, created_at, updated_at)
+            VALUES (27, 'SoftUGC — Реанимация EN (TG)', 20, 'paused', 1, 'b2b', 'en', 'softugc_v3', '2026-12-11T00:00:00', '2026-12-11T00:00:00')
+            """
+        )
+        conn.execute(
+            "INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at) VALUES (27, 1, 0, '{first_touch}', '2026-12-11T00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('leadgen_config', ?, '2026-12-11T00:00:00')",
+            (json.dumps({"enabled": True, "b2b": {"enabled": True, "target_campaign_tg": "SoftUGC — Реанимация EN (TG)", "sources": {"meta_ads": True}}}),),
+        )
+        conn.commit()
+        sync_leadgen_campaigns(conn)
+        row = conn.execute("SELECT copy_profile FROM campaigns WHERE id = 27").fetchone()
+        assert row["copy_profile"] == "softugc_v3"
+    finally:
+        conn.close()
+
+
+def test_softugc_v3_prepare_canary_apply_db_consolidation_and_notes(tmp_path: Path) -> None:
+    db_path = tmp_path / "crm_v3.db"
+    cache_path = tmp_path / "cache.json"
+    conn = connect(db_path)
+    init_db(conn)
+    try:
+        cr_cols = {r[1] for r in conn.execute("PRAGMA table_info(campaign_recipients)").fetchall()}
+        for col, ddl in (
+            ("pain_angle", "TEXT"),
+            ("quality_score", "REAL"),
+            ("added_date", "TEXT"),
+            ("variant_key", "TEXT"),
+        ):
+            if col not in cr_cols:
+                conn.execute(f"ALTER TABLE campaign_recipients ADD COLUMN {col} {ddl}")
+        lead_cols = {r[1] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+        if "do_not_contact" not in lead_cols:
+            conn.execute("ALTER TABLE leads ADD COLUMN do_not_contact INTEGER DEFAULT 0")
+        now = "2026-12-11T00:00:00"
+        conn.execute(
+            "INSERT INTO accounts (id, phone, session_path, telegram_username, status, health, provider, daily_limit, created_at, updated_at) "
+            "VALUES (27, '+905340001122', 'data/sessions/tim_cros.session', 'tim_cros', 'connected', 'active', 'telegram', 20, ?, ?)",
+            (now, now),
+        )
+        for cid, name, status, lang, prof in (
+            (3, "TG Вакансии", "running", "en", "default"),
+            (4, "Leadgen Auto (TG)", "running", "en", "default"),
+            (22, "Whales EN — TG", "running", "en", "whale_mass"),
+            (26, "Whales RU — TG", "draft", "ru", "whale_mass_ru"),
+            (27, "SoftUGC — Реанимация EN (TG)", "paused", "en", "whale_mass"),
+            (28, "SoftUGC — Реанимация RU (TG)", "paused", "ru", "whale_mass_ru"),
+        ):
+            conn.execute(
+                "INSERT INTO campaigns (id, name, daily_limit, status, leadgen_enabled, language, segment, copy_profile, created_at, updated_at) "
+                "VALUES (?, ?, 20, ?, 1, ?, 'b2b', ?, ?, ?)",
+                (cid, name, status, lang, prof, now, now),
+            )
+            conn.execute(
+                "INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at) VALUES (?, 1, 0, '{first_touch}', ?)",
+                (cid, now),
+            )
+        for lid, uname, name, comp, web in (
+            (101, "en_lead_1", "Alex", "AlphaFit", "https://alphafit.io"),
+            (102, "en_lead_2", "Sam", "BetaPay", "https://betapay.io"),
+            (103, "ru_lead_1", "Иван", "ФинСервис", "https://finservice.ru"),
+            (104, "ru_lead_2", "Олег", "СмартШоп", "https://smartshop.ru"),
+        ):
+            conn.execute(
+                "INSERT INTO leads (id, username, name, company, url, provider, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'telegram', 'New', ?, ?)",
+                (lid, uname, name, comp, web, now, now),
+            )
+        # Seed #27 with lead 101, #22 with duplicate 101 + unique 102, #26 with 103, #28 with 104
+        for rid, cid, lid, uname, name, comp, web in (
+            (1, 27, 101, "en_lead_1", "Alex", "AlphaFit", "https://alphafit.io"),
+            (2, 22, 101, "en_lead_1", "Alex", "AlphaFit", "https://alphafit.io"),
+            (3, 22, 102, "en_lead_2", "Sam", "BetaPay", "https://betapay.io"),
+            (4, 26, 103, "ru_lead_1", "Иван", "ФинСервис", "https://finservice.ru"),
+            (5, 28, 104, "ru_lead_2", "Олег", "СмартШоп", "https://smartshop.ru"),
+        ):
+            conn.execute(
+                "INSERT INTO campaign_recipients (id, campaign_id, lead_id, username, name, company, website, current_step, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?)",
+                (rid, cid, lid, uname, name, comp, web, now, now),
+            )
+        conn.execute(
+            "INSERT INTO kv_settings (key, value, updated_at) VALUES ('outreach_autopilot_enabled', '0', ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (key, value, updated_at) VALUES ('leadgen_config', ?, ?)",
+            (
+                json.dumps({
+                    "b2b": {
+                        "target_campaign_tg": "Leadgen Auto (TG)",
+                        "sources": {"meta_ads": True, "google_maps": True, "yc_directory": True, "tg_channels": True},
+                    }
+                }),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    def fake_http(url: str) -> dict:
+        return {
+            "status_code": 200,
+            "url": url,
+            "html": "<html><body><h1>Fast product analytics</h1><script>fbq('init','123');</script></body></html>",
+        }
+
+    canary_res = softugc_v3_prepare.run_canary(
+        db_path=db_path,
+        limit=4,
+        cache_path=cache_path,
+        max_treg_usd=0.0,
+        allow_treg=False,
+        use_llm=False,
+        http_fetch_fn=fake_http,
+    )
+    assert len(canary_res["cards"]) == 4
+    assert all(c["branch"] == "A" for c in canary_res["cards"])
+
+    apply_res = softugc_v3_prepare.run_apply_db(
+        db_path=db_path,
+        cache_path=cache_path,
+        max_treg_usd=0.0,
+        allow_treg=False,
+        use_llm=False,
+        http_fetch_fn=fake_http,
+    )
+    assert apply_res["stats"]["migration"]["en_migrated"] == {"migrated": 1, "deduped": 1}
+    assert apply_res["stats"]["migration"]["ru_migrated"] == {"migrated": 1, "deduped": 0}
+    assert Path(apply_res["stats"]["backup_path"]).is_file()
+
+    chk = connect(db_path)
+    try:
+        assert chk.execute("SELECT value FROM kv_settings WHERE key='outreach_autopilot_enabled'").fetchone()[0] == "0"
+        lg = json.loads(chk.execute("SELECT value FROM kv_settings WHERE key='leadgen_config'").fetchone()[0])
+        assert lg["b2b"]["target_campaign_tg"] == "SoftUGC — Реанимация EN (TG)"
+        enabled_srcs = [k for k, v in lg["b2b"]["sources"].items() if v]
+        assert set(enabled_srcs) == {"meta_ads", "tg_identity_bridge"}
+        resolved_lg = get_leadgen_config(chk)
+        default_keys = set(DEFAULT_LEADGEN_CONFIG["b2b"]["sources"].keys())
+        assert default_keys.issubset(set(resolved_lg["b2b"]["sources"].keys()))
+        assert {k for k, v in resolved_lg["b2b"]["sources"].items() if v} == {"meta_ads", "tg_identity_bridge"}
+        assert chk.execute("SELECT COUNT(*) FROM campaign_recipients WHERE campaign_id=27 AND status='pending'").fetchone()[0] == 2
+        assert chk.execute("SELECT COUNT(*) FROM campaign_recipients WHERE campaign_id=26 AND status='pending'").fetchone()[0] == 2
+        assert chk.execute("SELECT COUNT(*) FROM notes WHERE source='manual' AND body LIKE '[SoftUGC v3 Dossier]%'").fetchone()[0] == 4
+        for pid in (3, 4, 22, 28):
+            assert chk.execute("SELECT status FROM campaigns WHERE id=?", (pid,)).fetchone()[0] == "paused"
+    finally:
+        chk.close()
+
+    html_out = softugc_v3_prepare.render_review_html(apply_res)
+    assert "SoftUGC v3" in html_out
+    assert "AlphaFit" in html_out
+
+
+def test_is_ab_stratified_bypasses_softugc_v3_even_with_ab_test_flag() -> None:
+    for profile in ("softugc_v3", "softugc_v3_ru"):
+        assert (
+            _is_ab_stratified_campaign(
+                {
+                    "copy_profile": profile,
+                    "custom_step_templates_json": json.dumps({"ab_test": True}),
+                }
+            )
+            is False
+        )
+
+
+def test_validate_v3_step1_rejects_ru_refund_and_free_demo() -> None:
+    clean_ru = (
+        "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
+        "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц "
+        "с 50-60% Tier-1 аудитории поверх ваших связок без съёмок и клипперов. "
+        "Показать, как это встраивается в вашу воронку?"
+    )
+    ok_clean, reason_clean = validate_v3_step1(clean_ru, lang="ru")
+    assert ok_clean is True, f"Clean RU message failed: {reason_clean}"
+
+    bad_refund = (
+        "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
+        "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц "
+        "поверх ваших связок, а если результата не будет, вернём деньги сразу. "
+        "Показать, как это встраивается в вашу воронку?"
+    )
+    ok_refund, reason_refund = validate_v3_step1(bad_refund, lang="ru")
+    assert ok_refund is False and reason_refund
+
+    bad_demo = (
+        "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
+        "Мы в SoftUGC сделаем бесплатный ролик под ваш продукт и дадим 2M+ "
+        "органических просмотров на нашей сетке без съёмок. "
+        "Показать, как это встраивается в вашу воронку?"
+    )
+    ok_demo, reason_demo = validate_v3_step1(bad_demo, lang="ru")
+    assert ok_demo is False and reason_demo
+
+
+def test_build_v3_fallback_step1_strips_www_dead_website() -> None:
+    lead = {
+        "name": "Alex",
+        "company": "www.dead.io",
+        "website": "https://dead.io",
+        "dossier": {
+            "branch": "C",
+            "site": {"ok": False, "domain": "dead.io"},
+            "pixels": {},
+            "meta_ads": {},
+            "app_store": {},
+        },
+    }
+    en_msg = build_v3_fallback_step1(lead, lang="en")
+    ru_msg = build_v3_fallback_step1(lead, lang="ru")
+    assert "dead.io" not in en_msg.lower()
+    assert "dead.io" not in ru_msg.lower()
