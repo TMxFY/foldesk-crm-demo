@@ -3,6 +3,7 @@ import asyncio
 import csv
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+import hashlib
 import importlib
 import inspect
 import io
@@ -45,6 +46,9 @@ from app.db import (
 
 logger = logging.getLogger(__name__)
 PREWARM_STORIES_TIMEOUT_SEC: float = 8.0
+TG_MIN_COLD_INTERVAL_SECONDS: int = 1200  # 20 min
+TG_MAX_COLD_INTERVAL_SECONDS: int = 2100  # 35 min
+_DEFAULT_VPS_RO_PREFLIGHT_SESSION = "/opt/crmtg/data/scraper_sessions/phone_checker_1.session"
 MAX_TG_PHONE_DIRECT_PER_ACCOUNT_DAY: int = 5
 MAX_TG_SEND_TIMEOUT_RETRIES: int = 3
 TG_PAID_STARS_REROUTED_ERROR = "tg_paid_stars_rerouted"
@@ -3480,6 +3484,164 @@ async def _call_probe_spambot(
             out["limited"] = False
             out["expired_limit_cleared"] = True
     return out
+
+
+def _tg_cold_interval_seconds(account_id: int, last_sent_iso: str) -> int:
+    raw_min = str(os.environ.get("TG_MIN_COLD_INTERVAL_SECONDS", "") or "").strip()
+    raw_max = str(os.environ.get("TG_MAX_COLD_INTERVAL_SECONDS", "") or "").strip()
+    try:
+        min_s = int(raw_min) if raw_min else TG_MIN_COLD_INTERVAL_SECONDS
+    except ValueError:
+        min_s = TG_MIN_COLD_INTERVAL_SECONDS
+    try:
+        max_s = int(raw_max) if raw_max else TG_MAX_COLD_INTERVAL_SECONDS
+    except ValueError:
+        max_s = TG_MAX_COLD_INTERVAL_SECONDS
+    if min_s <= 0:
+        return 0
+    if max_s <= min_s:
+        return min_s
+    seed = f"{int(account_id)}:{str(last_sent_iso or '').strip()}".encode("utf-8")
+    val = int.from_bytes(hashlib.sha256(seed).digest()[:8], "big") % (max_s - min_s + 1)
+    return min_s + val
+
+
+async def _maybe_auto_heal_expired_spambot_accounts(
+    conn,
+    gateway,
+    *,
+    now_dt: datetime | None = None,
+) -> list[int]:
+    """Sweep connected frozen TG accounts and clear expired @SpamBot limits."""
+    if conn is None or gateway is None or not hasattr(gateway, "probe_spambot"):
+        return []
+    eff_now = now_dt if isinstance(now_dt, datetime) else _parse_iso_dt(utc_now())
+    if eff_now is None:
+        eff_now = datetime.now(timezone.utc)
+    elif eff_now.tzinfo is None:
+        eff_now = eff_now.replace(tzinfo=timezone.utc)
+
+    frozen_rows = conn.execute(
+        """
+        SELECT id, session_path, last_error
+        FROM accounts
+        WHERE lower(COALESCE(provider, 'telegram')) = 'telegram'
+          AND lower(COALESCE(status, '')) = 'connected'
+          AND lower(COALESCE(health, '')) = 'frozen'
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    healed: list[int] = []
+    for row in frozen_rows:
+        aid = int(row["id"])
+        sess_path = str(row["session_path"] or "").strip()
+        last_err = str(row["last_error"] or "")
+        if not sess_path or sess_path.startswith("data/sessions/demo"):
+            continue
+        err_details = parse_spambot_details(last_err, now_utc=eff_now)
+        active_cd = get_account_cooldown_until(conn, aid, now_dt=eff_now)
+        if not err_details["is_expired_limit"] and not (
+            active_cd is None and _is_spambot_restriction_error(last_err)
+        ):
+            continue
+
+        cache_key = _spambot_cache_key(conn, aid, sess_path)
+        cached = _SPAMBOT_PROBE_CACHE.get(cache_key)
+        now_mono = time.monotonic()
+        recheck_window = (
+            _SPAMBOT_PROBE_COOLDOWN_SEC
+            if err_details["is_expired_limit"]
+            else _SPAMBOT_WARM_RECHECK_SEC
+        )
+        if cached is not None and (now_mono - cached[0]) < recheck_window:
+            cached_until = _parse_iso_dt((cached[1] or {}).get("limited_until_utc"))
+            if cached_until is None or cached_until > eff_now:
+                continue
+
+        try:
+            sb_res = await _call_probe_spambot(gateway, sess_path, now_utc=eff_now)
+        except Exception as sb_exc:
+            logger.debug("Auto-heal @SpamBot probe skipped for acc=%s: %s", aid, sb_exc)
+            _SPAMBOT_PROBE_CACHE[cache_key] = (
+                now_mono - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
+                {"ok": False, "limited": None},
+            )
+            continue
+
+        if sb_res.get("limited") is not None and sb_res.get("ok") is not False:
+            _SPAMBOT_PROBE_CACHE[cache_key] = (now_mono, sb_res)
+        else:
+            _SPAMBOT_PROBE_CACHE[cache_key] = (
+                now_mono - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
+                sb_res,
+            )
+
+        if sb_res.get("limited") is False:
+            clear_account_cooldown(conn, aid)
+            record_account_health_transition(conn, aid, "active", None)
+            healed.append(aid)
+        elif sb_res.get("limited") is True:
+            if sb_res.get("limited_until_utc"):
+                until_dt = _parse_iso_dt(sb_res["limited_until_utc"])
+                if until_dt is not None and until_dt > eff_now:
+                    set_account_cooldown_until(conn, aid, sb_res["limited_until_utc"])
+            reply_txt = str(sb_res.get("reply_text") or "").strip()
+            if reply_txt:
+                record_account_health_transition(
+                    conn, aid, "frozen", f"@SpamBot: {reply_txt}"[:300]
+                )
+    return healed
+
+
+def _resolve_and_hydrate_ro_preflight_session(conn, gateway) -> str | None:
+    if gateway is None:
+        return None
+    from app.runtime_config import is_vps_runtime
+
+    env_ro = str(os.environ.get("OUTREACH_RO_CHECKER_SESSION") or "").strip()
+    if env_ro:
+        ro_path_str = env_ro
+    elif is_vps_runtime():
+        ro_path_str = _DEFAULT_VPS_RO_PREFLIGHT_SESSION
+    else:
+        return None
+
+    has_telethon_hydration = hasattr(gateway, "set_session_string")
+    if has_telethon_hydration:
+        ro_file = Path(ro_path_str)
+        if not ro_file.is_file():
+            return None
+        from app.telegram_gateway import (
+            build_nodemaven_proxy_url,
+            deterministic_device_profile,
+            extract_string_session_from_sqlite,
+        )
+
+        cached_ss = (
+            gateway.get_session_string(ro_path_str)
+            if hasattr(gateway, "get_session_string")
+            else None
+        )
+        if not cached_ss:
+            extracted = extract_string_session_from_sqlite(ro_file)
+            if not extracted:
+                logger.warning("RO preflight session %s has no valid StringSession", ro_path_str)
+                return None
+            gateway.set_session_string(ro_path_str, extracted)
+        proxies_map = getattr(gateway, "_proxies", None)
+        if hasattr(gateway, "set_proxy") and (
+            not isinstance(proxies_map, dict) or not proxies_map.get(ro_path_str)
+        ):
+            nm_url = build_nodemaven_proxy_url(
+                account_key="outreach_ro_checker",
+                preset="auto",
+                conn=conn,
+            )
+            if nm_url:
+                gateway.set_proxy(ro_path_str, nm_url)
+        if hasattr(gateway, "set_device_profile"):
+            gateway.set_device_profile(ro_path_str, **deterministic_device_profile(9001))
+    return ro_path_str
 
 
 _SOURCE_OUTCOMES = frozenset({"sent", "replied", "rejected_or_blocked", "spambot_hit"})
@@ -7113,6 +7275,34 @@ async def run_campaign_batch(
                         and (eff_now_dt - wa_last_cold_dt).total_seconds() < WA_MIN_COLD_INTERVAL_SECONDS
                     ):
                         wa_cold_blocked = True
+            tg_last_cold_dt = None
+            tg_cold_blocked = False
+            if (
+                acc_prov_init == "telegram"
+                and pace_across_schedule
+                and not str(acc_raw.get("session_path") or "").startswith("data/sessions/demo")
+                and os.environ.get("CRMTG_FORCE_NO_JITTER") != "1"
+            ):
+                last_tg_row = conn.execute(
+                    """
+                    SELECT MAX(last_sent_at) AS max_sent
+                    FROM campaign_recipients
+                    WHERE COALESCE(sent_account_id, assigned_account_id) = ?
+                      AND COALESCE(current_step, 0) >= 1
+                      AND last_sent_at IS NOT NULL
+                    """,
+                    (acc_id_int,),
+                ).fetchone()
+                if last_tg_row and last_tg_row["max_sent"]:
+                    raw_tg_last = str(last_tg_row["max_sent"])
+                    tg_last_cold_dt = _parse_iso_dt(raw_tg_last)
+                    if tg_last_cold_dt is not None:
+                        req_gap_s = _tg_cold_interval_seconds(acc_id_int, raw_tg_last)
+                        if (
+                            req_gap_s > 0
+                            and (eff_now_dt - tg_last_cold_dt).total_seconds() < req_gap_s
+                        ):
+                            tg_cold_blocked = True
             connected_states.append(
                 {
                     "id": acc_id_int,
@@ -7129,6 +7319,8 @@ async def run_campaign_batch(
                     "cis_geo_blocked": cis_geo_blocked,
                     "wa_cold_blocked": wa_cold_blocked,
                     "wa_last_cold_dt": wa_last_cold_dt,
+                    "tg_cold_blocked": tg_cold_blocked,
+                    "tg_last_cold_dt": tg_last_cold_dt,
                 }
             )
 
@@ -7565,6 +7757,21 @@ async def run_campaign_batch(
             """,
             (campaign_id, len(steps)),
         ).fetchall()
+
+        ro_preflight_session = (
+            _resolve_and_hydrate_ro_preflight_session(conn, gateway)
+            if (
+                gateway is not None
+                and not is_whatsapp_campaign(camp)
+                and any(
+                    str((st.get("raw") or {}).get("provider") or "telegram").strip().lower() == "telegram"
+                    and not str((st.get("raw") or {}).get("session_path") or "").startswith("data/sessions/demo")
+                    for st in connected_states
+                )
+            )
+            else None
+        )
+        ro_preflight_disabled = False
 
         async def _tg_send_with_username_fallback(
             active_gw,
@@ -8183,6 +8390,7 @@ async def run_campaign_batch(
                     and (step_idx >= 1 or not st.get("spambot_warm_only"))
                     and (step_idx >= 1 or not st.get("cis_geo_blocked"))
                     and (step_idx >= 1 or not st.get("wa_cold_blocked"))
+                    and (step_idx >= 1 or not st.get("tg_cold_blocked"))
                 ]
                 if not globally_available:
                     if step_idx == 0:
@@ -8572,7 +8780,22 @@ async def run_campaign_batch(
                             and need_username_resolve
                             and hasattr(active_gw, "search_dialogs")
                         ):
-                            found = await active_gw.search_dialogs(session_path, f"@{rec['username']}", limit=1)
+                            found = None
+                            if step_idx == 0 and ro_preflight_session and not ro_preflight_disabled:
+                                try:
+                                    found = await active_gw.search_dialogs(
+                                        ro_preflight_session, f"@{rec['username']}", limit=1
+                                    )
+                                except Exception as ro_sd_exc:
+                                    ro_preflight_disabled = True
+                                    logger.warning(
+                                        "RO preflight search_dialogs failed for @%s (%s); falling back to sender session",
+                                        rec.get("username"),
+                                        ro_sd_exc,
+                                    )
+                                    found = None
+                            if found is None and (step_idx >= 1 or not ro_preflight_session or ro_preflight_disabled):
+                                found = await active_gw.search_dialogs(session_path, f"@{rec['username']}", limit=1)
                             if found and isinstance(found[0], Mapping):
                                 found_priv_ok, found_priv_reason = _guard_is_private_human_tg_target(
                                     found[0]
@@ -8659,16 +8882,26 @@ async def run_campaign_batch(
                         req_target = tg_preflight_target
                         req_info = contact_req_cache.get(req_target)
                         if req_info is None:
+                            using_ro_req = bool(ro_preflight_session and not ro_preflight_disabled)
+                            req_sess = ro_preflight_session if using_ro_req else session_path
                             try:
                                 req_map = await active_gw.get_requirements_to_contact(
-                                    session_path, [req_target]
+                                    req_sess, [req_target]
                                 )
                             except Exception as req_exc:
-                                logger.debug(
-                                    "get_requirements_to_contact skipped for %s: %s",
-                                    req_target,
-                                    req_exc,
-                                )
+                                if using_ro_req:
+                                    ro_preflight_disabled = True
+                                    logger.warning(
+                                        "RO preflight get_requirements_to_contact failed for %s (%s); disabling RO for batch",
+                                        req_target,
+                                        req_exc,
+                                    )
+                                else:
+                                    logger.debug(
+                                        "get_requirements_to_contact skipped for %s: %s",
+                                        req_target,
+                                        req_exc,
+                                    )
                                 req_map = {}
                             if isinstance(req_map, Mapping):
                                 req_info = (
@@ -8739,6 +8972,8 @@ async def run_campaign_batch(
                             except (TypeError, ValueError):
                                 max_inactive_days = 30
                             raw_safety = None
+                            using_ro_safety = bool(ro_preflight_session and not ro_preflight_disabled)
+                            safety_sess = ro_preflight_session if using_ro_safety else session_path
                             try:
                                 inspect_fn = getattr(active_gw, "inspect_recipient_safety")
                                 accepts_max_days = False
@@ -8752,32 +8987,41 @@ async def run_campaign_batch(
                                     accepts_max_days = False
                                 if accepts_max_days:
                                     raw_safety = await inspect_fn(
-                                        session_path,
+                                        safety_sess,
                                         req_target,
                                         max_inactive_days=max_inactive_days,
                                     )
                                 else:
-                                    raw_safety = await inspect_fn(session_path, req_target)
+                                    raw_safety = await inspect_fn(safety_sess, req_target)
                             except Exception as safety_exc:
-                                err_kind_safety, _ = _classify_outreach_send_error(safety_exc)
-                                safety_blob = f"{safety_exc.__class__.__name__} {safety_exc}".casefold()
-                                if err_kind_safety == "account_dead" or (
-                                    err_kind_safety == "account_transient"
-                                    and (
-                                        _extract_flood_wait_seconds(safety_exc) > 0
-                                        or "floodwait" in safety_blob
-                                        or "a wait of " in safety_blob
-                                        or "peerflood" in safety_blob
-                                        or "too many requests" in safety_blob
+                                if using_ro_safety:
+                                    ro_preflight_disabled = True
+                                    logger.warning(
+                                        "RO preflight inspect_recipient_safety failed for %s (%s); disabling RO for batch",
+                                        req_target,
+                                        safety_exc,
                                     )
-                                ):
-                                    raise
-                                logger.debug(
-                                    "inspect_recipient_safety skipped for %s: %s",
-                                    req_target,
-                                    safety_exc,
-                                )
-                                raw_safety = None
+                                    raw_safety = None
+                                else:
+                                    err_kind_safety, _ = _classify_outreach_send_error(safety_exc)
+                                    safety_blob = f"{safety_exc.__class__.__name__} {safety_exc}".casefold()
+                                    if err_kind_safety == "account_dead" or (
+                                        err_kind_safety == "account_transient"
+                                        and (
+                                            _extract_flood_wait_seconds(safety_exc) > 0
+                                            or "floodwait" in safety_blob
+                                            or "a wait of " in safety_blob
+                                            or "peerflood" in safety_blob
+                                            or "too many requests" in safety_blob
+                                        )
+                                    ):
+                                        raise
+                                    logger.debug(
+                                        "inspect_recipient_safety skipped for %s: %s",
+                                        req_target,
+                                        safety_exc,
+                                    )
+                                    raw_safety = None
                             if isinstance(raw_safety, Mapping):
                                 safety_info = dict(raw_safety)
                                 if str(safety_info.get("bucket") or "").strip().lower() != "unknown":
@@ -9482,6 +9726,18 @@ async def run_campaign_batch(
                 chosen_state["wa_last_cold_dt"] = _parse_iso_dt(sent_at) or eff_now_dt
                 if os.environ.get("CRMTG_FORCE_NO_JITTER") != "1":
                     chosen_state["wa_cold_blocked"] = True
+            elif (
+                acc_provider == "telegram"
+                and step_idx == 0
+                and pace_across_schedule
+                and not is_demo_session
+            ):
+                chosen_state["tg_last_cold_dt"] = _parse_iso_dt(sent_at) or eff_now_dt
+                if (
+                    os.environ.get("CRMTG_FORCE_NO_JITTER") != "1"
+                    and _tg_cold_interval_seconds(chosen_account_id, sent_at or now) > 0
+                ):
+                    chosen_state["tg_cold_blocked"] = True
             sent_by_account[str(chosen_account_id)] = sent_by_account.get(str(chosen_account_id), 0) + 1
             if step_idx == 0:
                 record_source_send_outcome(conn, rec, outcome="sent")
@@ -9792,6 +10048,10 @@ async def run_autopilot_tick(
         running_rows = conn.execute(
             "SELECT id, name FROM campaigns WHERE status = 'running' ORDER BY id"
         ).fetchall()
+
+    await _maybe_auto_heal_expired_spambot_accounts(
+        conn, gateway, now_dt=effective_now
+    )
 
     total_sent = 0
     results = []
