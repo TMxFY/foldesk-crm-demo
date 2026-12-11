@@ -144,6 +144,78 @@ _NON_COMMERCIAL_SITE_HOSTS = frozenset(
         "hh.ru",
     }
 )
+_NON_BRAND_AD_HOSTS = _NON_COMMERCIAL_SITE_HOSTS | frozenset(
+    {
+        "zcal.co",
+        "savvycal.com",
+        "tidycal.com",
+        "acuityscheduling.com",
+        "taplink.cc",
+        "taplink.at",
+        "bio.site",
+        "lnk.bio",
+        "campsite.bio",
+        "carrd.co",
+        "t.co",
+        "forms.gle",
+        "typeform.com",
+        "tally.so",
+        "airtable.com",
+        "lu.ma",
+        "eventbrite.com",
+        "meetup.com",
+        "tenchat.ru",
+        "dzen.ru",
+        "ok.ru",
+    }
+)
+_NON_BRAND_AD_ROOTS = frozenset(
+    {
+        "zcal",
+        "calendly",
+        "savvycal",
+        "tidycal",
+        "acuityscheduling",
+        "linktr",
+        "linktree",
+        "taplink",
+        "beacons",
+        "biosite",
+        "lnkbio",
+        "campsite",
+        "carrd",
+        "notion",
+        "typeform",
+        "tally",
+        "airtable",
+        "luma",
+        "eventbrite",
+        "meetup",
+        "tenchat",
+        "telegram",
+    }
+)
+_AD_REDIRECT_HOSTS = frozenset(
+    {
+        "instagram.com",
+        "facebook.com",
+        "fb.com",
+        "fb.me",
+        "l.facebook.com",
+        "m.me",
+        "t.me",
+        "telegram.me",
+        "wa.me",
+        "api.whatsapp.com",
+        "apps.apple.com",
+        "itunes.apple.com",
+        "play.google.com",
+        "linktr.ee",
+        "linktree.com",
+        "bit.ly",
+        "tinyurl.com",
+    }
+)
 _GENERIC_BRAND_TOKENS = frozenset(
     {
         "app",
@@ -224,12 +296,79 @@ _BARE_DOMAIN_RE = re.compile(
 )
 
 
+_MOJIBAKE_DETECT_RE = re.compile(r"[ÐÑ][\x80-\xbf]|â\x80|Ð (?=[ÐÑÃâ])|Ñ (?=[ÐÑÃâ])")
+
+
+def _decode_utf8_lenient_bytes(raw: bytes) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        b0 = raw[i]
+        if b0 < 0x80:
+            out.append(chr(b0))
+            i += 1
+            continue
+        if 0xC2 <= b0 <= 0xDF and i + 1 < n and 0x80 <= raw[i + 1] <= 0xBF:
+            out.append(raw[i : i + 2].decode("utf-8"))
+            i += 2
+            continue
+        if (
+            0xE0 <= b0 <= 0xEF
+            and i + 2 < n
+            and 0x80 <= raw[i + 1] <= 0xBF
+            and 0x80 <= raw[i + 2] <= 0xBF
+        ):
+            try:
+                out.append(raw[i : i + 3].decode("utf-8"))
+                i += 3
+                continue
+            except UnicodeDecodeError:
+                pass
+        if (
+            0xF0 <= b0 <= 0xF4
+            and i + 3 < n
+            and all(0x80 <= raw[i + k] <= 0xBF for k in (1, 2, 3))
+        ):
+            try:
+                out.append(raw[i : i + 4].decode("utf-8"))
+                i += 4
+                continue
+            except UnicodeDecodeError:
+                pass
+        out.append(chr(b0))
+        i += 1
+    return "".join(out)
+
+
+def fix_utf8_mojibake(text: str) -> str:
+    """Recover UTF-8 text accidentally decoded as ISO-8859-1/Latin-1 (even with C1 space damage)."""
+    s = str(text or "")
+    if not s or not _MOJIBAKE_DETECT_RE.search(s):
+        return s
+    # Recover Latin-1 C1 whitespace bytes (\x85 in 'Ñ\x85'=['х'], \xa0 in 'Ð\xa0'=['Р']) corrupted to ASCII space
+    s = re.sub(r"Ñ (?=[ÐÑÃâ])", "Ñ\x85", s)
+    s = re.sub(r"Ð (?=[ÐÑÃâ])", "Ð\xa0", s)
+
+    def _decode_run(match: re.Match[str]) -> str:
+        chunk = match.group(0)
+        if not _MOJIBAKE_DETECT_RE.search(chunk):
+            return chunk
+        raw = chunk.encode("latin-1")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return _decode_utf8_lenient_bytes(raw)
+
+    return re.sub(r"[\x00-\xff]+", _decode_run, s)
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _clean_text(raw: Any) -> str:
-    txt = html_mod.unescape(str(raw or ""))
+    txt = fix_utf8_mojibake(html_mod.unescape(str(raw or "")))
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt
 
@@ -586,11 +725,37 @@ def _default_http_fetch(url: str) -> dict[str, Any]:
             if read_bytes >= MAX_HTML_BYTES:
                 break
         raw_bytes = b"".join(chunks)
-        enc = resp.encoding or "utf-8"
-        try:
-            html_text = raw_bytes.decode(enc, errors="replace")
-        except LookupError:
-            html_text = raw_bytes.decode("utf-8", errors="replace")
+        ct_header = str(resp.headers.get("Content-Type") or "")
+        m_hdr = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9_.-]+)", ct_header, re.I)
+        hdr_charset = m_hdr.group(1).strip() if m_hdr else ""
+        if hdr_charset:
+            try:
+                html_text = raw_bytes.decode(hdr_charset, errors="replace")
+            except LookupError:
+                html_text = raw_bytes.decode("utf-8", errors="replace")
+        else:
+            html_text = ""
+            try:
+                html_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                head_ascii = raw_bytes[:4096].decode("ascii", errors="ignore")
+                m_meta = re.search(r"<meta[^>]+charset=['\"]?\s*([A-Za-z0-9_.-]+)", head_ascii, re.I)
+                cand_encs: list[str] = []
+                if m_meta:
+                    cand_encs.append(m_meta.group(1).strip())
+                app_enc = getattr(resp, "apparent_encoding", None)
+                if app_enc:
+                    cand_encs.append(str(app_enc).strip())
+                cand_encs.extend(["cp1251", "windows-1251"])
+                for enc_cand in cand_encs:
+                    try:
+                        html_text = raw_bytes.decode(enc_cand)
+                        break
+                    except (UnicodeDecodeError, LookupError):
+                        continue
+                if not html_text:
+                    html_text = raw_bytes.decode("utf-8", errors="replace")
+        html_text = fix_utf8_mojibake(html_text)
         return {
             "status_code": int(resp.status_code),
             "url": str(resp.url or url),
@@ -751,23 +916,78 @@ def analyze_site_html(
     }
 
 
+def _is_host_in_set(host: str, host_set: frozenset[str]) -> bool:
+    clean = str(host or "").strip().lower().removeprefix("www.").rstrip(".")
+    if not clean:
+        return False
+    return any(clean == bad or clean.endswith("." + bad) for bad in host_set)
+
+
+def _is_non_brand_ad_host(host: str) -> bool:
+    return _is_host_in_set(host, _NON_BRAND_AD_HOSTS)
+
+
 def _clean_ad_brand_query(lead: Mapping[str, Any], site_domain: str) -> str:
-    """Pick a clean brand or domain query for Meta Ad Library without generic single-word spam."""
+    """Pick a clean brand or domain query for Meta Ad Library without generic/scheduling/person-name spam."""
+    clean_dom = str(site_domain or "").strip().lower().removeprefix("www.").rstrip(".")
+    usable_dom = "" if _is_non_brand_ad_host(clean_dom) else clean_dom
+    dom_root = usable_dom.split(".")[0].strip() if usable_dom else ""
+    dom_root_norm = _normalize_alnum(dom_root)
+
+    person_norms: set[str] = set()
+    first_norms: set[str] = set()
+    for fld in ("name", "live_tg_name", "first_name"):
+        raw_p = _clean_text(lead.get(fld) or "")
+        p_norm = _normalize_alnum(raw_p)
+        if p_norm:
+            person_norms.add(p_norm)
+            p_toks = re.sub(r"[^a-zа-яё0-9]+", " ", raw_p.casefold()).strip().split()
+            if p_toks:
+                first_norms.add(_normalize_alnum(p_toks[0]))
+
     company = _clean_text(lead.get("company") or "")
-    if company:
+    if company and not company.startswith("@"):
         comp_low = re.sub(r"[^a-zа-яё0-9]+", " ", company.casefold()).strip()
         words = comp_low.split()
+        comp_norm = _normalize_alnum(company)
+        raw_dom_root = _normalize_alnum(clean_dom.split(".")[0]) if clean_dom else ""
+        is_scheduling_or_generic = (
+            _is_non_brand_ad_host(company.lower())
+            or comp_norm in _NON_BRAND_AD_ROOTS
+            or (bool(clean_dom) and _is_non_brand_ad_host(clean_dom) and comp_norm == raw_dom_root)
+            or (len(words) == 1 and words[0] in _GENERIC_BRAND_TOKENS)
+        )
+        matches_person = bool(
+            comp_norm
+            and (
+                comp_norm in person_norms
+                or (len(words) == 1 and comp_norm in first_norms)
+            )
+        )
+        dom_confirms_brand = bool(
+            dom_root_norm
+            and len(dom_root_norm) >= 4
+            and (
+                comp_norm == dom_root_norm
+                or comp_norm in dom_root_norm
+                or dom_root_norm in comp_norm
+            )
+        )
+        # Skip personal-name companies (e.g. 'Roman Medvedev' on appstorespy.com, 'Vadim' on upwms.com) unless domain matches brand
+        if matches_person and not dom_confirms_brand:
+            company = ""
+        elif not usable_dom and not is_scheduling_or_generic:
+            if len(words) == 1 and len(comp_norm) < 6 and company.islower():
+                company = ""
         if (
-            len(company) >= 3
-            and not _is_non_commercial_host(company.lower())
-            and not (len(words) == 1 and words[0] in _GENERIC_BRAND_TOKENS)
-            and not company.startswith("@")
+            company
+            and len(company) >= 3
+            and not is_scheduling_or_generic
         ):
             return company[:64]
-    if site_domain:
-        root_tok = site_domain.split(".")[0].strip()
-        if len(root_tok) >= 3 and root_tok.lower() not in _GENERIC_BRAND_TOKENS:
-            return site_domain
+
+    if usable_dom and len(dom_root) >= 3 and dom_root.lower() not in _GENERIC_BRAND_TOKENS:
+        return usable_dom
     return ""
 
 
@@ -794,28 +1014,50 @@ def _item_matches_lead_brand(
     target_domain: str,
     target_brand: str,
 ) -> bool:
+    clean_target_dom = str(target_domain or "").strip().lower().removeprefix("www.")
+    if _is_non_brand_ad_host(clean_target_dom):
+        clean_target_dom = ""
+
     page_name = _clean_text(snapshot.get("page_name") or item.get("page_name") or "")
     proj_url, ad_dom = _extract_project_url_and_domain(dict(snapshot))
-    if target_domain and ad_dom:
-        if ad_dom == target_domain or ad_dom.endswith("." + target_domain) or target_domain.endswith("." + ad_dom):
+    clean_ad_dom = str(ad_dom or "").strip().lower().removeprefix("www.")
+    if clean_target_dom and clean_ad_dom:
+        if (
+            clean_ad_dom == clean_target_dom
+            or clean_ad_dom.endswith("." + clean_target_dom)
+            or clean_target_dom.endswith("." + clean_ad_dom)
+        ):
             return True
-    if target_domain and proj_url and target_domain in proj_url.lower():
+        if not _is_host_in_set(clean_ad_dom, _AD_REDIRECT_HOSTS):
+            return False
+    if clean_target_dom and proj_url and clean_target_dom in proj_url.lower():
         return True
     # Check raw link_url / caption for target domain
     raw_link_blob = " ".join(
         str(snapshot.get(k) or "") for k in ("link_url", "caption", "website")
     ).lower()
-    if target_domain and target_domain in raw_link_blob:
+    if clean_target_dom and clean_target_dom in raw_link_blob:
         return True
-    # Exact/strong normalized page_name match when ad link is missing or app store
+
+    # Exact/strong normalized page_name match ONLY when ad_dom is empty or redirect/app-store
     page_norm = _normalize_alnum(page_name)
     brand_norm = _normalize_alnum(target_brand)
-    dom_root_norm = _normalize_alnum(target_domain.split(".")[0]) if target_domain else ""
-    if page_norm and brand_norm and len(brand_norm) >= 4:
-        if page_norm == brand_norm:
+    dom_root_norm = _normalize_alnum(clean_target_dom.split(".")[0]) if clean_target_dom else ""
+    if page_norm and dom_root_norm and len(dom_root_norm) >= 5 and page_norm == dom_root_norm:
+        return True
+    if page_norm and brand_norm and len(brand_norm) >= 5 and page_norm == brand_norm:
+        if not clean_target_dom:
             return True
-    if page_norm and dom_root_norm and len(dom_root_norm) >= 4:
-        if page_norm == dom_root_norm:
+        brand_toks = [
+            _normalize_alnum(t)
+            for t in re.sub(r"[^a-zа-яё0-9]+", " ", str(target_brand or "").casefold()).split()
+            if len(_normalize_alnum(t)) >= 4
+        ]
+        if (
+            brand_norm in dom_root_norm
+            or dom_root_norm in brand_norm
+            or any(tok in dom_root_norm for tok in brand_toks)
+        ):
             return True
     return False
 
@@ -989,6 +1231,13 @@ def build_lead_dossier(
         site_cache_key = domain_of(site_url) or site_url.lower()
         with store.key_lock("sites", site_cache_key):
             cached_site = store.get("sites", site_cache_key)
+            if isinstance(cached_site, Mapping):
+                cached_blob = " ".join(
+                    str(cached_site.get(k) or "")
+                    for k in ("title", "hero_offer", "meta_description", "h1")
+                )
+                if _MOJIBAKE_DETECT_RE.search(cached_blob):
+                    cached_site = None
             if cached_site is None:
                 cached_site = analyze_site_html(site_url, http_fetch_fn=http_fetch_fn)
                 store.set("sites", site_cache_key, cached_site, flush=(cache_store is None))
@@ -997,10 +1246,10 @@ def build_lead_dossier(
             "status_code": int(cached_site.get("status_code") or 0),
             "final_url": str(cached_site.get("final_url") or ""),
             "domain": str(cached_site.get("domain") or domain_of(site_url) or ""),
-            "title": str(cached_site.get("title") or ""),
-            "meta_description": str(cached_site.get("meta_description") or ""),
-            "h1": str(cached_site.get("h1") or ""),
-            "hero_offer": str(cached_site.get("hero_offer") or ""),
+            "title": fix_utf8_mojibake(str(cached_site.get("title") or "")),
+            "meta_description": fix_utf8_mojibake(str(cached_site.get("meta_description") or "")),
+            "h1": fix_utf8_mojibake(str(cached_site.get("h1") or "")),
+            "hero_offer": fix_utf8_mojibake(str(cached_site.get("hero_offer") or "")),
             "parked": bool(cached_site.get("parked")),
         }
         raw_px = cached_site.get("pixels") or {}
@@ -1068,6 +1317,11 @@ def build_lead_dossier(
         meta_cache_key = (site_domain or brand_query).casefold()
         with store.key_lock("meta_ads", meta_cache_key):
             cached_meta = store.get("meta_ads", meta_cache_key)
+            if (
+                isinstance(cached_meta, Mapping)
+                and str(cached_meta.get("query_used") or "").strip().casefold() != brand_query.casefold()
+            ):
+                cached_meta = None
             if cached_meta is not None:
                 meta_info.update(
                     {
@@ -1099,7 +1353,7 @@ def build_lead_dossier(
                 parsed_meta = _parse_meta_ads_for_lead(
                     raw_payload,
                     target_domain=site_domain,
-                    target_brand=_clean_text(lead.get("company") or brand_query),
+                    target_brand=brand_query,
                     now_utc=now_utc,
                 )
                 parsed_meta["query_used"] = brand_query
@@ -1197,7 +1451,7 @@ def format_dossier_crm_note(dossier: Mapping[str, Any]) -> str:
         if site.get("ok")
         else ("dead/parked" if site.get("parked") else "no_live_site")
     )
-    hero = str(site.get("hero_offer") or site.get("title") or "").strip()
+    hero = fix_utf8_mojibake(str(site.get("hero_offer") or site.get("title") or "").strip())
 
     px_tags = [
         lbl

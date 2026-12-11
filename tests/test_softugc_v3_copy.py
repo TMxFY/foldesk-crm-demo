@@ -10,6 +10,7 @@ from app.leadgen_settings import DEFAULT_LEADGEN_CONFIG, get_leadgen_config, syn
 from app.outreach import _is_ab_stratified_campaign, _render_step_text
 from leadgen.outreach_copy import build_outreach_sequence, resolve_copy_profile
 from leadgen.softugc_v3_copy import (
+    _infer_buyer_type,
     build_v3_fallback_step1,
     build_v3_step2,
     build_v3_step3,
@@ -44,20 +45,26 @@ def test_v3_step1_validator_enforces_all_softugc_v3_rules() -> None:
     good_en = (
         "Hey Sam, noticed HydraFuel has 4 active ads in Meta Ad Library. "
         "We layer 2M+ guaranteed Tier-1 organic views/mo across our own TikTok/Reels/Shorts "
-        "network with no filming needed, so your Meta Pixel retargeting closes extra warm traffic. Worth seeing how this plugs in?"
+        "network with no filming needed, so your Meta Pixel retargeting closes extra warm traffic. "
+        "Would you be open to testing this as an extra acquisition layer alongside your paid ads?"
     )
     assert validate_v3_step1(good_en, lang="en") == (True, "")
 
     good_ru = (
-        "Привет, Иван! Заметили, что у ФинТех есть Meta Pixel и активный трафик. "
-        "Мы накладываем 2M+ гарантированных органических Tier-1 просмотров в месяц "
-        "на нашей сетке TikTok/Reels/Shorts без съёмок, чтобы ваш Meta Pixel дожимал тёплый трафик. Интересно посмотреть?"
+        "Привет, Иван! Посмотрели ФинТех и вашу воронку привлечения. "
+        "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+        "гарантируем от 2M просмотров в месяц без съёмок и продакшена. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
     )
-    assert validate_v3_step1(good_ru, lang="ru") == (True, "")
+    assert validate_v3_step1(good_ru, lang="ru", allow_tier1=False) == (True, "")
 
+    bad_cta = good_en.replace(
+        "Would you be open to testing this as an extra acquisition layer alongside your paid ads?",
+        "Worth exploring?",
+    )
     bad_cases = [
-        ("refund in step1", good_en.replace("Worth seeing how this plugs in?", "Full refund if views miss?")),
-        ("3 demo reels", good_en.replace("Worth seeing how this plugs in?", "Want 3 demo reels for HydraFuel?")),
+        ("refund in step1", good_en.replace("Would you be open to testing this as an extra acquisition layer alongside your paid ads?", "Full refund if views miss?")),
+        ("3 demo reels", good_en.replace("Would you be open to testing this as an extra acquisition layer alongside your paid ads?", "Want 3 demo reels for HydraFuel?")),
         ("url leak", good_en + " https://softugc.com"),
         ("em dash", good_en.replace(",", " —", 1)),
         ("fake flattery", "Hey Sam, love how HydraFuel looks! " + good_en[9:]),
@@ -65,16 +72,28 @@ def test_v3_step1_validator_enforces_all_softugc_v3_rules() -> None:
         ("50%+ US", good_en.replace("Tier-1 organic views/mo", "views/mo (50%+ US)")),
         ("50-60% split", good_en.replace("Tier-1 organic views/mo", "views/mo (50-60% Tier-1)")),
         ("legacy 183.5M", good_en.replace("2M+", "183.5M")),
+        ("weak worth exploring", bad_cta),
+        ("weak open quick look", good_en.replace("Would you be open to testing this as an extra acquisition layer alongside your paid ads?", "Open to a quick look?")),
+        ("weak worth quick look", good_en.replace("Would you be open to testing this as an extra acquisition layer alongside your paid ads?", "Worth a quick look?")),
+        ("weak open exploring", good_en.replace("Would you be open to testing this as an extra acquisition layer alongside your paid ads?", "Open to exploring it?")),
+        ("weak worth plugs in", good_en.replace("Would you be open to testing this as an extra acquisition layer alongside your paid ads?", "Worth seeing how this plugs in?")),
     ]
     for label, txt in bad_cases:
         ok, _ = validate_v3_step1(txt, lang="en")
         assert ok is False, f"Expected failure for {label}: {txt}"
 
-    ok_ru_pct, _ = validate_v3_step1(
-        good_ru.replace("Tier-1 просмотров в месяц", "просмотров в месяц (50-60% Tier-1)"),
-        lang="ru",
-    )
-    assert ok_ru_pct is False
+    bad_ru_cases = [
+        ("ru 50-60%", good_ru.replace("просмотров в месяц", "Tier-1 просмотров в месяц (50-60%)"), True),
+        ("ru meta pixel", good_ru.replace("вашу воронку привлечения", "Meta Pixel на сайте"), True),
+        ("ru retargeting", good_ru.replace("вашу воронку привлечения", "ретаргетинг на аудиторию"), True),
+        ("ru clippers", good_ru.replace("и продакшена", "и клипперов"), True),
+        ("ru calque", good_ru.replace("запускаем органический трафик", "накладываем 2M+ просмотров поверх вашей воронки"), True),
+        ("ru weak cta", good_ru.replace("Готовы протестировать это как дополнительный канал привлечения?", "Интересно обсудить?"), True),
+        ("ru tier1 disallowed", good_ru.replace("от 2M просмотров", "от 2M Tier-1 просмотров"), False),
+    ]
+    for label, txt, allow_t1 in bad_ru_cases:
+        ok, _ = validate_v3_step1(txt, lang="ru", allow_tier1=allow_t1)
+        assert ok is False, f"Expected RU failure for {label}: {txt}"
 
 
 def test_fallbacks_and_step2_step3_across_branches_a_b_c_en_ru() -> None:
@@ -110,8 +129,15 @@ def test_fallbacks_and_step2_step3_across_branches_a_b_c_en_ru() -> None:
             seq = generate_v3_sequence_for_lead(lead, lang=lang, use_llm=False)  # type: ignore[arg-type]
             assert seq["branch"] == br
             assert validate_v3_step1(seq["step1_text"], lang=lang) == (True, "")  # type: ignore[arg-type]
-            assert "Tier-1" in seq["step1_text"]
-            assert "Tier-1" in seq["step2_text"]
+            if lang == "en":
+                assert "Tier-1" in seq["step1_text"]
+                assert "Tier-1" in seq["step2_text"]
+                assert "Would you be open to testing" in seq["step1_text"]
+            else:
+                assert "клиппер" not in seq["step1_text"].lower()
+                assert "клиппер" not in seq["step2_text"].lower()
+                assert "meta pixel" not in seq["step1_text"].lower()
+                assert "ретаргет" not in seq["step1_text"].lower()
             assert "50-60%" not in seq["step1_text"]
             assert "50-60%" not in seq["step2_text"]
             assert "50-60%" not in seq["step3_text"]
@@ -278,7 +304,11 @@ def test_softugc_v3_prepare_canary_apply_db_consolidation_and_notes(tmp_path: Pa
         http_fetch_fn=fake_http,
     )
     assert len(canary_res["cards"]) == 4
-    assert all(c["branch"] == "A" for c in canary_res["cards"])
+    en_canary = [c for c in canary_res["cards"] if c["language"] == "en"]
+    ru_canary = [c for c in canary_res["cards"] if c["language"] == "ru"]
+    assert en_canary and all(c["branch"] == "A" for c in en_canary)
+    assert ru_canary and all(c["branch"] == "C" for c in ru_canary)
+    assert all("meta pixel" not in c["step1_text"].lower() and "ретаргет" not in c["step1_text"].lower() for c in ru_canary)
 
     apply_res = softugc_v3_prepare.run_apply_db(
         db_path=db_path,
@@ -331,31 +361,31 @@ def test_is_ab_stratified_bypasses_softugc_v3_even_with_ab_test_flag() -> None:
 
 def test_validate_v3_step1_rejects_ru_refund_and_free_demo() -> None:
     clean_ru = (
-        "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
-        "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц "
-        "с Tier-1 аудиторией поверх ваших связок без съёмок и клипперов. "
-        "Показать, как это встраивается в вашу воронку?"
+        "Привет, Иван! Посмотрели ФинСервис и ваш текущий запуск. "
+        "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+        "гарантируем от 2M просмотров в месяц без съёмок и продакшена. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
     )
     ok_clean, reason_clean = validate_v3_step1(clean_ru, lang="ru")
     assert ok_clean is True, f"Clean RU message failed: {reason_clean}"
 
     bad_refund = (
-        "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
-        "Мы в SoftUGC даём 2M+ гарантированных органических просмотров в месяц "
-        "поверх ваших связок, а если результата не будет, вернём деньги сразу. "
-        "Показать, как это встраивается в вашу воронку?"
+        "Привет, Иван! Посмотрели ФинСервис и ваш текущий запуск. "
+        "Мы в SoftUGC запускаем органический трафик через TikTok, Reels и Shorts, "
+        "а если результата не будет, вернём деньги сразу. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
     )
     ok_refund, reason_refund = validate_v3_step1(bad_refund, lang="ru")
-    assert ok_refund is False and reason_refund
+    assert ok_refund is False and "refund" in reason_refund.lower()
 
     bad_demo = (
-        "Привет, Иван! Заметили активную рекламу ФинСервис в Meta Ads. "
+        "Привет, Иван! Посмотрели ФинСервис и ваш текущий запуск. "
         "Мы в SoftUGC сделаем бесплатный ролик под ваш продукт и дадим 2M+ "
-        "органических просмотров на нашей сетке без съёмок. "
-        "Показать, как это встраивается в вашу воронку?"
+        "просмотров на нашей сетке без съёмок. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
     )
     ok_demo, reason_demo = validate_v3_step1(bad_demo, lang="ru")
-    assert ok_demo is False and reason_demo
+    assert ok_demo is False and "demo" in reason_demo.lower()
 
 
 def test_build_v3_fallback_step1_strips_www_dead_website() -> None:
@@ -375,3 +405,46 @@ def test_build_v3_fallback_step1_strips_www_dead_website() -> None:
     ru_msg = build_v3_fallback_step1(lead, lang="ru")
     assert "dead.io" not in en_msg.lower()
     assert "dead.io" not in ru_msg.lower()
+
+
+def test_ru_agency_detection_and_rf_pixel_suppression() -> None:
+    for agency_lead in (
+        {"company": "Студия Пинкман", "website": "https://pinkman.ru", "dossier": {"site": {"hero_offer": "пинкман — ai-партнер по креативу и дизайну"}}},
+        {"company": "TMG Agency", "website": "https://tmg-agency.ru", "dossier": {"site": {"hero_offer": "TMG Agency — креативное digital агентство"}}},
+        {"company": "Таргетерия", "website": "https://targeteria.ru", "dossier": {"site": {"hero_offer": "Таргетерия – агентство диджитал-маркетинга"}}},
+        {"company": "Kwow", "website": "https://kwow.agency", "dossier": {"site": {"domain": "kwow.agency"}}},
+        {"company": "Seoslon", "website": "https://seoslon.com", "dossier": {"site": {"hero_offer": "SEO/GEO-продвижение сайта"}}},
+    ):
+        assert _infer_buyer_type(agency_lead) == "agency"
+        seq_ag = generate_v3_sequence_for_lead({"name": "Юрий", **agency_lead}, lang="ru", use_llm=False)
+        assert "под клиентские проекты" in seq_ag["step1_text"]
+        assert "под ваших клиентов?" in seq_ag["step1_text"]
+        assert "tier-1" not in seq_ag["step1_text"].lower()
+
+    # SaaS built *for* agencies or robotics/collections startups must NOT be flagged as marketing agencies
+    saas_for_ag = {"company": "AgencyFlow", "website": "https://agencyflow.io", "dossier": {"site": {"hero_offer": "CRM platform built for agencies"}}}
+    assert _infer_buyer_type(saas_for_ag) == "buyer"
+    non_mktg_tool = {"company": "Agency Tool Company", "website": "https://agencytool.com", "dossier": {"site": {"hero_offer": "Robotics infrastructure and fleet management software"}}}
+    assert _infer_buyer_type(non_mktg_tool) == "buyer"
+    collections_ai = {"company": "Callbook AI", "website": "https://callbook.ai", "dossier": {"site": {"hero_offer": "The AI collections agency"}}}
+    assert _infer_buyer_type(collections_ai) == "buyer"
+
+    rf_with_pixel = {
+        "name": "Павел",
+        "company": "Главная",
+        "website": "https://tocheno.ru",
+        "dossier": {
+            "site": {"ok": True, "domain": "tocheno.ru", "hero_offer": "Меньше хаоса. Больше ясности."},
+            "pixels": {"meta_pixel": True},
+            "meta_ads": {"active_ads_count": 0},
+            "app_store": {},
+        },
+    }
+    seq_rf = generate_v3_sequence_for_lead(rf_with_pixel, lang="ru", use_llm=False)
+    assert seq_rf["branch"] == "C"
+    assert "Главная" not in seq_rf["step1_text"]
+    assert "Tocheno" in seq_rf["step1_text"]
+    assert "meta pixel" not in seq_rf["step1_text"].lower()
+    assert "ретаргет" not in seq_rf["step1_text"].lower()
+    assert "tier-1" not in seq_rf["step1_text"].lower()
+    assert validate_v3_step1(seq_rf["step1_text"], lang="ru", allow_tier1=False) == (True, "")
