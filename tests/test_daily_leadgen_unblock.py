@@ -2203,3 +2203,144 @@ def test_tim_sync_greeting_names_resolution_prompts_validation_and_fallback(
     assert tim_sync.has_non_person_greeting_name(repaired_en, "en") is False
     assert tim_sync.validate_personalized_step1(repaired_en, "en") == (True, "")
 
+
+def test_audit_readiness_classifies_tg_campaign_from_name_even_with_wa_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.hygiene import audit_server_leadgen_readiness
+
+    cfg_path = tmp_path / "leadgen_config.json"
+    state_dir = tmp_path / "leadgen_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CRMTG_SKIP_DOTENV", "1")
+    monkeypatch.setenv("LEADGEN_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("LEADGEN_STATE_DIR", str(state_dir))
+
+    conn = connect(tmp_path / "hygiene_tg_channel.db")
+    init_db(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO kv_settings (key, value, updated_at) VALUES ('outreach_autopilot_enabled', '1', '2026-12-11T10:00:00')"
+    )
+    create_campaign(
+        conn,
+        name="Whales EN — TG",
+        daily_limit=140,
+        status="paused",
+        steps=DEFAULT_WHALES_TG_STEPS,
+        leadgen_enabled=False,
+    )
+    tg_camp = create_campaign(
+        conn,
+        name="SoftUGC — Реанимация EN (TG)",
+        daily_limit=80,
+        status="running",
+        steps=DEFAULT_WHALES_TG_STEPS,
+        leadgen_enabled=True,
+        segment="b2b",
+        language="en",
+        copy_profile="softugc_v3",
+    )
+    cur_lead = conn.execute(
+        """
+        INSERT INTO leads (username, name, company, provider, status, lead_source, created_at, updated_at)
+        VALUES ('meta_tg_bridge_user', 'Mia', 'LumenSkin', 'whatsapp', 'new', 'meta_ads', '2026-12-11T10:00:00', '2026-12-11T10:00:00')
+        """
+    )
+    lid = int(cur_lead.lastrowid)
+    for idx in range(16):
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (campaign_id, lead_id, username, name, company, status, current_step, created_at, updated_at)
+            VALUES (?, ?, ?, 'Mia', 'LumenSkin', 'pending', 0, '2026-12-11T10:00:00', '2026-12-11T10:00:00')
+            """,
+            (int(tg_camp["id"]), lid if idx == 0 else None, f"meta_tg_bridge_user_{idx}"),
+        )
+    cfg = get_leadgen_config(conn)
+    cfg["enabled"] = True
+    cfg["b2b"]["enabled"] = True
+    cfg["b2b"]["target_campaign_tg"] = "SoftUGC — Реанимация EN (TG)"
+    save_leadgen_config(conn, cfg)
+
+    readiness = audit_server_leadgen_readiness(conn, enforce_vps_checks=False)
+    conn.close()
+    reanim = next(c for c in readiness["campaigns"] if c["campaign_id"] == int(tg_camp["id"]))
+    assert reanim["channel"] == "telegram"
+    assert readiness["starvation_alert"] is False
+    assert readiness["campaigns_starved"] == []
+
+
+def test_ingest_v2_routed_leads_overwrites_legacy_copy_for_softugc_v3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from leadgen.outreach_copy import build_outreach_sequence
+
+    cfg_path = tmp_path / "leadgen_config.json"
+    monkeypatch.setenv("CRMTG_SKIP_DOTENV", "1")
+    monkeypatch.setenv("LEADGEN_CONFIG_PATH", str(cfg_path))
+
+    conn = connect(tmp_path / "ingest_v3.db")
+    init_db(conn)
+    camp = create_campaign(
+        conn,
+        name="SoftUGC — Реанимация EN (TG)",
+        daily_limit=80,
+        status="running",
+        steps=DEFAULT_WHALES_TG_STEPS,
+        leadgen_enabled=True,
+        segment="b2b",
+        language="en",
+        copy_profile="softugc_v3",
+    )
+    cfg = get_leadgen_config(conn)
+    cfg["enabled"] = True
+    cfg["auto_push_to_crm"] = True
+    cfg["b2b"]["enabled"] = True
+    cfg["b2b"]["target_campaign_tg"] = "SoftUGC — Реанимация EN (TG)"
+    save_leadgen_config(conn, cfg)
+
+    res = repl.ingest_v2_routed_leads(
+        conn,
+        [
+            {
+                "source": "meta_ads",
+                "username": "fresh_d2c_founder",
+                "name": "Liam Vance",
+                "company": "VitalBeam",
+                "website": "https://vitalbeam.co",
+                "bio": "Founder at VitalBeam wellness",
+                "first_touch": "Hello! Old legacy copy with 183.5M views and clippers. Worth exploring?",
+                "followup_1": "Old step 2 with 183.5M",
+                "followup_2": "Old step 3",
+            }
+        ],
+        cfg=cfg,
+        auto_push=True,
+    )
+    assert res["whales_ingested"] == 1
+    rec = conn.execute(
+        "SELECT campaign_id, step1_text, step2_text, step3_text FROM campaign_recipients WHERE username = 'fresh_d2c_founder'"
+    ).fetchone()
+    conn.close()
+    assert rec is not None
+    assert int(rec["campaign_id"]) == int(camp["id"])
+    assert "SoftUGC" in rec["step1_text"]
+    assert "2M+" in rec["step1_text"]
+    assert "183.5M" not in rec["step1_text"]
+    assert "Worth exploring?" not in rec["step1_text"]
+    assert "183.5M" not in rec["step2_text"]
+    assert "Old step 2" not in rec["step2_text"]
+    assert "Old step 3" not in rec["step3_text"]
+
+    agency_seq = build_outreach_sequence(
+        {
+            "name": "Anna",
+            "company": "ScaleStudio",
+            "bio": "Marketing agency helping ecom clients scale paid social",
+        },
+        copy_profile="softugc_v3",
+        segment="b2b",
+        language="en",
+    )
+    assert "white-label" in agency_seq.step1_text.lower()
+    assert "client" in agency_seq.step2_text.lower() or "white-label" in agency_seq.step2_text.lower()
+

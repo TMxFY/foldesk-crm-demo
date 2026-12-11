@@ -2506,23 +2506,25 @@ def _default_steps_for_profile(
     if profile in ("softugc_v3", "softugc_v3_ru"):
         try:
             from leadgen.softugc_v3_copy import (
+                _infer_buyer_type,
                 build_v3_fallback_step1,
                 build_v3_step2,
                 build_v3_step3,
             )
         except ImportError:
             from softugc_v3_copy import (  # type: ignore[no-redef]
+                _infer_buyer_type,
                 build_v3_fallback_step1,
                 build_v3_step2,
                 build_v3_step3,
             )
         v3_lang: Literal["ru", "en"] = "ru" if profile == "softugc_v3_ru" else "en"
-        buyer_t = str(lead.get("buyer_type") or "buyer").strip().lower() or "buyer"
         lead_ctx = dict(lead)
         if brand and not lead_ctx.get("company"):
             lead_ctx["company"] = brand
         if first_name and not lead_ctx.get("name"):
             lead_ctx["name"] = first_name
+        buyer_t = str(lead.get("buyer_type") or "").strip().lower() or _infer_buyer_type(lead_ctx)
         s1 = build_v3_fallback_step1(lead_ctx, lang=v3_lang)
         s2 = build_v3_step2(v3_lang, brand=brand, buyer_type=buyer_t)
         s3 = build_v3_step3(v3_lang, brand=brand, buyer_type=buyer_t)

@@ -5000,7 +5000,14 @@ def ingest_v2_routed_leads(
             s1_existing = str(prepared.get("step1_text") or prepared.get("first_touch") or "").strip()
             s2_existing = str(prepared.get("step2_text") or prepared.get("followup_1") or "").strip()
             s3_existing = str(prepared.get("step3_text") or prepared.get("followup_2") or "").strip()
-            if eff_lang in ("ru", "en", "ar"):
+            if eff_copy_prof in ("softugc_v3", "softugc_v3_ru"):
+                prepared["step1_text"] = seq.step1_text
+                prepared["first_touch"] = seq.step1_text
+                prepared["step2_text"] = seq.step2_text
+                prepared["followup_1"] = seq.step2_text
+                prepared["step3_text"] = seq.step3_text
+                prepared["followup_2"] = seq.step3_text
+            elif eff_lang in ("ru", "en", "ar"):
                 if not s1_existing or not check_copy_language(s1_existing, eff_lang)[0]:
                     prepared["step1_text"] = seq.step1_text
                     prepared["first_touch"] = seq.step1_text

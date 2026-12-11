@@ -120,7 +120,7 @@ jobs:
                 systemctl enable --now crmtg-leadgen.timer || true
               fi
               if [ -f /etc/systemd/system/crmtg-follower-graph.timer ]; then
-                systemctl enable --now crmtg-follower-graph.timer || true
+                systemctl disable --now crmtg-follower-graph.timer || true
               fi
             fi
 
