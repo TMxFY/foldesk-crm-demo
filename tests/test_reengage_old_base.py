@@ -1543,7 +1543,7 @@ def test_personalize_llm_validation_retry_fallback_and_apply_db(
             return (
                 "Hey James, saw FMCPAY is scaling global crypto spot and futures liquidity. "
                 "We layer 2M+ guaranteed organic short-form views/mo (Tier-1 audience) on top of your funnel across owned TikTok/Reels/Shorts without manual shoots. "
-                "Worth seeing how this plugs into FMCPAY?",
+                "Would you be open to testing this as an extra acquisition layer?",
                 "claude-sonnet-5",
             )
         if comp == "ФинБот":
@@ -1554,7 +1554,7 @@ def test_personalize_llm_validation_retry_fallback_and_apply_db(
                 )
             return (
                 "Иван, привет! Изучили сайт ФинБот и ваш ИИ-сервис аналитики для бизнеса. "
-                "В SoftUGC мы даем 2M+ гарантированных органических просмотров в месяц (Tier-1 аудитории) через сеть своих аккаунтов без съемок и клипперов. "
+                "В SoftUGC мы даем 2M+ гарантированных органических просмотров в месяц (Tier-1 аудитории) через сеть своих аккаунтов без съемок и продакшена. "
                 "Интересно посмотреть, как это встраивается в воронку ФинБот?",
                 "claude-sonnet-5",
             )
@@ -1629,13 +1629,13 @@ def test_personalize_llm_validation_retry_fallback_and_apply_db(
             return (
                 "Hey James, saw FMCPAY expanding spot crypto markets and listings. "
                 "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) across owned TikTok/Reels/Shorts without manual shoots. "
-                "Worth seeing how this plugs into FMCPAY?",
+                "Would you be open to testing this as an extra acquisition layer?",
                 "claude-sonnet-5",
             )
         if payload["company"] == "ФинБот":
             return (
                 "Иван, привет! Посмотрели сервис аналитики ФинБот. "
-                "SoftUGC дает 2M+ гарантированных органических просмотров в месяц (Tier-1 аудитории) на нашей сетке без съемок и ручного клиппинга. "
+                "SoftUGC дает 2M+ гарантированных органических просмотров в месяц (Tier-1 аудитории) на нашей сетке без съемок и продакшена. "
                 "Показать, как это работает для ФинБот?",
                 "claude-sonnet-5",
             )
@@ -1712,7 +1712,7 @@ def test_dead_rescued_high_intent_purges_parked_title_and_dead_website_no_leaks(
         return (
             f"Hey {payload['first_name'] or 'there'}, saw {comp} scaling right now. "
             "We layer 2M+ guaranteed organic short-form views/mo (Tier-1 audience) across owned TikTok/Reels/Shorts without shoots. "
-            f"Worth seeing how this plugs into {comp}?",
+            f"Would you be open to testing this as an extra acquisition layer for {comp}?",
             "claude-sonnet-5",
         )
 
@@ -1867,7 +1867,7 @@ def test_personalize_llm_rejects_truncated_output_and_passes_high_max_tokens(
     quoted_valid = (
         'Hey Madi, saw MadiApp scaling consumer growth right now. '
         'SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) across owned accounts. '
-        '"Worth seeing how this plugs into MadiApp?"'
+        '"Would you be open to testing this as an extra acquisition layer?"'
     )
     ok_quoted, reason_quoted, _ = mod._validate_llm_personalized_step1(
         quoted_valid, expected_language="en"
@@ -1904,7 +1904,7 @@ def test_personalize_llm_rejects_truncated_output_and_passes_high_max_tokens(
         return (
             "Hey Madi, saw MadiApp scaling consumer habit tracking right now. "
             "SoftUGC layers 2M+ guaranteed organic short-form views/mo (Tier-1 audience) with zero shoots. "
-            "Worth seeing how this plugs into MadiApp?",
+            "Would you be open to testing this as an extra acquisition layer?",
             "gemini-test",
         )
 
@@ -1924,7 +1924,7 @@ def test_personalize_llm_rejects_truncated_output_and_passes_high_max_tokens(
         return (
             "Hey Madi, saw MadiApp scaling consumer habit tracking right now. "
             "SoftUGC layers 2M+ guaranteed organic short-form views/mo (Tier-1 audience) with zero shoots. "
-            "Worth seeing how this plugs into MadiApp?",
+            "Would you be open to testing this as an extra acquisition layer?",
             "gemini-test",
         )
 
@@ -1946,7 +1946,7 @@ def test_personalize_llm_rejects_truncated_output_and_passes_high_max_tokens(
         return (
             "Hey Madi, saw MadiApp scaling consumer habit tracking right now. "
             "SoftUGC layers 2M+ guaranteed organic short-form views/mo (Tier-1 audience) with zero shoots. "
-            "Worth seeing how this plugs into MadiApp?",
+            "Would you be open to testing this as an extra acquisition layer?",
             "gemini-direct",
         )
 
@@ -2023,7 +2023,7 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
     en_no_greet = (
         "Letting retail users buy tokenized gold right from their mobile wallet is a sharp wedge. "
         "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) with zero manual shoots. "
-        "Worth seeing how this plugs into your funnel?"
+        "Would you be open to testing this as an extra acquisition layer?"
     )
     ok_en, reason_en, _ = mod._validate_llm_personalized_step1(en_no_greet, expected_language="en")
     assert ok_en is False
@@ -2031,7 +2031,7 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
 
     ru_no_greet = (
         "Изучили, как INXY развивает криптоплатежи и эквайринг для международных компаний. "
-        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и клипперов. "
+        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и продакшена. "
         "Интересно посмотреть, как это встраивается в вашу воронку?"
     )
     ok_ru, reason_ru, _ = mod._validate_llm_personalized_step1(ru_no_greet, expected_language="ru")
@@ -2040,7 +2040,7 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
 
     ru_all_caps = (
         "КАТРИН, привет! Изучили, как ваш проект развивает криптоплатежи для бизнеса. "
-        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и клипперов. "
+        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и продакшена. "
         "Показать, как это встраивается в воронку?"
     )
     ok_caps, reason_caps, _ = mod._validate_llm_personalized_step1(ru_all_caps, expected_language="ru")
@@ -2049,7 +2049,7 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
 
     ru_latin_caps = (
         "KATRIN, привет! Изучили, как ваш проект развивает криптоплатежи для бизнеса. "
-        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и клипперов. "
+        "В SoftUGC мы даем 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и продакшена. "
         "Показать, как это встраивается в воронку?"
     )
     ok_lat_ru, reason_lat_ru, _ = mod._validate_llm_personalized_step1(ru_latin_caps, expected_language="ru")
@@ -2086,7 +2086,7 @@ def test_validate_and_retry_rejects_missing_greeting_and_all_caps_greeting() -> 
         return (
             "Hey Noufal, letting retail users buy tokenized gold right from GoldPay is a sharp wedge. "
             "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. "
-            "Worth seeing how this plugs into GoldPay?",
+            "Would you be open to testing this as an extra acquisition layer?",
             "test-model",
         )
 
@@ -2315,7 +2315,7 @@ def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
             return (
                 f"Hey {payload['first_name']}, saw GoldPay helping retail users buy tokenized gold seamlessly. "
                 "We layer 2M+ guaranteed organic short-form views/mo (Tier-1 audience) on owned accounts without shoots. "
-                "Worth seeing how this plugs into GoldPay?",
+                "Would you be open to testing this as an extra acquisition layer?",
                 "gemini-refresh-test",
             )
         if comp == "INXY":
@@ -2414,7 +2414,7 @@ def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
         if payload["target_language"] == "ru":
             return (
                 f"{payload['first_name']}, привет! Видим развитие {payload['company']} в финтех-инфраструктуре. "
-                "SoftUGC дает 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и клипперов. "
+                "SoftUGC дает 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) без съемок и продакшена. "
                 "Показать, как это встраивается в вашу воронку?",
                 "cli-model",
             )
@@ -2422,7 +2422,7 @@ def test_refresh_paused_reengage_copy_updates_paused_step0_and_skips_non_paused(
         return (
             f"Hey{name_part}, saw {payload['company']} growing right now. "
             "SoftUGC layers 2M+ guaranteed organic short-form views/mo (Tier-1 audience) with zero shoots. "
-            f"Worth seeing how this plugs into {payload['company']}?",
+            "Would you be open to testing this as an extra acquisition layer?",
             "cli-model",
         )
 
@@ -2452,7 +2452,7 @@ def test_validate_and_retry_rejects_latin_ru_and_non_person_greeting_names() -> 
         ),
         (
             "Sviatoslav, привет! Видим, как ваш сервис масштабирует продукт для международных клиентов. "
-            "SoftUGC дает 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. Интересно?"
+            "SoftUGC дает 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. Готовы протестировать такой формат?"
         ),
         (
             "Привет, Madi! Видим, как ваш финтех-проект развивает платежные решения для команд. "
@@ -2460,7 +2460,7 @@ def test_validate_and_retry_rejects_latin_ru_and_non_person_greeting_names() -> 
         ),
         (
             "CRMedia, привет! Видим, как вы ведете клиентские проекты и трафик на коротких видео. "
-            "SoftUGC дает white-label поток роликов с гарантией 2M+ просмотров (Tier-1 аудитории). Интересно?"
+            "SoftUGC дает white-label поток роликов с гарантией 2M+ просмотров (Tier-1 аудитории). Готовы протестировать такой формат?"
         ),
     ]
     for bad_ru in ru_invalid_samples:
@@ -2471,19 +2471,19 @@ def test_validate_and_retry_rejects_latin_ru_and_non_person_greeting_names() -> 
     en_invalid_samples = [
         (
             "Hey Btc, saw your exchange scaling consumer onboarding and global spot trading right now. "
-            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Worth a look?"
+            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Would you be open to testing this as an extra acquisition layer?"
         ),
         (
             "Hey Aaq, saw your SaaS workflow helping product teams ship faster across mobile and web. "
-            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) without clippers. Worth a look?"
+            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) without clippers. Would you be open to testing this as an extra acquisition layer?"
         ),
         (
             "Hey GarnetGra-Gra, saw your consumer brand scaling retention and acquisition across social. "
-            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts. Worth a look?"
+            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts. Would you be open to testing this as an extra acquisition layer?"
         ),
         (
             "Hey Skywalker, saw your crypto app growing retail deposits across US and EU markets. "
-            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Worth a look?"
+            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) with zero shoots. Would you be open to testing this as an extra acquisition layer?"
         ),
     ]
     for bad_en in en_invalid_samples:
@@ -2498,7 +2498,7 @@ def test_validate_and_retry_rejects_latin_ru_and_non_person_greeting_names() -> 
         ),
         (
             "Святослав, привет! Видим, как ваш сервис масштабирует продукт для международных клиентов. "
-            "SoftUGC дает 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. Интересно?"
+            "SoftUGC дает 2M+ гарантированных просмотров в месяц (Tier-1 аудитории) на своей сетке. Готовы протестировать такой формат?"
         ),
         (
             "Привет! Видим, как ваш финтех-проект развивает платежные решения для команд. "
@@ -2512,11 +2512,11 @@ def test_validate_and_retry_rejects_latin_ru_and_non_person_greeting_names() -> 
     en_valid_samples = [
         (
             "Hey Zayd, saw HorizonMedia scaling acquisition for US consumer apps without adding headcount. "
-            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts. Worth a look?"
+            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts. Would you be open to testing this as an extra acquisition layer?"
         ),
         (
             "Hey,\n\nSaw FMCPAY scaling spot and futures liquidity across mobile users right now. "
-            "SoftUGC layers 2M+ guaranteed organic short-form views/mo (Tier-1 audience) with zero shoots. Worth a look?"
+            "SoftUGC layers 2M+ guaranteed organic short-form views/mo (Tier-1 audience) with zero shoots. Would you be open to testing this as an extra acquisition layer?"
         ),
     ]
     for good_en in en_valid_samples:
@@ -2665,7 +2665,7 @@ def test_generate_clean_recipient_copy_validates_greetings_and_sanitizes_fallbac
         lambda *a, **kw: (
             "Привет, Shaplin!\n\nИзучили ваш проект и нишу. В SoftUGC даем 2M+ просмотров в месяц.\n\nПоказать кейсы?"
             if kw.get("lang") == "ru"
-            else "Hey Btc,\n\nSaw ScaleAgency scaling growth for consumer apps. SoftUGC layers 2M+ Tier-1 views.\n\nWorth a look?"
+            else "Hey Btc,\n\nSaw ScaleAgency scaling growth for consumer apps. SoftUGC layers 2M+ Tier-1 views.\n\nWould you be open to testing this as an extra acquisition layer?"
         ),
     )
     sanitized_en = mod.generate_clean_recipient_copy(
@@ -2694,7 +2694,7 @@ def test_refresh_paused_reengage_copy_only_invalid_skips_valid_and_refreshes_bad
     valid_en_step1 = (
         "Hey Zayd, saw HorizonMedia scaling paid and organic growth for D2C consumer apps right now. "
         "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts without shoots. "
-        "Worth seeing how this plugs in?"
+        "Would you be open to testing this as an extra acquisition layer?"
     )
     valid_ru_step1 = (
         "Святослав, привет! Видим, как ScaleRu развивает потребительские сервисы и трафик. "
@@ -2854,7 +2854,7 @@ def test_refresh_paused_reengage_copy_only_invalid_skips_valid_and_refreshes_bad
         greet = f"Hey {fn}," if fn else "Hey,"
         return (
             f"{greet} saw {comp} growing customer acquisition across short-form social channels. "
-            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts without shoots. Worth a look?",
+            "SoftUGC layers 2M+ guaranteed organic views/mo (Tier-1 audience) via owned accounts without shoots. Would you be open to testing this as an extra acquisition layer?",
             "only-invalid-model",
         )
 

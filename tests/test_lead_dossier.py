@@ -10,9 +10,13 @@ import time
 
 from leadgen.lead_dossier import (
     _TregBudgetTracker,
+    _clean_ad_brand_query,
+    _default_http_fetch,
+    _item_matches_lead_brand,
     analyze_site_html,
     build_lead_dossier,
     enrich_leads_with_dossiers,
+    fix_utf8_mojibake,
     format_dossier_crm_note,
     select_outreach_branch,
 )
@@ -288,3 +292,77 @@ def test_concurrent_domain_deduplication(tmp_path: Path) -> None:
     assert stats["sites_ok"] == 2
     assert len(http_calls) == 1
     assert all(item["dossier"]["site"]["hero_offer"] == "Shared SaaS Hero" for item in enriched)
+
+
+def test_fix_utf8_mojibake_and_http_fetch_decode_cyrillic_without_charset_header(monkeypatch) -> None:
+    orig = "Меньше хаоса. Больше ясности. ТОЧЁНО."
+    mojibake = orig.encode("utf-8").decode("latin-1")
+    assert fix_utf8_mojibake(mojibake) == orig
+    assert fix_utf8_mojibake("Eléonore — Paris") == "Eléonore — Paris"
+    assert fix_utf8_mojibake("ПИНКМАН") == "ПИНКМАН"
+
+    utf8_html = f"<html><head><title>{orig}</title></head><body><h1>{orig}</h1></body></html>".encode("utf-8")
+
+    class FakeResp:
+        status_code = 200
+        url = "https://tocheno.ru"
+        headers = {"Content-Type": "text/html"}  # No charset -> requests falls back to ISO-8859-1
+        encoding = "ISO-8859-1"
+        apparent_encoding = "utf-8"
+
+        def iter_content(self, chunk_size: int = 16384):
+            yield utf8_html
+
+    class FakeSess:
+        def get(self, *args, **kwargs):
+            return FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("requests.Session", FakeSess)
+    res = _default_http_fetch("https://tocheno.ru")
+    assert orig in res["html"]
+    parsed = analyze_site_html("https://tocheno.ru", http_fetch_fn=lambda _u: res)
+    assert parsed["title"] == orig
+
+    # Cached string where prior whitespace normalization turned '\x85' in 'Ñ\x85' into space
+    damaged = "Ð\x9cÐµÐ½Ñ\x8cÑ\x88Ðµ Ñ Ð°Ð¾Ñ\x81Ð°. Ð\x91Ð¾Ð»Ñ\x8cÑ\x88Ðµ Ñ\x8fÑ\x81Ð½Ð¾Ñ\x81Ñ\x82Ð¸. Ð¢Ð\x9eÐ§Ã\x8bÐ\x9dÐ\x9e."
+    fixed = fix_utf8_mojibake(damaged)
+    assert "Меньше хаоса. Больше ясности." in fixed
+    assert "Ð" not in fixed and "Ñ" not in fixed
+
+
+def test_meta_ad_query_and_matcher_reject_scheduling_domains_and_person_namesakes() -> None:
+    # Scheduling / link-in-bio domains never get queried as advertiser brands
+    assert _clean_ad_brand_query({"name": "Artem Shtanov", "company": "zcal"}, "zcal.co") == ""
+    assert _clean_ad_brand_query({"name": "Alice", "company": "Calendly"}, "calendly.com") == ""
+    assert _clean_ad_brand_query({"name": "Павел", "company": "Павел"}, "tenchat.ru") == ""
+
+    # Personal names fall back to real company domain, or empty when no website exists
+    assert _clean_ad_brand_query({"name": "Roman Medvedev", "company": "Roman Medvedev"}, "appstorespy.com") == "appstorespy.com"
+    assert _clean_ad_brand_query({"name": "Vadim", "company": "Vadim"}, "upwms.com") == "upwms.com"
+    assert _clean_ad_brand_query({"name": "Roman Medvedev", "company": "Roman Medvedev"}, "") == ""
+
+    # Founder-eponymous brands with matching domain stay intact
+    assert _clean_ad_brand_query({"name": "Youmi Beauty", "company": "YOUMI BEAUTY"}, "youmibeauty.com") == "YOUMI BEAUTY"
+
+    # Ad pointing to unrelated commercial domain must NOT match by person page_name or scheduling host
+    assert (
+        _item_matches_lead_brand(
+            {},
+            {"page_name": "Vadim", "link_url": "https://impermeabilizar.es/promo"},
+            target_domain="upwms.com",
+            target_brand="Vadim",
+        )
+        is False
+    )
+    assert (
+        _item_matches_lead_brand(
+            {},
+            {"page_name": "zcal", "link_url": "https://happyskin.com/eczema?cal=zcal.co"},
+            target_domain="zcal.co",
+            target_brand="zcal",
+        )
+        is False
+    )
