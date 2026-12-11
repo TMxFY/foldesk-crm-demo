@@ -3033,7 +3033,7 @@ def find_phone_checker_sessions(
     conn: sqlite3.Connection,
     sessions_dir: Path | str | None = None,
 ) -> list[Path]:
-    """Return all dedicated isolated ``phone_checker_*.session`` paths sorted deterministically."""
+    """Return dedicated isolated ``phone_checker_*.session`` paths for leadgen (reserving OUTREACH_RO_CHECKER_SESSION / phone_checker_1 on VPS)."""
     base_dir = Path(sessions_dir or DEFAULT_SCRAPER_SESSIONS_DIR)
     if not base_dir.is_dir():
         return []
@@ -3048,6 +3048,20 @@ def find_phone_checker_sessions(
         except ValueError as exc:
             logger.warning("Rejected non-isolated phone_checker session %s: %s", cand, exc)
             continue
+    reserved_env = str(os.environ.get("OUTREACH_RO_CHECKER_SESSION") or "").strip()
+    is_vps = os.environ.get("CRMTG_VPS_RUNTIME", "").strip().lower() in ("1", "true", "yes")
+    if reserved_env:
+        try:
+            res_resolved = str(Path(reserved_env).resolve())
+        except OSError:
+            res_resolved = reserved_env
+        filtered = [p for p in found if str(p.resolve()) != res_resolved and str(p) != reserved_env]
+        if filtered:
+            return filtered
+    elif is_vps and len(found) > 1:
+        filtered = [p for p in found if p.name != "phone_checker_1.session"]
+        if filtered:
+            return filtered
     return found
 
 

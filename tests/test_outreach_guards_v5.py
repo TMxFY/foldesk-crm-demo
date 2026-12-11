@@ -1986,3 +1986,370 @@ def test_select_unread_reengage_candidates_and_cleanup_apply(tmp_path):
     assert len(gw.sent) == 2
 
 
+def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.outreach import (
+        TG_MAX_COLD_INTERVAL_SECONDS,
+        TG_MIN_COLD_INTERVAL_SECONDS,
+        _tg_cold_interval_seconds,
+    )
+
+    monkeypatch.delenv("CRMTG_FORCE_NO_JITTER", raising=False)
+    monkeypatch.delenv("TG_MIN_COLD_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("TG_MAX_COLD_INTERVAL_SECONDS", raising=False)
+
+    assert TG_MIN_COLD_INTERVAL_SECONDS == 1200
+    assert TG_MAX_COLD_INTERVAL_SECONDS == 2100
+    intervals = {
+        _tg_cold_interval_seconds(21, f"2026-12-11T17:0{i}:00+00:00")
+        for i in range(10)
+    }
+    assert all(1200 <= sec <= 2100 for sec in intervals)
+    assert len(intervals) >= 4
+
+    conn = connect(tmp_path / "cold_antiburst.db")
+    init_db(conn)
+    t0 = datetime(2026, 12, 11, 17, 0, tzinfo=timezone.utc)
+    now_iso = t0.isoformat()
+    conn.execute(
+        """
+        INSERT INTO accounts (
+            id, phone, session_path, status, health, telegram_name,
+            daily_limit, sent_today, sent_date, created_at, updated_at
+        ) VALUES (21, '+10000000021', 'data/sessions/acc21.session', 'connected', 'active', 'Outreach Acc 21', 20, 0, '2026-12-11', ?, ?)
+        """,
+        (now_iso, now_iso),
+    )
+    camp = create_campaign(
+        conn,
+        name="[QA] TG Cold Anti-Burst",
+        account_ids=[21],
+        status="running",
+        steps=[
+            {"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"},
+            {"step_order": 2, "delay_hours": 1, "template_text": "Following up on SoftUGC"},
+        ],
+    )
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, category,
+            step1_text, current_step, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'AntiBurstCo', 'SaaS', 'Hey — testing SoftUGC outreach', 0, 'pending', ?, ?)
+        """,
+        [
+            (camp["id"], 400101, "cold_target_1", "Cold One", now_iso, now_iso),
+            (camp["id"], 400102, "cold_target_2", "Cold Two", now_iso, now_iso),
+        ],
+    )
+    conn.commit()
+
+    prior_iso = (t0 - timedelta(hours=3)).isoformat()
+
+    class _ClockGateway(RecordingGateway):
+        def __init__(self, sent_at_iso: str, **kwargs):
+            super().__init__(**kwargs)
+            self.sent_at_iso = sent_at_iso
+
+        async def send_message(self, session_path: str, peer_id, text: str, reply_to=None, image_path=None):
+            res = await super().send_message(
+                session_path, peer_id, text, reply_to=reply_to, image_path=image_path
+            )
+            res["sent_at"] = self.sent_at_iso
+            return res
+
+    gw = _ClockGateway(
+        t0.isoformat(),
+        live_messages_by_session_peer={
+            ("data/sessions/acc21.session", 400199): [
+                {
+                    "telegram_message_id": 101,
+                    "direction": "out",
+                    "text": "Hey — initial SoftUGC message",
+                    "sent_at": prior_iso,
+                }
+            ]
+        },
+    )
+
+    res_t0 = asyncio.run(
+        run_campaign_batch(
+            conn,
+            camp["id"],
+            gateway=gw,
+            max_send=5,
+            respect_delays=True,
+            pace_across_schedule=True,
+            now_dt=t0,
+        )
+    )
+    assert res_t0["sent"] == 1
+    assert len(gw.sent) == 1
+
+    # 10 min later (< 1200s minimum cold interval): second cold lead MUST wait
+    t10 = t0 + timedelta(minutes=10)
+    gw.sent_at_iso = t10.isoformat()
+    res_t10 = asyncio.run(
+        run_campaign_batch(
+            conn,
+            camp["id"],
+            gateway=gw,
+            max_send=5,
+            respect_delays=True,
+            pace_across_schedule=True,
+            now_dt=t10,
+        )
+    )
+    assert res_t10["sent"] == 0
+    assert len(gw.sent) == 1
+
+    # 36 min later (> 2100s max cold interval): second cold lead sends cleanly
+    t36 = t0 + timedelta(minutes=36)
+    gw.sent_at_iso = t36.isoformat()
+    res_t36 = asyncio.run(
+        run_campaign_batch(
+            conn,
+            camp["id"],
+            gateway=gw,
+            max_send=5,
+            respect_delays=True,
+            pace_across_schedule=True,
+            now_dt=t36,
+        )
+    )
+    assert res_t36["sent"] == 1
+    assert len(gw.sent) == 2
+
+    # 1 min after second cold send (account 21 is cold-blocked again), a due Step 1 follow-up IS exempt
+    t37 = t36 + timedelta(minutes=1)
+    gw.sent_at_iso = t37.isoformat()
+    _seed_prior_outgoing_msg(
+        conn,
+        account_id=21,
+        peer_id=400199,
+        username="fu_exempt",
+        text="Hey — initial SoftUGC message",
+        sent_at=prior_iso,
+    )
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, category,
+            sent_account_id, assigned_account_id, current_step, status,
+            last_sent_at, created_at, updated_at
+        ) VALUES (?, 400199, 'fu_exempt', 'Followup Exempt', 'ExemptCo', 'SaaS', 21, 21, 1, 'in_progress', ?, ?, ?)
+        """,
+        (camp["id"], prior_iso, now_iso, now_iso),
+    )
+    conn.commit()
+
+    res_t37 = asyncio.run(
+        run_campaign_batch(
+            conn,
+            camp["id"],
+            gateway=gw,
+            max_send=5,
+            respect_delays=True,
+            pace_across_schedule=True,
+            now_dt=t37,
+        )
+    )
+    assert res_t37["sent"] == 1
+    assert len(gw.sent) == 3
+    assert int(gw.sent[-1]["peer_id"]) == 400199
+
+
+def test_autopilot_tick_global_expired_spambot_sweep_heals_unassigned_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.outreach import (
+        get_account_cooldown_until,
+        run_autopilot_tick,
+        set_account_cooldown_until,
+    )
+
+    monkeypatch.delenv("CRMTG_FORCE_NO_JITTER", raising=False)
+    conn = connect(tmp_path / "global_heal.db")
+    init_db(conn)
+    now_dt = datetime(2026, 12, 11, 17, 0, tzinfo=timezone.utc)
+    now_iso = now_dt.isoformat()
+
+    # #32 is frozen with an expired @SpamBot limit and NOT assigned to any campaign
+    conn.executemany(
+        """
+        INSERT INTO accounts (
+            id, phone, session_path, status, health, last_error, telegram_name,
+            daily_limit, sent_today, sent_date, created_at, updated_at
+        ) VALUES (?, ?, ?, 'connected', ?, ?, ?, 20, 0, '2026-12-11', ?, ?)
+        """,
+        [
+            (
+                32,
+                "+10000000032",
+                "data/sessions/acc32.session",
+                "frozen",
+                "@SpamBot: Your account is now limited until 3 Dec 2026, 11:04 UTC.",
+                "Tim Korznikov",
+                now_iso,
+                now_iso,
+            ),
+            (
+                33,
+                "+10000000033",
+                "data/sessions/acc33.session",
+                "active",
+                None,
+                "Active Acc 33",
+                now_iso,
+                now_iso,
+            ),
+        ],
+    )
+    set_account_cooldown_until(conn, 32, "2026-12-03T11:04:00Z")
+    create_campaign(
+        conn,
+        name="[QA] Active Camp",
+        account_ids=[33],
+        status="running",
+        steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
+    )
+    conn.commit()
+
+    class _AutoHealGateway(RecordingGateway):
+        def __init__(self):
+            super().__init__()
+            self.probed_sessions: list[str] = []
+
+        async def probe_spambot(self, session_path: str):
+            self.probed_sessions.append(session_path)
+            return {
+                "ok": True,
+                "limited": False,
+                "reply_text": "Good news, no limits are currently applied to your account. You’re free as a bird!",
+            }
+
+    gw = _AutoHealGateway()
+    asyncio.run(run_autopilot_tick(conn, gateway=gw, force=True, now_dt=now_dt))
+
+    assert gw.probed_sessions == ["data/sessions/acc32.session"]
+    acc32 = conn.execute("SELECT health, last_error FROM accounts WHERE id = 32").fetchone()
+    assert acc32["health"] == "active"
+    assert acc32["last_error"] is None
+    assert get_account_cooldown_until(conn, 32, now_dt=now_dt) is None
+
+
+def test_ro_preflight_session_offloads_checks_and_isolates_ro_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import sqlite3 as _sqlite3
+    from app.outreach import _resolve_and_hydrate_ro_preflight_session
+
+    ro_sess_file = tmp_path / "phone_checker_1.session"
+    with _sqlite3.connect(ro_sess_file) as sconn:
+        sconn.execute("CREATE TABLE sessions (dc_id INTEGER, server_address TEXT, port INTEGER, auth_key BLOB, takeout_id INTEGER)")
+        sconn.execute(
+            "INSERT INTO sessions VALUES (2, '149.154.167.51', 443, ?, NULL)",
+            (os.urandom(256),),
+        )
+        sconn.commit()
+    assert ro_sess_file.is_file()
+
+    monkeypatch.setenv("OUTREACH_RO_CHECKER_SESSION", str(ro_sess_file))
+    monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+
+    conn = connect(tmp_path / "ro_preflight.db")
+    init_db(conn)
+    _seed_two_accounts(conn)
+    now_dt = datetime(2026, 12, 11, 17, 0, tzinfo=timezone.utc)
+    now_iso = now_dt.isoformat()
+    camp = create_campaign(
+        conn,
+        name="[QA] RO Preflight Offload",
+        account_ids=[21],
+        status="running",
+        steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
+    )
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, category,
+            step1_text, current_step, status, created_at, updated_at
+        ) VALUES (?, NULL, ?, ?, 'RoTestCo', 'SaaS', 'Hey — SoftUGC RO offload test', 0, 'pending', ?, ?)
+        """,
+        [
+            (camp["id"], "ro_target_1", "RO One", now_iso, now_iso),
+            (camp["id"], "ro_target_2", "RO Two", now_iso, now_iso),
+        ],
+    )
+    conn.commit()
+
+    class _RoOffloadGateway(RecordingGateway):
+        def __init__(self, *, fail_ro_req: bool = False):
+            super().__init__()
+            self.fail_ro_req = fail_ro_req
+            self.search_calls: list[str] = []
+            self.req_calls: list[str] = []
+            self.safety_calls: list[str] = []
+            self._sessions_strings: dict[str, str] = {}
+            self._proxies: dict[str, str] = {}
+            self.device_profiles: dict[str, dict] = {}
+
+        def get_session_string(self, path: str) -> str | None:
+            return self._sessions_strings.get(path)
+
+        def set_session_string(self, path: str, ss: str) -> None:
+            self._sessions_strings[path] = ss
+
+        def set_proxy(self, path: str, url: str) -> None:
+            self._proxies[path] = url
+
+        def set_device_profile(self, path: str, **kwargs) -> None:
+            self.device_profiles[path] = dict(kwargs)
+
+        async def search_dialogs(self, session_path: str, query: str, limit: int = 30) -> list:
+            self.search_calls.append(session_path)
+            return await super().search_dialogs(session_path, query, limit=limit)
+
+        async def get_requirements_to_contact(self, session_path: str, targets: list[str]) -> dict:
+            self.req_calls.append(session_path)
+            if self.fail_ro_req and session_path == str(ro_sess_file):
+                raise GatewayError("FloodWait: A wait of 500 seconds is required")
+            return {t: {"kind": "free", "stars_amount": 0} for t in targets}
+
+        async def inspect_recipient_safety(self, session_path: str, target: str, max_inactive_days: int = 30) -> dict:
+            self.safety_calls.append(session_path)
+            return {"safe": True, "bucket": "active", "skip_reason": ""}
+
+    # 1) Normal batch: RO preflight session handles search/req/safety while sender sends
+    gw_ok = _RoOffloadGateway(fail_ro_req=False)
+    hydrated = _resolve_and_hydrate_ro_preflight_session(conn, gw_ok)
+    assert hydrated == str(ro_sess_file)
+    assert gw_ok.get_session_string(str(ro_sess_file))
+    assert str(ro_sess_file) in gw_ok.device_profiles
+
+    res_ok = asyncio.run(
+        run_campaign_batch(conn, camp["id"], gateway=gw_ok, max_send=1, now_dt=now_dt)
+    )
+    assert res_ok["sent"] == 1
+    assert gw_ok.search_calls == [str(ro_sess_file)]
+    assert gw_ok.req_calls == [str(ro_sess_file)]
+    assert gw_ok.safety_calls == [str(ro_sess_file)]
+    assert gw_ok.sent[0]["session_path"] == "data/sessions/acc21.session"
+
+    # 2) Failing RO session error disables RO preflight gracefully without hurting sender #21
+    gw_err = _RoOffloadGateway(fail_ro_req=True)
+    res_err = asyncio.run(
+        run_campaign_batch(conn, camp["id"], gateway=gw_err, max_send=1, now_dt=now_dt)
+    )
+    assert res_err["sent"] == 1
+    assert gw_err.search_calls == [str(ro_sess_file)]
+    assert gw_err.req_calls == [str(ro_sess_file)]
+    assert gw_err.safety_calls == ["data/sessions/acc21.session"]
+    acc21 = conn.execute("SELECT health, last_error FROM accounts WHERE id = 21").fetchone()
+    assert acc21["health"] == "active"
+    assert acc21["last_error"] is None
+
+
+

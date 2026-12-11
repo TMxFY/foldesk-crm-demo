@@ -1921,4 +1921,26 @@ def test_verify_personal_tg_handles_live_strips_channels_and_promotes_about_cont
     assert promoted[0]["provider"] == "telegram"
 
 
+def test_find_phone_checker_reserves_phone_checker_1_in_vps_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn, _state_dir, sessions_dir = _setup_isolated_env(tmp_path, monkeypatch)
+    sess1 = sessions_dir / "phone_checker_1.session"
+    sess2 = sessions_dir / "phone_checker_2.session"
+    _make_sqlite_session(sess1, auth_key=os.urandom(256))
+    _make_sqlite_session(sess2, auth_key=os.urandom(256))
+
+    monkeypatch.delenv("CRMTG_VPS_RUNTIME", raising=False)
+    monkeypatch.delenv("OUTREACH_RO_CHECKER_SESSION", raising=False)
+    assert vps_autonomous_replenish.find_phone_checker_sessions(conn, sessions_dir) == [sess1, sess2]
+
+    monkeypatch.setenv("CRMTG_VPS_RUNTIME", "1")
+    assert vps_autonomous_replenish.find_phone_checker_sessions(conn, sessions_dir) == [sess2]
+
+    monkeypatch.delenv("CRMTG_VPS_RUNTIME", raising=False)
+    monkeypatch.setenv("OUTREACH_RO_CHECKER_SESSION", str(sess1))
+    assert vps_autonomous_replenish.find_phone_checker_sessions(conn, sessions_dir) == [sess2]
+
+
+
 
