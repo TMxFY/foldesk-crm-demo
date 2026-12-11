@@ -66,6 +66,14 @@ try:
         sanitize_copy_text,
     )
     from leadgen.relay_route import chat_with_model
+    from leadgen.softugc_v3_copy import (
+        build_v3_fallback_step1,
+        build_v3_step1_messages,
+        build_v3_step2,
+        build_v3_step3,
+        generate_v3_step1_llm,
+        validate_v3_step1,
+    )
     from leadgen.supply_side import (
         is_invalid_product_name,
         is_rejected_buyer_category,
@@ -108,6 +116,14 @@ except ImportError:
         sanitize_copy_text,
     )
     from relay_route import chat_with_model
+    from softugc_v3_copy import (
+        build_v3_fallback_step1,
+        build_v3_step1_messages,
+        build_v3_step2,
+        build_v3_step3,
+        generate_v3_step1_llm,
+        validate_v3_step1,
+    )
     from supply_side import (
         is_invalid_product_name,
         is_rejected_buyer_category,
@@ -1307,9 +1323,8 @@ def _detect_recipient_language(rec: Mapping[str, Any]) -> str:
 
 
 def _select_copy_profile(buyer_type: str, language: str) -> str:
-    if buyer_type == "agency":
-        return "agency_whitelabel_ru" if language == "ru" else "agency_whitelabel_en"
-    return "whale_mass_ru" if language == "ru" else "whale_mass"
+    del buyer_type
+    return "softugc_v3_ru" if language == "ru" else "softugc_v3"
 
 
 def _assert_clean_copy(text: str, *, expected_language: str, step_label: str) -> str:
@@ -1424,14 +1439,19 @@ def generate_clean_recipient_copy(
         "provider": "telegram",
         "language": language,
     }
-    seq = build_outreach_sequence(
-        clean_lead,
-        copy_profile=copy_profile,
-        language=language,
-        provider="telegram",
-    )
+    extra_d = _extract_extra_dict(rec)
+    v3_lead = dict(clean_lead)
+    v3_lead["buyer_type"] = buyer_type
+    v3_lead["live_tg_name"] = eff_name
+    v3_lead["live_site_status"] = rec.get("live_site_status") or extra_d.get("live_site_status")
+    if isinstance(extra_d.get("dossier"), Mapping):
+        v3_lead["dossier"] = extra_d["dossier"]
+    elif isinstance(rec.get("dossier"), Mapping):
+        v3_lead["dossier"] = rec["dossier"]
+
+    step1_raw = build_v3_fallback_step1(v3_lead, lang=("ru" if language == "ru" else "en"))
     step1_text = _assert_clean_copy(
-        seq.step1_text, expected_language=language, step_label="step1_text"
+        step1_raw, expected_language=language, step_label="step1_text"
     )
     if step1_text:
         step1_text = _sanitize_fallback_step1_greeting(
@@ -1441,10 +1461,14 @@ def generate_clean_recipient_copy(
         if not ok_greet:
             raise ValueError(f"step1_text failed greeting check ({language}): {greet_reason}")
     step2_text = _assert_clean_copy(
-        seq.step2_text, expected_language=language, step_label="step2_text"
+        build_v3_step2(("ru" if language == "ru" else "en"), brand=eff_company, buyer_type=buyer_type),
+        expected_language=language,
+        step_label="step2_text",
     )
     step3_text = _assert_clean_copy(
-        seq.step3_text, expected_language=language, step_label="step3_text"
+        build_v3_step3(("ru" if language == "ru" else "en"), brand=eff_company, buyer_type=buyer_type),
+        expected_language=language,
+        step_label="step3_text",
     )
     if not step1_text:
         raise ValueError("Generated step1_text is empty")
@@ -1825,85 +1849,14 @@ def _has_non_person_greeting_name(text: str, expected_language: str) -> bool:
 
 def _build_personalize_messages(item: Mapping[str, Any]) -> list[dict[str, str]]:
     language = "ru" if item.get("language") == "ru" else "en"
-    buyer_type = str(item.get("buyer_type") or "buyer")
-    raw_name = strip_broken_placeholders(item.get("live_tg_name") or item.get("name"))
-    first_name = resolve_greeting_first_name(raw_name, language)
-    company = str(item.get("company") or "").strip()
-    if first_name and company:
-        raw_norm = re.sub(r"[^a-zа-яё0-9]+", "", raw_name.casefold())
-        comp_norm = re.sub(r"[^a-zа-яё0-9]+", "", company.casefold())
-        fn_norm = re.sub(r"[^a-zа-яё0-9]+", "", first_name.casefold())
-        if comp_norm and (raw_norm == comp_norm or fn_norm == comp_norm):
-            first_name = ""
-    website = str(item.get("website") or "").strip()
-    live_site_title = str(item.get("live_site_title") or "").strip()
-    live_site_desc = str(item.get("live_site_description") or "").strip()
-    live_tg_bio = str(item.get("live_tg_bio") or item.get("bio") or "").strip()
-    product_desc = str(item.get("product_desc") or "").strip()
-    their_angle = str(item.get("their_angle") or "").strip()
-
-    if buyer_type == "agency":
-        softugc_pitch = (
-            "SoftUGC white-label AI UGC & organic short-form video engine "
-            "(183.5M organic views over 90 days across US/EU consumer apps & ecom, "
-            "letting agencies resell creator-free reels capacity with healthy margin)"
-        )
-    else:
-        softugc_pitch = (
-            "SoftUGC organic AI short-form distribution engine on owned account networks "
-            "(183.5M organic short-form views over 90 days across US/EU consumer apps & ecom, "
-            "no manual shoots, 13-40x cheaper than standard clippers)"
-        )
-
-    lang_instruction = (
-        "Write strictly in natural, sharp Russian (ru)."
-        if language == "ru"
-        else "Write strictly in natural, sharp English (en)."
-    )
-    sys_prompt = (
-        "You write ultra-concise, high-signal B2B Telegram outreach messages for SoftUGC.\n"
-        f"{lang_instruction}\n"
-        "Requirements:\n"
-        "- ALWAYS start with a short, natural Telegram greeting:\n"
-        "  * If first_name is non-empty, use that exact first_name in the greeting: "
-        "'<first_name>, привет!' or 'Привет, <first_name>!' in Russian (target_language == 'ru'); "
-        "'Hey <first_name>,' in English (target_language == 'en').\n"
-        "  * For Russian (target_language == 'ru'): NEVER write Latin letters in the Russian greeting "
-        "(use Cyrillic only!).\n"
-        "  * If first_name == '', NEVER guess, transliterate, or invent a name, and NEVER greet with a "
-        "brand, company, or handle name - start naturally with 'Привет!' (ru) or 'Hey,' (en).\n"
-        "  * Never start directly with a pitch without a greeting, and never write the name in ALL CAPS.\n"
-        "- Write 3 to 4 crisp, human sentences.\n"
-        "- Total length MUST be strictly between 110 and 560 characters.\n"
-        "- Reference concrete real facts from the prospect's site title/description, TG bio, company, or product.\n"
-        "- Connect cleanly to SoftUGC (183.5M organic short-form views over 90 days across US/EU consumer apps & ecom"
-        + ("; white-label UGC engine for client retainers" if buyer_type == "agency" else "")
-        + ").\n"
-        "- End with a soft, low-friction CTA question (e.g. offering 3 demo reels tailored to their brand).\n"
-        "- Never expand, transliterate, or guess a different/gendered name from a short or Latin first name; "
-        "use the exact provided first_name or omit the name ('Привет!' / 'Hey,').\n"
-        "- FORBIDDEN: cliché openers ('I hope this finds you well', 'I hope you are doing great', 'My name is...', "
-        "'Меня зовут... я из компании...', 'Доброго времени суток', 'just checking in', 'sorry to bother').\n"
-        "- FORBIDDEN characters/tokens: em-dash '—', double-hyphen '--', braces '{{' or '}}', or any legacy brand name.\n"
-        "- Output ONLY the message text with no quotes, markdown, or explanation."
-    )
-    context_payload = {
-        "target_language": language,
-        "buyer_type": buyer_type,
-        "first_name": first_name,
-        "company": company,
-        "website": website,
-        "live_site_title": live_site_title,
-        "live_site_description": live_site_desc,
-        "live_tg_bio": live_tg_bio,
-        "product_desc": product_desc,
-        "notes_hint": their_angle if not _is_generic_ru_crm_note(their_angle) else "",
-        "softugc_offer": softugc_pitch,
-    }
-    return [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": json.dumps(context_payload, ensure_ascii=False)},
-    ]
+    enriched = dict(item)
+    if "dossier" not in enriched:
+        ex = _extract_extra_dict(item)
+        if isinstance(ex.get("dossier"), Mapping):
+            enriched["dossier"] = ex["dossier"]
+    if _is_generic_ru_crm_note(str(enriched.get("their_angle") or "")):
+        enriched["their_angle"] = ""
+    return build_v3_step1_messages(enriched, lang=language)  # type: ignore[arg-type]
 
 
 def _strip_llm_wrapping(raw_text: str) -> str:
@@ -1923,27 +1876,9 @@ def _validate_llm_personalized_step1(
     expected_language: str,
 ) -> tuple[bool, str, str]:
     txt = _strip_llm_wrapping(raw_text)
-    if not txt:
-        return False, "empty output", ""
-    if _LEGACY_BRAND_RE.search(txt):
-        return False, "contains forbidden legacy brand", txt
-    if "—" in txt or "--" in txt:
-        return False, "contains forbidden dash ('—' or '--')", txt
-    if "{{" in txt or "}}" in txt:
-        return False, "contains unrendered placeholder braces '{{'", txt
-    if _INSUFFICIENT_INFO_RE.search(txt):
-        return False, "contains insufficient info refusal", txt
-    if len(txt) < 110 or len(txt) > 560:
-        return False, f"length {len(txt)} must be within 110..560 chars", txt
-    if not re.search(r'[.?!][)"»\']*$', txt):
-        return False, "truncated output (missing terminal punctuation .?!)", txt
-    ok_greet, greet_reason = validate_greeting(txt, expected_language)
-    if not ok_greet:
-        return False, greet_reason, txt
-    ok_lang, lang_reason = check_copy_language(txt, expected_language)  # type: ignore[arg-type]
-    if not ok_lang:
-        return False, f"language check failed ({expected_language}): {lang_reason}", txt
-    return True, "", txt
+    lang_code = "ru" if expected_language == "ru" else "en"
+    ok, reason = validate_v3_step1(txt, lang=lang_code)
+    return ok, reason, txt
 
 
 def _personalize_single_candidate_llm(
@@ -2147,7 +2082,7 @@ def _ensure_reengage_campaign(
         if int(step_cnt or 0) == 0:
             for step_order, delay_hours, tmpl in (
                 (1, 0, "{first_touch}"),
-                (2, 48, "{followup_1}"),
+                (2, 72, "{followup_1}"),
                 (3, 96, "{followup_2}"),
             ):
                 conn.execute(
@@ -2167,7 +2102,7 @@ def _ensure_reengage_campaign(
         daily_limit=20,
         steps=[
             {"step_order": 1, "delay_hours": 0, "template_text": "{first_touch}"},
-            {"step_order": 2, "delay_hours": 48, "template_text": "{followup_1}"},
+            {"step_order": 2, "delay_hours": 72, "template_text": "{followup_1}"},
             {"step_order": 3, "delay_hours": 96, "template_text": "{followup_2}"},
         ],
         status="paused",
@@ -2811,6 +2746,8 @@ def run_reengage_old_base(
                     item["dead_website"] = res["dead_website"]
                 if res["live_tg_bio"]:
                     item["bio"] = res["live_tg_bio"]
+                if isinstance(_extract_extra_dict(res["updated_rec"]).get("dossier"), Mapping):
+                    item["dossier"] = _extract_extra_dict(res["updated_rec"])["dossier"]
                 verified_candidates.append(item)
         else:
             verified_candidates = cross_filtered_candidates
@@ -3080,8 +3017,8 @@ def run_reengage_old_base(
             with locked_conn(conn):
                 now_ts = utc_now()
                 target_specs = (
-                    ("en", TARGET_CAMPAIGN_EN, "whale_mass"),
-                    ("ru", TARGET_CAMPAIGN_RU, "whale_mass_ru"),
+                    ("en", TARGET_CAMPAIGN_EN, "softugc_v3"),
+                    ("ru", TARGET_CAMPAIGN_RU, "softugc_v3_ru"),
                 )
                 for lang_key, camp_name, camp_prof in target_specs:
                     batch = enroll_by_lang[lang_key]
@@ -3464,6 +3401,7 @@ def refresh_paused_reengage_copy(
                         "copy_profile": copy_profile,
                         "language": language,
                         "step2_text": str(rdict.get("step2_text") or ""),
+                        "dossier": extra.get("dossier") if isinstance(extra.get("dossier"), Mapping) else None,
                         "_existing_step1_text": existing_step1,
                         "_existing_extra": extra,
                     }

@@ -828,6 +828,9 @@ def assign_stratified_variant(
 
 
 def _is_ab_stratified_campaign(camp: Mapping[str, Any]) -> bool:
+    prof = str(camp.get("copy_profile") or "").strip().lower()
+    if prof in ("softugc_v3", "softugc_v3_ru"):
+        return False
     raw_custom = camp.get("custom_step_templates_json")
     if raw_custom:
         try:
@@ -843,7 +846,6 @@ def _is_ab_stratified_campaign(camp: Mapping[str, Any]) -> bool:
     if lang and lang not in ("en",):
         return False
     seg = str(camp.get("segment") or "").strip().lower()
-    prof = str(camp.get("copy_profile") or "").strip().lower()
     name = str(camp.get("name") or "").strip().lower()
     if seg == "whale" or prof in ("whale_mass", "whale_egobreak", "whale_ab"):
         return True
@@ -4459,7 +4461,7 @@ def _render_step_text(
                     f"Happy to send 3 quick demo reels for {brand_hint} whenever you want to take a look."
                 )
 
-    if is_b2b_step0 and ov_text is None:
+    if is_b2b_step0 and ov_text is None and camp_profile_raw not in ("softugc_v3", "softugc_v3_ru"):
         if _needs_legacy_vlad_step1_upgrade(base):
             from leadgen.outreach_copy import upgrade_to_vlad_step1
 

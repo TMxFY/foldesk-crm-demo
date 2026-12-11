@@ -1751,18 +1751,32 @@ def sync_leadgen_campaigns(
                 leadgen_daily_quota=spec["leadgen_daily_quota"],
                 leadgen_sources=spec["leadgen_sources"],
             )
+            existing_cp = str(matched_existing.get("copy_profile") or "").strip().lower()
+            is_v3_cp = existing_cp in ("softugc_v3", "softugc_v3_ru")
+            eff_spec_cp = existing_cp if is_v3_cp else spec["copy_profile"]
+            eff_spec_seg = (
+                str(matched_existing.get("segment") or spec["segment"])
+                if is_v3_cp
+                else spec["segment"]
+            )
+            eff_spec_lang = (
+                str(matched_existing.get("language") or spec["language"])
+                if is_v3_cp
+                else spec["language"]
+            )
             _apply_campaign_v2_metadata(
                 conn,
                 cid,
-                segment=spec["segment"],
-                language=spec["language"],
-                copy_profile=spec["copy_profile"],
+                segment=eff_spec_seg,
+                language=eff_spec_lang,
+                copy_profile=eff_spec_cp,
                 exclude_from_airtable=int(spec.get("exclude_from_airtable") or 0),
             )
             updated = get_campaign(conn, cid)
             cur_steps = updated.get("steps") or []
             needs_b2b_step_sync = (
-                bool(spec.get("is_b2b"))
+                not is_v3_cp
+                and bool(spec.get("is_b2b"))
                 and spec.get("segment") == "b2b"
                 and len(cur_steps) == 3
                 and (

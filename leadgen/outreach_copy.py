@@ -94,6 +94,8 @@ def has_needy_language(text: str) -> list[str]:
 VALID_AUDIENCES = frozenset({"buyers", "students", "users", "players", "listeners"})
 SUPPORTED_COPY_PROFILES = frozenset(
     {
+        "softugc_v3",
+        "softugc_v3_ru",
         "whale_mass",
         "whale_mass_ru",
         "whale_egobreak",
@@ -110,6 +112,22 @@ SUPPORTED_COPY_PROFILES = frozenset(
     }
 )
 PROFILE_METADATA: dict[str, dict[str, Any]] = {
+    "softugc_v3": {
+        "language": "en",
+        "delays": (0, 72, 96),
+        "allows_step3_image": False,
+        "variant_key": "",
+        "prewarm_story": False,
+        "voice_followup": False,
+    },
+    "softugc_v3_ru": {
+        "language": "ru",
+        "delays": (0, 72, 96),
+        "allows_step3_image": False,
+        "variant_key": "",
+        "prewarm_story": False,
+        "voice_followup": False,
+    },
     "whale_mass": {
         "language": "en",
         "delays": (0, 48, 96),
@@ -891,6 +909,11 @@ def resolve_copy_profile(
     lang = "ar" if (lang_raw in ("ar", "ara", "arabic") or lang_raw.startswith(("ar-", "ar_"))) else lang_raw
 
     aliases = {
+        "softugc_v3": "softugc_v3",
+        "softugc_v3_en": "softugc_v3",
+        "softugc_v3_ru": "softugc_v3_ru",
+        "v3": "softugc_v3",
+        "v3_ru": "softugc_v3_ru",
         "whale": "whale_mass",
         "whales": "whale_mass",
         "whale_mass": "whale_mass",
@@ -2480,6 +2503,30 @@ def _default_steps_for_profile(
 
     group_title = str(lead.get("group_title") or lead.get("source_group") or lead.get("group") or "").strip()
 
+    if profile in ("softugc_v3", "softugc_v3_ru"):
+        try:
+            from leadgen.softugc_v3_copy import (
+                build_v3_fallback_step1,
+                build_v3_step2,
+                build_v3_step3,
+            )
+        except ImportError:
+            from softugc_v3_copy import (  # type: ignore[no-redef]
+                build_v3_fallback_step1,
+                build_v3_step2,
+                build_v3_step3,
+            )
+        v3_lang: Literal["ru", "en"] = "ru" if profile == "softugc_v3_ru" else "en"
+        buyer_t = str(lead.get("buyer_type") or "buyer").strip().lower() or "buyer"
+        lead_ctx = dict(lead)
+        if brand and not lead_ctx.get("company"):
+            lead_ctx["company"] = brand
+        if first_name and not lead_ctx.get("name"):
+            lead_ctx["name"] = first_name
+        s1 = build_v3_fallback_step1(lead_ctx, lang=v3_lang)
+        s2 = build_v3_step2(v3_lang, brand=brand, buyer_type=buyer_t)
+        s3 = build_v3_step3(v3_lang, brand=brand, buyer_type=buyer_t)
+        return s1, s2, s3
     if profile == "gcc_mena_ar":
         return _build_gcc_mena_steps(lang="ar", brand=brand, first_name=first_name, lead=lead)
     if profile == "gcc_mena_en":

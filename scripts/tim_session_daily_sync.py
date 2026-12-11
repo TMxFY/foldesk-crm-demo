@@ -74,6 +74,14 @@ from leadgen.outreach_copy import (
     sanitize_copy_text,
 )
 from leadgen.relay_route import chat_with_model
+from leadgen.softugc_v3_copy import (
+    build_v3_fallback_step1,
+    build_v3_step1_messages,
+    build_v3_step2,
+    build_v3_step3,
+    generate_v3_step1_llm,
+    validate_v3_step1,
+)
 from leadgen.supply_side import (
     NON_BUYER_ROLES,
     _clean_domain_brand,
@@ -2329,36 +2337,10 @@ def validate_personalized_step1(
     *,
     forbidden_domains: tuple[str, ...] = (),
 ) -> tuple[bool, str]:
-    """Strict validator for LLM-personalized Step 1 outreach messages."""
-    s = str(text or "").strip()
-    if not s:
-        return False, "Empty message"
-    if _LEGACY_BRAND_RE.search(s):
-        return False, "Contains forbidden legacy brand name; use SoftUGC only"
-    if _REVSHARE_CPA_RE.search(s):
-        return False, "Contains forbidden revshare/CPA wording for Whales campaign"
-    if "—" in s:
-        return False, "Contains forbidden em-dash (—)"
-    if "--" in s:
-        return False, "Contains forbidden double hyphen (--)"
-    if "{{" in s:
-        return False, "Contains forbidden template brace ({{)"
-    for host in forbidden_domains:
-        if host and re.search(rf"(?<![a-z0-9-]){re.escape(host)}(?![a-z0-9-])", s, re.IGNORECASE):
-            return False, f"Must not cite dead/unavailable website domain ({host})"
-    ok_lang, lang_reason = check_copy_language(s, lang)
-    if not ok_lang:
-        return False, f"Language mismatch ({lang}): {lang_reason}"
-    ok_greet, greet_reason = validate_greeting(s, lang)
-    if not ok_greet:
-        return False, greet_reason
-    if len(s) < 110:
-        return False, f"Too short ({len(s)} chars; required 110..560)"
-    if len(s) > 560:
-        return False, f"Too long ({len(s)} chars; required 110..560)"
-    if not re.search(r'[.?!][)"»\']*$', s):
-        return False, "Truncated message (missing terminal punctuation .?!)"
-    return True, ""
+    """Strict validator for SoftUGC v3 personalized Step 1 outreach messages."""
+    return validate_v3_step1(
+        text, lang=lang, forbidden_domains=forbidden_domains
+    )
 
 
 def _clean_llm_reply_text(raw_text: str) -> str:
@@ -2388,7 +2370,6 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
     raw_sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
     sample = raw_sample if _is_business_relevant_sample(raw_sample) else ""
     effective_bio = "\n".join(p for p in (bio, pc_text) if p).strip()
-
     website = "" if is_dead_rescued else _pick_lead_site_url(rec)
     site_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
     site_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
@@ -2396,8 +2377,6 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
         str(rec.get("name") or rec.get("first_name") or rec.get("username") or ""),
         dead_hosts,
     )
-    first_name = resolve_greeting_first_name(raw_name, lang)
-
     brand = ""
     if website:
         brand = _clean_domain_brand(website, effective_bio) or ""
@@ -2407,88 +2386,16 @@ def _build_personalized_fallback_step1(rec: Mapping[str, Any], lang: Literal["ru
         brand = clean_product_name(raw_name, website, effective_bio)
     if is_invalid_product_name(brand):
         brand = ""
-
-    buyer_type = str(rec.get("buyer_type") or "").strip().lower()
-    if buyer_type == "agency":
-        copy_profile = "agency_whitelabel_ru" if lang == "ru" else "agency_whitelabel_en"
-    else:
-        copy_profile = "whale_mass_ru" if lang == "ru" else "whale_mass"
-
-    group_raw = str(rec.get("group") or rec.get("group_username") or "").strip()
-    if lang == "en" and _CYRILLIC_RE.search(group_raw):
-        group_raw = str(rec.get("group_username") or rec.get("cluster_name") or "").strip()
-    if lang == "en" and _CYRILLIC_RE.search(group_raw):
-        group_raw = ""
-
-    their_angle_parts = [p for p in (site_title, site_desc, effective_bio, sample) if p]
-    their_angle = ". ".join(their_angle_parts)[:500]
-    category = _map_buyer_type_to_category(buyer_type)
-
-    seq = build_outreach_sequence(
-        {
-            "name": first_name,
-            "first_name": first_name,
-            "company": brand,
-            "website": website,
-            "category": category,
-            "their_angle": their_angle,
-            "group": group_raw,
-            "source": "tg_groups",
-            "lead_source": "tg_groups",
-            "segment": "whale",
-            "language": lang,
-        },
-        copy_profile=copy_profile,
-        segment="whale",
-        language=lang,
-        provider="telegram",
-        use_llm=False,
-    )
-    candidate = sanitize_copy_text(seq.step1_text)
-    if len(candidate) > 560:
-        paragraphs = [p.strip() for p in candidate.split("\n\n") if p.strip()]
-        if len(paragraphs) > 2:
-            compact = f"{paragraphs[0]}\n\n{paragraphs[-1]}"
-            if len(compact) <= 560:
-                candidate = compact
-        if len(candidate) > 560:
-            candidate = candidate[:557].rstrip() + "?"
-    if not validate_greeting(candidate, lang)[0]:
-        candidate = _enforce_safe_greeting_prefix(candidate, lang)
-        if len(candidate) > 560:
-            candidate = candidate[:557].rstrip() + "?"
-    ok, _ = validate_personalized_step1(candidate, lang, forbidden_domains=dead_hosts)
-    if ok:
-        return candidate
-
-    if lang == "ru":
-        grp_note = f" из чата «{group_raw}»" if group_raw else ""
-        subj = brand or "вашего проекта"
-        greet = f"Привет, {first_name}!" if first_name else "Привет!"
-        safe_text = sanitize_copy_text(
-            f"{greet} Увидел твой профиль{grp_note}. "
-            f"Мы в SoftUGC делаем поток реалистичных AI UGC роликов на своей сетке аккаунтов: "
-            f"183.5M органических просмотров за 90 дней на US/EU consumer apps и ecom без съёмок. "
-            f"Показать 3 коротких примера, как это может работать для {subj}?"
-        )
-    else:
-        grp_note = f" from {group_raw}" if group_raw else ""
-        subj = brand or "your product"
-        greet = f"Hey {first_name}," if first_name else "Hey,"
-        safe_text = sanitize_copy_text(
-            f"{greet} saw your profile{grp_note} and what you're building. "
-            f"We run SoftUGC, producing AI short-form UGC on our owned account network "
-            f"(183.5M organic views over 90 days across US/EU consumer apps & ecom, zero shoots). "
-            f"Want to see 3 quick demo reels tailored for {subj}?"
-        )
-    safe_text = safe_text.strip()
-    if len(safe_text) > 560:
-        safe_text = safe_text[:557].rstrip() + "?"
-    if not validate_greeting(safe_text, lang)[0]:
-        safe_text = _enforce_safe_greeting_prefix(safe_text, lang)
-        if len(safe_text) > 560:
-            safe_text = safe_text[:557].rstrip() + "?"
-    return safe_text
+    v3_ctx = dict(rec)
+    v3_ctx["name"] = raw_name
+    v3_ctx["company"] = brand
+    v3_ctx["bio"] = effective_bio
+    v3_ctx["website"] = website
+    v3_ctx["live_site_title"] = site_title
+    v3_ctx["live_site_description"] = site_desc
+    if sample:
+        v3_ctx["sample"] = sample
+    return build_v3_fallback_step1(v3_ctx, lang=lang)
 
 
 def _build_personalization_messages(
@@ -2497,113 +2404,30 @@ def _build_personalization_messages(
 ) -> list[dict[str, str]]:
     is_dead_rescued = str(rec.get("live_site_status") or "") == "dead_rescued"
     dead_hosts = _dead_site_domains(rec)
-    buyer_type = str(rec.get("buyer_type") or "").strip().lower()
-    is_agency = buyer_type == "agency"
-
+    bio = _redact_domains_from_text(str(rec.get("bio") or ""), dead_hosts)
+    pc_text = _redact_domains_from_text(str(rec.get("personal_channel") or ""), dead_hosts)
+    raw_sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
     group_raw = str(rec.get("group") or rec.get("group_username") or "Telegram").strip()
     if lang == "en" and _CYRILLIC_RE.search(group_raw):
         group_raw = str(rec.get("group_username") or rec.get("cluster_name") or "Telegram group").strip()
     if lang == "en" and _CYRILLIC_RE.search(group_raw):
         group_raw = "Telegram founder group"
-
-    bio = _redact_domains_from_text(str(rec.get("bio") or ""), dead_hosts)
-    pc_text = _redact_domains_from_text(str(rec.get("personal_channel") or ""), dead_hosts)
-    sample = _redact_domains_from_text(str(rec.get("sample") or ""), dead_hosts)
-    live_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
-    live_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
-    website = "" if is_dead_rescued else _pick_lead_site_url(rec)
-
-    if is_agency:
-        offer_angle = (
-            "SoftUGC white-label AI UGC engine + owned account network for agencies (183.5M organic short-form views over 90 days across US/EU consumer apps & ecom, zero shoots, wholesale retainer for client campaigns)"
-            if lang == "en"
-            else "SoftUGC как white-label движок AI UGC роликов + своя сетка аккаунтов для агентств под клиентские проекты (183.5M органических просмотров за 90 дней в US/EU consumer apps и ecom, без съёмок)"
-        )
-    else:
-        offer_angle = (
-            "SoftUGC organic short-form AI UGC engine on an owned account network (183.5M organic short-form views over 90 days across US/EU consumer apps & ecom, zero shoots, far cheaper than manual clippers)"
-            if lang == "en"
-            else "SoftUGC даёт поток органических AI UGC роликов на собственной сетке аккаунтов (183.5M просмотров за 90 дней на US/EU consumer apps и ecom, без съёмок, в разы дешевле ручных клипперов)"
-        )
-
-    if lang == "ru":
-        system_prompt = (
-            "Ты пишешь живое первое личное сообщение в Telegram от основателя SoftUGC на естественном русском языке.\n"
-            "Правила:\n"
-            "1. ВСЕГДА начинай сообщение с короткого естественного приветствия для Telegram: "
-            "если `first_name` непустой, приветствуй СТРОГО этим точным именем (`<first_name>, привет!` или `Привет, <first_name>!`), "
-            "никогда не пиши имя получателя КАПСОМ и НИКОГДА не пиши латинские буквы в русском приветствии (используй только кириллицу!). "
-            "Если `first_name` пустой (`\"\"`), НИКОГДА не угадывай, не транслитерируй и не выдумывай имя, и НИКОГДА не обращайся по названию компании, бренда или ника: "
-            "начинай чисто с «Привет!» (никогда не начинай сразу с питча без приветствия). "
-            "Всего строго 3-4 коротких естественных предложения, длина строго 110-560 символов.\n"
-            "2. Органично упомяни общий Telegram-чат (`group`) и конкретную бизнес-деталь из `bio`, `personal_channel` или живого сайта "
-            "(`live_site_title`/`live_site_description`, если переданы); поле `sample` используй ТОЛЬКО когда оно передано в JSON и относится к бизнесу. "
-            "НИКОГДА не цитируй шутки, поговорки, личные реплики или болтовню из чата.\n"
-            f"3. Ценность: {offer_angle}.\n"
-            "4. Закрой мягким вопросом (CTA), без давления.\n"
-            "5. ЗАПРЕЩЕНО: шаблонные вступления («Меня зовут...», «Надеюсь, у вас всё хорошо», «Пишу вам с предложением», «Доброго времени суток»), "
-            "длинные тире (—), двойные дефисы (--), фигурные скобки ({{), revshare/CPA, устаревшие названия бренда (строго SoftUGC).\n"
-            "6. Never expand, transliterate, or guess a different/gendered name from a short or empty `first_name` (when `first_name` is empty, open only with «Привет!»). Верни ТОЛЬКО текст сообщения."
-        )
-    else:
-        system_prompt = (
-            "You write a natural, human first Telegram DM from SoftUGC in concise founder-to-founder English.\n"
-            "Rules:\n"
-            "1. ALWAYS open with a short natural Telegram greeting: "
-            "if `first_name` is non-empty, greet with that exact `first_name` (`Hey <first_name>,`), "
-            "never jump straight into a pitch without a greeting, and NEVER write the recipient's name in ALL CAPS (use normal capitalization from `first_name`). "
-            "If `first_name` is empty (`\"\"`), NEVER guess, transliterate, or invent any name, and NEVER greet with a company, brand, role, or handle: "
-            "open cleanly with `Hey,`.\n"
-            "Strictly 3-4 short, natural human sentences total, length strictly 110-560 characters.\n"
-            "2. Naturally reference the shared Telegram group (`group`) plus concrete business context from `bio`, `personal_channel`, or live site title/description (if provided); "
-            "use `sample` ONLY when present in the JSON and business-relevant. NEVER quote jokes, casual remarks, personal sayings, or smalltalk.\n"
-            f"3. Value prop: {offer_angle}.\n"
-            "4. End with a soft question CTA.\n"
-            "5. STRICTLY FORBIDDEN: cliche openers ('Hope this finds you well', 'I hope you are doing well', 'Just wanted to reach out', 'Touching base', 'Quick question'), "
-            "em-dashes (—), double hyphens (--), double curly braces ({{), revshare/CPA, or any legacy brand name (ONLY SoftUGC).\n"
-            "6. Never expand, transliterate, or guess a different/gendered name from a short or empty `first_name` (e.g. keep 'Madi' as 'Madi', never turn 'Madi' into 'Madison' or 'Madina'; if `first_name` is empty, open only with 'Hey,'). Return ONLY the message text."
-        )
-
-    raw_display = _redact_domains_from_text(
+    v3_ctx = dict(rec)
+    v3_ctx["bio"] = bio
+    v3_ctx["personal_channel"] = pc_text
+    v3_ctx["group"] = group_raw
+    v3_ctx["sample"] = raw_sample if _is_business_relevant_sample(raw_sample) else ""
+    v3_ctx["name"] = _redact_domains_from_text(
         str(rec.get("name") or rec.get("first_name") or rec.get("username") or ""),
         dead_hosts,
     )
-    first_name = resolve_greeting_first_name(raw_display, lang)
-    sample_relevant = _is_business_relevant_sample(sample)
-
-    context_obj: dict[str, Any] = {
-        "language": lang,
-        "first_name": first_name,
-        "group": group_raw,
-        "buyer_type": buyer_type or "buyer",
-        "tier": str(rec.get("tier") or "tier2_mass"),
-        "intent_priority": str(rec.get("intent_priority") or "normal"),
-        "bio": bio[:350],
-        "personal_channel": pc_text[:350],
-    }
-    if sample_relevant:
-        context_obj["sample"] = sample[:350]
-    if not is_dead_rescued:
-        if website:
-            context_obj["website"] = website
-        if live_title:
-            context_obj["live_site_title"] = live_title
-        if live_desc:
-            context_obj["live_site_description"] = live_desc
+    if is_dead_rescued:
+        v3_ctx["website"] = ""
+        v3_ctx["live_site_title"] = ""
+        v3_ctx["live_site_description"] = ""
     else:
-        context_obj["site_note"] = (
-            "Website is dead/unavailable; DO NOT mention any website URL or domain. "
-            "Anchor on their personal_channel, bio, shared group, and business context (if sample is provided)."
-        )
-
-    user_prompt = (
-        "Write one personalized first Telegram DM for this lead using the context JSON below:\n"
-        + json.dumps(context_obj, ensure_ascii=False, indent=2)
-    )
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
+        v3_ctx["website"] = _pick_lead_site_url(rec)
+    return build_v3_step1_messages(v3_ctx, lang=lang)
 
 
 def _invoke_llm_fn(llm_fn: Callable[..., Any], messages: list[dict[str, str]]) -> str:
@@ -2707,8 +2531,8 @@ def personalize_single_lead(
                     "role": "user",
                     "content": (
                         f"Rejected ({reason}). Rewrite fixing this exact issue. "
-                        f"Requirements: {greeting_hint}, 3-4 short natural sentences ending cleanly with terminal punctuation (.?!), "
-                        f"strict {lang} language, 110-560 chars, SoftUGC only, ZERO — or -- or {{."
+                        f"Requirements: {greeting_hint}, strictly formal 'вы' for ru, 3-4 short natural sentences ending cleanly with terminal punctuation (.?!), "
+                        f"strict {lang} language, 110-560 chars, SoftUGC only, ZERO — or -- or {{, ZERO refund, ZERO 3 demo reels."
                     ),
                 }
             )
@@ -3006,10 +2830,7 @@ def build_mcp_lead_from_tim_record(rec: dict[str, Any]) -> tuple[str, dict[str, 
     is_ru = eff_lang == "ru"
     target_campaign = CAMPAIGN_WHALES_RU_TG if is_ru else CAMPAIGN_WHALES_EN_TG
     buyer_type = str(rec.get("buyer_type") or "").strip().lower()
-    if buyer_type == "agency":
-        copy_profile = "agency_whitelabel_ru" if is_ru else "agency_whitelabel_en"
-    else:
-        copy_profile = "whale_mass_ru" if is_ru else "whale_mass"
+    copy_profile = "softugc_v3_ru" if is_ru else "softugc_v3"
 
     live_site_title = "" if is_dead_rescued else str(rec.get("live_site_title") or "").strip()
     live_site_desc = "" if is_dead_rescued else str(rec.get("live_site_description") or "").strip()
