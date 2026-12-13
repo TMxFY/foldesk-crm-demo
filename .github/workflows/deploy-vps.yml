@@ -39,18 +39,33 @@ jobs:
             frontend/package-lock.json
 
       - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            (curl -fsSL --retry 3 https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+              | sudo tar -xJ --wildcards --strip-components=2 -C /usr/local/bin '*/bin/ffmpeg' '*/bin/ffprobe' \
+              && sudo chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe) \
+              || (sudo apt-get update -qq && sudo apt-get install -y -qq --fix-missing ffmpeg)
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          npm ci --prefix e2e
+          ./e2e/node_modules/.bin/playwright install chromium
 
       - name: Build Inbox v2 React bundle
         run: |
           npm ci --prefix frontend && npm run build --prefix frontend
 
-      - name: Run verification suite & proactive audit
+      - name: Run full test suite, proactive self-test & design/launch gates
         run: |
           bash ./scripts/verify.sh --fast-checks-only
+          python scripts/proactive_audit.py --self-test
           PYTHONPATH=. python -m pytest -q
+          python .claude/skills/replica-design/contrast.py replica/design/tokens.json
+          python .claude/skills/replica-launch/listing.py replica/launch/listing.json
 
   deploy:
     needs: test
@@ -99,6 +114,9 @@ jobs:
               systemctl daemon-reload
               if [ -f /etc/systemd/system/crmtg-leadgen.timer ]; then
                 systemctl enable --now crmtg-leadgen.timer || true
+              fi
+              if [ -f /etc/systemd/system/crmtg-follower-graph.timer ]; then
+                systemctl disable --now crmtg-follower-graph.timer || true
               fi
             fi
 
