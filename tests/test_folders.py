@@ -3,7 +3,8 @@ from telethon.tl.types import DialogFilter, DialogFilterChatlist
 
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import CHAT_TYPE_REASON, FakeGateway, _folder_block_reason
+from app.telegram_gateway import CHAT_TYPE_REASON, _folder_block_reason
+from tests.fake_gateway import FakeGateway
 
 PEOPLE = [
     {"telegram_user_id": 11, "username": "anya", "name": "Аня", "peer_type": "user"},

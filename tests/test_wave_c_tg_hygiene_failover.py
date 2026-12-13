@@ -30,12 +30,12 @@ from app.accounts import (  # noqa: E402
     release_single_session_lease,
 )
 from app.db import as_dict, connect, init_db, utc_now, utc_today  # noqa: E402
-from app.telegram_gateway import (  # noqa: E402
-    FakeGateway,
+from app.telegram_gateway import (
     GatewayError,
     TelethonGateway,
     parse_contact_requirement_error,
 )
+from tests.fake_gateway import FakeGateway
 from app.tg_outreach_guards import (  # noqa: E402
     build_account_pool_health_matrix,
     classify_account_sim_geo,

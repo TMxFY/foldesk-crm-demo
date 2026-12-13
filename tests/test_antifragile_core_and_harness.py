@@ -23,8 +23,6 @@ import app.cloud_persistence as cp
 import app.crm_auth as crm_auth
 import app.digest as digest_mod
 import app.inbox as inbox_mod
-import app.tg_web_proxy as twp
-from app.airtable_sync import pull_from_airtable, sync_airtable
 from app.db import ThreadSafeConnection, connect, init_db, locked_conn, utc_now
 from app.folders import list_folders, pull_folders, sync_all_folders, update_folder
 from app.inbox import (
@@ -41,8 +39,7 @@ from app.leads import create_lead, get_lead
 from app.main import create_app
 from app.outreach import create_campaign
 from app.security import _requires_admin_role, extract_client_ip, is_auth_enforced
-from app.telegram_gateway import FakeGateway
-from app.whatsapp_gateway import WhatsAppGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_connected_account(
@@ -259,239 +256,6 @@ def test_voice_conversion_never_fakes_client_audio_on_ffmpeg_failure(
     assert not hasattr(inbox_mod, "_synthesize_harmonic_speech_wav")
 
 
-# 3a & 3b. Push строго до Pull и запрет удаления локальных лидов без airtable_record_id (БЕЗ PYTEST_CURRENT_TEST!)
-def test_airtable_push_before_pull_and_no_local_lead_deletion_without_pytest_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    monkeypatch.setenv("BOT_TOKEN", "prod-sim-bot-token")
-    monkeypatch.delenv("BOT_CHAT_ID", raising=False)
-
-    conn = connect(tmp_path / "airtable_safe.db")
-    init_db(conn)
-    acc_id = _seed_connected_account(conn)
-    now_ts = utc_now()
-    folder_id = int(
-        conn.execute(
-            """
-            INSERT INTO folders (account_id, telegram_folder_id, title, sync_enabled, created_at, updated_at)
-            VALUES (?, 55, 'Warm Folder', 1, ?, ?)
-            """,
-            (acc_id, now_ts, now_ts),
-        ).lastrowid
-    )
-
-    # 1) Older local CRM lead without airtable_record_id and folder_id IS NULL (the exact target of old 5m delete!)
-    local_unlinked = create_lead(
-        conn,
-        name="Local Unlinked Founder",
-        username="local_unlinked_founder",
-        status="talking",
-        amount=2500,
-    )
-    conn.execute(
-        "UPDATE leads SET created_at = '2026-01-01T00:00:00' WHERE id = ?",
-        (local_unlinked["id"],),
-    )
-
-    # 2) Folder-linked local lead without airtable_record_id
-    local_folder_lead = create_lead(
-        conn,
-        name="Local Folder Founder",
-        username="local_folder_founder",
-        status="talking",
-        amount=1800,
-    )
-    conn.execute(
-        "UPDATE leads SET created_at = '2026-01-01T00:00:00', folder_id = ? WHERE id = ?",
-        (folder_id, local_folder_lead["id"]),
-    )
-
-    # 3) Lead whose specific airtable_record_id WAS deleted in Airtable, with an active dialog + message
-    deleted_remote = create_lead(
-        conn,
-        name="Deleted In AT",
-        username="deleted_in_at",
-        status="new",
-        airtable_record_id="recConfirmedDeleted77",
-    )
-    dlg_keep_id = int(
-        conn.execute(
-            """
-            INSERT INTO dialogs (
-                account_id, peer_type, peer_id, username, title, is_group,
-                unread_count, last_message_at, last_message_preview, last_from_peer,
-                muted, lead_id, created_at, updated_at
-            ) VALUES (?, 'user', 88077, 'deleted_in_at', 'Deleted In AT', 0, 0, ?, 'История чата', 1, 0, ?, ?, ?)
-            """,
-            (acc_id, now_ts, deleted_remote["id"], now_ts, now_ts),
-        ).lastrowid
-    )
-    conn.execute(
-        """
-        INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
-        VALUES (?, 1, 'in', 'История чата сохранена', ?, ?, ?)
-        """,
-        (dlg_keep_id, now_ts, now_ts, now_ts),
-    )
-    conn.execute("DELETE FROM kv_settings WHERE key = 'strict_airtable_leads_only_v1'")
-    conn.commit()
-
-    # Re-running init_db WITHOUT PYTEST_CURRENT_TEST must NOT wipe local leads!
-    init_db(conn)
-    assert conn.execute("SELECT id FROM leads WHERE id = ?", (local_unlinked["id"],)).fetchone() is not None
-    assert conn.execute("SELECT id FROM leads WHERE id = ?", (local_folder_lead["id"],)).fetchone() is not None
-
-    class OrderTrackingAirtableClient:
-        def __init__(self) -> None:
-            self.table_name = "Leads"
-            self.ops: list[str] = []
-            self.records: list[dict[str, Any]] = [
-                {
-                    "id": "recExistingAT1",
-                    "fields": {
-                        "Lead Name": "Existing AT",
-                        "Status": "In conversation",
-                        "Contact": "@existing_at_user",
-                    },
-                }
-            ]
-
-        def list_records(self, table: str | None = None, **_kw) -> list[dict[str, Any]]:
-            t = table or self.table_name
-            self.ops.append(f"list:{t}")
-            if t == "Leads":
-                return [dict(r, fields=dict(r["fields"])) for r in self.records]
-            return []
-
-        def create_record(self, table: str, fields: dict[str, Any], *, typecast: bool = True) -> dict[str, Any]:
-            self.ops.append(f"create:{table}")
-            rec = {"id": f"recCreatedFirst{len(self.records) + 1}", "fields": dict(fields)}
-            self.records.append(rec)
-            return rec
-
-        def update_record(self, table: str, record_id: str, fields: dict[str, Any], *, typecast: bool = True) -> dict[str, Any]:
-            self.ops.append(f"update:{table}:{record_id}")
-            for r in self.records:
-                if r["id"] == record_id:
-                    r["fields"].update(fields)
-                    return r
-            return {"id": record_id, "fields": dict(fields)}
-
-    at_client = OrderTrackingAirtableClient()
-
-    # Direct pull_from_airtable WITHOUT PYTEST_CURRENT_TEST must NEVER delete local leads with airtable_record_id IS NULL!
-    pull_from_airtable(conn, client=at_client)
-    assert conn.execute("SELECT id FROM leads WHERE id = ?", (local_unlinked["id"],)).fetchone() is not None
-    assert conn.execute("SELECT id FROM leads WHERE id = ?", (local_folder_lead["id"],)).fetchone() is not None
-    # Confirmed-deleted airtable_record_id is removed from leads WITHOUT losing dialog or messages
-    assert conn.execute("SELECT id FROM leads WHERE id = ?", (deleted_remote["id"],)).fetchone() is None
-    assert conn.execute("SELECT id FROM dialogs WHERE id = ?", (dlg_keep_id,)).fetchone() is not None
-    assert conn.execute("SELECT COUNT(*) FROM messages WHERE dialog_id = ?", (dlg_keep_id,)).fetchone()[0] == 1
-
-    # Now sync_airtable(direction="both") pushes local_unlinked STRICTLY BEFORE pull!
-    at_client.ops.clear()
-    res = sync_airtable(conn, direction="both", client=at_client)
-    assert res["pushed_to_airtable"] == 1
-    first_create_idx = at_client.ops.index("create:Leads")
-    first_tasks_pull_idx = at_client.ops.index("list:Tasks")
-    assert first_create_idx < first_tasks_pull_idx, f"Expected push before pull, got ops={at_client.ops}"
-
-    assert conn.execute("SELECT id FROM leads WHERE id = ?", (local_folder_lead["id"],)).fetchone() is not None
-    pushed_row = get_lead(conn, local_unlinked["id"])
-    assert pushed_row["airtable_record_id"].startswith("recCreatedFirst")
-
-
-# 3c. Запрет перезаписи чужого airtable_record_id, запрет матча по голому имени и устранение O(N^2)
-def test_airtable_no_foreign_record_overwrite_no_bare_name_match_and_linear_push(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    conn = connect(tmp_path / "airtable_match.db")
-    init_db(conn)
-
-    deal_one = create_lead(
-        conn,
-        name="Alex",
-        username="alex_multi_deal",
-        status="won",
-        amount=9000,
-        airtable_record_id="recDealOne",
-    )
-    local_alex = create_lead(
-        conn,
-        name="Alex",
-        company="Some Co",
-        status="talking",
-        amount=3000,
-    )
-
-    class BatchSpyAirtableClient:
-        def __init__(self, leads: list[dict[str, Any]]) -> None:
-            self.table_name = "Leads"
-            self.leads = leads
-            self.list_leads_calls = 0
-            self._seq = 0
-
-        def list_records(self, table: str | None = None, **_kw) -> list[dict[str, Any]]:
-            t = table or self.table_name
-            if t == "Leads":
-                self.list_leads_calls += 1
-                return [dict(r, fields=dict(r["fields"])) for r in self.leads]
-            return []
-
-        def create_record(self, table: str, fields: dict[str, Any], *, typecast: bool = True) -> dict[str, Any]:
-            self._seq += 1
-            rec = {"id": f"recBatch{self._seq}", "fields": dict(fields)}
-            self.leads.append(rec)
-            return rec
-
-        def update_record(self, table: str, record_id: str, fields: dict[str, Any], *, typecast: bool = True) -> dict[str, Any]:
-            for r in self.leads:
-                if r["id"] == record_id:
-                    r["fields"].update(fields)
-                    return r
-            return {"id": record_id, "fields": dict(fields)}
-
-    spy = BatchSpyAirtableClient(
-        leads=[
-            {
-                "id": "recDealOne",
-                "fields": {"Lead Name": "Alex Deal 1", "Status": "Signed", "Value": 9000, "Contact": "@alex_multi_deal"},
-            },
-            {
-                "id": "recDealTwo",
-                "fields": {"Lead Name": "Alex Deal 2", "Status": "New", "Value": 1000, "Contact": "@alex_multi_deal"},
-            },
-            {
-                "id": "recStrangerAlex",
-                "fields": {"Lead Name": "Alex", "Company": "Some Co", "Status": "Cancelled", "Value": 0},
-            },
-        ]
-    )
-
-    pull_from_airtable(conn, client=spy)
-    # 1) deal_one must NOT have its airtable_record_id overwritten by recDealTwo
-    d1_after = get_lead(conn, deal_one["id"])
-    assert d1_after["airtable_record_id"] == "recDealOne"
-    assert d1_after["status"] == "won"
-    assert d1_after["amount"] == 9000
-
-    # 2) local_alex (no username/phone) must NOT match recStrangerAlex by bare name/company!
-    local_alex_after = get_lead(conn, local_alex["id"])
-    assert local_alex_after["airtable_record_id"] is None
-    assert local_alex_after["status"] == "talking"
-    assert local_alex_after["amount"] == 3000
-
-    # 3) Batch push of 12 new leads must NOT do O(N^2) list_records scans
-    for idx in range(12):
-        create_lead(conn, name=f"Batch Lead {idx}", username=f"batch_u_{idx}", status="new")
-
-    spy.list_leads_calls = 0
-    sync_airtable(conn, direction="push", client=spy)
-    assert spy.list_leads_calls <= 1, f"Expected <= 1 list_records('Leads') in batch push, got {spy.list_leads_calls}"
-
-
 # 4. Защита R2 lease от AUTH_KEY_DUPLICATED и защита локальной БД в restore_from_cloud
 def test_r2_lease_never_steals_live_or_errored_lease_and_restore_protects_local_db(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -595,70 +359,6 @@ def test_r2_lease_never_steals_live_or_errored_lease_and_restore_protects_local_
     still_there = verify_conn.execute("SELECT name, amount FROM leads WHERE id = ?", (precious["id"],)).fetchone()
     verify_conn.close()
     assert still_there is not None and still_there["amount"] == 15000
-
-
-# 5. Единая нормализация WhatsApp номеров 13–15 цифр
-def test_whatsapp_13_to_15_digit_e164_unified_peer_id_and_stop_outreach(tmp_path: Path):
-    from real_session_helpers import make_protocol_wa_client_factory, make_real_whatsmeow_db
-
-    conn = connect(tmp_path / "wa_e164.db")
-    init_db(conn)
-    wa_acc_id = _seed_connected_account(conn, phone="+4915100000001", provider="whatsapp", username="wa_mgr")
-    wa_db = make_real_whatsmeow_db(tmp_path / "wa_e164.session", jid="4915100000001:1@s.whatsapp.net")
-    factory, _ = make_protocol_wa_client_factory(registered_phones={"+4915123456789"})
-    wa_gw = WhatsAppGateway(client_factory=factory, db_path=tmp_path / "wa_e164.db")
-
-    checked = asyncio.run(wa_gw.check_numbers(str(wa_db), ["+49 (151) 2345-6789"]))
-    assert checked[0]["telegram_user_id"] == 4915123456789
-
-    lead = create_lead(
-        conn,
-        account_id=wa_acc_id,
-        name="Hans Berlin",
-        phone="+49 151 2345 6789",
-        provider="whatsapp",
-        status="waiting",
-    )
-    assert lead["telegram_user_id"] == 4915123456789
-
-    # Opening dialog from lead AND receiving incoming WA message must resolve to the EXACT SAME single dialog
-    opened = open_dialog_by_lead(conn, lead["id"], wa_acc_id)
-    incoming = apply_incoming(
-        conn,
-        wa_acc_id,
-        {
-            "telegram_user_id": 4915123456789,
-            "telegram_message_id": 1001,
-            "name": "Hans Berlin",
-            "phone": "+4915123456789",
-            "provider": "whatsapp",
-            "text": "Hallo, let's do a pilot!",
-            "direction": "in",
-        },
-    )
-    assert opened["id"] == incoming["id"]
-    dlg_count = conn.execute("SELECT COUNT(*) FROM dialogs WHERE account_id = ?", (wa_acc_id,)).fetchone()[0]
-    assert dlg_count == 1
-
-    # stop_outreach_on_reply by 13-digit phone (even with different formatting on recipient) MUST stop outreach
-    camp = create_campaign(conn, name="WA Intl", account_id=wa_acc_id, steps=[{"template_text": "Hi"}])
-    now = utc_now()
-    rec_id = int(
-        conn.execute(
-            """
-            INSERT INTO campaign_recipients (
-                campaign_id, phone, telegram_user_id, name, status, current_step, created_at, updated_at
-            ) VALUES (?, '+86 (138) 0013-8000-1', 86138001380001, 'Chen', 'in_progress', 1, ?, ?)
-            """,
-            (camp["id"], now, now),
-        ).lastrowid
-    )
-    conn.commit()
-
-    stopped = stop_outreach_on_reply(conn, account_id=wa_acc_id, phone="+86138001380001", notify=False)
-    assert stopped == 1
-    rec_row = conn.execute("SELECT status FROM campaign_recipients WHERE id = ?", (rec_id,)).fetchone()
-    assert rec_row["status"] == "replied"
 
 
 # 6a & 6b. extract_client_ip (XFF правый IP приоритетнее X-Real-IP, только loopback) и admin RBAC
@@ -795,12 +495,6 @@ def test_crm_auth_uses_locked_conn(tmp_path: Path):
 
     assert user["username"] == "tim" and tok
     assert unlocked_collision["detected"] is False, "crm_auth accessed conn without acquiring locked_conn!"
-
-
-# 6d. tg_web_proxy обязан проверять TLS-сертификат (verify=True)
-def test_tg_web_proxy_enforces_tls_verification():
-    assert twp._SSL_CTX.verify_mode == ssl.CERT_REQUIRED
-    assert twp._SSL_CTX.check_hostname is True
 
 
 # 6e. ThreadSafeConnection.transaction() удерживает lock на весь BEGIN..COMMIT/ROLLBACK

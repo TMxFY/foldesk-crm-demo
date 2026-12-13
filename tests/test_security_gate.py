@@ -298,9 +298,16 @@ def test_admin_register_preserves_admin_cookie_and_csrf_origin_check(tmp_path, m
 
 
 def test_non_admin_roles_can_add_manage_and_delete_accounts_without_proxy_leak(tmp_path, monkeypatch):
-    from app.telegram_gateway import FakeGateway
+    from tests.fake_gateway import FakeGateway
 
     class _MultiAccountFakeGateway(FakeGateway):
+        def __init__(self, code: str = "11111") -> None:
+            super().__init__(code=code)
+            self.cleared_paths: list[str] = []
+
+        def clear_session(self, session_path: str) -> None:
+            self.cleared_paths.append(str(session_path))
+
         async def confirm_code(self, phone: str, code: str, phone_code_hash: str, session_path: str) -> dict:
             res = await super().confirm_code(phone, code, phone_code_hash, session_path)
             if res.get("status") == "connected":
@@ -426,31 +433,38 @@ def test_non_admin_roles_can_add_manage_and_delete_accounts_without_proxy_leak(t
         "User-Agent": "Mozilla/5.0",
     }
 
-    wa_start_1 = client.post(
+    wa_blocked = client.post(
         "/api/accounts/start",
         json={"phone": "+7908819595", "provider": "whatsapp", "proxy_url": proxy_secret_url},
         headers=vlad_hdrs,
     )
-    assert wa_start_1.status_code == 200, wa_start_1.text
-    wa_id_1 = int(wa_start_1.json()["id"])
-    r_del_wa = client.delete(f"/api/accounts/{wa_id_1}", headers=vlad_hdrs)
-    assert r_del_wa.status_code == 200, r_del_wa.text
-    assert r_del_wa.json()["deleted"] is True
-    assert r_del_wa.json()["id"] == wa_id_1
-    assert any(f"wa_{wa_id_1}.session" in p for p in wa_gateway.cleared_paths)
+    assert wa_blocked.status_code == 400
 
-    wa_start_2 = client.post(
+    tg_start_1 = client.post(
         "/api/accounts/start",
-        json={"phone": "+7908819596", "provider": "whatsapp", "proxy_url": proxy_secret_url},
+        json={"phone": "+7908819595", "provider": "telegram", "proxy_url": proxy_secret_url},
         headers=vlad_hdrs,
     )
-    assert wa_start_2.status_code == 200, wa_start_2.text
-    wa_id_2 = int(wa_start_2.json()["id"])
+    assert tg_start_1.status_code == 200, tg_start_1.text
+    tg_id_1 = int(tg_start_1.json()["id"])
+    r_del_tg = client.delete(f"/api/accounts/{tg_id_1}", headers=vlad_hdrs)
+    assert r_del_tg.status_code == 200, r_del_tg.text
+    assert r_del_tg.json()["deleted"] is True
+    assert r_del_tg.json()["id"] == tg_id_1
+    assert any(f"{tg_id_1}" in p for p in gateway.cleared_paths)
+
+    tg_start_2 = client.post(
+        "/api/accounts/start",
+        json={"phone": "+7908819596", "provider": "telegram", "proxy_url": proxy_secret_url},
+        headers=vlad_hdrs,
+    )
+    assert tg_start_2.status_code == 200, tg_start_2.text
+    tg_id_2 = int(tg_start_2.json()["id"])
     r_purge = client.post("/api/accounts/purge-dead", headers=vlad_hdrs)
     assert r_purge.status_code == 200, r_purge.text
     purge_data = r_purge.json()
-    assert wa_id_2 in purge_data.get("deleted_ids", [])
-    assert any(f"wa_{wa_id_2}.session" in p for p in wa_gateway.cleared_paths)
+    assert tg_id_2 in purge_data.get("deleted_ids", [])
+    assert any(f"{tg_id_2}" in p for p in gateway.cleared_paths)
     for acc_row in purge_data.get("accounts") or []:
         assert "supersecretpass" not in str(acc_row.get("proxy_url") or "")
         assert "***" in str(acc_row.get("proxy_url") or "")
@@ -484,13 +498,13 @@ def test_non_admin_roles_can_add_manage_and_delete_accounts_without_proxy_leak(t
         assert "***" in str(acc_row.get("proxy_url") or "")
 
     # Cookie auth (as browser UI sends) works for DELETE too, and app.state.wa_gateway=None degrades safely without crash
-    wa_start_3 = client.post(
+    tg_start_3 = client.post(
         "/api/accounts/start",
-        json={"phone": "+7908819598", "provider": "whatsapp"},
+        json={"phone": "+7908819598", "provider": "telegram"},
         headers=op_hdrs,
     )
-    assert wa_start_3.status_code == 200, wa_start_3.text
-    wa_id_3 = int(wa_start_3.json()["id"])
+    assert tg_start_3.status_code == 200, tg_start_3.text
+    wa_id_3 = int(tg_start_3.json()["id"])
     app_no_wa = create_app(conn=conn, gateway=gateway, wa_gateway=None)
     app_no_wa.state.wa_gateway = None
     with TestClient(app_no_wa, follow_redirects=False) as client_no_wa:

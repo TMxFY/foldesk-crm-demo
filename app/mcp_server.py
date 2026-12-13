@@ -341,21 +341,6 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "sync_airtable",
-        "description": "Запустить двустороннюю или одностороннюю синхронизацию сделок с Airtable (или проверить статус конфигурации).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "direction": {
-                    "type": "string",
-                    "enum": ["both", "pull", "push", "status"],
-                    "default": "both",
-                    "description": "Направление синхронизации: both, pull, push или status",
-                }
-            },
-        },
-    },
-    {
         "name": "ingest_discovered_leads",
         "description": (
             "Загрузить список найденных лидов в CRM (создание/обновление сделок в leads) "
@@ -426,50 +411,6 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
             },
             "required": ["leads"],
-        },
-    },
-    {
-        "name": "list_direct_x_leads",
-        "description": (
-            "Прочитать сохранённых целевых B2B-лидов без Telegram/телефона (с email/X/сайтом) "
-            "из direct_x_leads.jsonl (ТОЛЬКО ЧТЕНИЕ)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "default": 50,
-                    "description": "Максимум возвращаемых записей.",
-                },
-                "query": {
-                    "type": "string",
-                    "default": "",
-                    "description": "Поисковый фильтр по имени, компании, email или URL.",
-                },
-            },
-        },
-    },
-    {
-        "name": "list_ofm_review_leads",
-        "description": (
-            "Прочитать изолированную очередь OFM-байеров (@FranceOFM, TG/FB OFM группы) "
-            "из ofm_review_leads.jsonl для ручного ревью без добавления в рассылки (ТОЛЬКО ЧТЕНИЕ)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "limit": {
-                    "type": "integer",
-                    "default": 50,
-                    "description": "Максимум возвращаемых записей.",
-                },
-                "query": {
-                    "type": "string",
-                    "default": "",
-                    "description": "Фильтр по @username, группе, рынку или сигналу.",
-                },
-            },
         },
     },
 ]
@@ -1284,68 +1225,10 @@ def call_mcp_tool_handler(conn: sqlite3.Connection, name: str, arguments: dict |
             focus["counts"]["today_calls"] = len(focus["today_calls"])
         return focus
 
-    if name == "sync_airtable":
-        direction = str(args.get("direction") or "both").strip().lower() or "both"
-        try:
-            import app.airtable_sync as at_mod
-
-            if direction == "status" and hasattr(at_mod, "get_airtable_config"):
-                return at_mod.get_airtable_config(conn)
-            if hasattr(at_mod, "sync_airtable"):
-                return at_mod.sync_airtable(conn, direction=direction)
-        except ImportError:
-            pass
-        rows = dict(
-            conn.execute(
-                "SELECT key, value FROM kv_settings WHERE key LIKE 'airtable_%'"
-            ).fetchall()
-        )
-        return {
-            "ok": False,
-            "direction": direction,
-            "configured": bool(
-                (rows.get("airtable_api_key") or rows.get("airtable_token"))
-                and rows.get("airtable_base_id")
-            ),
-            "detail": "Модуль синхронизации Airtable не настроен или токен не задан",
-        }
-
     if name == "ingest_discovered_leads":
         return _handle_ingest_discovered_leads(conn, args)
 
-    if name == "list_direct_x_leads":
-        return _handle_list_direct_x_leads(args)
-
-    if name == "list_ofm_review_leads":
-        return _handle_list_ofm_review_leads(args)
-
     raise KeyError(f"Неизвестный MCP-инструмент: {name}")
-
-
-def _handle_list_ofm_review_leads(args: dict) -> dict:
-    from app.hygiene import read_ofm_review_leads
-    from app.leadgen_settings import _resolve_state_dir
-
-    raw_limit = args.get("limit", 50)
-    try:
-        limit = int(raw_limit) if raw_limit is not None else 50
-    except (TypeError, ValueError):
-        limit = 50
-    query = str(args.get("query") or "").strip()
-    return read_ofm_review_leads(_resolve_state_dir(), limit=limit, query=query)
-
-
-def _handle_list_direct_x_leads(args: dict) -> dict:
-    from app.hygiene import read_direct_x_leads
-    from app.leadgen_settings import _resolve_state_dir
-
-    raw_limit = args.get("limit", 50)
-    try:
-        limit = int(raw_limit) if raw_limit is not None else 50
-    except (TypeError, ValueError):
-        limit = 50
-    query = str(args.get("query") or "").strip()
-    return read_direct_x_leads(_resolve_state_dir(), limit=limit, query=query)
 
 
 _SOCIAL_OR_BOARD_HOSTS = {
@@ -1585,7 +1468,7 @@ def _campaign_v2_defaults_for_name(
         DEFAULT_WHALES_TG_STEPS,
         DEFAULT_WHALES_WA_STEPS,
     )
-    from app.whatsapp_gateway import DEFAULT_WA_DAILY_LIMIT
+    DEFAULT_WA_DAILY_LIMIT = 6
 
     low = cname.strip().lower()
     is_wa_camp = "(wa)" in low or "whatsapp" in low or " — wa" in low

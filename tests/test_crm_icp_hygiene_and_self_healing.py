@@ -43,7 +43,7 @@ from app.outreach import (
     run_campaign_batch,
     set_autopilot_enabled,
 )
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 from leadgen.outreach_copy import REVSHARE_OFFER_TEXT, SOFTUGC_PITCH_TEXT
 
 
@@ -135,7 +135,7 @@ def test_sniper_lead_violation_reason_catches_all_agencies_oss_devtools_and_micr
         sniper_lead_violation_reason(
             name="Alice Smith",
             company="Monetor",
-            niche="Fintech SaaS",
+            niche="Consumer Fintech",
             description="Paid subscription personal finance & expense tracker app ($12/mo)",
             url="https://monetor.app",
             lead_source="Cold outreach",
@@ -256,7 +256,7 @@ def test_self_healing_cleans_prod_junk_and_strictly_protects_indigo_vc_and_t3tri
         ) VALUES
             (?, 'sparks_merch', 'Sparks Merch', 'Sparks Merch', 'Сервис / агентство', 'https://sparks-merch.com', 'Крипто-мерч и сувениры', 'Hey Sparks', 0, 'pending', ?, ?),
             (?, NULL, 'Phantom NoHandle', 'PhantomCo', 'SaaS', 'https://phantomco.io', 'B2B SaaS', 'Hey Phantom', 0, 'pending', ?, ?),
-            (?, 'clean_saas_founder', 'Clean Founder', 'CleanMetrics', 'SaaS', 'https://cleanmetrics.io', 'Paid subscription analytics SaaS', 'Hey CleanMetrics', 0, 'pending', ?, ?)
+            (?, 'clean_saas_founder', 'Clean Founder', 'CleanSkin', 'D2C Beauty', 'https://cleanskin.shop', 'Clean vegan skincare e-commerce brand', 'Hey CleanSkin', 0, 'pending', ?, ?)
         """,
         (b2b_camp["id"], now, now, b2b_camp["id"], now, now, b2b_camp["id"], now, now),
     )
@@ -433,19 +433,6 @@ def test_mcp_ingest_gate_direct_x_leads_and_outreach_step1_step2_barriers(
     assert all_db_leads[0]["username"] == "monetor_founder"
     assert all_db_leads[0]["name"] == "Monetor"
     assert all_db_leads[0]["company"] == "Monetor"
-
-    # Verify list_direct_x_leads MCP tool & get_leadgen_status.direct_x_leads_count
-    tools_list = handle_jsonrpc_message(conn, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert "list_direct_x_leads" in {t["name"] for t in tools_list["result"]["tools"]}
-
-    dx_res = call_mcp_tool_handler(conn, "list_direct_x_leads", {"limit": 10})
-    assert dx_res["ok"] is True
-    assert dx_res["total"] == 1
-    assert dx_res["leads"][0]["company"] == "PayOrbit"
-    assert dx_res["leads"][0]["email"] == "ceo@payorbit.io"
-
-    lg_status = get_leadgen_status(conn)
-    assert lg_status["direct_x_leads_count"] == 1
 
     # 2. push_discovered_now also blocks contactless & non-ICP rows from JSONL
     (state_dir / "batch.final.jsonl").write_text(

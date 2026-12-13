@@ -341,28 +341,9 @@ def test_direct_x_contract_roundtrip_between_replenish_hygiene_and_mcp(
     )
     assert dup_added is False
 
-    # 3) Searchable via MCP list_direct_x_leads by work_email / project / founder_x
+    # 3) DB setup + Cap & auth check on /api/leadgen/direct-leads
     conn = connect(tmp_path / "auth_direct.db")
     init_db(conn)
-    mcp_resp = handle_jsonrpc_message(
-        conn,
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "list_direct_x_leads",
-                "arguments": {"query": "orbitclip", "limit": 10},
-            },
-        },
-    )
-    sc = mcp_resp["result"]["structuredContent"]
-    assert sc["total"] == 1
-    assert sc["leads"][0]["email"] == "jane@orbitclip.ai"
-    assert sc["leads"][0]["company"] == "OrbitClip"
-    assert sc["leads"][0]["x_url"] == "https://x.com/janefounder"
-
-    # 4) Cap & auth check on /api/leadgen/direct-leads
     with dx_jsonl.open("a", encoding="utf-8") as fh:
         for i in range(205):
             fh.write(json.dumps({"idx": i, "x_url": f"https://x.com/founder_{i}"}) + "\n")
@@ -663,7 +644,7 @@ def test_systemd_deploy_workflow_and_verify_sh_gate_e(tmp_path: Path):
         )
     (sandbox / "app" / "hygiene.py").write_text(
         "def audit_crm_hygiene(conn): return {'ok': True}\n"
-        "def heal_crm_hygiene(conn): return {}\n"
+        "def heal_crm_hygiene(conn): return {'healed_fake_accounts': 0}\n"
         "def audit_server_leadgen_readiness(conn, *, enforce_vps_checks=None): return {'ok': True}\n",
         encoding="utf-8",
     )

@@ -37,11 +37,11 @@ import requests
 try:
     from leadgen.supply_side import PLATFORM_AGGREGATOR_HOSTS
     from leadgen.tg_channel_graph import SKIP_SITE_HOSTS, is_bot_handle
-    from leadgen.tg_to_gsheet import email_of_text
+    from leadgen.lead_helpers import email_of_text
 except ImportError:  # pragma: no cover - direct script execution fallback
     from supply_side import PLATFORM_AGGREGATOR_HOSTS  # type: ignore[no-redef]
     from tg_channel_graph import SKIP_SITE_HOSTS, is_bot_handle  # type: ignore[no-redef]
-    from tg_to_gsheet import email_of_text  # type: ignore[no-redef]
+    from lead_helpers import email_of_text  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 

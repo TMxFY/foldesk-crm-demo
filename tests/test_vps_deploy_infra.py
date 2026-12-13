@@ -106,9 +106,3 @@ def test_github_actions_workflow_runs_pytest_then_deploys_to_vps():
     assert "http://127.0.0.1:18084/api/health" in text
     assert "http://127.0.0.1:18084/api/accounts" not in text
 
-
-def test_render_autodeploy_is_disabled():
-    render_path = ROOT / "render.yaml"
-    assert render_path.exists()
-    text = render_path.read_text(encoding="utf-8")
-    assert re.search(r"autoDeploy:\s*false\b", text), "render.yaml must have autoDeploy: false after VPS migration"

@@ -303,7 +303,7 @@ def test_verify_sh_gate_z_fails_on_unsafe_ro_joins(tmp_path: Path) -> None:
 
 def test_skeptic_tma_unresolved_pipe_and_mcp_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from app.mcp_server import handle_jsonrpc_message
-    from leadgen import tg_to_gsheet
+    from leadgen import lead_helpers as tg_to_gsheet
 
     # 1) tma_apps row WITHOUT personal username (only tma_bot_handle + project_url) MUST survive _merge_discovered_jsonl_into_raw
     tma_in = tmp_path / "tma_apps_raw.jsonl"

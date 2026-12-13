@@ -24,12 +24,9 @@ except ImportError:
         from scripts.treg_client import call as treg_call, check_treg_ready
 
 try:
-    from treg_enrich import domain_of
+    from lead_helpers import domain_of
 except ImportError:
-    try:
-        from leadgen.treg_enrich import domain_of
-    except ImportError:
-        from scripts.treg_enrich import domain_of
+    from leadgen.lead_helpers import domain_of
 
 
 MEGACORP_TOKENS = frozenset(

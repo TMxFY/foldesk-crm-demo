@@ -18,7 +18,7 @@ from app.db import connect, init_db, utc_now
 from app.hygiene import read_leadgen_health_summary
 from app.main import create_app
 from app.outreach import create_campaign
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _free_port() -> int:
@@ -558,7 +558,7 @@ from pathlib import Path
 import leadgen.tg_web_client as twc
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 def _fake_posts(ch, limit=20, **_kw):
     return (

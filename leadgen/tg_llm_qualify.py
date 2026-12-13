@@ -58,15 +58,9 @@ def _ensure_safe_ssl_cert_env() -> None:
 
 _ensure_safe_ssl_cert_env()
 
-try:
-    from typesafe_leads import qualify_creator_rows, creator_filter
-except Exception:
-    try:
-        from leadgen.typesafe_leads import qualify_creator_rows, creator_filter
-    except Exception:
-        qualify_creator_rows = creator_filter = None
-
-_ORIG_QUALIFY_CREATOR_ROWS = qualify_creator_rows
+# Legacy TypeSafe pre-classifier removed in Pareto cleanup; Relay Fast handles all qualification.
+qualify_creator_rows = creator_filter = None
+_ORIG_QUALIFY_CREATOR_ROWS = None
 
 try:
     from relay_route import (

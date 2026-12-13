@@ -29,7 +29,8 @@ from app.main import (
     sync_crm_dialog_messages_backfill_once,
 )
 from app.outreach import _sync_campaign_replies, create_campaign
-from app.telegram_gateway import FakeGateway, TelethonGateway
+from app.telegram_gateway import TelethonGateway
+from tests.fake_gateway import FakeGateway
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[1]
 

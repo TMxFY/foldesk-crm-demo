@@ -31,7 +31,6 @@ from leadgen import (
     high_yield_veins,
     tg_ad_spy,
     tg_channel_graph,
-    tg_identity_bridge,
     tg_llm_qualify,
     vps_autonomous_replenish,
 )
@@ -256,108 +255,6 @@ def test_zero_bridge_3_run_detector_and_static_hash_repeat_reset(tmp_path: Path)
     assert rep2 == []
 
 
-def test_tg_bridged_count_captures_contact_waterfall_and_bridge_combined(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    state_dir = tmp_path / "leadgen_state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = tmp_path / "leadgen_config.json"
-    sess = _make_valid_session(tmp_path / "scraper" / "signals_ro.session")
-    monkeypatch.setenv("CRMTG_SKIP_DOTENV", "1")
-    monkeypatch.setenv("LEADGEN_STATE_DIR", str(state_dir))
-    monkeypatch.setenv("LEADGEN_CONFIG_PATH", str(cfg_path))
-    monkeypatch.setenv("SCRAPER_TG_SESSION", str(sess))
-    monkeypatch.setenv("RELAYFAST_API_KEY", "rk-test-valid")
-
-    conn = connect(tmp_path / "bridge_count.db")
-    init_db(conn)
-    save_leadgen_config(
-        conn,
-        {
-            "enabled": True,
-            "b2b": {
-                "enabled": True,
-                "sources": {
-                    "tg_groups": False,
-                    "buyer_catalogs": False,
-                    "meta_ads": True,
-                    "social_x_reddit": False,
-                    "yc_ph": False,
-                    "channel_graph": False,
-                    "tg_ad_spy": False,
-                    "tg_identity_bridge": True,
-                },
-            },
-            "vacancies": {"enabled": False},
-        },
-        sync_cases_file=False,
-    )
-    create_campaign(
-        conn,
-        name="SoftUGC — База Все2",
-        daily_limit=140,
-        status="running",
-        leadgen_enabled=True,
-    )
-
-    def _out_flag(cmd: list[str]) -> Path | None:
-        if "--output" in cmd:
-            return Path(cmd[cmd.index("--output") + 1])
-        return None
-
-    def fake_runner(cmd, **kwargs):
-        script = Path(cmd[1]).name
-        out_p = _out_flag(cmd)
-        if script == "meta_ad_leads.py" and out_p is not None:
-            out_p.write_text(
-                json.dumps(
-                    {
-                        "id": "meta_ads:growly",
-                        "name": "Baby Photo Editor",
-                        "company": "Growly",
-                        "project": "Growly",
-                        "project_url": "https://growly.life",
-                        "source": "meta_ads",
-                        "bio": "Active Meta video ads for baby app",
-                        "username": "",
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-        elif script == "tg_enrich_leads.py" and out_p is not None:
-            in_p = Path(cmd[cmd.index("--input") + 1])
-            out_p.write_text(in_p.read_text(encoding="utf-8"), encoding="utf-8")
-        elif script == "tg_llm_qualify.py" and out_p is not None:
-            in_p = Path(cmd[cmd.index("--input") + 1])
-            rows = [json.loads(ln) for ln in in_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            for r in rows:
-                r.update({"qualified": True, "llm_qualified": True, "icp_score": 88, "category": "SaaS / AI app", "role": "Founder", "roles": ["Founder"], "what_they_do": "AI baby photo editor"})
-            out_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-        elif script == "tg_curate.py" and out_p is not None:
-            in_p = Path(cmd[cmd.index("--input") + 1])
-            out_p.write_text(in_p.read_text(encoding="utf-8"), encoding="utf-8")
-        elif script == "contact_waterfall.py" and out_p is not None:
-            # Simulates contact_waterfall resolving TG before tg_identity_bridge runs
-            in_p = Path(cmd[cmd.index("--input") + 1])
-            rows = [json.loads(ln) for ln in in_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            for r in rows:
-                r["username"] = "hellogrowly"
-                r["telegram_username"] = "hellogrowly"
-                r["tg_bridge_match"] = "domain_search_explicit"
-                r["provider"] = "telegram"
-            out_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-        elif script == "tg_identity_bridge.py" and out_p is not None:
-            in_p = Path(cmd[cmd.index("--input") + 1])
-            out_p.write_text(in_p.read_text(encoding="utf-8"), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    res = vps_autonomous_replenish.run_autonomous_replenish(conn, runner=fake_runner)
-    assert res["tg_bridged_count"] == 1
-    assert res["tg_bridged_zero_streak"] == 0
-    conn.close()
-
-
 def test_lead_source_preserved_into_db_and_direct_x(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     state_dir = tmp_path / "leadgen_state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -498,36 +395,6 @@ def test_tg_llm_qualify_survives_typesafe_segfault_and_admits_meta_ads(
     assert len(out) == 1
     assert out[0]["project"] == "Fluzy"
     assert out[0]["qualified"] is True
-
-
-def test_tg_identity_bridge_uses_x_founder_name_and_strict_tme_confirm():
-    resolved = tg_identity_bridge.bridge_lead_to_telegram(
-        {
-            "name": "Coursology",
-            "company": "Coursology",
-            "project_url": "https://coursology.com",
-            "founder_x": "https://x.com/coursology",
-        },
-        x_profile_fn=lambda h: {"data": {"username": "coursology", "name": "Gavin Lee Godby", "bio": "Study AI"}},
-        search_fn=lambda q: {},
-        tme_fetch_fn=lambda nick: _tme_html("gavin_godby", "Gavin Godby", "Founder @ Coursology") if nick == "gavin_godby" else "",
-    )
-    assert resolved["username"] == "gavin_godby"
-    assert resolved["tg_bridge_match"] == "x_founder_handle"
-
-    # Anti-namesake protection stays enforced on founder handle guesses
-    rejected = tg_identity_bridge.bridge_lead_to_telegram(
-        {
-            "name": "Coursology",
-            "company": "Coursology",
-            "project_url": "https://coursology.com",
-            "founder_x": "https://x.com/coursology",
-        },
-        x_profile_fn=lambda h: {"data": {"username": "coursology", "name": "Gavin Lee Godby", "bio": "Study AI"}},
-        search_fn=lambda q: {},
-        tme_fetch_fn=lambda nick: _tme_html("gavin_godby", "Random Guy", "Crypto signals") if nick == "gavin_godby" else "",
-    )
-    assert not rejected.get("username")
 
 
 def test_prune_leadgen_state_jsonl_age_and_size_preserves_ssot(tmp_path: Path):

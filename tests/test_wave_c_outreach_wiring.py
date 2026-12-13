@@ -28,7 +28,8 @@ from app.outreach import (  # noqa: E402
     run_autopilot_tick,
     run_campaign_batch,
 )
-from app.telegram_gateway import FakeGateway, GatewayError  # noqa: E402
+from app.telegram_gateway import GatewayError
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_account(
@@ -829,7 +830,7 @@ def test_wave_c_api_endpoints_fallback_delegation_snooze_and_webhook_auth(
         assert int(l_row["snooze_cancel_on_reply"]) == 1
 
         # 2. Clean 501 JSON fallback when optional sibling modules are absent
-        for mod_name in ("app.tg_outreach_guards", "app.ai_inbox", "app.warmbly_bridge", "app.x_dm_worker", "leadgen.trojan_demo_queue"):
+        for mod_name in ("app.tg_outreach_guards", "app.ai_inbox"):
             monkeypatch.setitem(sys.modules, mod_name, None)
 
         assert client.get("/api/accounts/health-matrix").status_code == 501
@@ -837,11 +838,6 @@ def test_wave_c_api_endpoints_fallback_delegation_snooze_and_webhook_auth(
         assert client.post("/api/accounts/999999/failover").status_code == 404
         assert client.post(f"/api/dialogs/{dialog_id}/ai-draft", json={"mode": "the_go"}).status_code == 501
         assert client.post(f"/api/dialogs/{dialog_id}/ai-draft", json={"mode": "invalid_mode"}).status_code == 400
-        assert client.get("/api/x-dm/queue").status_code == 501
-        assert client.post("/api/x-dm/preview", json={"limit": 5}).status_code == 501
-        assert client.get("/api/trojan/preview-queue").status_code == 501
-        assert client.post("/api/trojan/1/decision", json={"decision": "approved"}).status_code == 501
-        assert client.post("/api/trojan/1/decision", json={"decision": "bogus"}).status_code == 400
 
         # 3. Seamless delegation when sibling modules ARE present
         guards_mod = types.ModuleType("app.tg_outreach_guards")
@@ -865,36 +861,6 @@ def test_wave_c_api_endpoints_fallback_delegation_snooze_and_webhook_auth(
             "warnings": [],
         }
         monkeypatch.setitem(sys.modules, "app.ai_inbox", ai_mod)
-
-        warmbly_mod = types.ModuleType("app.warmbly_bridge")
-        warmbly_mod.handle_warmbly_webhook = lambda c, payload: {
-            "ok": True,
-            "event": payload.get("event"),
-            "global_stopped": True,
-        }
-        monkeypatch.setitem(sys.modules, "app.warmbly_bridge", warmbly_mod)
-
-        xdm_mod = types.ModuleType("app.x_dm_worker")
-        xdm_mod.load_x_dm_candidates = lambda c, sdir, *, limit=50: [
-            {"x_handle": "founder_x", "company": "XBrand"}
-        ]
-        xdm_mod.build_x_dm_preview = lambda cands, *, limit=5: [
-            {"x_handle": x["x_handle"], "message": f"Quick SoftUGC note for {x['company']}"}
-            for x in cands[:limit]
-        ]
-        monkeypatch.setitem(sys.modules, "app.x_dm_worker", xdm_mod)
-
-        trojan_mod = types.ModuleType("leadgen.trojan_demo_queue")
-        trojan_mod.list_trojan_preview_queue = lambda c, *, status="pending", limit=50: [
-            {"id": 7, "company": "TopWhale", "status": status}
-        ]
-        trojan_mod.decide_trojan_item = lambda c, item_id, decision, note="": {
-            "ok": True,
-            "id": item_id,
-            "decision": decision,
-            "note": note,
-        }
-        monkeypatch.setitem(sys.modules, "leadgen.trojan_demo_queue", trojan_mod)
 
         import app.funnel_analytics as funnel_mod
 
@@ -939,34 +905,19 @@ def test_wave_c_api_endpoints_fallback_delegation_snooze_and_webhook_auth(
         assert r_ab.json()["weights"] == {"meta_ads": 1.5}
         assert r_ab.json()["source_weights"] == {"meta_ads": 1.5}
 
-        r_xq = client.get("/api/x-dm/queue?limit=10")
-        assert r_xq.status_code == 200 and r_xq.json()["count"] == 1
-        r_xp = client.post("/api/x-dm/preview", json={"limit": 3})
-        assert r_xp.status_code == 200 and r_xp.json()["dry_run"] is True and r_xp.json()["count"] == 1
-
-        r_tq = client.get("/api/trojan/preview-queue?status=pending")
-        assert r_tq.status_code == 200 and r_tq.json()["items"][0]["id"] == 7
-        r_td = client.post("/api/trojan/7/decision", json={"decision": "approved", "note": "great hook"})
-        assert r_td.status_code == 200 and r_td.json()["decision"] == "approved"
-
         # 4. Strict HMAC-SHA256 webhook authentication, 503 unset secret & admin RBAC under CRM_REQUIRE_AUTH=1
         monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
         monkeypatch.setenv("MCP_API_KEY", "test-admin-mcp-key-999")
         monkeypatch.delenv("CALCOM_WEBHOOK_SECRET", raising=False)
-        monkeypatch.delenv("WARMBLY_WEBHOOK_SECRET", raising=False)
 
         cal_payload = json.dumps({"triggerEvent": "BOOKING_CREATED", "payload": {"email": "a@b.io"}}).encode("utf-8")
-        wb_payload_bytes = json.dumps({"event": "EMAIL_REPLY", "email": "founder@starsbrand.io"}).encode("utf-8")
 
         # Unset webhook secrets fail-closed with 503 when auth is enforced
         assert client.post("/api/webhooks/calcom", content=cal_payload, headers={"content-type": "application/json"}).status_code == 503
-        assert client.post("/api/webhooks/warmbly", content=wb_payload_bytes, headers={"content-type": "application/json"}).status_code == 503
 
         monkeypatch.setenv("CALCOM_WEBHOOK_SECRET", "cal-sec-test-123")
-        monkeypatch.setenv("WARMBLY_WEBHOOK_SECRET", "warmbly-sec-test-456")
 
         cal_sig = hmac.new(b"cal-sec-test-123", cal_payload, hashlib.sha256).hexdigest()
-        wb_sig = hmac.new(b"warmbly-sec-test-456", wb_payload_bytes, hashlib.sha256).hexdigest()
 
         assert client.post("/api/webhooks/calcom", content=cal_payload, headers={"content-type": "application/json"}).status_code == 401
         assert client.post(
@@ -987,28 +938,8 @@ def test_wave_c_api_endpoints_fallback_delegation_snooze_and_webhook_auth(
         )
         assert r_cal_ok.status_code == 200 and r_cal_ok.json()["stage"] == "call_booked"
 
-        assert client.post("/api/webhooks/warmbly", content=wb_payload_bytes, headers={"content-type": "application/json"}).status_code == 401
-        # Raw secret in plain or HMAC header MUST be rejected
-        assert client.post(
-            "/api/webhooks/warmbly",
-            content=wb_payload_bytes,
-            headers={"content-type": "application/json", "x-warmbly-webhook-secret": "warmbly-sec-test-456"},
-        ).status_code == 401
-        assert client.post(
-            "/api/webhooks/warmbly",
-            content=wb_payload_bytes,
-            headers={"content-type": "application/json", "x-warmbly-signature": "warmbly-sec-test-456"},
-        ).status_code == 401
-        r_wb_ok = client.post(
-            "/api/webhooks/warmbly",
-            content=wb_payload_bytes,
-            headers={"content-type": "application/json", "x-warmbly-signature": f"sha256={wb_sig}"},
-        )
-        assert r_wb_ok.status_code == 200 and r_wb_ok.json()["global_stopped"] is True
-
-        # Admin RBAC guard on POST /api/accounts/{id}/failover and POST /api/trojan/{id}/decision
+        # Admin RBAC guard on POST /api/accounts/{id}/failover
         assert client.post(f"/api/accounts/{acc_id}/failover").status_code == 401
-        assert client.post("/api/trojan/7/decision", json={"decision": "approved"}).status_code == 401
 
         from app.crm_auth import register_crm_user
 
@@ -1017,23 +948,12 @@ def test_wave_c_api_endpoints_fallback_delegation_snooze_and_webhook_auth(
             f"/api/accounts/{acc_id}/failover",
             headers={"Authorization": f"Bearer {mgr_tok}"},
         ).status_code == 403
-        assert client.post(
-            "/api/trojan/7/decision",
-            json={"decision": "approved"},
-            headers={"Authorization": f"Bearer {mgr_tok}"},
-        ).status_code == 403
 
         r_fo_admin = client.post(
             f"/api/accounts/{acc_id}/failover",
             headers={"x-mcp-api-key": "test-admin-mcp-key-999"},
         )
         assert r_fo_admin.status_code == 200 and r_fo_admin.json()["reassigned"] == 3
-        r_td_admin = client.post(
-            "/api/trojan/7/decision",
-            json={"decision": "approved", "note": "admin approved"},
-            headers={"x-mcp-api-key": "test-admin-mcp-key-999"},
-        )
-        assert r_td_admin.status_code == 200 and r_td_admin.json()["decision"] == "approved"
     finally:
         conn.close()
 
@@ -1201,57 +1121,6 @@ def test_p1_wired_pipes_wa_breaker_session_lease_a2a_warmup_and_sla_alerts(
         free_ok, free_reason = check_single_session_lease(conn, acc_free, owner_id="another-worker")
         assert free_ok is True, free_reason
 
-        # 2. WhatsApp reply-ratio breaker pauses WA account before cold Step 1 send when 15 sends / 0 replies
-        now = utc_now()
-        wa_acc = int(
-            conn.execute(
-                """
-                INSERT INTO accounts (
-                    phone, session_path, status, health, provider, daily_limit, sent_today, created_at, updated_at
-                ) VALUES ('+447700900555', 'data/whatsapp/wa_breaker.db', 'connected', 'active', 'whatsapp', 30, 0, ?, ?)
-                """,
-                (now, now),
-            ).lastrowid
-        )
-        camp_wa = create_campaign(
-            conn,
-            name="Whales EN Breaker — WhatsApp",
-            account_ids=[wa_acc],
-            daily_limit=30,
-            status="running",
-            segment="whale",
-            language="en",
-            copy_profile="whale_mass",
-            steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
-        )
-        for idx in range(15):
-            conn.execute(
-                """
-                INSERT INTO campaign_recipients (
-                    campaign_id, phone, name, company, step1_text, sent_account_id, assigned_account_id,
-                    current_step, status, last_sent_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'Hey quick SoftUGC demo', ?, ?, 1, 'in_progress', ?, ?, ?)
-                """,
-                (camp_wa["id"], f"+44770091{idx:04d}", f"Old {idx}", f"OldCo{idx}", wa_acc, wa_acc, now, now, now),
-            )
-        conn.execute(
-            """
-            INSERT INTO campaign_recipients (
-                campaign_id, phone, name, company, category, their_angle, step1_text,
-                assigned_account_id, current_step, status, created_at, updated_at
-            ) VALUES (?, '+447700999111', 'Fresh WA', 'FreshWACo', 'AI SaaS', 'Consumer UGC app',
-                      'Hey Fresh, quick SoftUGC reels idea for FreshWACo.', ?, 0, 'pending', ?, ?)
-            """,
-            (camp_wa["id"], wa_acc, now, now),
-        )
-        conn.commit()
-        wa_gw = FakeGateway()
-        res_wa = asyncio.run(run_campaign_batch(conn, camp_wa["id"], wa_gateway=wa_gw, max_send=1))
-        assert res_wa["sent"] == 0
-        assert len(wa_gw.sent) == 0
-        wa_health = conn.execute("SELECT health FROM accounts WHERE id = ?", (wa_acc,)).fetchone()["health"]
-        assert wa_health == "frozen"
-
         # 3. plan_a2a_warmup_pairs wired into run_autopilot_tick and recorded in kv_settings
         a2a_calls: list[int] = []
         fake_guards = types.ModuleType("app.tg_outreach_guards")
@@ -1299,27 +1168,15 @@ def test_p1_wired_pipes_wa_breaker_session_lease_a2a_warmup_and_sla_alerts(
         conn.close()
 
 
-def test_global_channel_stops_dnc_and_wa_463_classification(
+def test_global_channel_stops_dnc_respects_email_stop_and_call_booked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
-    from app.outreach import _classify_outreach_send_error
-    from app.warmbly_bridge import ensure_warmbly_tables
-    from app.whatsapp_gateway import WhatsAppProtocol463Error
 
-    # 1. WA 463 classifies as account pause/frozen (NOT recipient_error)
-    assert _classify_outreach_send_error(WhatsAppProtocol463Error("WA Error 463 timelock")) == (
-        "account_dead",
-        "frozen",
-    )
-    assert _classify_outreach_send_error(RuntimeError("IQ error 463 rate timelock")) == (
-        "account_dead",
-        "frozen",
-    )
-
-    conn = connect(tmp_path / "global_stop_wa463.db")
+    conn = connect(tmp_path / "global_stop_dnc.db")
     init_db(conn)
-    ensure_warmbly_tables(conn)
+    from app.outreach import _ensure_global_channel_stops_table
+    _ensure_global_channel_stops_table(conn)
     try:
         acc_tg = _seed_account(conn, phone="+905346000001", username="stop_tg_sender", daily_limit=20)
         camp_tg = create_campaign(
@@ -1353,52 +1210,5 @@ def test_global_channel_stops_dnc_and_wa_463_classification(
         assert as_dict(conn.execute("SELECT status, error_text FROM campaign_recipients WHERE id = ?", (r_stopped,)).fetchone())["status"] == "completed"
         assert as_dict(conn.execute("SELECT status, error_text FROM campaign_recipients WHERE id = ?", (r_dnc,)).fetchone())["status"] == "completed"
         assert as_dict(conn.execute("SELECT status FROM campaign_recipients WHERE id = ?", (r_ok,)).fetchone())["status"] == "completed"
-
-        # 2. Live WA 463 error pauses WA account and leaves recipient pending (NOT failed)
-        wa_acc = int(
-            conn.execute(
-                """
-                INSERT INTO accounts (
-                    phone, session_path, status, health, provider, daily_limit, sent_today, created_at, updated_at
-                ) VALUES ('+447700900463', 'data/whatsapp/wa_463.db', 'connected', 'active', 'whatsapp', 20, 0, ?, ?)
-                """,
-                (now, now),
-            ).lastrowid
-        )
-        camp_wa = create_campaign(
-            conn,
-            name="Whales EN WA463 — WhatsApp",
-            account_ids=[wa_acc],
-            daily_limit=20,
-            status="running",
-            segment="whale",
-            language="en",
-            copy_profile="whale_mass",
-            steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
-        )
-        r_wa = int(
-            conn.execute(
-                """
-                INSERT INTO campaign_recipients (
-                    campaign_id, phone, name, company, category, their_angle, step1_text,
-                    assigned_account_id, current_step, status, created_at, updated_at
-                ) VALUES (?, '+447700999463', 'WA Target', 'WaBrand', 'AI SaaS', 'Consumer UGC app',
-                          'Hey WA, quick SoftUGC reels idea for WaBrand.', ?, 0, 'pending', ?, ?)
-                """,
-                (camp_wa["id"], wa_acc, now, now),
-            ).lastrowid
-        )
-        conn.commit()
-
-        class _Wa463Gw(FakeGateway):
-            async def send_message(self, session_path, peer_id, text, reply_to=None, image_path=None):
-                raise WhatsAppProtocol463Error("WA Error 463 instant stop (timelock)")
-
-        res_463 = asyncio.run(run_campaign_batch(conn, camp_wa["id"], wa_gateway=_Wa463Gw(), max_send=1))
-        assert res_463["sent"] == 0
-        wa_acc_row = conn.execute("SELECT health FROM accounts WHERE id = ?", (wa_acc,)).fetchone()
-        assert wa_acc_row["health"] == "frozen"
-        r_wa_row = conn.execute("SELECT status FROM campaign_recipients WHERE id = ?", (r_wa,)).fetchone()
-        assert r_wa_row["status"] == "pending"
     finally:
         conn.close()

@@ -57,18 +57,13 @@ def test_v5_index_html_has_calendar_charts_mcp_and_airtable_controls(tmp_path: P
         'id="mcp-config-stdio"',
         'id="mcp-config-http"',
         'id="mcp-tools-list"',
-        'id="airtable-sync-btn"',
-        'id="board-airtable-sync-btn"',
+        'id="s07"',
+        'id="inbox-v2-host"',
+        'id="outreach-v7-host"',
         'id="calendar"',
-        'id="calendar-event-form"',
-        'id="calendar-grid-container"',
-        'id="analytics-period-switch"',
-        'id="analytics-charts-grid"',
-        'id="analytics-chart-daily-flow"',
-        'id="analytics-chart-revenue"',
-        'id="analytics-chart-funnel-dropoff"',
-        'id="analytics-chart-channels-sources"',
-        'id="analytics-chart-heatmap"',
+        'id="analytics-v7-host"',
+        'id="accounts-modal"',
+        'id="leadgen-settings-modal"',
     ):
         assert expected_id in html, f"Missing {expected_id} in index.html"
 
@@ -97,14 +92,60 @@ def test_playwright_v5_calendar_charts_mcp_airtable_and_softugc_ui(tmp_path: Pat
     server_code = f"""
 import uvicorn
 from pathlib import Path
-from app.db import connect, init_db
-from app.demo import seed_demo
+from app.db import connect, init_db, utc_now
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 conn = connect(Path({str(db_path)!r}))
 init_db(conn)
-seed_demo(conn)
+now = utc_now()
+acc_id = int(
+    conn.execute(
+        \"\"\"
+        INSERT INTO accounts (
+            phone, session_path, status, health, provider,
+            telegram_user_id, telegram_username, telegram_name,
+            daily_limit, sent_today, created_at, updated_at
+        ) VALUES (?, ?, 'connected', 'active', 'telegram', ?, ?, ?, 40, 2, ?, ?)
+        \"\"\",
+        ("+79995550101", "data/sessions/demo_v5.session", 9101, "e2e_v5", "E2E V5", now, now),
+    ).lastrowid
+)
+for tgid, uname, name, company, niche, status, amount in (
+    (6101, "v5_new", "Elena", "LumenSkin", "D2C Skincare", "new", 2400),
+    (6102, "v5_talk", "Marcus", "RunPeak", "Fitness App", "talking", 3100),
+    (6103, "v5_call", "Claire", "PureMood", "Consumer App", "call_scheduled", 3600),
+    (6104, "v5_wait", "Stelios", "VitalBeam", "Wellness D2C", "waiting", 2800),
+):
+    conn.execute(
+        \"\"\"
+        INSERT INTO leads (
+            account_id, telegram_user_id, username, name, company, niche,
+            status, amount, segment, language, provider, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'whale', 'en', 'telegram', ?, ?)
+        \"\"\",
+        (acc_id, tgid, uname, name, company, niche, status, amount, now, now),
+    )
+conn.execute(
+    \"\"\"
+    INSERT INTO campaigns (
+        name, account_id, account_ids_json, daily_limit, status,
+        segment, language, copy_profile, created_at, updated_at
+    ) VALUES ('Whales EN — TG', ?, ?, 40, 'running', 'whale', 'en', 'whale_mass', ?, ?)
+    \"\"\",
+    (acc_id, f"[{{acc_id}}]", now, now),
+)
+conn.execute(
+    \"\"\"
+    INSERT INTO dialogs (
+        account_id, peer_type, peer_id, username, title, provider,
+        is_group, unread_count, last_message_at, last_message_preview,
+        last_from_peer, created_at, updated_at
+    ) VALUES (?, 'user', 6102, 'v5_talk', 'Marcus', 'telegram', 0, 1, ?, 'Ready for a quick test?', 1, ?, ?)
+    \"\"\",
+    (acc_id, now, now, now),
+)
+conn.commit()
 gw = FakeGateway(code="11111", password="secret", needs_password=False)
 app = create_app(conn=conn, gateway=gw)
 uvicorn.run(app, host="127.0.0.1", port={port}, log_level="warning")
@@ -178,8 +219,8 @@ const {{ chromium }} = require('playwright');
     throw new Error(`Expected #mcp-modal-box position=fixed popup, got ${{mcpPos}}`);
   }}
   const toolCount = await page.locator('#mcp-tools-list [data-mcp-tool]').count();
-  if (toolCount < 16) {{
-    throw new Error(`Expected at least 16 MCP tools, got ${{toolCount}}`);
+  if (toolCount < 13) {{
+    throw new Error(`Expected at least 13 MCP tools, got ${{toolCount}}`);
   }}
   const stdioText = await page.locator('#mcp-config-stdio').textContent();
   const httpText = await page.locator('#mcp-config-http').textContent();
@@ -209,16 +250,14 @@ const {{ chromium }} = require('playwright');
   await page.locator('#close-crm-auth-modal-btn').click();
   await page.locator('#crm-auth-modal').waitFor({{ state: 'hidden' }});
 
-  // 2. Test Airtable sync API & PipelineV7 Kanban/Table toggle + 7 SoftUGC stages
+  // 2. Test PipelineV7 Kanban/Table toggle + 7 SoftUGC stages
   await page.locator('#leads-view-table-btn').click();
   await page.locator('#s07 .crm-table').waitFor({{ state: 'visible' }});
-  await page.request.post('{base_url}/api/pipeline/stages/airtable');
-  await page.request.post('{base_url}/api/airtable/sync', {{ data: {{ direction: 'both' }} }});
   await page.reload({{ waitUntil: 'domcontentloaded' }});
   await page.locator('#board .col[data-stage="call_scheduled"]').waitFor({{ state: 'visible', timeout: 15000 }});
   const stageCols = await page.locator('#board .col').count();
-  if (stageCols < 6) {{
-    throw new Error(`Expected at least 6 visible stages on board after sync, got ${{stageCols}}`);
+  if (stageCols < 5) {{
+    throw new Error(`Expected at least 5 visible stages on board, got ${{stageCols}}`);
   }}
 
   // 3. Open PipelineV7 lead drawer (#lead-card) and edit Budget, WhoIs & Note

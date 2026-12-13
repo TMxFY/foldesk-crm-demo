@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway, _classify_session_error
+from app.telegram_gateway import _classify_session_error
+from tests.fake_gateway import FakeGateway
 
 
 def test_reconnect_writes_health_without_telegram(tmp_path):

@@ -77,134 +77,6 @@ def test_threadsafe_connection_recovers_from_wal_busy_snapshot_and_guards_writab
         c2.close()
 
 
-def test_follower_graph_wall_clock_cap_checkpoints_rotates_and_preserves_2nd_degree(
-    tmp_path: Path,
-) -> None:
-    """follower_graph_leads honors max_runtime_sec, checkpoints incrementally, rotates seeds, and never loses 2nd-degree queue."""
-    from leadgen import follower_graph_leads as fg
-
-    clock = [100.0]
-    checkpoints: list[tuple[int, dict[str, Any]]] = []
-    seeds_called: list[str] = []
-
-    def fake_treg(endpoint: str, **kwargs: Any):
-        clock[0] += 10.0
-        if endpoint == fg.EP_X_FOLLOWERS:
-            seed = str((kwargs.get("query") or {}).get("screen_name") or "")
-            seeds_called.append(seed)
-            return 200, {
-                "users": [
-                    {
-                        "screen_name": f"{seed}_founder_1",
-                        "name": f"{seed} Founder",
-                        "description": f"Founder of {seed}App in Dubai UAE, scaling skincare brand https://{seed}app.ae",
-                        "followers_count": 1500,
-                        "friends_count": 300,
-                    },
-                    {
-                        "screen_name": f"{seed}_founder_2",
-                        "name": f"{seed} CEO",
-                        "description": f"CEO of {seed}Beauty in Riyadh Saudi Arabia https://{seed}beauty.sa",
-                        "followers_count": 2200,
-                        "friends_count": 200,
-                    },
-                ],
-                "next_cursor_str": "cur_next_1",
-            }, 0.001
-        if endpoint == fg.EP_X_POSTS:
-            return 200, {
-                "tweets": [
-                    {
-                        "full_text": "Scaling our skincare D2C store in Dubai, looking for UGC video creators!",
-                        "created_at": "Mon Nov 25 10:00:00 +0000 2026",
-                    }
-                ]
-            }, 0.001
-        return 200, {}, 0.001
-
-    def fake_jev(_state_md: str) -> dict[str, Any]:
-        return {
-            "fit": 1.9,
-            "enough": 0.9,
-            "role": "founder",
-            "business_type": "d2c_physical",
-            "is_gcc_mena": 0.95,
-        }
-
-    # Pre-seed a 2nd-degree queue entry and verify it is NOT silently lost when wall_clock hits early
-    initial_state = {
-        "second_degree_queue": [
-            {"platform": "x", "handle": "queued_2nd_deg", "degree": "2", "added_at": "2026-11-30"}
-        ],
-    }
-
-    leads1, state1, stats1 = fg.collect_follower_leads(
-        state=initial_state,
-        market_profile="gcc_december",
-        platforms=("x",),
-        seeds_x=("seedA", "seedB", "seedC", "seedD"),
-        seeds_ig=(),
-        seeds_x_ofm=(),
-        seeds_ig_ofm=(),
-        budget_usd=4.0,
-        ofm_share_pct=0,
-        max_followers_per_seed=50,
-        max_runtime_sec=25.0,
-        clock_fn=lambda: clock[0],
-        checkpoint_fn=lambda lds, st, st_meta: checkpoints.append((len(lds), dict(st))),
-        treg_call_fn=fake_treg,
-        jev_direct_fn=fake_jev,
-        jev_cache_path=None,
-    )
-
-    assert "wall_clock" in str(stats1.get("stop_reason") or "")
-    assert len(leads1) >= 1
-    assert len(checkpoints) >= 1
-    assert state1.get("seen")
-    assert seeds_called[0] == "seedA"
-    assert "seedD" not in seeds_called
-    assert any(
-        e.get("handle") == "queued_2nd_deg" for e in (state1.get("second_degree_queue") or [])
-    ), "unvisited 2nd-degree seed must remain in queue after wall_clock_cap"
-
-    # dry_run must preserve seed_rr_offsets in returned state
-    _, dry_state, _ = fg.collect_follower_leads(
-        state=state1,
-        platforms=("x",),
-        seeds_x=("seedA", "seedB", "seedC", "seedD"),
-        seeds_ig=(),
-        seeds_x_ofm=(),
-        seeds_ig_ofm=(),
-        dry_run=True,
-        jev_cache_path=None,
-    )
-    assert dry_state.get("seed_rr_offsets") == state1.get("seed_rr_offsets")
-
-    # Second run with saved state1 must rotate away from seedA first.
-    seeds_called.clear()
-    clock[0] = 200.0
-    leads2, state2, stats2 = fg.collect_follower_leads(
-        state=state1,
-        market_profile="gcc_december",
-        platforms=("x",),
-        seeds_x=("seedA", "seedB", "seedC", "seedD"),
-        seeds_ig=(),
-        seeds_x_ofm=(),
-        seeds_ig_ofm=(),
-        budget_usd=4.0,
-        ofm_share_pct=0,
-        max_followers_per_seed=50,
-        max_runtime_sec=25.0,
-        clock_fn=lambda: clock[0],
-        treg_call_fn=fake_treg,
-        jev_direct_fn=fake_jev,
-        jev_cache_path=None,
-    )
-    assert seeds_called, "second run must process next rotated seed"
-    assert seeds_called[0] != "seedA", f"expected seed rotation after seedA, got {seeds_called}"
-    assert len(leads2) >= 1
-
-
 def test_gcc_arabic_routing_blocks_sonnet_en_injection_and_preserves_ar_campaign_lang(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -396,8 +268,7 @@ def test_tg_llm_qualify_enforces_total_deadline_and_nonblocking_daemon_workers(
 
 
 def test_budget_guard_allows_treg_end_to_end_when_only_monid_balance_unavailable() -> None:
-    """A transient monid CLI outage must not block check_and_reserve_budget or follower_graph for healthy treg."""
-    from leadgen import follower_graph_leads as fg
+    """A transient monid CLI outage must not block check_and_reserve_budget for healthy treg."""
     from leadgen.budget_guard import (
         check_and_reserve_budget,
         check_balances_and_alert,
@@ -431,56 +302,6 @@ def test_budget_guard_allows_treg_end_to_end_when_only_monid_balance_unavailable
         )
         assert ok_monid is False
         assert "monid_balance_unavailable" in reason_monid
-
-        # End-to-end with follower_graph_leads passing real conn
-        def fake_treg(endpoint: str, **kwargs: Any):
-            if endpoint == fg.EP_X_FOLLOWERS:
-                return 200, {
-                    "users": [
-                        {
-                            "screen_name": "dubai_brand_ceo",
-                            "name": "Tariq",
-                            "description": "Founder of LuxeSkin Dubai UAE https://luxeskin.ae",
-                            "followers_count": 3000,
-                            "friends_count": 200,
-                        }
-                    ],
-                    "next_cursor_str": "",
-                }, 0.001
-            if endpoint == fg.EP_X_POSTS:
-                return 200, {
-                    "tweets": [
-                        {
-                            "full_text": "Scaling our D2C skincare store in Dubai with reels!",
-                            "created_at": "Mon Nov 25 10:00:00 +0000 2026",
-                        }
-                    ]
-                }, 0.001
-            return 200, {}, 0.001
-
-        leads, _st, stats = fg.collect_follower_leads(
-            day=fg.date(2026, 11, 30),
-            state={},
-            platforms=("x",),
-            seeds_x=("sallaapp",),
-            seeds_ig=(),
-            seeds_x_ofm=(),
-            seeds_ig_ofm=(),
-            budget_usd=2.0,
-            ofm_share_pct=0,
-            conn=conn,
-            treg_call_fn=fake_treg,
-            jev_direct_fn=lambda _s: {
-                "fit": 1.9,
-                "enough": 0.9,
-                "role": "founder",
-                "business_type": "d2c_physical",
-                "is_gcc_mena": 0.95,
-            },
-            jev_cache_path=None,
-        )
-        assert len(leads) == 1, f"follower_graph blocked despite healthy treg: {stats}"
-        assert "monid" not in str(stats.get("stop_reason") or "")
     finally:
         conn.close()
 

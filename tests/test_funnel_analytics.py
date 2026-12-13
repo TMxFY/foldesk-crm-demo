@@ -13,7 +13,8 @@ from app.funnel_analytics import (
     sync_dialog_read_receipts,
 )
 from app.main import create_app, start_account_watch
-from app.telegram_gateway import FakeGateway, TelethonGateway, listening_event
+from app.telegram_gateway import TelethonGateway, listening_event
+from tests.fake_gateway import FakeGateway
 
 
 def _make_conn(tmp_path):

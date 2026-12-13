@@ -50,11 +50,76 @@ def test_analytics_summary_empty_db_edge_case(tmp_path):
 def test_analytics_summary_with_demo_seed(tmp_path):
     conn = connect(tmp_path / "crm.db")
     init_db(conn)
+    now = utc_now()
+    today = utc_today()
+    conn.executemany(
+        """
+        INSERT INTO accounts (
+            id, phone, session_path, status, health, provider,
+            telegram_user_id, telegram_username, telegram_name,
+            daily_limit, sent_today, sent_date, created_at, updated_at
+        ) VALUES (?, ?, ?, 'connected', 'active', 'telegram', ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (1, "+79995550101", "data/sessions/1.session", 9101, "tim_acc", "Tim", 20, 7, today, now, now),
+            (2, "+79995550102", "data/sessions/2.session", 9102, "acc_2", "Acc 2", 10, 4, today, now, now),
+            (3, "+79995550103", "data/sessions/3.session", 9103, "acc_3", "Acc 3", 15, 3, today, now, now),
+            (4, "+79990007788", "data/sessions/4.session", 9104, "acc_4", "Acc 4", 25, 5, today, now, now),
+        ],
+    )
+    conn.executemany(
+        """
+        INSERT INTO leads (account_id, name, username, status, amount, created_at, updated_at)
+        VALUES (1, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("New 1", "new_1", "new", 2000, now, now),
+            ("New 2", "new_2", "new", 2400, now, now),
+            ("New 3", "new_3", "new", 2400, now, now),
+            ("Talk 1", "talk_1", "talking", 3000, now, now),
+            ("Talk 2", "talk_2", "talking", 3200, now, now),
+            ("Talk 3", "talk_3", "talking", 3000, now, now),
+            ("Wait 1", "wait_1", "waiting", 2000, now, now),
+            ("Wait 2", "wait_2", "waiting", 2000, now, now),
+            ("Wait 3", "wait_3", "waiting", 1850, now, now),
+            ("Won 1", "won_1", "won", 4500, now, now),
+            ("Lost 1", "lost_1", "lost", 1500, now, now),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO campaigns (id, name, account_id, account_ids_json, daily_limit, status, created_at, updated_at) VALUES (?, ?, 1, '[1,2,3,4]', 40, ?, ?, ?)",
+        [(1, "SoftUGC — Active", "running", now, now), (2, "SoftUGC — Paused", "paused", now, now)],
+    )
+    conn.executemany(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, step1_text,
+            current_step, status, assigned_account_id, sent_account_id, last_sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'Hey founder', 1, ?, 1, 1, ?, ?, ?)
+        """,
+        [
+            (1, 50001, "r1", "R1", "replied", now, now, now),
+            (1, 50002, "r2", "R2", "replied", now, now, now),
+            (1, 50003, "r3", "R3", "in_progress", now, now, now),
+            (1, 50004, "r4", "R4", "completed", now, now, now),
+            (2, 50005, "r5", "R5", "in_progress", now, now, now),
+            (2, 50006, "r6", "R6", "completed", now, now, now),
+        ],
+    )
+    for idx in range(1, 7):
+        conn.execute(
+            "INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, last_from_peer, last_message_at, created_at, updated_at) VALUES (1, 'user', ?, ?, ?, 1, ?, ?, ?)",
+            (70000 + idx, f"dlg_{idx}", f"Dlg {idx}", now, now, now),
+        )
+    for idx in range(1, 4):
+        conn.execute(
+            "INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, last_from_peer, last_message_at, created_at, updated_at) VALUES (4, 'user', ?, ?, ?, 1, ?, ?, ?)",
+            (60000 + idx, f"d4_{idx}", f"D4 {idx}", now, now, now),
+        )
+    conn.commit()
+
     app = create_app(conn=conn, gateway=None)
     with TestClient(app) as client:
-        seed_resp = client.post("/api/demo/seed")
-        assert seed_resp.status_code == 200
-
         resp = client.get("/api/analytics/summary")
         assert resp.status_code == 200
         data = resp.json()
@@ -128,12 +193,12 @@ def test_analytics_summary_with_demo_seed(tmp_path):
         assert tim_acc["replies_count"] >= 6
         assert tim_acc["health"] == "active"
 
-        wa_acc = items_by_phone["+79990007788"]
-        assert wa_acc["provider"] == "whatsapp"
-        assert wa_acc["sent_today"] == 5
-        assert wa_acc["daily_limit"] == 25
-        assert wa_acc["dialogs_count"] == 3
-        assert wa_acc["replies_count"] >= 2
+        acc_4 = items_by_phone["+79990007788"]
+        assert acc_4["provider"] == "telegram"
+        assert acc_4["sent_today"] == 5
+        assert acc_4["daily_limit"] == 25
+        assert acc_4["dialogs_count"] == 3
+        assert acc_4["replies_count"] >= 2
 
 
 def test_analytics_custom_health_stale_sent_date_and_ui_elements(tmp_path):

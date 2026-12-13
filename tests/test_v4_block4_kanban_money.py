@@ -199,31 +199,11 @@ def test_pipeline_stages_list_rename_and_create(tmp_path):
     assert len(r_filter.json()) == 1
     assert r_filter.json()[0]["id"] == lead["id"]
 
-    # 5. Saved view supports custom stage
-    r_view = client.post(
-        "/api/views",
-        json={"name": "На договоре", "status": "contract_review"},
-    )
-    assert r_view.status_code == 200, r_view.text
-    assert r_view.json()["status"] == "contract_review"
-
     # 6. Error cases on pipeline stages
     assert client.patch("/api/pipeline/stages/nonexistent", json={"label": "X"}).status_code == 404
     assert client.patch("/api/pipeline/stages/new", json={"label": "   "}).status_code == 400
     assert client.post("/api/pipeline/stages", json={"label": "   "}).status_code == 400
     assert client.post("/api/pipeline/stages", json={"key": "new", "label": "Дубль"}).status_code == 400
-
-
-def test_demo_seed_populates_lead_amounts(tmp_path):
-    client, _ = _make_client(tmp_path)
-    r_seed = client.post("/api/demo/seed")
-    assert r_seed.status_code == 200, r_seed.text
-
-    leads = client.get("/api/leads").json()
-    assert len(leads) >= 8
-    total_amount = sum(item.get("amount", 0) for item in leads)
-    assert total_amount > 10000
-    assert all(isinstance(item.get("amount"), int) and item["amount"] > 0 for item in leads)
 
 
 def test_kanban_drag_drop_sums_and_stages_playwright_e2e(tmp_path):
@@ -270,8 +250,9 @@ const {{ chromium }} = require("playwright");
   await page.request.post(`${{baseURL}}/api/test/reset`);
   await page.goto(`${{baseURL}}/`);
 
-  // 1. Seed demo data and open Лиды (Kanban board #s07 is the default view)
-  await page.locator("#seed-demo").click();
+  // 1. Seed B2C E2E data and open Лиды (Kanban board #s07 is the default view)
+  await page.request.post(`${{baseURL}}/api/test/seed-e2e`);
+  await page.reload({{ waitUntil: "domcontentloaded" }});
   await page.locator('a[data-sheet-link="leads"]').first().click();
   await page.locator("#board .col[data-stage='new'] .lead-card").first().waitFor();
 

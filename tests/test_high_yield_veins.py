@@ -200,7 +200,7 @@ def test_resolve_app_store_developer_ios_play_and_megacorp_filter():
 
 def test_tiktok_api_request_contracts_and_nested_ads_info(monkeypatch):
     from app.hygiene import _normalize_direct_x_record
-    from leadgen import treg_enrich
+    from leadgen import lead_helpers as treg_enrich
 
     # 1) _default_tiktok_ads_search uses POST body= with int period & limit
     captured_monid: list[dict] = []
@@ -642,7 +642,8 @@ def test_verify_sh_gate_g_rejects_dead_fivem_gta_and_missing_veins(tmp_path):
 
 
 def test_real_play_head_fonts_link_x_intent_skip_and_tme_s_newest_posts(monkeypatch):
-    from leadgen import meta_ad_leads, tg_ad_spy, treg_enrich
+    from leadgen import meta_ad_leads, tg_ad_spy
+    from leadgen import lead_helpers as treg_enrich
 
     # 1) Play HTML with <head><link href="https://fonts.googleapis.com"> must extract real <a href> site, not font CDN
     monkeypatch.setitem(sys.modules, "leadgen.monid_client", None)
@@ -704,263 +705,8 @@ def test_real_play_head_fonts_link_x_intent_skip_and_tme_s_newest_posts(monkeypa
     assert newest == ["Post #13", "Post #14", "Post #15"]
 
 
-def test_seam_end_to_end_high_yield_veins_through_enrich_curate_bridge_split_and_crm(
-    monkeypatch, tmp_path
-):
-    from app.db import connect, init_db
-    from app.hygiene import audit_server_leadgen_readiness
-    from app.leadgen_settings import DEFAULT_B2B_STEPS, get_leadgen_config, save_leadgen_config
-    from app.outreach import create_campaign
-    from leadgen import tg_curate, tg_enrich_leads, tg_identity_bridge, tg_llm_qualify, vps_autonomous_replenish
-    from leadgen.tg_to_gsheet import apply_master_merge, keep_for_sheet
-
-    state_dir = tmp_path / "leadgen_state"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("LEADGEN_STATE_DIR", str(state_dir))
-    monkeypatch.setenv("LEADGEN_CONFIG_PATH", str(tmp_path / "leadgen_config.json"))
-    monkeypatch.delenv("RELAYFAST_API_KEY", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-
-    # 1) Legacy safe_warmup config preservation & monid-only readiness
-    conn = connect(tmp_path / "crm.db")
-    init_db(conn)
-    saved_legacy = save_leadgen_config(
-        conn,
-        {
-            "enabled": True,
-            "b2b": {
-                "enabled": True,
-                "sources": {
-                    "tg_groups": True,
-                    "tg_comments": False,
-                    "channel_graph": False,
-                    "tg_ad_spy": False,
-                    "meta_ads": False,
-                    "yc_ph": True,
-                    "social_x_reddit": False,
-                    "buyer_catalogs": False,
-                    "linkedin_jobs": False,
-                },
-            },
-            "vacancies": {"enabled": False},
-        },
-    )
-    assert saved_legacy["b2b"]["sources"]["tiktok_ads"] is False
-    assert saved_legacy["b2b"]["sources"]["whop_content_rewards"] is False
-    assert saved_legacy["b2b"]["sources"]["tg_identity_bridge"] is False
-
-    # Enable monid-only tiktok_ads + tiktok_shop without treg -> ready=True
-    save_leadgen_config(
-        conn,
-        {
-            "enabled": True,
-            "b2b": {
-                "enabled": True,
-                "sources": {
-                    "tg_groups": False,
-                    "tg_comments": False,
-                    "channel_graph": False,
-                    "tg_ad_spy": False,
-                    "meta_ads": False,
-                    "yc_ph": False,
-                    "social_x_reddit": False,
-                    "buyer_catalogs": False,
-                    "linkedin_jobs": False,
-                    "whop_content_rewards": False,
-                    "tiktok_ads": True,
-                    "tiktok_shop": True,
-                    "tg_identity_bridge": True,
-                },
-            },
-            "vacancies": {"enabled": False},
-        },
-    )
-    monkeypatch.setattr("app.hygiene._check_treg_ready", lambda: False)
-    monkeypatch.setattr("app.hygiene._check_monid_ready", lambda: True)
-    readiness = audit_server_leadgen_readiness(conn, enforce_vps_checks=True)
-    assert readiness["treg_required"] is False
-    assert readiness["monid_ready"] is True
-
-    # 2) Unmocked seam flow from collect_all_veins -> CRM & direct_x_leads.jsonl
-    monkeypatch.setattr(
-        high_yield_veins,
-        "_default_web_search",
-        lambda q: {
-            "results": [
-                {
-                    "url": "https://whop.com/discover/whop-clippulse/",
-                    "title": "Earn $2 per 1,000 Views Clipping ClipPulse",
-                    "snippet": "Budget: $4,000. CPM: $2 per 1,000 views. Telegram @clippulse_ceo",
-                },
-                {
-                    "url": "https://whop.com/discover/fundedfox/",
-                    "title": "Earn $1.50 per 1,000 Views Clipping FundedFox",
-                    "snippet": "Prop trading challenge for funded traders. Budget: $5,000. CPM: $1.50 per 1,000 views. DM @fundedfox_ceo",
-                },
-            ]
-        },
-    )
-    monkeypatch.setattr(
-        high_yield_veins,
-        "_default_tiktok_ads_search",
-        lambda kw: {
-            "data": {
-                "materials": [
-                    {
-                        "brand_name": "TarotFlow",
-                        "ad_title": "AI Birth Chart & Palm Reader for content creator & trader",
-                        "landing_page": "https://tarotflow.app",
-                    }
-                ]
-            }
-        }
-        if kw == high_yield_veins.TIKTOK_AD_QUERIES[0]
-        else {"data": {"materials": []}},
-    )
-    monkeypatch.setattr(
-        high_yield_veins,
-        "_default_tiktok_shop_search",
-        lambda kw: {"products": [{"title": "GlowLab Skincare Serum", "seller_name": "GlowLab"}]}
-        if kw == high_yield_veins.TIKTOK_SHOP_QUERIES[0]
-        else {"products": []},
-    )
-    monkeypatch.setattr(
-        high_yield_veins,
-        "find_company_decision_maker",
-        lambda brand, domain="": (
-            {"project_url": "https://clippulse.ai", "work_email": "ceo@clippulse.ai"}
-            if "ClipPulse" in brand
-            else (
-                {"work_email": "team@fundedfox.io"}
-                if "FundedFox" in brand
-                else (
-                    {"project_url": "https://tarotflow.app", "founder_linkedin": "https://www.linkedin.com/in/tarotflow-ceo"}
-                    if "TarotFlow" in brand
-                    else {"project_url": "https://glowlab.shop", "work_email": "growth@glowlab.shop"}
-                )
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        high_yield_veins,
-        "_scrape_site_contacts",
-        lambda url: (
-            {"founder_x": "https://x.com/tarotflow_ceo"} if "tarotflow" in url else {}
-        ),
-    )
-
-    vein_rows, _ = high_yield_veins.collect_all_veins(day=date(2026, 11, 17), limit=12)
-    assert len(vein_rows) == 4
-    assert {r["source"] for r in vein_rows} == {"whop_content_rewards", "tiktok_ads", "tiktok_shop"}
-    funded_raw = next(r for r in vein_rows if r["project"] == "FundedFox")
-    assert funded_raw["project_url"] == ""
-    assert funded_raw["source_url"] == "https://whop.com/discover/fundedfox/"
-
-    src_jsonl = state_dir / "hy.jsonl"
-    raw_jsonl = state_dir / "raw_seam.jsonl"
-    master_jsonl = state_dir / "master_ids.jsonl"
-    src_jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in vein_rows) + "\n", encoding="utf-8")
-
-    added_raw = vps_autonomous_replenish._merge_discovered_jsonl_into_raw([src_jsonl], raw_jsonl)
-    assert added_raw == 4
-    downstream_cnt = apply_master_merge(str(raw_jsonl), str(master_jsonl))
-    assert downstream_cnt == 4
-
-    def _fake_site_get(url, headers=None, timeout=5, allow_redirects=True):
-        if "whop.com" in url:
-            return SimpleNamespace(
-                status_code=403,
-                ok=False,
-                headers={"Content-Type": "text/html"},
-                text="<html><head><title>Just a moment...</title></head><body>Enable JavaScript and cookies</body></html>",
-            )
-        return SimpleNamespace(
-            status_code=200,
-            ok=True,
-            headers={"Content-Type": "text/html"},
-            text=(
-                "<html><head><meta name='description' content='Subscription consumer product with monthly plan $19/mo'></head>"
-                "<body><p>Start free trial $19/month</p></body></html>"
-            ),
-        )
-
-    monkeypatch.setattr(tg_enrich_leads.requests, "get", _fake_site_get)
-
-    raw_new_rows = [json.loads(ln) for ln in Path(f"{raw_jsonl}.new").read_text(encoding="utf-8").splitlines() if ln.strip()]
-    enriched = tg_enrich_leads.enrich_rows(raw_new_rows, fetch=True, skip_copy=True)
-    for er in enriched:
-        if er["project"] == "FundedFox":
-            assert er["category"] == "Проп трейдинг"
-            assert er["role"] == "Founder"
-            assert er["project_url"] == ""
-            assert "just a moment" not in (er.get("what_they_do") or "").lower()
-        elif er["source"] in ("whop_content_rewards", "tiktok_shop"):
-            assert er["category"] == "SaaS / AI app", f"Category clobbered for {er['source']}: {er['category']}"
-            assert er["role"] in {"Founder", "Marketing"}
-        else:
-            assert er["category"] in {"SaaS / AI app", "Gaming / AI"}, f"Bad category for {er['source']}: {er['category']}"
-            assert er["role"] == "Marketing"
-        assert keep_for_sheet(er) is True
-        er["icp_score"] = 88
-        er["monetization"] = "subscription"
-        er["short_form_fit"] = True
-
-    kept_pre_gate, gate_notes = tg_llm_qualify.gate_before_model(enriched)
-    assert gate_notes == []
-    assert len(kept_pre_gate) == 4
-    assert [tg_llm_qualify._product_reality_reject_reason(r) for r in kept_pre_gate] == ["", "", "", ""]
-
-    curated = tg_curate.curate_rows(kept_pre_gate)
-    assert len(curated) == 4
-
-    bridged = tg_identity_bridge.enrich_rows_with_telegram_bridge(
-        curated,
-        max_rows=5,
-        x_profile_fn=lambda h: {"bio": "Founder @ TarotFlow"},
-        search_fn=lambda q: {},
-        tme_fetch_fn=lambda nick: (
-            '<html><body><div class="tgme_page_title">TarotFlow CEO</div>'
-            '<div class="tgme_page_extra">@tarotflow_ceo</div>'
-            '<div class="tgme_page_description">Founder of TarotFlow.app</div></body></html>'
-            if nick == "tarotflow_ceo"
-            else ""
-        ),
-    )
-
-    final_jsonl = state_dir / "raw_20261117_190000.final.jsonl"
-    # Inject a corrupted line & non-dict line to verify malformed JSONL resilience
-    final_jsonl.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in bridged) + "\n{broken-json\n[1,2,3]\n",
-        encoding="utf-8",
-    )
-    assert vps_autonomous_replenish._count_personal_tg_rows(final_jsonl) == 2
-
-    dx_path = state_dir / "direct_x_leads.jsonl"
-    split_res = vps_autonomous_replenish.split_tg_and_direct_x_leads(final_jsonl, dx_path)
-    assert split_res == {"tg_wa_kept": 2, "direct_x_added": 2, "dropped": 0}
-    dx_projects = {json.loads(ln)["project"] for ln in dx_path.read_text(encoding="utf-8").splitlines() if ln.strip()}
-    assert dx_projects == {"FundedFox", "GlowLab"}
-
-    create_campaign(
-        conn,
-        name="SoftUGC — База Все2",
-        daily_limit=50,
-        status="running",
-        steps=DEFAULT_B2B_STEPS,
-        leadgen_enabled=True,
-    )
-    push_res = vps_autonomous_replenish.push_discovered_now(conn)
-    assert push_res["ingested"] == 2
-    tg_users = {
-        r["username"]
-        for r in conn.execute("SELECT username FROM leads WHERE username IN ('clippulse_ceo', 'tarotflow_ceo')").fetchall()
-    }
-    assert tg_users == {"clippulse_ceo", "tarotflow_ceo"}
-    conn.close()
-
-
 def test_live_quality_hardening_rejects_noise_and_ungrounded_linkedin_and_resolves_brand_sites(monkeypatch):
-    from leadgen import tg_enrich_leads, treg_enrich
+    from leadgen import tg_enrich_leads
 
     # 1) Noise placeholder & Whop docs rejection + LinkedIn-only without domain rejected
     noise_whop_hits = {
@@ -1070,41 +816,8 @@ def test_live_quality_hardening_rejects_noise_and_ungrounded_linkedin_and_resolv
     assert shop_rows[0]["project_url"] == "https://powerbirth.com"
     assert shop_rows[0]["work_email"] == "hello@powerbirth.com"
 
-    # 4) find_company_decision_maker rejects search hits that don't mention the brand/domain
-    monkeypatch.setattr(
-        treg_enrich,
-        "call",
-        lambda ep, query=None, **kw: {
-            "results": [
-                {
-                    "url": "https://www.linkedin.com/in/greg-moore-411a4b4",
-                    "title": "Greg Moore - Random Consultant",
-                    "snippet": "Helping SaaS teams grow",  # zero mention of Jitt!
-                }
-            ]
-        },
-    )
-    assert treg_enrich.find_company_decision_maker("Jitt – App of Fame", "") == {}
-
-    monkeypatch.setattr(
-        treg_enrich,
-        "call",
-        lambda ep, query=None, **kw: {
-            "results": [
-                {
-                    "url": "https://www.linkedin.com/in/tarotflow-ceo",
-                    "title": "Jane Doe - Founder at TarotFlow",
-                    "snippet": "Building tarotflow.app consumer AI app",
-                }
-            ]
-        },
-    )
-    matched = treg_enrich.find_company_decision_maker("TarotFlow", "tarotflow.app")
-    assert matched["founder_linkedin"] == "https://www.linkedin.com/in/tarotflow-ceo"
-
-
 def test_hardening_edge_cases_and_stdlib_dotenv(tmp_path: Path, monkeypatch) -> None:
-    from leadgen import high_yield_veins, treg_enrich, vps_autonomous_replenish
+    from leadgen import high_yield_veins, vps_autonomous_replenish
 
     # 1) Noise brands & hyphen/how-to nuance
     assert high_yield_veins._is_noise_brand("TikTok Shop")
@@ -1137,37 +850,6 @@ def test_hardening_edge_cases_and_stdlib_dotenv(tmp_path: Path, monkeypatch) -> 
     assert dom == "jitt.app"
     assert resolved_urls == ["https://apps.apple.com/us/app/jitt/id123456"]
     assert extra == ["https://apps.apple.com/us/app/jitt/id123456"]
-
-    # 3) Word boundary prevents "jitt" matching "Jitters" and rejects unrelated snippet URLs (forbes.com)
-    monkeypatch.setattr(
-        treg_enrich,
-        "call",
-        lambda ep, query=None, **kw: {
-            "results": [
-                {
-                    "url": "https://www.linkedin.com/in/john-jitters",
-                    "title": "John Jitters - Advisor",
-                    "snippet": "Featured on https://forbes.com/story",
-                }
-            ]
-        },
-    )
-    assert treg_enrich.find_company_decision_maker("Jitt", "") == {}
-
-    monkeypatch.setattr(
-        treg_enrich,
-        "call",
-        lambda ep, query=None, **kw: [
-            {
-                "url": "https://www.linkedin.com/in/kbeauty-founder",
-                "title": "Min Seo - Founder at K-Beauty",
-                "snippet": "https://forbes.com/feature and https://kbeauty-labs.com",
-            }
-        ],
-    )
-    kb_hit = treg_enrich.find_company_decision_maker("K-Beauty", "")
-    assert kb_hit["founder_linkedin"] == "https://www.linkedin.com/in/kbeauty-founder"
-    assert kb_hit.get("project_url") != "https://forbes.com/feature"
 
     # 4) Whop honors store_resolver_fn and TikTok Shop propagates store email/megacorp skip
     whop_rows, _ = high_yield_veins.collect_whop_content_rewards(

@@ -8,7 +8,8 @@ from app.db import connect, init_db, utc_now
 from app.leads import create_lead, search_leads
 from app.main import create_app
 from app.reminders import create_reminder
-from app.telegram_gateway import FakeGateway, GatewayError, TelethonGateway
+from app.telegram_gateway import GatewayError, TelethonGateway
+from tests.fake_gateway import FakeGateway
 
 DIALOGS = [
     {"telegram_user_id": 42, "username": "ivan", "name": "Иван Петров"},

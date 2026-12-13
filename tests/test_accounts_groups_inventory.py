@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db, utc_now
 from app.main import create_app
-from app.telegram_gateway import FakeGateway, GatewayError, TelethonGateway
+from app.telegram_gateway import GatewayError, TelethonGateway
+from tests.fake_gateway import FakeGateway
 
 
 class _FakeIterClient:

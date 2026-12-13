@@ -17,7 +17,7 @@ from app.outreach import (
     set_autopilot_enabled,
     update_outreach_schedule,
 )
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_connected_account(conn, phone="+79990001122", daily_limit=10):

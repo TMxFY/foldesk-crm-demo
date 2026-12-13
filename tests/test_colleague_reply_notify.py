@@ -19,7 +19,7 @@ from app.outreach import (
     create_campaign,
     run_campaign_batch,
 )
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _create_account(

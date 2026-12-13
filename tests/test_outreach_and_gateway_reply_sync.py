@@ -21,12 +21,11 @@ from app.outreach import (
     run_campaign_batch,
 )
 from app.telegram_gateway import (
-    FakeGateway,
     TelegramGateway,
     TelethonGateway,
     listening_event,
 )
-from app.whatsapp_gateway import WhatsAppGateway
+from tests.fake_gateway import FakeGateway
 
 
 class _FakeBotResp:
@@ -451,45 +450,6 @@ def test_fake_gateway_outgoing_and_mark_dialog_read():
     asyncio.run(_run())
 
 
-def test_whatsapp_gateway_outgoing_subscription(tmp_path):
-    wgw = WhatsAppGateway()
-    sess = str(tmp_path / "wa.session")
-
-    async def _run():
-        in_seen = []
-        out_seen = []
-        wgw.push_outgoing(
-            sess,
-            {
-                "telegram_user_id": 79001112233,
-                "phone": "+79001112233",
-                "wa_jid": "79001112233@s.whatsapp.net",
-                "telegram_message_id": 9001,
-                "text": "С телефона WA",
-                "direction": "out",
-            },
-        )
-        task = asyncio.create_task(
-            wgw.watch_private(
-                sess,
-                lambda m: in_seen.append(m),
-                on_outgoing=lambda m: out_seen.append(m),
-            )
-        )
-        await asyncio.wait_for(listening_event(wgw, sess).wait(), timeout=2)
-        await asyncio.sleep(0.02)
-        assert in_seen == []
-        assert len(out_seen) == 1
-        assert out_seen[0]["direction"] == "out"
-        assert out_seen[0]["text"] == "С телефона WA"
-
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(_run())
-
-
 def test_funnel_analytics_in_before_out_not_misclassified_and_null_safe(tmp_path):
     conn = connect(tmp_path / "funnel_edge.db")
     init_db(conn)
@@ -827,36 +787,3 @@ def test_sync_campaign_replies_respects_newer_followup_and_tz_normalization(tmp_
         )
         is False
     )
-
-
-def test_whatsapp_gateway_synthetic_message_ids_never_collide_at_5001(tmp_path):
-    from app.telegram_gateway import GatewayError
-    from real_session_helpers import make_protocol_wa_client_factory, make_real_whatsmeow_db
-
-    s1 = tmp_path / "wa1.session"
-    s2 = tmp_path / "wa2.session"
-    make_real_whatsmeow_db(s1, jid="31611110001:1@s.whatsapp.net")
-    make_real_whatsmeow_db(s2, jid="31611110002:1@s.whatsapp.net")
-
-    factory, records = make_protocol_wa_client_factory(registered_phones={"+79001112233"})
-    gw1 = WhatsAppGateway(client_factory=factory)
-    gw2 = WhatsAppGateway(client_factory=factory)
-
-    async def _run():
-        # Unauthenticated session path must fail fast instead of returning fake IDs
-        with pytest.raises(GatewayError):
-            await gw1.send_message(str(tmp_path / "unauth.session"), "+79001112233", "must fail")
-
-        r1 = await gw1.send_message(str(s1), "+79001112233", "msg 1")
-        r2 = await gw2.send_message(str(s2), "+79001112233", "msg 2")
-        r3 = await gw1.send_message(str(s1), "+79001112233", "msg 3")
-        return r1["telegram_message_id"], r2["telegram_message_id"], r3["telegram_message_id"]
-
-    id1, id2, id3 = asyncio.run(_run())
-    assert len(records["sent_messages"]) == 3
-    assert id1 >= 1_000_000_000
-    assert id2 >= 1_000_000_000
-    assert id3 >= 1_000_000_000
-    assert id1 != 5001 and id2 != 5001 and id3 != 5001
-    assert len({id1, id2, id3}) == 3
-    assert id1 < id2 < id3

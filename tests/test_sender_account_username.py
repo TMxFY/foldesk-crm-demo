@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db, utc_now
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_same_name_accounts(conn):

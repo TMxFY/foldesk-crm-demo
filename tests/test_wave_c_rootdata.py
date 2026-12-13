@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from leadgen import rootdata_leads  # noqa: E402
-from leadgen.tg_to_gsheet import admit_discovered_row  # noqa: E402
+from leadgen.lead_helpers import admit_discovered_row  # noqa: E402
 
 
 def _days_ago_iso(days: int) -> str:

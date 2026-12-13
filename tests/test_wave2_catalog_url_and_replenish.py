@@ -21,9 +21,7 @@ from app.db import connect, init_db  # noqa: E402
 from app.leads import create_lead  # noqa: E402
 from app.outreach import create_campaign as real_create_campaign  # noqa: E402
 from leadgen import (  # noqa: E402
-    contact_waterfall,
     tg_catalog_discovery,
-    treg_enrich,
     vps_autonomous_replenish as repl,
 )
 
@@ -40,127 +38,6 @@ def _setup_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[sqlite3.
     conn = connect(tmp_path / "wave2.db")
     init_db(conn)
     return conn, state_dir
-
-
-def test_treg_enrich_glued_url_cleaning() -> None:
-    assert treg_enrich.domain_of("https://globalexpat.nethttps") == "globalexpat.net"
-    assert (
-        treg_enrich.domain_of("https://globalexpat.nethttps://www.linkedin.com/in/moaboshanab")
-        == "globalexpat.net"
-    )
-    assert treg_enrich.domain_of("https://www.globalexpat.nethttp") == "globalexpat.net"
-    assert treg_enrich.domain_of("https://adamhealth.sahttps") == "adamhealth.sa"
-    assert treg_enrich.domain_of("https://myhttps.com") == "myhttps.com"
-
-    glued_payload = {
-        "organic": [
-            {
-                "url": "https://globalexpat.nethttps://www.linkedin.com/in/moaboshanab",
-                "snippet": "Mo Aboshanab founder",
-            }
-        ]
-    }
-    assert (
-        treg_enrich._matching_project_url(glued_payload, ["globalexpat"])
-        == "https://globalexpat.net"
-    )
-    assert (
-        treg_enrich._matching_project_url(
-            {"url": "https://globalexpat.nethttps"}, ["globalexpat"]
-        )
-        == "https://globalexpat.net"
-    )
-
-
-def test_contact_waterfall_sanitizes_glued_project_urls() -> None:
-    assert (
-        contact_waterfall._sanitize_project_url(
-            "https://globalexpat.nethttps://www.linkedin.com/in/moaboshanab"
-        )
-        == "https://globalexpat.net"
-    )
-    assert (
-        contact_waterfall._sanitize_project_url("https://globalexpat.nethttps")
-        == "https://globalexpat.net"
-    )
-    assert (
-        contact_waterfall._sanitize_project_url("https://lp.acme-scale.io/promo")
-        == "https://lp.acme-scale.io/promo"
-    )
-    assert contact_waterfall._sanitize_project_url("https://t.me/some_channel") == ""
-
-    # 1) Sanitize monid discovered_site (FB website and IG externalUrl)
-    out_monid = contact_waterfall.enrich_lead_contacts(
-        {
-            "id": "cw_monid_glued",
-            "company": "GlobalExpat",
-            "fb_page_id": "123456",
-            "icp_score": 85,
-        },
-        http_get_fn=lambda *_a, **_kw: SimpleNamespace(status_code=404, text="", url=""),
-        monid_fn=lambda *_a, **_kw: {
-            "website": "https://globalexpat.nethttps://www.linkedin.com/in/moaboshanab"
-        },
-        treg_fn=lambda *_a, **_kw: {},
-        dm_finder_fn=lambda *_a, **_kw: [],
-        allow_paid_tier2=True,
-    )
-    assert out_monid["project_url"] == "https://globalexpat.net"
-    assert out_monid["company_domain"] == "globalexpat.net"
-
-    out_monid_ig = contact_waterfall.enrich_lead_contacts(
-        {
-            "id": "cw_monid_ig_glued",
-            "company": "GlobalExpat",
-            "instagram_handle": "globalexpat",
-            "icp_score": 85,
-        },
-        http_get_fn=lambda *_a, **_kw: SimpleNamespace(status_code=404, text="", url=""),
-        monid_fn=lambda *_a, **_kw: {
-            "externalUrl": "https://globalexpat.nethttps"
-        },
-        treg_fn=lambda *_a, **_kw: {},
-        dm_finder_fn=lambda *_a, **_kw: [],
-        allow_paid_tier2=True,
-    )
-    assert out_monid_ig["project_url"] == "https://globalexpat.net"
-    assert out_monid_ig["company_domain"] == "globalexpat.net"
-
-    # 2) Sanitize dm_site from Tier-2 DM discovery
-    out_dm = contact_waterfall.enrich_lead_contacts(
-        {
-            "id": "cw_dm_glued",
-            "company": "GlobalExpat",
-            "icp_score": 88,
-        },
-        http_get_fn=lambda *_a, **_kw: SimpleNamespace(status_code=404, text="", url=""),
-        monid_fn=lambda *_a, **_kw: {},
-        treg_fn=lambda *_a, **_kw: {},
-        dm_finder_fn=lambda *_a, **_kw: [
-            {
-                "founder_name": "Mo Aboshanab",
-                "founder_linkedin": "https://www.linkedin.com/in/moaboshanab",
-                "project_url": "https://globalexpat.nethttps",
-            }
-        ],
-        allow_paid_tier2=True,
-    )
-    assert out_dm["project_url"] == "https://globalexpat.net"
-    assert out_dm["company_domain"] == "globalexpat.net"
-
-    # 3) Sanitize pre-existing glued project_url on input row
-    out_pre = contact_waterfall.enrich_lead_contacts(
-        {
-            "id": "cw_pre_glued",
-            "company": "GlobalExpat",
-            "project_url": "https://globalexpat.nethttps://www.linkedin.com/in/moaboshanab",
-            "icp_score": 70,
-        },
-        http_get_fn=lambda *_a, **_kw: SimpleNamespace(status_code=404, text="", url=""),
-        allow_paid_tier2=False,
-    )
-    assert out_pre["project_url"] == "https://globalexpat.net"
-    assert out_pre["company_domain"] == "globalexpat.net"
 
 
 def test_tg_catalog_discovery_gcc_december_vs_global(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import inspect
 import io
@@ -109,7 +110,7 @@ except ImportError:
 
 
 _PROTECTED_LEAD_STATUSES = frozenset({"won", "on_hold", "call_scheduled"})
-_PROTECTED_AIRTABLE_STATUSES = frozenset({"signed", "on hold", "call scheduled"})
+_PROTECTED_AIRTABLE_STATUSES = frozenset({"signed", "on hold", "call scheduled", "offer sent"})
 _ACTIVE_COLD_LEAD_STATUSES = frozenset({"new", "talking", "waiting"})
 
 _REJECTED_SNIPER_NICHES = frozenset(
@@ -924,7 +925,6 @@ def _collect_fake_session_accounts(conn: sqlite3.Connection) -> list[tuple[int, 
     from app.accounts import _inspect_telethon_session, _is_valid_string_session
     from app.db import resolve_session
     from app.runtime_config import is_vps_runtime
-    from app.whatsapp_gateway import _inspect_whatsmeow_db
 
     flagged: list[tuple[int, str, dict[str, Any]]] = []
     try:
@@ -956,8 +956,7 @@ def _collect_fake_session_accounts(conn: sqlite3.Connection) -> list[tuple[int, 
         if not vps_mode and not disk_exists and not sess_str:
             continue
         if prov == "whatsapp":
-            if (vps_mode or disk_exists) and _inspect_whatsmeow_db(sess_path) is None:
-                flagged.append((aid, "отсутствует или подделана БД whatsmeow_device", d))
+            continue
         else:
             has_real_str = _is_valid_string_session(sess_str)
             has_real_sqlite = _inspect_telethon_session(sess_path) is not None if sess_path else False
@@ -1113,7 +1112,7 @@ def heal_crm_hygiene(
               AND lower(COALESCE(status, '')) NOT IN ('won', 'on_hold', 'call_scheduled')
               AND COALESCE(amount, 0) <= 0
               AND COALESCE(monthly_value, 0) <= 0
-              AND lower(COALESCE(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled')
+              AND lower(COALESCE(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled', 'offer sent')
             """,
             (f"Авто-карантин Sniper ICP: {reason}", now_ts, lid),
         )
@@ -1135,7 +1134,7 @@ def heal_crm_hygiene(
                   AND lower(COALESCE(status, '')) NOT IN ('won', 'on_hold', 'call_scheduled')
                   AND COALESCE(amount, 0) <= 0
                   AND COALESCE(monthly_value, 0) <= 0
-                  AND lower(COALESCE(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled')
+                  AND lower(COALESCE(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled', 'offer sent')
                 """,
                 (new_name, new_comp, new_comp, now_ts, lid),
             )
@@ -1150,7 +1149,7 @@ def heal_crm_hygiene(
                   AND lower(COALESCE(status, '')) NOT IN ('won', 'on_hold', 'call_scheduled')
                   AND COALESCE(amount, 0) <= 0
                   AND COALESCE(monthly_value, 0) <= 0
-                  AND lower(COALESCE(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled')
+                  AND lower(COALESCE(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled', 'offer sent')
                 """,
                 (new_name, new_comp, now_ts, lid),
             )

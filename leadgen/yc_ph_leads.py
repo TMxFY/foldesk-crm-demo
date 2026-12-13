@@ -1640,12 +1640,9 @@ def sheet_append(rows):
     if not rows:
         return {}
     try:
-        from tg_to_gsheet import route_rows
+        from lead_helpers import route_rows
     except ImportError:
-        try:
-            from leadgen.tg_to_gsheet import route_rows
-        except ImportError:
-            from scripts.tg_to_gsheet import route_rows
+        from leadgen.lead_helpers import route_rows
     tg_rows, x_rows, direct_rows = route_rows(rows)
     batches = [(SHEET, tg_rows), ("X", x_rows), ("Direct", direct_rows)]
     if not any(b[1] for b in batches):

@@ -294,9 +294,9 @@ def test_tg_llm_qualify_prompt_pricing_and_pre_gate_anti_icp(monkeypatch: pytest
                 "short_form_fit": True,
                 "category": "SaaS / AI app",
                 "role": "Founder",
-                "project": "MetricSaaS",
-                "project_url": "https://metricsaas.io",
-                "what_they_do": "B2B SaaS analytics with $2,000/mo marketing budget",
+                "project": "GlowHabit",
+                "project_url": "https://glowhabit.app",
+                "what_they_do": "Consumer habit mobile app with $2,000/mo ad budget",
             }
             for _ in batch
         ]
@@ -325,9 +325,9 @@ def test_tg_llm_qualify_prompt_pricing_and_pre_gate_anti_icp(monkeypatch: pytest
         {
             "name": "Alex Petrov",
             "username": "alex_metricsaas",
-            "bio": "Founder of MetricSaaS https://metricsaas.io ($2,000/mo marketing budget, running ads)",
-            "project": "MetricSaaS",
-            "project_url": "https://metricsaas.io",
+            "bio": "Founder of GlowHabit https://glowhabit.app ($2,000/mo marketing budget, running ads)",
+            "project": "GlowHabit",
+            "project_url": "https://glowhabit.app",
             "profile_green_flags": ["real_human_name", "tg_premium", "bio_not_caps", "bio_no_emoji"],
             "profile_quality_score": 100,
             "premium": True,

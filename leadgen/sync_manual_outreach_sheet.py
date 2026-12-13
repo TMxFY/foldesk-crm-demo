@@ -25,10 +25,13 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 from typing import Any, Callable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,53 +39,314 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 try:
-    from leadgen.export_manual_social_sheet import (
-        GSHEETS_TOKEN_BIN,
-        OUTREACH_STATUSES,
-        _build_safe_fallback_first_touch,
-        _clean_str,
-        _EXCLUDED_CLIENTS_RE,
-        _http_json,
-        _optional_lead_select,
-        _parse_secondary_json,
-        _role_rank,
-        _safe_sheet_cell,
-        classify_phone_geo,
-        load_already_contacted_keys,
-        load_direct_x_jsonl_rows,
-        normalize_e164_phone,
-        normalize_instagram_url,
-        normalize_x_url,
-    )
+    from leadgen.lead_helpers import domain_of
     from leadgen.monid_free_social import fetch_instagram_profile_free, fetch_instagram_reels_free, search_x_free
     from leadgen.outreach_copy import humanize_outreach_copy, sanitize_copy_text
-    from leadgen.social_freshness import check_social_freshness
-    from leadgen.supply_side import is_non_icp_agency_or_megacorp, is_supply_side
-    from leadgen.treg_enrich import domain_of
-except ImportError:  # pragma: no cover - direct script execution fallback
-    from export_manual_social_sheet import (  # type: ignore[no-redef]
-        GSHEETS_TOKEN_BIN,
-        OUTREACH_STATUSES,
-        _build_safe_fallback_first_touch,
-        _clean_str,
-        _EXCLUDED_CLIENTS_RE,
-        _http_json,
-        _optional_lead_select,
-        _parse_secondary_json,
-        _role_rank,
-        _safe_sheet_cell,
-        classify_phone_geo,
-        load_already_contacted_keys,
-        load_direct_x_jsonl_rows,
-        normalize_e164_phone,
-        normalize_instagram_url,
-        normalize_x_url,
+    from leadgen.supply_side import (
+        b2b_or_ofm_reject_reason,
+        is_non_icp_agency_or_megacorp,
+        is_supply_side,
+        sniper_reject_reason,
     )
+except ImportError:  # pragma: no cover - direct script execution fallback
+    from lead_helpers import domain_of  # type: ignore[no-redef]
     from monid_free_social import fetch_instagram_profile_free, fetch_instagram_reels_free, search_x_free  # type: ignore[no-redef]
     from outreach_copy import humanize_outreach_copy, sanitize_copy_text  # type: ignore[no-redef]
-    from social_freshness import check_social_freshness  # type: ignore[no-redef]
-    from supply_side import is_non_icp_agency_or_megacorp, is_supply_side  # type: ignore[no-redef]
-    from treg_enrich import domain_of  # type: ignore[no-redef]
+    from supply_side import (  # type: ignore[no-redef]
+        b2b_or_ofm_reject_reason,
+        is_non_icp_agency_or_megacorp,
+        is_supply_side,
+        sniper_reject_reason,
+    )
+
+GSHEETS_TOKEN_BIN = "/Users/timofei/.local/bin/gsheets-token"
+OUTREACH_STATUSES = (
+    "Не писал",
+    "Написал",
+    "Жду ответа",
+    "Ответил",
+    "Созвон назначен",
+    "Отказ",
+    "Не ЦА",
+)
+_EXCLUDED_CLIENTS_RE = re.compile(r"(?:dangerousmictor3000|olympost)", re.I)
+_X_NOISE_PATHS = frozenset({"home", "search", "explore", "i", "share", "intent", "hashtag", "compose", "login", "signup"})
+_IG_NOISE_PATHS = frozenset({"p", "reel", "reels", "explore", "stories", "accounts", "directory", "tv", "about"})
+_ROLE_EMAIL_PREFIXES = frozenset({"info", "hello", "hi", "support", "contact", "sales", "team", "admin", "help", "care", "office", "cs", "bonjour", "online"})
+
+
+def _clean_str(val: Any) -> str:
+    return " ".join(str(val or "").split()).strip()
+
+
+def _parse_secondary_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    text = str(raw or "").strip()
+    if not text or text in ("{}", "null", "None"):
+        return {}
+    try:
+        parsed = json.loads(text)
+        return dict(parsed) if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def normalize_e164_phone(raw: Any) -> str:
+    """Normalize phone or wa.me URL to +<digits> (10..15 digits), else ''."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m_wa = re.search(r"wa\.me/(?:c/)?\+?(\d{7,15})", s, re.I)
+    digits = m_wa.group(1) if m_wa else re.sub(r"\D", "", s)
+    if not (10 <= len(digits) <= 15):
+        return ""
+    if digits.startswith("00") and len(digits) >= 12:
+        digits = digits[2:]
+    return f"+{digits}"
+
+
+def classify_phone_geo(phone: str) -> tuple[str, bool]:
+    """Return `(geo_label, is_us_ca)` for normalized E.164 phone."""
+    if not phone:
+        return "Global", False
+    if phone.startswith("+1"):
+        return "US / CA", True
+    if phone.startswith(("+971", "+966", "+965", "+968", "+974", "+973")):
+        return "GCC", False
+    if phone.startswith(("+44", "+49", "+33", "+31", "+34", "+39", "+46", "+41", "+420", "+48", "+43", "+32", "+351", "+45", "+47", "+358", "+353")):
+        return "EU / UK", False
+    return "Non-US", False
+
+
+def normalize_x_url(raw: Any) -> str:
+    """Extract canonical https://x.com/<handle> from profile or status URL, else ''."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith("@"):
+        cand = text[1:].strip()
+        if re.fullmatch(r"[A-Za-z0-9_]{1,15}", cand) and cand.lower() not in _X_NOISE_PATHS:
+            return f"https://x.com/{cand}"
+        return ""
+    if "://" not in text and "/" not in text and "." not in text:
+        if re.fullmatch(r"[A-Za-z0-9_]{1,15}", text) and text.lower() not in _X_NOISE_PATHS:
+            return f"https://x.com/{text}"
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text if "://" in text else f"https://{text}")
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host not in {"x.com", "twitter.com", "mobile.twitter.com"}:
+        return ""
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if not parts:
+        return ""
+    handle = parts[0].lstrip("@")
+    if handle.lower() in _X_NOISE_PATHS or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+        return ""
+    return f"https://x.com/{handle}"
+
+
+def normalize_instagram_url(raw: Any) -> str:
+    """Extract canonical https://instagram.com/<handle> from profile URL, else ''."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text if "://" in text else f"https://{text}")
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host not in {"instagram.com", "instagr.am"}:
+        return ""
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if not parts:
+        return ""
+    handle = parts[0].lstrip("@")
+    if handle.lower() in _IG_NOISE_PATHS or not re.fullmatch(r"[A-Za-z0-9._]{2,32}", handle):
+        return ""
+    return f"https://instagram.com/{handle}"
+
+
+def _role_rank(name_or_role: str, email: str) -> int:
+    blob = f"{name_or_role} {email}".lower()
+    if any(k in blob for k in ("founder", "co-founder", "ceo", "owner")):
+        return 0
+    if any(k in blob for k in ("cmo", "growth", "marketing", "head of", "vp ", "director")):
+        return 1
+    if email and "@" in email:
+        local = email.split("@", 1)[0].lower()
+        if local and local not in _ROLE_EMAIL_PREFIXES:
+            return 2
+    return 3
+
+
+def _build_safe_fallback_first_touch(brand: str, category: str) -> str:
+    b = _clean_str(brand) or "your brand"
+    if category == "Consumer App / SaaS":
+        hook = f"Saw {b} and your recent growth push. Paid user acquisition costs keep climbing as ad creatives fatigue."
+    elif category == "Prop / Trading / Fintech":
+        hook = f"Saw {b}. Paid promos spike signups briefly, while organic short-form compounds every week."
+    elif category == "Web3 / Crypto":
+        hook = f"Saw {b}. Paid KOL bursts fade quickly, while consistent daily short-form keeps new users coming in."
+    else:
+        hook = f"Saw {b}'s ads and product lineup. Paid CPMs keep climbing and creator shipping delays slow down creative testing."
+    raw = (
+        f"Hey,\n\n{hook}\n\n"
+        f"We run SoftUGC: full-scale AI short-form video production on our owned account network "
+        f"(183.5M views in 90 days, zero shoots, 13-40x cheaper than clippers). "
+        f"Want to see 3 demo reels for {b}?"
+    )
+    return sanitize_copy_text(raw)
+
+
+def _optional_lead_select(lead_cols: set[str], alias: str, col: str) -> str:
+    return f"{alias}.{col}" if col in lead_cols else f"NULL AS {col}"
+
+
+def _extract_contacts_from_row(row: Mapping[str, Any]) -> dict[str, str]:
+    sec = _parse_secondary_json(row.get("secondary_contact_json"))
+    x_url = ""
+    ig_url = ""
+    wa_phone = ""
+    x_candidates = [
+        row.get("founder_x"), row.get("x_url"), row.get("twitter_url"),
+        row.get("x_handle"), row.get("twitter_handle"), row.get("manual_action_url"),
+        row.get("url"), sec.get("founder_x"), sec.get("x_url"), sec.get("twitter"),
+    ]
+    for lnk in row.get("links") or []:
+        x_candidates.append(lnk)
+    for cand in x_candidates:
+        xu = normalize_x_url(cand)
+        if xu:
+            x_url = xu
+            break
+    ig_candidates = [
+        row.get("instagram_url"), row.get("instagram_handle"), row.get("instagram"),
+        row.get("manual_action_url"), row.get("url"), sec.get("instagram_url"), sec.get("instagram"),
+    ]
+    for lnk in row.get("links") or []:
+        ig_candidates.append(lnk)
+    for cand in ig_candidates:
+        igu = normalize_instagram_url(cand)
+        if igu:
+            ig_url = igu
+            break
+    wa_candidates = [
+        row.get("whatsapp"), row.get("wa_url"), row.get("manual_action_url"),
+        row.get("phone"), row.get("mobile_phone"), sec.get("phone"), sec.get("whatsapp"),
+    ]
+    for cand in wa_candidates:
+        ph = normalize_e164_phone(cand)
+        if ph:
+            wa_phone = ph
+            break
+    return {
+        "x_url": x_url,
+        "ig_url": ig_url,
+        "wa_phone": wa_phone,
+        "wa_url": f"https://wa.me/{wa_phone.lstrip('+')}" if wa_phone else "",
+    }
+
+
+def load_already_contacted_keys(db_path: str | Path) -> set[str]:
+    """Return normalized company/domain/contact keys already contacted, active, won, or DNC in CRM."""
+    p = Path(db_path)
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    keys: set[str] = set()
+    try:
+        lead_cols = {r[1] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+        dnc_where = "COALESCE(l.do_not_contact, 0) = 1 OR " if "do_not_contact" in lead_cols else ""
+        last_contacted_where = "l.last_contacted IS NOT NULL OR " if "last_contacted" in lead_cols else ""
+        opt_cols = ", ".join(
+            _optional_lead_select(lead_cols, "l", col)
+            for col in ("company", "company_domain", "url", "phone", "manual_action_url", "secondary_contact_json")
+        )
+        rows = conn.execute(
+            f"""
+            SELECT {opt_cols}
+            FROM leads l
+            WHERE {dnc_where}
+                  {last_contacted_where}
+                  COALESCE(lower(l.status), '') IN ('won', 'closed_won', 'talking', 'on_hold', 'call_scheduled')
+               OR EXISTS (
+                   SELECT 1 FROM campaign_recipients cr
+                   WHERE cr.lead_id = l.id AND cr.current_step > 0
+               )
+            """
+        ).fetchall()
+        for r in rows:
+            dom = _clean_str(r["company_domain"]).lower()
+            if dom:
+                keys.add(dom)
+            comp = _clean_str(r["company"])
+            if comp:
+                comp_norm = re.sub(r"[^a-z0-9]+", "", comp.casefold())
+                if len(comp_norm) >= 3:
+                    keys.add(comp_norm)
+            contacts = _extract_contacts_from_row(dict(r))
+            for k in ("x_url", "ig_url", "wa_url"):
+                if contacts[k]:
+                    keys.add(contacts[k].lower())
+        return keys
+    finally:
+        conn.close()
+
+
+def load_direct_x_jsonl_rows(jsonl_path: str | Path) -> list[dict[str, Any]]:
+    """Load rows from direct_x_leads.jsonl if the file exists."""
+    p = Path(jsonl_path)
+    if not p.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _safe_sheet_cell(val: Any) -> str:
+    s = str(val or "")
+    return ("'" + s) if s and s[0] in ("=", "+", "-", "@") else s
+
+
+def _http_json(method: str, url: str, token: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    try:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx.load_verify_locations(certifi.where())
+        except (ImportError, OSError, ssl.SSLError):
+            pass
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+        with urllib.request.urlopen(req, context=ctx, timeout=25) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.URLError:
+        cmd = ["curl", "-fsS", "-X", method, "-H", f"Authorization: Bearer {token}", "-H", "Content-Type: application/json"]
+        if data_bytes is not None:
+            res = subprocess.run([*cmd, "--data-binary", "@-", url], input=data_bytes, capture_output=True, check=True, timeout=30)
+        else:
+            res = subprocess.run([*cmd, url], capture_output=True, check=True, timeout=30)
+        raw_out = res.stdout.decode("utf-8")
+        return json.loads(raw_out) if raw_out.strip() else {}
+
+
+def check_social_freshness(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Zero-cost default stub when freshness_fn is not injected."""
+    return {"status": "unknown", "last_post_age_days": None}
 
 logger = logging.getLogger(__name__)
 
@@ -563,6 +827,12 @@ def collect_tab_candidates(
         role = _clean_str(row.get("role") or sec.get("role"))
 
         if segment == "ofm" or source.lower() in {"ofm_tg", "ofm_groups"}:
+            stats["rejected_icp"] += 1
+            continue
+
+        if b2b_or_ofm_reject_reason(
+            row, company=company, category=niche, text=desc, niche=niche, source=source
+        ) or sniper_reject_reason(row, category=niche):
             stats["rejected_icp"] += 1
             continue
 

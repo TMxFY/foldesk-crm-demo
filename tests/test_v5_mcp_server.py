@@ -67,7 +67,6 @@ def test_mcp_initialize_and_tools_list_no_message_sending(db_conn):
         "schedule_calendar_event",
         "list_inbox_dialogs",
         "get_focus_today",
-        "sync_airtable",
     }
     assert expected.issubset(names)
 
@@ -297,13 +296,10 @@ def test_mcp_all_tools_lifecycle(db_conn):
     assert "funnel" in analytics_res
     assert analytics_res["funnel"]["total_leads"] >= 1
 
-    # 12. get_focus_today и sync_airtable
+    # 12. get_focus_today
     focus_res = call_tool("get_focus_today", {})
     assert "waiting_reply" in focus_res
     assert focus_res["counts"]["waiting_reply"] >= 1
-
-    sync_res = call_tool("sync_airtable", {"direction": "status"})
-    assert isinstance(sync_res, dict)
 
 
 def test_mcp_http_auth_and_info_endpoint(mcp_client, monkeypatch):

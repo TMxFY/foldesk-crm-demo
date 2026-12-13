@@ -32,8 +32,8 @@ from app.outreach import (
     run_campaign_batch,
     update_outreach_schedule,
 )
-from app.telegram_gateway import FakeGateway, TelegramGateway, TelethonGateway
-from app.tools import convert_phones_to_tg, parse_telegram_group
+from app.telegram_gateway import TelegramGateway, TelethonGateway
+from tests.fake_gateway import FakeGateway
 
 
 VALID_PITCH = (
@@ -469,18 +469,6 @@ def test_s2_3_dead_unauthorized_and_banned_sessions_isolated_across_inbox_tools_
 
     asyncio.run(check_all_accounts(conn, gateway=_RecheckGateway(), recheck_dead=True))
     assert recheck_probed == [dead_unauth_sess, dead_banned_sess, live_sess]
-
-    # 3e. Tools (_pick_account) skip dead accounts #1/#2 and use live account #3
-    touched_sessions.clear()
-    conv_res = asyncio.run(
-        convert_phones_to_tg(conn, spy_gw, {"phones": ["+79991234567"], "add_to_leads": True})
-    )
-    assert conv_res["found_count"] == 1
-    grp_res = asyncio.run(
-        parse_telegram_group(conn, spy_gw, {"group_link": "t.me/founders_hub", "limit": 5})
-    )
-    assert grp_res["participants_count"] == 1
-    assert all(sess == live_sess for _, sess in touched_sessions)
 
     # 3f. Folders (_connected) raise clear ValueError before touching gateway on dead accounts
     touched_sessions.clear()

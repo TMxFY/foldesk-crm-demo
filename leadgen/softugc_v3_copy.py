@@ -36,7 +36,7 @@ try:
         resolve_greeting_first_name,
         validate_greeting,
     )
-    from leadgen.lead_dossier import fix_utf8_mojibake, select_outreach_branch
+    from leadgen.lead_helpers import fix_utf8_mojibake, select_outreach_branch
     from leadgen.relay_route import chat_with_model
 except ImportError:
     from greeting_names import (  # type: ignore[no-redef]
@@ -45,7 +45,7 @@ except ImportError:
         resolve_greeting_first_name,
         validate_greeting,
     )
-    from lead_dossier import fix_utf8_mojibake, select_outreach_branch  # type: ignore[no-redef]
+    from lead_helpers import fix_utf8_mojibake, select_outreach_branch  # type: ignore[no-redef]
     from relay_route import chat_with_model  # type: ignore[no-redef]
 
 logger = logging.getLogger("leadgen.softugc_v3_copy")

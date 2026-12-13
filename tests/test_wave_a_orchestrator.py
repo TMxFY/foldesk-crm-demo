@@ -267,73 +267,6 @@ def test_comment_channels_rotation_and_hybrid_mode(
     conn.close()
 
 
-def test_tg_group_admins_runs_after_waterfall_and_bridge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn, _state_dir = _setup_env(tmp_path, monkeypatch)
-    _seed_running_whales_campaign(conn)
-    _configure_b2b_for_fast_mock(
-        conn,
-        limits={"external_limit": 0},
-        sources_override={"yc_ph": False, "buyer_catalogs": False, "tg_groups": False, "tg_identity_bridge": True},
-    )
-
-    order_log: list[str] = []
-
-    def fake_runner(cmd, **kwargs):
-        clist = [str(x) for x in cmd]
-        cstr = " ".join(clist)
-        if "tg_llm_qualify.py" in cstr:
-            Path(clist[clist.index("--output") + 1]).write_text(
-                json.dumps({"company": "WhaleCo", "project": "WhaleCo", "icp_match": True}) + "\n",
-                encoding="utf-8",
-            )
-        elif "tg_curate.py" in cstr:
-            Path(clist[clist.index("--output") + 1]).write_text(
-                json.dumps({
-                    "name": "Whale Founder",
-                    "company": "WhaleCo",
-                    "project": "WhaleCo",
-                    "project_url": "https://whaleco.io",
-                    "category": "SaaS",
-                    "their_angle": "UGC subscription growth",
-                    "icp_score": 88,
-                    "source": "meta_ads",
-                    "step1_text": "Saw WhaleCo scaling UGC.",
-                }) + "\n",
-                encoding="utf-8",
-            )
-        elif "tg_identity_bridge.py" in cstr:
-            order_log.append("tg_identity_bridge")
-            in_rows = Path(clist[clist.index("--input") + 1]).read_text(encoding="utf-8")
-            Path(clist[clist.index("--output") + 1]).write_text(in_rows, encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    def fake_waterfall_enrich(row: dict[str, Any], **kwargs) -> dict[str, Any]:
-        order_log.append("contact_waterfall")
-        out = dict(row)
-        out["telegram_group"] = "https://t.me/whaleco_community"
-        return out
-
-    async def fake_admin_extractor(client: Any, group_handle: str):
-        order_log.append(f"tg_group_admins:{group_handle}")
-        return [{"username": "whale_ceo_real", "user_id": 555001, "role_guess": "Founder"}]
-
-    res = repl.run_autonomous_replenish(
-        conn,
-        runner=fake_runner,
-        waterfall_enrich_fn=fake_waterfall_enrich,
-        tg_admin_extractor_fn=fake_admin_extractor,
-        max_waves=1,
-    )
-    assert res["ok"] is True
-    assert order_log == ["contact_waterfall", "tg_identity_bridge", "tg_group_admins:whaleco_community"]
-    assert res["tg_group_admins"]["leads_promoted"] == 1
-    db_lead = conn.execute("SELECT username FROM leads WHERE username = 'whale_ceo_real'").fetchone()
-    assert db_lead is not None
-    conn.close()
-
-
 def test_verify_personal_tg_handles_web_first_ro_pool_and_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -746,7 +679,6 @@ def test_gate_y_blocks_wave_a_regressions(tmp_path: Path) -> None:
         "def emit_leadgen_daily_digest(): return {}\n"
         "def _run_autonomous_replenish_locked():\n"
         "    yc_lim = min(12, int(limits_cfg.get('yc_limit') or 12))\n"
-        "    enrich_whales_with_tg_group_admins()\n"
         "    run_contact_waterfall_with_budget()\n"
         "if __name__ == '__main__': argparse.ArgumentParser().parse_args()\n",
         encoding="utf-8",
@@ -770,7 +702,7 @@ def test_gate_y_blocks_wave_a_regressions(tmp_path: Path) -> None:
     assert bad.returncode == 1
     assert "MIN_ICP_SCORE must be 70" in bad.stderr
     assert "min(12, yc_limit)" in bad.stderr
-    assert "enrich_whales_with_tg_group_admins after run_contact_waterfall_with_budget" in bad.stderr
+    assert "enrich_whales_with_tg_group_admins" in bad.stderr
     assert "00,03,06,09,12,15,18,21:15:00 UTC" in bad.stderr
 
 
@@ -969,7 +901,9 @@ def test_pending_tg_verify_queue_round_trip_excludes_master_and_drains(
                     "company": "RetryCo",
                     "project": "RetryCo",
                     "project_url": "https://retryco.io",
-                    "category": "SaaS",
+                    "username": "wait_ceo",
+                    "tg_handle_is_guessed": True,
+                    "category": "Consumer App",
                     "their_angle": "UGC subscription app",
                     "icp_score": 88,
                     "source": "buyer_catalogs",
@@ -977,11 +911,6 @@ def test_pending_tg_verify_queue_round_trip_excludes_master_and_drains(
                 }) + "\n",
                 encoding="utf-8",
             )
-        elif "tg_identity_bridge.py" in cstr:
-            r = json.loads(Path(clist[clist.index("--input") + 1]).read_text(encoding="utf-8").strip())
-            r["username"] = "wait_ceo"
-            r["tg_handle_is_guessed"] = True
-            Path(clist[clist.index("--output") + 1]).write_text(json.dumps(r) + "\n", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     res1 = repl.run_autonomous_replenish(
@@ -1029,16 +958,8 @@ def test_tg_phone_direct_ignores_leftover_whatsapp_and_followup_skips_5day_cap(
         get_tg_phone_direct_sent_today,
         run_campaign_batch,
     )
-    from app.telegram_gateway import FakeGateway
-    from leadgen import crm_mcp_push, phone_messenger_resolver as pmr
-
-    routed = pmr.route_resolved_lead(
-        {"phone": "+14155550999", "whatsapp": "https://wa.me/14155550999", "icp_score": 88},
-        {"+14155550999": pmr.ResolvedMessenger(phone_e164="+14155550999", tg_check_status="found", telegram_user_id=777902001)},
-    )
-    assert routed["provider"] == "telegram"
-    assert routed["tg_phone_direct"] is True
-    assert "whatsapp" not in routed
+    from tests.fake_gateway import FakeGateway
+    from leadgen import crm_mcp_push
 
     built = crm_mcp_push.build_lead_payload_from_dict({
         "name": "Direct Co",
@@ -1158,7 +1079,8 @@ def test_phone_direct_mixed_decline_and_cap_keeps_recipient_pending_not_failed(
         _increment_tg_phone_direct_sent_today,
         run_campaign_batch,
     )
-    from app.telegram_gateway import FakeGateway, GatewayError
+    from app.telegram_gateway import GatewayError
+    from tests.fake_gateway import FakeGateway
     from app.mcp_server import _handle_ingest_discovered_leads
 
     conn, _state_dir = _setup_env(tmp_path, monkeypatch)
@@ -1285,35 +1207,3 @@ def test_validate_isolated_scraper_skips_phone_checker_and_ro_pool_rejects_pc1(t
     pool = repl.find_ro_scraper_sessions(conn, sessions_dir=scraper_dir, primary_session=pc1)
     assert [p.name for p in pool] == ["signals_ro_1.session"]
     conn.close()
-
-
-def test_contact_waterfall_preserves_3rd_dm_in_alternates() -> None:
-    from leadgen import contact_waterfall as cw
-
-    def fake_treg(ep: str, **kwargs):
-        if ep == "limadata.people.employees.search":
-            return {
-                "results": [
-                    {"full_name": "Alice Founder", "title": "CEO & Founder", "linkedin_url": "https://linkedin.com/in/alice-dm"},
-                    {"full_name": "Bob Growth", "title": "CMO / Head of Growth", "linkedin_url": "https://linkedin.com/in/bob-dm"},
-                    {"full_name": "Cara Paid", "title": "Co-founder & Paid Social", "linkedin_url": "https://linkedin.com/in/cara-dm"},
-                ]
-            }
-        return {}
-
-    out = cw.enrich_lead_contacts(
-        {
-            "company": "TriCo",
-            "project": "TriCo",
-            "project_url": "https://trico.io",
-            "icp_score": 85,
-            "founder_linkedin": "https://linkedin.com/in/alice-dm",
-        },
-        http_get_fn=lambda _u: "",
-        treg_fn=fake_treg,
-        allow_paid_tier2=True,
-    )
-    sec = json.loads(out["secondary_contact_json"])
-    secondary_and_alts = {sec["name"]} | {a["name"] for a in sec["alternates"]}
-    assert secondary_and_alts == {"Bob Growth", "Cara Paid"}
-    assert len(sec["alternates"]) == 1

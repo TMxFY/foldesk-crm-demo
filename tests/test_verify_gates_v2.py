@@ -108,18 +108,12 @@ def test_gate_v_blocks_gaming_in_meta_ads_and_golden_icp_but_allows_reject(tmp_p
             ),
             "leadgen/monid_client.py": "ok = True\n",
             "leadgen/high_yield_veins.py": "VEIN = 'd2c_whatsapp'\n",
-            "leadgen/tg_identity_bridge.py": "ok = True\n",
-            "leadgen/contact_waterfall.py": (
-                "def enrich_lead_contacts(row, allow_paid_tier2=True, has_tg=False, has_wa=False, budget_guard_fn=None):\n"
-                "    if allow_paid_tier2 and not (has_tg or has_wa):\n"
-                "        return {}\n"
-                "    return row\n"
-            ),
-            "leadgen/ofm_and_groups.py": "ok = True\n",
+            "leadgen/supply_side.py": "ok = True\n",
+            "leadgen/sync_manual_outreach_sheet.py": "ok = True\n",
             "leadgen/vps_autonomous_replenish.py": (
                 "import argparse\n"
                 "def run_autonomous_replenish(conn):\n"
-                "    return {'stages': ['high_yield_veins.py', 'tg_identity_bridge.py', 'contact_waterfall.py', 'ofm_and_groups.py', 'last_run_summary.json', 'd2c_whatsapp']}\n"
+                "    return {'stages': ['high_yield_veins.py', 'last_run_summary.json', 'd2c_whatsapp']}\n"
                 "if __name__ == '__main__': argparse.ArgumentParser().parse_args()\n"
             ),
             "app/leadgen_settings.py": "CFG = ('ofm_review_leads.jsonl', 'd2c_whatsapp')\n",
@@ -129,61 +123,8 @@ def test_gate_v_blocks_gaming_in_meta_ads_and_golden_icp_but_allows_reject(tmp_p
     assert res_good.returncode == 0, res_good.stdout + res_good.stderr
 
 
-def test_gate_v_blocks_tier2_email_or_x_skip_regression(tmp_path: Path):
-    sb_bad_cw = _setup_verify_sandbox(
-        tmp_path / "bad_cw",
-        {
-            "leadgen/contact_waterfall.py": (
-                "def enrich_lead_contacts(row, allow_paid_tier2=True, has_tg=False, has_wa=False, has_x=True, has_personal_email=True):\n"
-                "    if allow_paid_tier2 and not (has_tg or has_wa or has_x or has_personal_email):\n"
-                "        return {}\n"
-                "    return row\n"
-            ),
-        },
-    )
-    res_bad_cw = _run_verify(sb_bad_cw)
-    assert res_bad_cw.returncode == 1
-    assert "Gate V violation in leadgen/contact_waterfall.py" in res_bad_cw.stderr
-
-    sb_good_cw = _setup_verify_sandbox(
-        tmp_path / "good_cw",
-        {
-            "leadgen/contact_waterfall.py": (
-                "def enrich_lead_contacts(row, allow_paid_tier2=True, has_tg=False, has_wa=False, has_personal_email=True, budget_guard_fn=None):\n"
-                "    if allow_paid_tier2 and not (has_tg or has_wa):\n"
-                "        if not has_personal_email:\n"
-                "            pass\n"
-                "        return {}\n"
-                "    return row\n"
-            ),
-        },
-    )
-    res_good_cw = _run_verify(sb_good_cw)
-    assert res_good_cw.returncode == 0, res_good_cw.stdout + res_good_cw.stderr
-
-
-def test_gate_v_enforces_airtable_isolation_no_revshare_whale_and_language_router(tmp_path: Path):
-    # 1) Missing ru_expert / exclude_from_airtable isolation in app/airtable_sync.py must fail
-    sb_bad_at = _setup_verify_sandbox(
-        tmp_path / "bad_at",
-        {
-            "app/airtable_sync.py": (
-                "def pull_from_airtable(conn):\n"
-                "    _should_preserve_local_lead_source()\n"
-                "    _compute_effective_lead_patch()\n"
-                "    update_lead()\n"
-                "    record_lead_event('airtable_synced')\n"
-                "def _select_airtable_push_candidates(conn): return []\n"
-                "def push_lead_to_airtable(conn, lead_id): return {}\n"
-                "def sync_airtable(conn): return {}\n"
-            ),
-        },
-    )
-    res_bad_at = _run_verify(sb_bad_at)
-    assert res_bad_at.returncode == 1
-    assert "Gate V violation in app/airtable_sync.py" in res_bad_at.stderr
-
-    # 2) REVSHARE_OFFER_TEXT inside _build_whale_mass_steps must fail
+def test_gate_v_enforces_no_revshare_whale_and_language_router(tmp_path: Path):
+    # 1) REVSHARE_OFFER_TEXT inside _build_whale_mass_steps must fail
     sb_bad_oc = _setup_verify_sandbox(
         tmp_path / "bad_oc",
         {
@@ -259,44 +200,6 @@ def test_proactive_audit_selftest_exits_zero():
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "proactive_audit --self-test: OK" in proc.stdout
-
-
-def test_proactive_audit_ru_expert_isolation_invariant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("CRMTG_SKIP_DOTENV", "1")
-    monkeypatch.delenv("CRMTG_VPS_RUNTIME", raising=False)
-    cfg_path = tmp_path / "leadgen_config.json"
-    cfg_path.write_text(json.dumps({"enabled": True, "enrichment": {"daily_budget_cap_usd": 5.0}}), encoding="utf-8")
-    monkeypatch.setenv("LEADGEN_CONFIG_PATH", str(cfg_path))
-    monkeypatch.setenv("LEADGEN_STATE_DIR", str(tmp_path / "leadgen_state"))
-
-    db_path = tmp_path / "ru_iso.db"
-    conn = connect(db_path)
-    init_db(conn)
-    lead = create_lead(
-        conn,
-        name="Алина Эксперт",
-        company="Школа Алины",
-        niche="Продюсирование",
-        lead_source="ru_experts",
-        username="alina_expert_ru",
-        telegram_user_id=9201,
-        status="new",
-    )
-    conn.execute(
-        "UPDATE leads SET segment = 'ru_expert', language = 'ru', exclude_from_airtable = 0 WHERE id = ?",
-        (int(lead["id"]),),
-    )
-    conn.commit()
-    conn.close()
-
-    assert proactive_audit.main(["--db", str(db_path)]) == 1
-
-    # Also test --heal repairs exclude_from_airtable=1 and brings DB back to exit 0
-    assert proactive_audit.main(["--db", str(db_path), "--heal"]) == 0
-    conn2 = connect(db_path)
-    excl_val = conn2.execute("SELECT exclude_from_airtable FROM leads WHERE id = ?", (int(lead["id"]),)).fetchone()[0]
-    conn2.close()
-    assert excl_val == 1
 
 
 def test_proactive_audit_ru_language_campaigns_invariant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -515,7 +418,6 @@ def test_gate_s_bare_except_pass_count_and_verify_fast_checks_ok():
 
 
 def test_gate_v5_strengthened_sandbox_rejects_broken_fail_closed_defaults(tmp_path: Path):
-    # Fail-closed default check in sandbox for resolve_phones_telegram(is_checker_session=True)
     sandbox = tmp_path / "gate_v5_sandbox"
     (sandbox / "scripts").mkdir(parents=True, exist_ok=True)
     (sandbox / "leadgen").mkdir(parents=True, exist_ok=True)
@@ -527,27 +429,6 @@ def test_gate_v5_strengthened_sandbox_rejects_broken_fail_closed_defaults(tmp_pa
     )
     (sandbox / "app" / "static").mkdir(parents=True, exist_ok=True)
     (sandbox / "app" / "static" / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
-    (sandbox / "leadgen" / "phone_messenger_resolver.py").write_text(
-        "async def resolve_phones_telegram(client, phones, *, is_checker_session=True):\n"
-        "    return {}\n",
-        encoding="utf-8",
-    )
-    bad_pmr = subprocess.run(
-        ["bash", str(sandbox / "scripts" / "verify.sh"), "--fast-checks-only"],
-        cwd=str(sandbox),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad_pmr.returncode != 0
-    assert "is_checker_session=False" in (bad_pmr.stdout + bad_pmr.stderr)
-
-    # Fixing phone_messenger_resolver and testing budget_guard allow_unavailable=True fails Gate V5
-    (sandbox / "leadgen" / "phone_messenger_resolver.py").write_text(
-        "async def resolve_phones_telegram(client, phones, *, is_checker_session=False):\n"
-        "    return {}\n",
-        encoding="utf-8",
-    )
     (sandbox / "leadgen" / "budget_guard.py").write_text(
         "def check_balances_and_alert(conn, *, allow_unavailable=True):\n"
         "    return None\n",

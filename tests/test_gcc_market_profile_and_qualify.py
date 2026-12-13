@@ -12,7 +12,7 @@ import pytest
 import requests
 
 from app import leadgen_settings
-from leadgen import contact_waterfall, meta_ad_leads, tg_llm_qualify, treg_social_leads, typesafe_leads
+from leadgen import meta_ad_leads, tg_llm_qualify, treg_social_leads
 
 
 def test_market_profile_switch_and_rollback_preserves_global_config() -> None:
@@ -46,45 +46,6 @@ def test_market_profile_switch_and_rollback_preserves_global_config() -> None:
 
 
 def test_clinic_whitelist_admits_large_gcc_clinics_keeps_solo_salon_banned() -> None:
-    captured_states: list[tuple[str, dict, dict]] = []
-
-    async def fake_run(states, cache_path):
-        captured_states.extend(states)
-        return [
-            {
-                "typesafe_fit": 0.9,
-                "typesafe_category": "E-com / D2C",
-                "typesafe_role": "Founder",
-            }
-            for _ in states
-        ]
-
-    with (
-        patch.object(typesafe_leads, "Noul", None),
-        patch.object(typesafe_leads, "Choice", None),
-    ):
-        assert asyncio.run(typesafe_leads.qualify_creator_rows([{"handle": "x"}])) == [None]
-
-    with (
-        patch.object(typesafe_leads, "Noul", lambda **kw: SimpleNamespace(**kw)),
-        patch.object(typesafe_leads, "Choice", lambda **kw: SimpleNamespace(**kw)),
-        patch.object(typesafe_leads, "_run", side_effect=fake_run),
-    ):
-        res = asyncio.run(
-            typesafe_leads.qualify_creator_rows(
-                [{"handle": "adamhealth", "name": "Adam Health", "bio": "Telehealth & lab tests in Riyadh"}]
-            )
-        )
-
-    assert len(res) == 1
-    assert len(captured_states) == 1
-    instructions = captured_states[0][2]["questions"]["fit"].instructions
-    assert "aesthetic, dental, dermatology" in instructions
-    assert "telehealth" in instructions
-    assert "lab-testing" in instructions
-    assert "multi-location" in instructions
-    assert "small solo local salon/barbershop" in instructions
-
     assert "Large aesthetic, dental, dermatology, telehealth" in tg_llm_qualify.SYSTEM_PROMPT
     assert "solopreneurs" in tg_llm_qualify.SYSTEM_PROMPT.lower()
     assert "b2b sales agencies" in tg_llm_qualify.SYSTEM_PROMPT.lower()
@@ -194,72 +155,3 @@ def test_meta_and_treg_social_gcc_december_vs_global() -> None:
     soc_gcc = treg_social_leads.buyer_queries(date(2026, 12, 1), market_profile="gcc_december")
     assert len(soc_gcc) >= len(soc_global)
     assert any("الرياض" in q or "السعودية" in q for q in soc_gcc)
-
-
-def test_contactout_phone_gated_by_jev_fit_and_flag() -> None:
-    calls: list[str] = []
-
-    def fake_treg(endpoint: str, **kwargs):
-        calls.append(endpoint)
-        if endpoint == "contactout.people.phone.available":
-            return {"available": True}
-        if endpoint in ("crawl4ai.people.phone.find", "treg.people.phone.find"):
-            return {}
-        if endpoint == "contactout.people.contact.phone":
-            return {"phones": ["+966501234567"]}
-        if endpoint == "hlrlookup.people.phone.validate":
-            return {"telephone_number_type": "MOBILE"}
-        return {}
-
-    dm = {"founder_name": "Ali", "founder_linkedin": "https://www.linkedin.com/in/ali-test"}
-
-    # Flag disabled -> ContactOut phone not called when icp_score < CONTACTOUT_VERIFIED_MIN_ICP
-    res_off = contact_waterfall._run_phone_waterfall_for_dm(
-        dm,
-        dom="adamhealth.sa",
-        lead_key="adamhealth.sa",
-        active_treg=fake_treg,
-        remaining_fn=lambda: 1.0,
-        is_super_whale=False,
-        hlr_cache={},
-        icp_score=78,
-        cfg={"follower_graph": {"contactout_for_all_fit_leads": False}},
-        jev_fit=1.9,
-    )
-    assert "contactout.people.contact.phone" not in calls
-    assert res_off["phone"] == ""
-
-    # Flag enabled + jev_fit < 1.5 -> ContactOut phone still not called
-    calls.clear()
-    res_low_fit = contact_waterfall._run_phone_waterfall_for_dm(
-        dm,
-        dom="adamhealth.sa",
-        lead_key="adamhealth.sa",
-        active_treg=fake_treg,
-        remaining_fn=lambda: 1.0,
-        is_super_whale=False,
-        hlr_cache={},
-        icp_score=78,
-        cfg={"follower_graph": {"contactout_for_all_fit_leads": True}},
-        jev_fit=1.4,
-    )
-    assert "contactout.people.contact.phone" not in calls
-    assert res_low_fit["phone"] == ""
-
-    # Flag enabled + jev_fit >= 1.5 -> ContactOut phone invoked even with icp_score=78 (< 80)
-    calls.clear()
-    res_on = contact_waterfall._run_phone_waterfall_for_dm(
-        dm,
-        dom="adamhealth.sa",
-        lead_key="adamhealth.sa",
-        active_treg=fake_treg,
-        remaining_fn=lambda: 1.0,
-        is_super_whale=False,
-        hlr_cache={},
-        icp_score=78,
-        cfg={"follower_graph": {"contactout_for_all_fit_leads": True}},
-        jev_fit=1.7,
-    )
-    assert "contactout.people.contact.phone" in calls
-    assert res_on["phone"] == "+966501234567"
-    assert res_on["line_type"] == "MOBILE"

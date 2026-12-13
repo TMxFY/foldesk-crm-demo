@@ -2353,7 +2353,7 @@ def record_calcom_booking(
 
     global_stop_res: dict[str, Any] | None = None
     if not is_cancelled and not is_duplicate:
-        from app.warmbly_bridge import global_stop_all_channels_for_lead
+        from app.outreach import global_stop_all_channels_for_lead
 
         global_stop_res = global_stop_all_channels_for_lead(
             conn,

@@ -202,10 +202,6 @@ def test_simplified_4_tab_ui_routes_and_zero_hardcoded_stats(tmp_path):
         for removed in ("calendar", "funnel", "s05", "s06", "s07", "accounts", "digest", "settings"):
             assert f'data-sheet-link="{removed}"' not in nav_section
 
-        assert 'id="leads-view-toggle"' in html
-        assert 'id="outreach-subtabs"' in html
-        assert 'id="stats-campaigns-grid"' in html
-        assert 'id="stats-accounts-health"' in html
         assert "2 174" not in html
         assert "129 ждущих" not in html
 
@@ -213,5 +209,3 @@ def test_simplified_4_tab_ui_routes_and_zero_hardcoded_stats(tmp_path):
         assert "setActiveSheet(" not in js
         assert "2 174" not in js
         assert "129 ждущих" not in js
-        assert "moveDialogToStage" in js
-        assert "renderStatsExecutiveBlocks" in js

@@ -21,7 +21,7 @@ from app.inbox import (
 )
 from app.leads import create_lead
 from app.outreach import _sync_campaign_replies, create_campaign, run_campaign_batch
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 class _FakeResp:

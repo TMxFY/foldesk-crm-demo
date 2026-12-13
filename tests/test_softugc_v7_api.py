@@ -15,7 +15,7 @@ from app.db import INBOX_MEDIA_DIR, connect, init_db, utc_now
 from app.digest import forward_urgent_notification_to_bot
 from app.inbox import apply_incoming
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _ffmpeg_bin() -> str:

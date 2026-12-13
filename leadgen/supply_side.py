@@ -669,12 +669,114 @@ def _hard_platform_gaming_reject_reason(
     return ""
 
 
+def _b2b_or_ofm_blob_text(
+    text_or_row: str | Mapping[str, Any] | None,
+    *,
+    company: str = "",
+    category: str = "",
+    text: str = "",
+    niche: str = "",
+    source: str = "",
+) -> tuple[str, str, str, str]:
+    if isinstance(text_or_row, Mapping):
+        comp = company or str(text_or_row.get("company") or text_or_row.get("project") or text_or_row.get("name") or "")
+        cat = category or str(text_or_row.get("category") or "")
+        nch = niche or str(text_or_row.get("niche") or "")
+        src = source or str(text_or_row.get("lead_source") or text_or_row.get("source") or "")
+        body_parts = [
+            str(text_or_row.get(k) or "").strip()
+            for k in _ROW_TEXT_KEYS
+            if isinstance(text_or_row.get(k), str) and str(text_or_row.get(k)).strip()
+        ]
+        if text:
+            body_parts.append(text)
+        return comp, cat or nch, src, "\n".join(p for p in (comp, cat, nch, *body_parts) if p)
+    joined = "\n".join(p for p in (company, category, niche, text, str(text_or_row or "")) if p)
+    return company, category or niche, source, joined
+
+
+_OFM_STRICT_RE = re.compile(
+    r"(?:"
+    r"\bofm\b|onlyfans|fanvue|\bonly\s*fans\b|adult\s+(?:agency|creator|model)|"
+    r"chatter\s+agency|ofm\s+(?:agency|manager|chatter|model)|nsfw\s+agency"
+    r")",
+    re.I,
+)
+
+_B2B_OR_AGENCY_STRICT_RE = re.compile(
+    r"(?:"
+    r"\bb2b\b|\bb2b\s+saas\b|"
+    r"\benterprise\s+(?:software|saas|platform|crm|erp|security|compliance|observability|data|infra|infrastructure|cloud)\b|"
+    r"\bdeveloper\s+tools?\b|\bdevtools?\b|\bdevops\b|\bci/cd\b|\bkubernetes\b|"
+    r"\b(?:erp|itsm|siem|soc\s*2)\b|"
+    r"\b(?:b2b\s+crm|sales\s+engagement|cold\s+email\s+(?:platform|tool|software)|outbound\s+(?:agency|tool|platform|automation))\b|"
+    r"\blead\s+gen(?:eration)?\s+(?:agency|tool|platform|service|company)\b|"
+    r"\b(?:marketing|smm|seo|pr|growth|creative|digital|recruiting|staffing|talent|performance|ugc)\s+agency\b|"
+    r"\bconsulting\s+(?:firm|company|agency|practice|services?)\b|"
+    r"\bsoftware\s+(?:house|consultancy|outsourcing|agency)\b|"
+    r"\b(?:payroll|procurement|accounting|invoicing)\s+(?:software|platform|saas)\b|"
+    r"\bfreelancer\b|\bfor\s+hire\b|"
+    r"б2б|b2b[- ]сервис|аутсорс\w*|разработка\s+на\s+заказ|рекрутинг\w*\s+агентств\w*|"
+    r"маркетинг\w*\s+агентств\w*|smm[- ]?агентств\w*|seo[- ]?агентств\w*"
+    r")",
+    re.I,
+)
+
+_B2B_CATEGORY_RE = re.compile(
+    r"\b(?:b2b|enterprise|dev\s*tools?|devops|ofm|onlyfans|agency|consulting|recruiting|staffing|infra(?:structure)?)\b",
+    re.I,
+)
+
+
+def b2b_or_ofm_reject_reason(
+    record_or_text: str | Mapping[str, Any] | None,
+    *,
+    company: str = "",
+    category: str = "",
+    text: str = "",
+    niche: str = "",
+    source: str = "",
+) -> str:
+    """Reject OFM, B2B SaaS/enterprise/devtools, agencies, consulting, recruiting, and freelancers."""
+    if isinstance(record_or_text, Mapping):
+        seg = str(record_or_text.get("segment") or "").strip().lower()
+        if seg == "ofm":
+            return "ofm_reject:segment"
+    _comp, cat_or_niche, src, blob = _b2b_or_ofm_blob_text(
+        record_or_text,
+        company=company,
+        category=category,
+        text=text,
+        niche=niche,
+        source=source,
+    )
+    src_low = src.strip().lower()
+    if src_low in {"ofm_tg", "ofm_groups", "ru_experts", "hh_vacancies", "hh_ru", "linkedin_jobs", "profi_ru", "kwork", "upwork"}:
+        return f"excluded_source:{src_low}"
+    om = _OFM_STRICT_RE.search(blob)
+    if om:
+        return f"ofm_reject:{om.group(0)}"
+    if cat_or_niche:
+        if is_rejected_buyer_category(cat_or_niche):
+            return f"b2b_category:{cat_or_niche}"
+        cm = _B2B_CATEGORY_RE.search(cat_or_niche)
+        if cm:
+            return f"b2b_category:{cm.group(0)}"
+    bm = _B2B_OR_AGENCY_STRICT_RE.search(blob)
+    if bm:
+        return f"b2b_reject:{bm.group(0)}"
+    return ""
+
+
 def whale_icp_reject_reason(
     text_or_row: str | Mapping[str, Any] | None,
     *,
     category: str | None = None,
 ) -> str:
-    """Return a non-empty reject reason when a lead violates Whale ICP exclusions."""
+    """Return a non-empty reject reason when a lead violates Whale B2C ICP exclusions."""
+    b2b_ofm_reason = b2b_or_ofm_reject_reason(text_or_row, category=category or "")
+    if b2b_ofm_reason:
+        return b2b_ofm_reason
     blob, cat, row = _extract_row_blob_and_category(text_or_row, category=category)
     if row is not None:
         seg = str(row.get("segment") or "").strip().lower()
@@ -748,6 +850,9 @@ def sniper_reject_reason(
     """
     blob, cat, row = _extract_row_blob_and_category(text_or_row, category=category)
     seg_norm = str(row.get("segment") or "").strip().lower() if row is not None else ""
+    b2b_ofm_reason = b2b_or_ofm_reject_reason(text_or_row, category=cat)
+    if b2b_ofm_reason:
+        return b2b_ofm_reason
 
     if seg_norm in ("vacancy", "vacancy_assisted", "client_reels"):
         if is_rejected_buyer_category(cat):

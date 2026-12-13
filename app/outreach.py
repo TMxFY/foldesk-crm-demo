@@ -585,35 +585,29 @@ def is_cold_email_enabled() -> bool:
 
 
 def _is_wa_cold_phone_eligible(phone: str | None) -> bool:
-    """Return True iff `phone` is non-empty and allowed for cold WA (now includes +1 US unless CRMTG_BLOCK_US_COLD_WA=1)."""
+    """Return True iff `phone` is non-empty and allowed for cold WA."""
     raw = str(phone or "").strip()
     if not raw:
         return False
-    try:
-        from app.whatsapp_gateway import is_us_cold_wa_blocked
-
-        us_blocked, reason = is_us_cold_wa_blocked(raw)
-        return (not us_blocked) and (reason != "empty_phone")
-    except ImportError:
-        digits = re.sub(r"\D", "", raw)
-        while True:
-            if digits.startswith("011") and len(digits) >= 13:
-                digits = digits[3:]
-                continue
-            if digits.startswith("00") and len(digits) >= 12:
-                digits = digits[2:]
-                continue
-            break
-        if not digits:
-            return False
-        if str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() not in ("1", "true", "yes", "on"):
-            return True
-        compact = re.sub(r"[\s\-().]+", "", raw)
-        has_plus_one = compact.startswith(("+1", "+001", "+0111"))
-        is_nanpa = (len(digits) == 11 and digits.startswith("1")) or (
-            has_plus_one and len(digits) >= 10 and digits.startswith("1")
-        )
-        return not is_nanpa
+    digits = re.sub(r"\D", "", raw)
+    while True:
+        if digits.startswith("011") and len(digits) >= 13:
+            digits = digits[3:]
+            continue
+        if digits.startswith("00") and len(digits) >= 12:
+            digits = digits[2:]
+            continue
+        break
+    if not digits:
+        return False
+    if str(os.getenv("CRMTG_BLOCK_US_COLD_WA") or "0").strip().lower() not in ("1", "true", "yes", "on"):
+        return True
+    compact = re.sub(r"[\s\-().]+", "", raw)
+    has_plus_one = compact.startswith(("+1", "+001", "+0111"))
+    is_nanpa = (len(digits) == 11 and digits.startswith("1")) or (
+        has_plus_one and len(digits) >= 10 and digits.startswith("1")
+    )
+    return not is_nanpa
 
 
 def _enqueue_paid_stars_multichannel_fallback(
@@ -676,39 +670,14 @@ def _enqueue_paid_stars_multichannel_fallback(
     # Priority 2: email-only (or US-blocked +1 phone + email) leads -> bridge enrichment + email_backlog
     # Cold Email (Warmbly) is invoked ONLY when CRMTG_COLD_EMAIL_ENABLED=1.
     if email:
-        if is_cold_email_enabled():
-            fallback_channels.append("warmbly_email")
-            try:
-                from app.warmbly_bridge import enqueue_leads_to_warmbly
-
-                warmbly_result = enqueue_leads_to_warmbly(
-                    conn,
-                    [
-                        {
-                            "lead_id": lead_id,
-                            "name": rec.get("name"),
-                            "company": rec.get("company"),
-                            "email": email,
-                            "website": rec.get("website"),
-                            "reason": TG_PAID_STARS_REROUTED_ERROR,
-                        }
-                    ],
-                    campaign_id="tg_paid_stars_fallback",
-                    dry_run=True,
-                )
-            except ImportError:
-                warmbly_result = {"queued": True, "dry_run": True, "deferred": True}
-            except Exception as exc:
-                logger.warning("Warmbly fallback enqueue failed for lead_id=%s: %s", lead_id, exc)
-        else:
-            if not wa_phone_eligible and not x_handle:
-                fallback_channels.append("messenger_bridge_enrichment")
-            fallback_channels.append("email_backlog")
-            warmbly_result = {
-                "skipped": True,
-                "reason": "cold_email_disabled",
-                "backlog": "email_backlog",
-            }
+        if not wa_phone_eligible and not x_handle:
+            fallback_channels.append("messenger_bridge_enrichment")
+        fallback_channels.append("email_backlog")
+        warmbly_result = {
+            "skipped": True,
+            "reason": "warmbly_removed",
+            "backlog": "email_backlog",
+        }
     if not fallback_channels:
         fallback_channels.append("multichannel_research")
 
@@ -3834,13 +3803,6 @@ def _is_spambot_or_peerflood_error(exc: Exception) -> bool:
 
 
 def _is_wa_463_or_cooldown_error(exc: Exception) -> bool:
-    try:
-        from app.whatsapp_gateway import is_wa_error_463
-
-        if is_wa_error_463(exc):
-            return True
-    except Exception as wa_chk_exc:
-        logger.debug("is_wa_error_463 import/check fallback: %s", wa_chk_exc)
     blob = f"{exc.__class__.__name__} {exc or ''}".casefold()
     return any(
         marker in blob
@@ -7247,7 +7209,7 @@ async def run_campaign_batch(
                 if not geo_ok_init:
                     cis_geo_blocked = True
             if acc_prov_init == "whatsapp":
-                from app.whatsapp_gateway import WA_MIN_COLD_INTERVAL_SECONDS
+                WA_MIN_COLD_INTERVAL_SECONDS = 480
 
                 last_row = conn.execute(
                     """
@@ -8664,36 +8626,15 @@ async def run_campaign_batch(
                     chosen_state["disabled"] = True
                     continue
                 if acc_provider == "whatsapp" and not is_demo_session and step_idx == 0:
-                    try:
-                        from app.whatsapp_gateway import check_wa_reply_ratio_breaker
-
-                        wa_breaker = check_wa_reply_ratio_breaker(conn, chosen_account_id)
-                        if isinstance(wa_breaker, Mapping) and wa_breaker.get("tripped"):
-                            chosen_state["wa_cold_blocked"] = True
-                            chosen_state["disabled"] = True
-                            if wa_breaker.get("cooldown_until"):
-                                chosen_state["cooldown_until"] = set_account_cooldown_until(
-                                    conn, chosen_account_id, wa_breaker["cooldown_until"]
-                                )
-                            logger.warning(
-                                "WA reply-ratio circuit breaker tripped for account %s: %s",
-                                chosen_account_id,
-                                wa_breaker.get("reason"),
-                            )
-                            continue
-                    except Exception as wa_brk_exc:
-                        logger.debug(
-                            "check_wa_reply_ratio_breaker skipped for acc=%s: %s",
-                            chosen_account_id,
-                            wa_brk_exc,
-                        )
+                    chosen_state["disabled"] = True
+                    continue
                 if (
                     acc_provider == "whatsapp"
                     and not is_demo_session
                     and step_idx == 0
                     and os.environ.get("CRMTG_FORCE_NO_JITTER") != "1"
                 ):
-                    from app.whatsapp_gateway import WA_MIN_COLD_INTERVAL_SECONDS
+                    WA_MIN_COLD_INTERVAL_SECONDS = 480
 
                     last_cold_dt = chosen_state.get("wa_last_cold_dt")
                     if last_cold_dt is not None:
@@ -9596,24 +9537,6 @@ async def run_campaign_batch(
                             is_wa_463 = acc_provider == "whatsapp" and _is_wa_463_or_cooldown_error(exc)
                             if is_wa_463:
                                 chosen_state["wa_cold_blocked"] = True
-                                try:
-                                    from app.whatsapp_gateway import mark_wa_account_cooldown
-
-                                    wa_cd = mark_wa_account_cooldown(
-                                        conn,
-                                        account_id=chosen_account_id,
-                                        reason=err_str,
-                                    )
-                                    if isinstance(wa_cd, Mapping) and wa_cd.get("cooldown_until"):
-                                        chosen_state["cooldown_until"] = set_account_cooldown_until(
-                                            conn, chosen_account_id, wa_cd["cooldown_until"]
-                                        )
-                                except Exception as wa_cd_exc:
-                                    logger.debug(
-                                        "mark_wa_account_cooldown failed for acc=%s: %s",
-                                        chosen_account_id,
-                                        wa_cd_exc,
-                                    )
                             record_account_health_transition(conn, chosen_account_id, err_health, err_str)
                             has_timed_cd = (
                                 err_health == "frozen"
@@ -10719,6 +10642,279 @@ def preview_outreach_batch(
     if strict and deduped_violations:
         raise ValueError("; ".join(v["message"] for v in deduped_violations))
     return result
+
+
+_STOP_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+
+
+def _ensure_global_channel_stops_table(conn: sqlite3.Connection) -> None:
+    """Create `global_channel_stops` and lead events table idempotently in SQLite."""
+    from app.events import ensure_events_table
+
+    ensure_events_table(conn)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS global_channel_stops (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lead_id INTEGER REFERENCES leads(id) ON DELETE SET NULL,
+            email TEXT,
+            username TEXT,
+            phone TEXT,
+            x_handle TEXT,
+            source_channel TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_lead ON global_channel_stops(lead_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_email ON global_channel_stops(lower(email))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_x ON global_channel_stops(lower(x_handle))")
+
+
+def _normalize_stop_email(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s.startswith("mailto:"):
+        s = s[7:].strip()
+    return s if s and _STOP_EMAIL_RE.match(s) else ""
+
+
+def _normalize_stop_x_handle(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/@?([A-Za-z0-9_]{1,15})\b", s, re.I)
+    if m:
+        return m.group(1).lower()
+    clean = s.lstrip("@").strip()
+    return clean.lower() if re.fullmatch(r"[A-Za-z0-9_]{1,15}", clean) else ""
+
+
+def global_stop_all_channels_for_lead(
+    conn: sqlite3.Connection,
+    lead_id: int,
+    *,
+    reason: str,
+    source_channel: str = "telegram",
+    extra_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stop ALL pending/in_progress outreach across SQLite queues for `lead_id` and log lead_events."""
+    from app.events import record_lead_event
+
+    lid = int(lead_id)
+    clean_reason = str(reason or "global_stop").strip() or "global_stop"
+    clean_channel = str(source_channel or "telegram").strip().lower() or "telegram"
+    now = utc_now()
+
+    _ensure_global_channel_stops_table(conn)
+
+    lead_row = (
+        conn.execute("SELECT * FROM leads WHERE id = ? LIMIT 1", (lid,)).fetchone()
+        if _table_exists_outreach(conn, "leads")
+        else None
+    )
+    lead_email = _normalize_stop_email(lead_row["email"]) if lead_row is not None and "email" in lead_row.keys() else ""
+    lead_phone = str(lead_row["phone"] or "").strip() if lead_row is not None and "phone" in lead_row.keys() else ""
+    lead_user = (
+        clean_tg_username_lookup(lead_row["username"])
+        if lead_row is not None and "username" in lead_row.keys() and lead_row["username"]
+        else ""
+    )
+    lead_tg_uid = lead_row["telegram_user_id"] if lead_row is not None and "telegram_user_id" in lead_row.keys() else None
+    lead_x_handle = ""
+    if lead_row is not None:
+        for col in ("manual_action_url", "url", "secondary_contact_json"):
+            if col in lead_row.keys() and lead_row[col]:
+                found_x = _normalize_stop_x_handle(lead_row[col])
+                if found_x:
+                    lead_x_handle = found_x
+                    break
+
+    reason_low = clean_reason.lower()
+    is_reply = "reply" in reason_low or "replied" in reason_low
+    is_unsub = any(tok in reason_low for tok in ("unsub", "dnc", "opt_out", "opt-out"))
+    target_rec_status = "replied" if is_reply else "failed"
+    stop_error_text = None if is_reply else f"global_stop:{clean_channel}:{clean_reason}"
+
+    stopped_recipients = 0
+    stopped_campaign_ids: set[int] = set()
+    stopped_channels: set[str] = set()
+
+    if _table_exists_outreach(conn, "campaign_recipients"):
+        rec_clauses = ["cr.lead_id = ?"]
+        rec_params: list[Any] = [lid]
+        if lead_tg_uid is not None:
+            rec_clauses.append("cr.telegram_user_id = ?")
+            rec_params.append(int(lead_tg_uid))
+        if lead_user:
+            rec_clauses.append(f"(cr.username IS NOT NULL AND {sql_norm_tg_username_expr('cr.username')} = ?)")
+            rec_params.append(lead_user)
+        if lead_phone:
+            digits = re.sub(r"\D", "", lead_phone)[-15:]
+            variants = {lead_phone}
+            if len(digits) >= 7:
+                variants.update({digits, f"+{digits}"})
+            ph = ",".join("?" for _ in variants)
+            rec_clauses.append(f"(cr.phone IS NOT NULL AND cr.phone IN ({ph}))")
+            rec_params.extend(sorted(variants))
+
+        rows = conn.execute(
+            f"""
+            SELECT cr.id, cr.campaign_id, cr.status,
+                   COALESCE(a.provider, 'telegram') AS provider
+            FROM campaign_recipients cr
+            LEFT JOIN accounts a ON a.id = COALESCE(cr.sent_account_id, cr.assigned_account_id)
+            WHERE ({' OR '.join(rec_clauses)})
+              AND cr.status IN ('pending', 'in_progress')
+            """,
+            rec_params,
+        ).fetchall()
+        for rr in rows:
+            conn.execute(
+                """
+                UPDATE campaign_recipients
+                SET status = ?, error_text = COALESCE(?, error_text), updated_at = ?
+                WHERE id = ?
+                """,
+                (target_rec_status, stop_error_text, now, int(rr["id"])),
+            )
+            stopped_recipients += 1
+            if rr["campaign_id"] is not None:
+                stopped_campaign_ids.add(int(rr["campaign_id"]))
+            stopped_channels.add(str(rr["provider"] or "telegram").strip().lower())
+
+    stopped_email_rows = 0
+    if _table_exists_outreach(conn, "warmbly_dispatches"):
+        warmbly_status = "replied" if is_reply else "unsubscribed" if is_unsub else "stopped"
+        w_clauses = ["lead_id = ?"]
+        w_params: list[Any] = [lid]
+        if lead_email:
+            w_clauses.append("lower(email) = ?")
+            w_params.append(lead_email)
+        cur_w = conn.execute(
+            f"""
+            UPDATE warmbly_dispatches
+            SET status = ?, error_text = ?, updated_at = ?
+            WHERE ({' OR '.join(w_clauses)}) AND status = 'enqueued'
+            """,
+            (warmbly_status, f"{clean_channel}:{clean_reason}", now, *w_params),
+        )
+        stopped_email_rows = int(cur_w.rowcount or 0)
+        if stopped_email_rows > 0:
+            stopped_channels.add("email")
+
+    stopped_x_rows = 0
+    if _table_exists_outreach(conn, "x_dm_dispatches"):
+        x_clauses = ["lead_id = ?"]
+        x_params: list[Any] = [lid]
+        if lead_x_handle:
+            x_clauses.append("lower(x_handle) = ?")
+            x_params.append(lead_x_handle)
+        cur_x = conn.execute(
+            f"""
+            UPDATE x_dm_dispatches
+            SET status = 'stopped', error_text = ?, updated_at = ?
+            WHERE ({' OR '.join(x_clauses)}) AND status IN ('pending', 'queued')
+            """,
+            (f"global_stop:{clean_channel}:{clean_reason}", now, *x_params),
+        )
+        stopped_x_rows = int(cur_x.rowcount or 0)
+        if stopped_x_rows > 0:
+            stopped_channels.add("x_dm")
+
+    stopped_trojan_rows = 0
+    if _table_exists_outreach(conn, "trojan_demo_queue"):
+        cur_t = conn.execute(
+            """
+            UPDATE trojan_demo_queue
+            SET status = 'stopped', decision_note = ?, decided_at = ?, updated_at = ?
+            WHERE lead_id = ? AND status = 'pending'
+            """,
+            (f"global_stop:{clean_channel}:{clean_reason}", now, now, lid),
+        )
+        stopped_trojan_rows = int(cur_t.rowcount or 0)
+        if stopped_trojan_rows > 0:
+            stopped_channels.add("trojan_demo")
+
+    conn.execute(
+        """
+        INSERT INTO global_channel_stops (
+            lead_id, email, username, phone, x_handle, source_channel, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            lid if lead_row is not None else None,
+            lead_email or None,
+            lead_user or None,
+            lead_phone or None,
+            lead_x_handle or None,
+            clean_channel,
+            clean_reason,
+            now,
+        ),
+    )
+
+    if lead_row is not None:
+        prev_status = str(lead_row["status"] or "").strip().lower()
+        if is_reply and prev_status not in ("won", "lost"):
+            conn.execute(
+                """
+                UPDATE leads
+                SET status = CASE WHEN status IN ('new', 'waiting') THEN 'talking' ELSE status END,
+                    snooze_until = CASE WHEN COALESCE(snooze_cancel_on_reply, 1) = 1 THEN NULL ELSE snooze_until END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, lid),
+            )
+        elif is_unsub and prev_status != "won":
+            conn.execute(
+                """
+                UPDATE leads
+                SET status = 'lost', airtable_status = 'Cancelled', next_step = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (f"DNC ({clean_channel}: {clean_reason})", now, lid),
+            )
+
+    event_meta: dict[str, Any] = {
+        "source_channel": clean_channel,
+        "reason": clean_reason,
+        "stopped_recipients": stopped_recipients,
+        "stopped_campaign_ids": sorted(stopped_campaign_ids),
+        "stopped_email_rows": stopped_email_rows,
+        "stopped_x_rows": stopped_x_rows,
+        "stopped_trojan_rows": stopped_trojan_rows,
+        "stopped_channels": sorted(stopped_channels),
+    }
+    if extra_meta:
+        event_meta.update(dict(extra_meta))
+
+    event_row = record_lead_event(
+        conn,
+        lid,
+        "global_reply_stop",
+        f"Глобальный стоп всех каналов ({clean_channel}: {clean_reason})",
+        event_meta,
+        created_at=now,
+        commit=False,
+    )
+    conn.commit()
+
+    return {
+        "ok": True,
+        "lead_id": lid,
+        "lead_found": lead_row is not None,
+        "reason": clean_reason,
+        "source_channel": clean_channel,
+        "stopped_recipients": stopped_recipients,
+        "stopped_campaign_ids": sorted(stopped_campaign_ids),
+        "stopped_email_rows": stopped_email_rows,
+        "stopped_x_rows": stopped_x_rows,
+        "stopped_trojan_rows": stopped_trojan_rows,
+        "stopped_channels": sorted(stopped_channels),
+        "event_id": int(event_row["id"]) if event_row and event_row.get("id") is not None else None,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

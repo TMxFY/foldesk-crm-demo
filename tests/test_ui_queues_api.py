@@ -15,7 +15,7 @@ from app.db import (
 )
 from app.main import create_app
 from app.outreach import create_campaign
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _make_client(tmp_path: Path, monkeypatch) -> tuple[sqlite3.Connection, TestClient]:

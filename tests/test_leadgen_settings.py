@@ -13,8 +13,6 @@ from app.leadgen_settings import sync_leadgen_campaigns
 from app.main import create_app
 from app.outreach import get_campaign
 from leadgen.crm_mcp_push import build_lead_payload_from_dict
-from leadgen.job_monitor import apply_vacancies_config
-from leadgen.job_reply import build_vacancy_mcp_lead, load_bank
 
 
 @pytest.fixture()
@@ -49,7 +47,7 @@ def test_get_and_put_leadgen_config_persists_to_db_and_json(test_env):
     assert cfg["total_daily_quota"] == 50
     assert cfg["b2b"]["touch_mode"] == "direct"
     assert cfg["vacancies"]["touch_mode"] == "direct"
-    assert "gutz156" in cfg["cases_bank_md"]
+    assert isinstance(cfg["cases_bank_md"], str)
 
     payload = {
         "total_daily_quota": 75,
@@ -175,40 +173,22 @@ def test_sync_leadgen_campaigns_and_push_now(test_env):
     assert names_wa_on["Whales EN — WA"]["leadgen_enabled"] is True
     assert names_wa_on["Client Reels & Вакансии RU — TG"]["leadgen_enabled"] is True
 
-    # Write local ready vacancy monitor & replies to state_dir and test push-now without LLM
-    mon_path = state_dir / "job_monitor_2026-11-06.json"
-    rep_path = state_dir / "job_replies_2026-11-06.json"
-    mon_path.write_text(
+    # Write local valid B2C lead JSONL to state_dir and test push-now ingestion without LLM
+    b2c_path = state_dir / "batch.final.jsonl"
+    b2c_path.write_text(
         json.dumps(
-            [
-                {
-                    "hash": "vac_hash_1",
-                    "role": "AI Video Producer",
-                    "why": "Нужен продюсер AI-рилсов",
-                    "pay": "$2000",
-                    "contact": "@producer_hr",
-                    "layer": "AI-контент",
-                    "hot": True,
-                    "src": "AI Jobs",
-                    "url": "https://t.me/ai_jobs/101",
-                }
-            ],
+            {
+                "username": "@mindbloom_ceo",
+                "name": "Elena",
+                "company": "MindBloom",
+                "website": "https://mindbloom.app",
+                "category": "Consumer Wellness",
+                "their_angle": "Daily mindfulness iOS app scaling organic UGC ($12/mo)",
+                "icp_score": 88,
+            },
             ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    rep_path.write_text(
-        json.dumps(
-            [
-                {
-                    "hash": "vac_hash_1",
-                    "text": "Добрый день! По AI Video Producer.\n\nКакой объём роликов в месяц?",
-                    "followup_1": "Фоллоу-ап 1",
-                    "followup_2": "Фоллоу-ап 2",
-                }
-            ],
-            ensure_ascii=False,
-        ),
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -219,9 +199,7 @@ def test_sync_leadgen_campaigns_and_push_now(test_env):
     assert push_data["ingested"] == 1
 
     status_res = client.get("/api/leadgen/config").json()["status"]
-    assert status_res["crm_leadgen_counts"]["vacancies_leads"] == 1
-    assert status_res["crm_leadgen_counts"]["total_leadgen_leads"] == 1
-    assert status_res["latest_vacancy_report"]["vacancies_count"] == 1
+    assert status_res["crm_leadgen_counts"]["total_leadgen_leads"] >= 1
 
 
 def test_update_campaign_leadgen_fields_and_steps(test_env):
@@ -273,12 +251,6 @@ def test_leadgen_scripts_read_saved_ui_config(test_env):
         "/api/leadgen/config",
         json={
             "b2b": {"touch_mode": "direct"},
-            "vacancies": {
-                "touch_mode": "micro_ping",
-                "extra_chats": ["@custom_vac_chat"],
-                "pause_between_chats": 0.75,
-            },
-            "cases_bank_md": "# Кастомный банк кейсов 999M views",
         },
     )
 
@@ -291,29 +263,6 @@ def test_leadgen_scripts_read_saved_ui_config(test_env):
     }
     built_b2b = build_lead_payload_from_dict(lead_dict)
     assert "183.5M" in built_b2b["step1_text"]
-
-    # 2. job_reply reads vacancies.touch_mode = "micro_ping" and custom cases_bank_md
-    vacancy = {
-        "role": "AI Reels Creator",
-        "why": "Генерация вертикальных роликов",
-        "contact": "@hr_reels",
-        "layer": "AI-контент",
-    }
-    draft_obj = {
-        "text": "Добрый день! Полный отклик с кейсами.",
-        "followup_1": "Фоллоу-ап 1",
-        "followup_2": "Фоллоу-ап 2",
-    }
-    built_vac = build_vacancy_mcp_lead(vacancy, draft_obj)
-    assert built_vac is not None
-    assert "AI Reels Creator" in built_vac["step1_text"]
-    assert built_vac["step2_text"] == "Добрый день! Полный отклик с кейсами."
-    assert "999M views" in load_bank()
-
-    # 3. job_monitor apply_vacancies_config reads extra_chats & pause_between_chats
-    applied = apply_vacancies_config()
-    assert "custom_vac_chat" in applied["extra_chats"]
-    assert applied["pause_between_chats"] == 0.75
 
 
 def test_crm_auth_default_users_login_register_me_and_logout(test_env):

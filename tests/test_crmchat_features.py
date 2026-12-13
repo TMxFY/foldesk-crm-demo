@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db, resolve_session
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 from real_session_helpers import make_real_telethon_sqlite_bytes, make_real_telethon_string_session
 
 
@@ -191,22 +191,37 @@ def test_preview_csv_column_mapping_and_enroll_leads_from_crm(tmp_path):
     app = create_app(conn=conn, gateway=None)
 
     with TestClient(app) as client:
-        client.post("/api/demo/seed")
+        now = "2026-11-18T10:00:00"
+        conn.execute(
+            """
+            INSERT INTO accounts (phone, session_path, status, health, provider, telegram_user_id, telegram_username, telegram_name, daily_limit, created_at, updated_at)
+            VALUES ('+79990001111', 'data/sessions/acc1.session', 'connected', 'active', 'telegram', 9101, 'vlad_outreach', 'Vlad', 40, ?, ?)
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO leads (name, company, username, niche, status, lead_source, created_at, updated_at)
+            VALUES
+                ('Talking One', 'GlowBrand One', 'talk_lead_1', 'D2C Beauty', 'talking', 'tg_groups', ?, ?),
+                ('Talking Two', 'GlowBrand Two', 'talk_lead_2', 'Consumer App', 'talking', 'tg_groups', ?, ?)
+            """,
+            (now, now, now, now),
+        )
+        conn.commit()
         accounts = client.get("/api/accounts").json()
         a1 = accounts[0]["id"]
 
-        # 1. Preview SoftUGC sample CSV (39 rows)
+        # 1. Preview SoftUGC B2C sample CSV (1 row)
         sample_csv = client.get("/api/campaigns/sample-csv").json()["csv_text"]
         prev_resp = client.post("/api/campaigns/preview-csv", json={"csv_text": sample_csv})
         assert prev_resp.status_code == 200
         prev = prev_resp.json()
-        assert prev["total_rows"] == 39
-        assert len(prev["sample_rows"]) == 5
-        assert prev["detected_mapping"]["username"] == "Контакт"
-        assert prev["detected_mapping"]["company"] == "Название"
-        assert prev["detected_mapping"]["step1_text"] == "Первое касание"
-        assert prev["detected_mapping"]["step2_text"] == "Фоллоуап 1"
-        assert prev["detected_mapping"]["step3_text"] == "Фоллоуап 2"
+        assert prev["total_rows"] == 1
+        assert len(prev["sample_rows"]) == 1
+        assert prev["detected_mapping"]["username"] == "username"
+        assert prev["detected_mapping"]["company"] == "company"
+        assert prev["detected_mapping"]["step1_text"] == "step1_text"
 
         # 2. Custom headers CSV with manual column_mapping
         custom_csv = (
@@ -265,78 +280,38 @@ def test_preview_csv_column_mapping_and_enroll_leads_from_crm(tmp_path):
         assert dup_enroll.json()["skipped_count"] == 2
 
 
-def test_live_tools_phone_converter_and_group_parser(tmp_path):
-    conn = connect(tmp_path / "crm.db")
-    init_db(conn)
-    app = create_app(conn=conn, gateway=None)
-
-    with TestClient(app) as client:
-        client.post("/api/demo/seed")
-        accounts = client.get("/api/accounts").json()
-        a1 = accounts[0]["id"]
-
-        camp = client.post(
-            "/api/campaigns",
-            json={"name": "Tools Outreach", "account_ids": [a1], "daily_limit": 30},
-        ).json()
-        camp_id = camp["id"]
-
-        # 1. Phone converter with normalization, deduplication, CRM leads + campaign enrollment
-        phones_resp = client.post(
-            "/api/tools/phone-converter",
-            json={
-                "phones_text": "+1 (202) 555-0100\n8 (999) 123-45-67, +7 999 123-45-67\n+44 20 7946 0958",
-                "account_id": a1,
-                "add_to_leads": True,
-                "campaign_id": camp_id,
-            },
-        )
-        assert phones_resp.status_code == 200
-        pdata = phones_resp.json()
-        assert pdata["total_input"] == 4
-        assert pdata["unique_valid"] == 3
-        assert pdata["found_count"] == 3
-        assert pdata["added_to_leads"] == 3
-        assert pdata["added_to_campaign"] == 3
-        norm_set = {r["phone"] for r in pdata["results"]}
-        assert norm_set == {"+12025550100", "+79991234567", "+442079460958"}
-        assert all(r["username"] and r["telegram_user_id"] for r in pdata["results"])
-
-        # 2. Group parser with limit, CRM leads + campaign enrollment
-        grp_resp = client.post(
-            "/api/tools/group-parser",
-            json={
-                "group_link": "https://t.me/b2b_saas_founders",
-                "account_id": a1,
-                "limit": 8,
-                "add_to_leads": True,
-                "campaign_id": camp_id,
-            },
-        )
-        assert grp_resp.status_code == 200
-        gdata = grp_resp.json()
-        assert gdata["participants_count"] == 8
-        assert gdata["added_to_leads"] == 8
-        assert gdata["added_to_campaign"] == 8
-        assert "B2b Saas Founders" in gdata["group_title"]
-        assert all(
-            p.get("username") and p.get("name") and p.get("role") in ("founder", "admin", "member")
-            for p in gdata["participants"]
-        )
-
-        updated_camp = client.get(f"/api/campaigns/{camp_id}").json()
-        assert updated_camp["total_recipients"] == 11
-
-
 def test_multi_session_inbox_open_by_lead_and_property_defs(tmp_path):
     conn = connect(tmp_path / "crm.db")
     init_db(conn)
-    app = create_app(conn=conn, gateway=None)
+    app = create_app(conn=conn, gateway=FakeGateway())
 
     with TestClient(app) as client:
-        client.post("/api/demo/seed")
+        now = "2026-11-18T10:00:00"
+        conn.executemany(
+            """
+            INSERT INTO accounts (phone, session_path, status, health, provider, telegram_user_id, telegram_username, telegram_name, daily_limit, created_at, updated_at)
+            VALUES (?, ?, 'connected', 'active', 'telegram', ?, ?, ?, 40, ?, ?)
+            """,
+            [
+                ("+79990001111", "data/sessions/a1.session", 9201, "vlad_outreach", "Vlad Outreach", now, now),
+                ("+79990002222", "data/sessions/a2.session", 9202, "anna_outreach", "Anna Outreach", now, now),
+            ],
+        )
         accounts = client.get("/api/accounts").json()
         a1, a2 = accounts[0]["id"], accounts[1]["id"]
+        conn.execute(
+            "INSERT INTO leads (name, username, status, lead_source, created_at, updated_at) VALUES ('Existing Lead', 'existing_a1', 'talking', 'tg_groups', ?, ?)",
+            (now, now),
+        )
+        existing_lid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, is_group, lead_id, last_message_at, created_at, updated_at)
+            VALUES (?, 'user', 77101, 'existing_a1', 'Existing Lead', 0, ?, ?, ?, ?)
+            """,
+            (a1, existing_lid, now, now, now),
+        )
+        conn.commit()
 
         # Create a lead without an existing dialog (e.g. from CSV/Parser)
         new_lead = client.post(
@@ -371,7 +346,7 @@ def test_multi_session_inbox_open_by_lead_and_property_defs(tmp_path):
 
         # Query multi-session inbox (account_id=0 -> All sessions)
         all_inbox = client.get("/api/inbox", params={"account_id": 0}).json()
-        assert len(all_inbox) == 10  # 6 seeded on a1 + 3 WhatsApp seeded + 1 created on a2
+        assert len(all_inbox) == 2
         account_ids_in_inbox = {d["account_id"] for d in all_inbox}
         assert {a1, a2}.issubset(account_ids_in_inbox)
         assert all(d.get("account_phone") and d.get("account_name") for d in all_inbox)
@@ -381,9 +356,9 @@ def test_multi_session_inbox_open_by_lead_and_property_defs(tmp_path):
         assert len(a2_inbox) == 1
         assert a2_inbox[0]["id"] == dlg["id"]
 
-        # Property definitions GET and DELETE
+        # Property definitions GET, POST and DELETE
         props = client.get("/api/property-defs").json()
-        assert len(props) >= 2
+        assert isinstance(props, list)
         created_prop = client.post(
             "/api/property-defs",
             json={"name": "Источник трафика", "type": "text", "object_type": "lead"},

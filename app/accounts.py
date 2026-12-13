@@ -30,11 +30,25 @@ from app.telegram_gateway import (
     resolve_nodemaven_config,
     write_sqlite_session_from_string,
 )
-from app.whatsapp_gateway import (
-    DEFAULT_WA_DAILY_LIMIT,
-    WhatsAppGateway,
-    _inspect_whatsmeow_db,
-)
+DEFAULT_WA_DAILY_LIMIT = 6
+_ALLOWED_PROXY_SCHEMES = ("socks5://", "socks5h://", "socks4://", "http://", "https://")
+
+
+def _validate_wa_proxy_url(proxy_url: str | None) -> str | None:
+    clean = str(proxy_url or "").strip()
+    if not clean:
+        return None
+    low = clean.lower()
+    if low == "auto" or not low.startswith(_ALLOWED_PROXY_SCHEMES):
+        raise GatewayError("Укажите валидный SOCKS5/HTTP прокси вида socks5://user:pass@host:port")
+    parsed = urlparse(clean)
+    if not parsed.hostname or parsed.port is None:
+        raise GatewayError("Укажите прокси с хостом и портом вида socks5://user:pass@host:port")
+    return clean
+
+
+def _inspect_whatsmeow_db(_session_path: str) -> dict | None:
+    return None
 
 
 def _is_valid_string_session(val: str | None) -> bool:
@@ -248,8 +262,6 @@ def update_account_settings(
             raise ValueError("Укажите полный URL прокси без маски *** или оставьте поле пустым")
         new_proxy = candidate_proxy
         if str(current.get("provider") or "telegram").strip().lower() == "whatsapp":
-            from app.whatsapp_gateway import _validate_wa_proxy_url
-
             try:
                 new_proxy = _validate_wa_proxy_url(new_proxy)
             except GatewayError as exc:
@@ -1143,8 +1155,6 @@ async def start_login(
             "Передан замаскированный прокси (***). Оставьте поле пустым для сохранения текущего прокси или укажите новый."
         )
     if norm_provider == "whatsapp" and clean_proxy:
-        from app.whatsapp_gateway import _validate_wa_proxy_url
-
         clean_proxy = _validate_wa_proxy_url(clean_proxy)
     clean_scope = (access_scope or "").strip() or None
 
@@ -1316,15 +1326,7 @@ async def start_login(
         if gateway is not None and hasattr(gateway, "set_proxy"):
             gateway.set_proxy(session_path, effective_proxy)
         if norm_provider == "whatsapp":
-            if gateway is None:
-                gateway = WhatsAppGateway()
-                gateway.set_proxy(session_path, effective_proxy)
-            sent_res = await gateway.request_code(
-                phone, session_path, auth_mode=norm_mode
-            )
-            p_info = (getattr(gateway, "_pending", None) or {}).get(session_path) or {}
-            pairing_code = p_info.get("pairing_code") or None
-            qr_code = p_info.get("qr_code") or None
+            raise GatewayError("WhatsApp отключён (поддерживается только Telegram)")
         else:
             sent_res = await gateway.request_code(phone, session_path)
         if isinstance(sent_res, dict):
@@ -1681,8 +1683,6 @@ def import_session_accounts(conn, gateway, payload: dict) -> list[dict]:
             or default_proxy
         )
         if provider == "whatsapp" and proxy_url:
-            from app.whatsapp_gateway import _validate_wa_proxy_url
-
             try:
                 proxy_url = _validate_wa_proxy_url(proxy_url)
             except GatewayError as exc:
@@ -1982,8 +1982,8 @@ async def confirm_login(conn, account_id: int, code: str, gateway) -> dict:
         return {"status": "connected"}
     provider = str(account.get("provider") or "telegram").strip().lower()
     active_gateway = gateway
-    if provider == "whatsapp" and not isinstance(active_gateway, WhatsAppGateway):
-        active_gateway = WhatsAppGateway()
+    if provider == "whatsapp" and active_gateway is None:
+        raise GatewayError("WhatsApp отключён (поддерживается только Telegram)")
     try:
         result = await active_gateway.confirm_code(
             account["phone"],
@@ -2279,7 +2279,7 @@ async def check_all_accounts(
     conn, gateway=None, wa_gateway=None, *, recheck_dead: bool = False
 ) -> dict:
     rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    wa_gw = wa_gateway or WhatsAppGateway()
+    wa_gw = wa_gateway
     for row in rows:
         d = as_dict(row)
         if d.get("status") != "connected":
@@ -2292,7 +2292,8 @@ async def check_all_accounts(
         provider = str(d.get("provider") or "telegram").strip().lower()
         is_demo = session_path.startswith("data/sessions/demo")
         if provider == "whatsapp":
-            await probe_account(conn, account_id, wa_gw)
+            if wa_gw is not None:
+                await probe_account(conn, account_id, wa_gw)
         elif is_demo and gateway is None:
             _write_health(conn, account_id, "active", None)
         elif gateway is not None:

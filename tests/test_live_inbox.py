@@ -8,7 +8,8 @@ from telethon.tl.types import Channel, User
 
 from app.db import connect, init_db
 from app.main import create_app, stop_inbox_watches
-from app.telegram_gateway import FakeGateway, TelethonGateway, listening_event
+from app.telegram_gateway import TelethonGateway, listening_event
+from tests.fake_gateway import FakeGateway
 
 
 def _connect(client):
