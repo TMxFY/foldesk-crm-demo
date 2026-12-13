@@ -28,7 +28,7 @@ from app.outreach import (
     run_autopilot_tick,
     run_campaign_batch,
 )
-from leadgen import freelance_monitors, job_monitor, tg_scrape_posters, treg_apollo_vein
+from leadgen import tg_scrape_posters, treg_apollo_vein
 from leadgen.budget_guard import (
     check_and_reserve_budget,
     check_balances_and_alert,
@@ -47,7 +47,6 @@ from leadgen.outreach_copy import VLAD_STEP2_TEMPLATE, build_outreach_sequence, 
 from leadgen.vps_autonomous_replenish import (
     _make_budget_callbacks,
     run_autonomous_replenish,
-    run_contact_waterfall_with_budget,
 )
 
 LEGACY_FORBIDDEN = "Creator" + "OS"
@@ -112,49 +111,6 @@ def test_budget_guard_provider_isolation_and_apollo_daily_cap(tmp_path: Path) ->
         )
         assert res_ap["skipped_budget"] is True
         assert treg_calls == []
-
-
-def test_parallel_contact_waterfall_order_and_same_thread_safety(tmp_path: Path) -> None:
-    # Intentionally check_same_thread=True to verify worker threads marshal DB calls to owner thread
-    with contextlib.closing(sqlite3.connect(tmp_path / "strict_thread.db")) as conn:
-        state = check_balances_and_alert(
-            conn,
-            treg_balance_fn=lambda: 0.0001,
-            monid_balance_fn=lambda: 6.32,
-            notify_fn=lambda _msg: True,
-        )
-        rows = [{"id": f"lead_{i}", "company": f"Co{i}", "website": f"https://co{i}.com"} for i in range(6)]
-        thread_ids: set[int] = set()
-        t_lock = threading.Lock()
-
-        def fake_enrich(item, *, budget_guard_fn=None, cost_record_fn=None, monid_fn=None, treg_fn=None, **_kw):
-            with t_lock:
-                thread_ids.add(threading.get_ident())
-            time.sleep(0.05)
-            # treg_fn is a disabled stub; monid_fn passed through
-            assert budget_guard_fn(provider="monid", endpoint="monid.lookup", estimated_cost=0.01) is True
-            assert budget_guard_fn(provider="treg", endpoint="treg.lookup", estimated_cost=0.01) is False
-            cost_record_fn(provider="monid", endpoint="monid.lookup", lead_key=item["id"], cost_usd=0.01, hit=True)
-            item["enriched_by"] = "parallel_ok"
-            item["treg_result"] = treg_fn("x")
-            item["monid_result"] = monid_fn("x")
-            return item
-
-        out_rows, _st = run_contact_waterfall_with_budget(
-            conn,
-            rows,
-            budget_state=state,
-            enrich_fn=fake_enrich,
-            treg_fn=lambda ep: {"called_treg": ep},
-            monid_fn=lambda ep: {"called_monid": ep},
-            per_lead_timeout_sec=5.0,
-        )
-        assert [r["id"] for r in out_rows] == [f"lead_{i}" for i in range(6)]
-        assert all(r["enriched_by"] == "parallel_ok" for r in out_rows)
-        assert all(r["treg_result"] == {} for r in out_rows)
-        assert all(r["monid_result"] == {"called_monid": "x"} for r in out_rows)
-        assert len(thread_ids) >= 2
-        assert get_daily_endpoint_prefix_spend(conn, "monid.") == pytest.approx(0.06)
 
 
 def test_monid_veins_run_while_treg_at_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,9 +185,6 @@ def test_monid_veins_run_while_treg_at_zero(tmp_path: Path, monkeypatch: pytest.
         hy_cmd = by_script["high_yield_veins.py"]
         assert hy_cmd[hy_cmd.index("--veins") + 1] == "whop,tiktok_ads"
         assert "treg_social_leads.py" in by_script
-        assert "follower_graph_leads.py" in by_script
-        fg_cmd = by_script["follower_graph_leads.py"]
-        assert fg_cmd[fg_cmd.index("--ofm-share-pct") + 1] == "0"
         for _cmd, env in invoked:
             assert env.get("BUDGET_PAID_ALLOWED") == "0"
             assert env.get("BUDGET_TREG_ALLOWED") == "0"
@@ -432,13 +385,10 @@ def test_tg_scrape_posters_3stage_filter_personal_channel_and_days_back(tmp_path
     assert rows[0]["icp_match"] is True
 
 
-def test_whales_ru_routing_copy_and_job_session_habr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_whales_ru_routing_copy_and_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     r_ru = route_lead({"name": "Сергей", "company": "РостБренд", "bio": "Основатель SaaS", "source": "tg_groups"}, provider="telegram")
     assert r_ru.target_campaign == CAMPAIGN_WHALES_RU_TG
     assert r_ru.language == "ru"
-
-    r_habr = route_lead({"name": "HR", "company": "BrandRU", "source": "habr_freelance"}, provider="telegram")
-    assert r_habr.target_campaign == CAMPAIGN_VACANCY_RU_TG
 
     seq_ru = build_outreach_sequence(
         {"name": "Алексей", "company": "FlowCRM", "group": "CMO Chat", "their_angle": "B2B CRM"},
@@ -460,22 +410,6 @@ def test_whales_ru_routing_copy_and_job_session_habr(tmp_path: Path, monkeypatch
     assert "white-label" in seq_ag.step1_text.lower()
     assert "—" not in seq_ag.step1_text
 
-    # job_monitor VPS fallback selects existing signals_ro.session if jobs_reader absent
-    monkeypatch.delenv("TG_JOBS_SESSION", raising=False)
-    monkeypatch.setenv("CRMTG_VPS_RUNTIME", "1")
-    monkeypatch.setattr(
-        job_monitor.os.path,
-        "exists",
-        lambda p: str(p) == "/opt/crmtg/data/scraper_sessions/signals_ro.session",
-    )
-    assert job_monitor.resolve_jobs_session_path({}) == "/opt/crmtg/data/scraper_sessions/signals_ro.session"
-    assert (
-        job_monitor.resolve_jobs_session_path(
-            {"vacancies": {"vps_scraper_session": job_monitor.DEFAULT_VPS_JOBS_SESSION}}
-        )
-        == "/opt/crmtg/data/scraper_sessions/signals_ro.session"
-    )
-
     whales_ru_defaults = _campaign_v2_defaults_for_name(CAMPAIGN_WHALES_RU_TG)
     assert whales_ru_defaults["language"] == "ru"
     assert whales_ru_defaults["copy_profile"] == "whale_mass_ru"
@@ -484,21 +418,3 @@ def test_whales_ru_routing_copy_and_job_session_habr(tmp_path: Path, monkeypatch
         VLAD_STEP2_TEMPLATE not in str(step.get("template_text") or "")
         for step in whales_ru_defaults["steps"]
     )
-
-    # Habr RSS parser
-    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <rss version="2.0"><channel>
-      <item>
-        <title>Нужны AI UGC и Reels видеоролики для бренда</title>
-        <link>https://freelance.habr.com/tasks/554433</link>
-        <description>Ищем продакшн коротких вертикальных роликов Shorts и TikTok. Бюджет: 50 000 руб</description>
-      </item>
-    </channel></rss>"""
-    res_habr = freelance_monitors.monitor_source(
-        "habr_freelance",
-        http_get_fn=lambda *_a, **_kw: (200, rss_xml, {}),
-    )
-    assert res_habr["status"] == "ok"
-    assert len(res_habr["rows"]) == 1
-    assert res_habr["rows"][0]["source"] == "habr_freelance"
-    assert res_habr["rows"][0]["language"] == "ru"

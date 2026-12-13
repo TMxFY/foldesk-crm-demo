@@ -23,9 +23,9 @@ from app.accounts import (
 from app.crm_auth import register_crm_user
 from app.db import ROOT, connect, init_db, utc_now, utc_today
 from app.main import create_app
-from app.telegram_gateway import FakeGateway, GatewayError
-from app.whatsapp_gateway import WhatsAppGateway
-from real_session_helpers import make_protocol_wa_client_factory, make_real_telethon_string_session
+from app.telegram_gateway import GatewayError
+from tests.fake_gateway import FakeGateway
+from real_session_helpers import make_real_telethon_string_session
 
 
 def _free_port() -> int:
@@ -313,8 +313,8 @@ def test_spambot_frozen_with_live_session_blocks_relogin_without_wiping(tmp_path
     assert row["session_string"] == live_str
 
 
-def test_masked_proxy_rejected_and_wa_proxy_validated_and_cleared(tmp_path: Path):
-    conn = connect(tmp_path / "masked_wa.db")
+def test_masked_proxy_rejected_on_start_and_patch(tmp_path: Path):
+    conn = connect(tmp_path / "masked_tg.db")
     init_db(conn)
     now = utc_now()
     conn.execute(
@@ -328,13 +328,7 @@ def test_masked_proxy_rejected_and_wa_proxy_validated_and_cleared(tmp_path: Path
     )
     conn.commit()
 
-    factory, _records = make_protocol_wa_client_factory(
-        registered_phones={"+447700900333"},
-        pairing_code="WA11-2233",
-        pair_on_connect={"jid": "447700900333:1@s.whatsapp.net", "push_name": "WA Account"},
-    )
-    wa_gw = WhatsAppGateway(client_factory=factory, db_path=tmp_path / "masked_wa.db")
-    app = create_app(conn=conn, gateway=FakeGateway(code="11111"), wa_gateway=wa_gw)
+    app = create_app(conn=conn, gateway=FakeGateway(code="11111"))
 
     with TestClient(app) as client:
         bad_start = client.post(
@@ -351,54 +345,6 @@ def test_masked_proxy_rejected_and_wa_proxy_validated_and_cleared(tmp_path: Path
         assert bad_patch.status_code == 400
         row20 = conn.execute("SELECT proxy_url FROM accounts WHERE id = 20").fetchone()
         assert row20["proxy_url"] == "socks5://u:realpass@5.5.5.5:1080"
-
-        # Seed a disconnected/offline WA account with a proxy
-        wa_conn_st = client.post(
-            "/api/accounts/start",
-            json={
-                "phone": "+447700900333",
-                "provider": "whatsapp",
-                "auth_mode": "code",
-                "proxy_url": "socks5://wauser:wapass@7.7.7.7:1080",
-            },
-        )
-        assert wa_conn_st.status_code == 200, wa_conn_st.text
-        wa_id = wa_conn_st.json()["id"]
-        assert client.post(f"/api/accounts/{wa_id}/code", json={"code": "WA11-2233"}).status_code == 200
-        conn.execute("UPDATE accounts SET health = 'offline' WHERE id = ?", (wa_id,))
-        conn.commit()
-
-        # Passing "auto" to WA start MUST fail before touching DB row!
-        wa_bad = client.post(
-            "/api/accounts/start",
-            json={
-                "phone": "+447700900333",
-                "provider": "whatsapp",
-                "auth_mode": "code",
-                "proxy_url": "auto",
-            },
-        )
-        assert wa_bad.status_code == 400
-        wa_after_bad = conn.execute("SELECT status, health, proxy_url FROM accounts WHERE id = ?", (wa_id,)).fetchone()
-        assert wa_after_bad["status"] == "connected"
-        assert wa_after_bad["health"] == "offline"
-        assert wa_after_bad["proxy_url"] == "socks5://wauser:wapass@7.7.7.7:1080"
-
-        # Explicit proxy_url: null MUST clear saved WA proxy cleanly
-        wa_clear = client.post(
-            "/api/accounts/start",
-            json={
-                "phone": "+447700900333",
-                "provider": "whatsapp",
-                "auth_mode": "code",
-                "proxy_url": None,
-            },
-        )
-        assert wa_clear.status_code == 200, wa_clear.text
-        assert wa_clear.json()["proxy_url"] is None
-        wa_after_clear = conn.execute("SELECT proxy_url FROM accounts WHERE id = ?", (wa_id,)).fetchone()
-        assert wa_after_clear["proxy_url"] is None
-        asyncio.run(wa_gw.close_all())
 
 
 def test_apply_result_allows_offline_duplicate_and_dedup_prefers_active(tmp_path: Path):
@@ -426,36 +372,6 @@ def test_apply_result_allows_offline_duplicate_and_dedup_prefers_active(tmp_path
     kept = conn.execute("SELECT id, health FROM accounts").fetchall()
     assert len(kept) == 1
     assert kept[0]["id"] == 2 and kept[0]["health"] == "active"
-
-    # _apply_result replaces an 'offline' connected duplicate on new login (e.g., WA QR) without raising ValueError
-    conn.execute(
-        """
-        INSERT INTO accounts (id, phone, session_path, status, telegram_user_id, health, provider, created_at)
-        VALUES (10, '+447700900888', 'data/sessions/wa_10.session', 'connected', 447700900888, 'offline', 'whatsapp', ?)
-        """,
-        (now,),
-    )
-    conn.execute(
-        """
-        INSERT INTO accounts (id, phone, session_path, status, provider, created_at)
-        VALUES (11, 'wa-qr-pending-abcd', 'data/sessions/wa_11.session', 'pending_code', 'whatsapp', ?)
-        """,
-        (now,),
-    )
-    conn.commit()
-    _apply_result(
-        conn,
-        11,
-        {
-            "status": "connected",
-            "phone": "+447700900888",
-            "telegram_user_id": 447700900888,
-            "telegram_name": "WA New",
-            "wa_jid": "447700900888@s.whatsapp.net",
-        },
-    )
-    row11 = conn.execute("SELECT status, phone FROM accounts WHERE id = 11").fetchone()
-    assert row11["status"] == "connected" and row11["phone"] == "+447700900888"
 
 
 def _seed_modal_e2e_db(db_path: Path, operator_password: str) -> None:
@@ -614,7 +530,7 @@ import uvicorn
 from pathlib import Path
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 conn = connect(Path({str(db_path)!r}))
 init_db(conn)

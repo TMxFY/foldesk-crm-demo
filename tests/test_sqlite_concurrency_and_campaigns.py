@@ -18,7 +18,7 @@ from app.outreach import (
     is_within_outreach_schedule,
     list_campaigns,
 )
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_accounts_and_data(conn) -> tuple[list[int], int]:

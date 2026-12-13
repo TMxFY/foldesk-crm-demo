@@ -24,15 +24,11 @@ from leadgen import (
     buyer_catalogs,
     creator_external_leads,
     crm_mcp_push,
-    identity_enrichment,
-    job_monitor,
     supply_side,
     tg_curate,
     tg_enrich_leads,
     tg_llm_qualify,
-    tg_pipeline_locked,
     tg_scrape_posters,
-    typesafe_leads,
     yc_ph_leads,
 )
 from leadgen.outreach_copy import REVSHARE_OFFER_TEXT, SOFTUGC_PITCH_TEXT
@@ -73,27 +69,8 @@ def test_supply_side_unconditionally_blocks_agencies_freelancers_and_vendors_eve
         assert supply_side.is_supply_side(poisoned) is True, f"Bypassed via founder/hiring/community: {poisoned}"
 
 
-# 2. TypeSafe thresholds, SELL_ROLES, and curate category gate
-def test_typesafe_creator_filter_and_curate_drop_non_buyer_roles_and_agency_categories(monkeypatch):
-    monkeypatch.delenv("TYPESAFE_CREATOR_KEEP", raising=False)
-    monkeypatch.delenv("TYPESAFE_CREATOR_DROP", raising=False)
-
-    assert typesafe_leads.creator_filter(
-        {"typesafe_fit": 0.42, "typesafe_role": "Creator/KOL", "typesafe_category": "SaaS / AI app"}
-    ) != "keep"
-    assert typesafe_leads.creator_filter(
-        {"typesafe_fit": 0.45, "typesafe_role": "Community", "typesafe_category": "DeFi / DEX"}
-    ) != "keep"
-    assert typesafe_leads.creator_filter(
-        {"typesafe_fit": 0.65, "typesafe_role": "Dev", "typesafe_category": "SaaS / AI app"}
-    ) != "keep"
-    assert typesafe_leads.creator_filter(
-        {"typesafe_fit": 0.75, "typesafe_role": "Founder", "typesafe_category": "Сервис / агентство"}
-    ) == "drop"
-    assert typesafe_leads.creator_filter(
-        {"typesafe_fit": 0.35, "typesafe_role": "Founder", "typesafe_category": "SaaS / AI app"}
-    ) != "keep"
-
+# 2. SELL_ROLES and curate category gate
+def test_curate_drops_non_buyer_roles_and_agency_categories(monkeypatch):
     assert tg_scrape_posters.SELL_ROLES == {"Founder", "Marketing"}
 
     monkeypatch.delenv("RELAYFAST_API_KEY", raising=False)
@@ -116,14 +93,6 @@ def test_typesafe_creator_filter_and_curate_drop_non_buyer_roles_and_agency_cate
         ]
     )
     assert [r["username"] for r in curated] == ["real_saas_buyer"]
-
-
-# 3. tg_pipeline.sh removes blind members lurker pass & exports TG_SESSION
-def test_tg_pipeline_sh_removes_blind_members_lurker_pass_and_exports_tg_session():
-    script_text = (WORKTREE_ROOT / "leadgen" / "tg_pipeline.sh").read_text(encoding="utf-8")
-    assert "TG_SCRAPE_MODE=members" not in script_text
-    assert "export TG_SESSION=" in script_text
-    assert "creatoros" not in script_text.lower()
 
 
 # 4. tg_scrape_posters strict is_match & Rule 5 direct --send guard
@@ -186,35 +155,6 @@ def test_channel_graph_and_ad_spy_exit_zero_with_empty_channels_and_create_empty
     assert spy_out.exists() and spy_out.read_text(encoding="utf-8") == ""
 
 
-# 6. Shared atomic flock per session file across tg_pipeline_locked and job_monitor
-def test_shared_atomic_session_flock_across_tg_pipeline_locked_and_job_monitor(tmp_path, monkeypatch):
-    tim2 = tmp_path / "tim2.session"
-    tim3 = tmp_path / "tim3.session"
-    tim2.write_text("", encoding="utf-8")
-    tim3.write_text("", encoding="utf-8")
-
-    assert hasattr(tg_pipeline_locked, "acquire_session_locks")
-    assert hasattr(tg_pipeline_locked, "session_lock_path")
-
-    # Locking tim2 in job_monitor must block tg_pipeline_locked on tim2
-    monkeypatch.setattr(job_monitor, "SESSION", str(tim2))
-    monkeypatch.setattr(job_monitor, "OUTDIR", str(tmp_path))
-    held = job_monitor.lock()
-    try:
-        with tg_pipeline_locked.acquire_session_locks([str(tim2), str(tim3)]) as acquired:
-            assert acquired is False
-    finally:
-        if hasattr(held, "close"):
-            held.close()
-
-    # Once released, tg_pipeline_locked acquires both tim2 and tim3 atomically
-    with tg_pipeline_locked.acquire_session_locks([str(tim2), str(tim3)]) as acquired2:
-        assert acquired2 is True
-        # And a concurrent job_monitor.lock() sees tim2 is busy and exits cleanly
-        with pytest.raises(SystemExit):
-            job_monitor.lock()
-
-
 # 7. Sacred Rule 1: zero CreatorOS & plug-and-play organic distribution arm in leadgen
 def test_sacred_rule1_zero_creatoros_and_plug_and_play_templates_in_leadgen():
     assert "creatoros" not in tg_llm_qualify.SYSTEM_PROMPT.lower()
@@ -223,10 +163,10 @@ def test_sacred_rule1_zero_creatoros_and_plug_and_play_templates_in_leadgen():
 
     for rel in (
         "leadgen/meta_ad_leads.py",
-        "leadgen/tg_to_gsheet.py",
-        "leadgen/tg_pipeline_locked.py",
-        "leadgen/tg_scrape_members.py",
-        "leadgen/treg_enrich.py",
+        "leadgen/sync_manual_outreach_sheet.py",
+        "leadgen/treg_social_leads.py",
+        "leadgen/high_yield_veins.py",
+        "leadgen/yc_ph_leads.py",
     ):
         txt = (WORKTREE_ROOT / rel).read_text(encoding="utf-8")
         assert "creatoros" not in txt.lower(), f"Found legacy CreatorOS in {rel}"
@@ -286,7 +226,7 @@ def test_tg_llm_qualify_fail_closed_and_filters_catalogs_agencies_and_bad_produc
             {"is_lead": True, "category": "SaaS / AI app", "role": "Founder", "project": "YC S26", "project_url": "", "what_they_do": "AI tool"},
             {"is_lead": True, "category": "SaaS / AI app", "role": "Founder", "project": "", "project_url": "", "what_they_do": "Some tool"},
             {"is_lead": True, "category": "SaaS / AI app", "role": "Founder", "project": " mystery ", "project_url": "https://m.io", "what_they_do": "Недостаточно информации о продукте"},
-            {"is_lead": True, "category": "SaaS / AI app", "role": "Founder", "project": "ValidApp", "project_url": "https://validapp.io", "what_they_do": "AI note-taking app for B2B sales teams"},
+            {"is_lead": True, "category": "SaaS / AI app", "role": "Founder", "project": "ValidApp", "project_url": "https://validapp.io", "what_they_do": "AI consumer study & note-taking mobile app"},
         ]
 
     monkeypatch.setattr(tg_llm_qualify, "call_llm_retry", _fake_llm)
@@ -339,29 +279,8 @@ def test_tg_enrich_leads_blocks_aggregator_domains_from_becoming_company_names()
         assert tg_enrich_leads.project_name_from(url, "") == "", f"Extracted garbage project name from {url}"
 
 
-# 10. job_monitor full-text RESUME_RX + fail-closed triage + job_reply clean imports
-def test_job_monitor_full_text_resume_filter_fail_closed_triage_and_job_reply_no_broken_import(monkeypatch):
-    long_intro = "Привет всем участникам чата! Делаю крутые ролики на заказ в разных нишах для бизнеса и блогеров. " * 5
-    assert len(long_intro) > 420
-    resume_post = {"text": f"{long_intro}\n#резюме ищу работу моё портфолио — пишите @editor_resume"}
-    real_job_post = {
-        "text": "Ищем AI-креатора для генерации 30 вертикальных роликов в месяц под SaaS-продукт. Оплата $1500/мес, удалённо. Писать в личку @saas_hiring_lead"
-    }
-    filtered = job_monitor.prefilter([resume_post, real_job_post], min_len=80)
-    assert filtered == [real_job_post]
-
-    monkeypatch.setattr(job_monitor, "ask_llm", lambda prompt, timeout=240: (_ for _ in ()).throw(RuntimeError("LLM down")))
-    assert job_monitor.triage([real_job_post]) == []
-
-    monkeypatch.setattr(job_monitor, "ask_llm", lambda prompt, timeout=240: "not valid json at all")
-    assert job_monitor.triage([real_job_post]) == []
-
-    job_reply_src = (WORKTREE_ROOT / "leadgen" / "job_reply.py").read_text(encoding="utf-8")
-    assert "app.runtime_context" not in job_reply_src
-
-
-# 11. Block guessed namesake handles in creator_external_leads, identity_enrichment, and yc_ph_leads
-def test_identity_and_external_and_yc_ph_block_guessed_namesake_handles(monkeypatch):
+# 11. Block guessed namesake handles in creator_external_leads and yc_ph_leads
+def test_external_and_yc_ph_block_guessed_namesake_handles(monkeypatch):
     # A) creator_external_leads HTTP t.me verification
     pages = {
         "https://t.me/nonexistent_nick": (
@@ -398,21 +317,6 @@ def test_identity_and_external_and_yc_ph_block_guessed_namesake_handles(monkeypa
     cands = [{"username": u.rsplit("/", 1)[-1], "url": u, "match": "explicit"} for u in pages]
     verified_http = creator_external_leads.verify_telegram_candidates(cands, max_checks=10)
     assert [v["username"] for v in verified_http] == ["real_alice"]
-
-    # B) identity_enrichment must NEVER treat its own telegram_candidates field as explicit_telegram
-    poisoned_row = {
-        "name": "David Scott",
-        "founder_name": "David Scott",
-        "project": "HyperFlow",
-        "project_url": "https://hyperflow.ai",
-        "telegram_candidates": [
-            {"username": "davidscott", "url": "https://t.me/davidscott", "match": "same_handle_candidate"}
-        ],
-    }
-    extracted = identity_enrichment.extract_public_handles(poisoned_row)
-    assert all(not h.explicit_telegram for h in extracted)
-    gen_cands = identity_enrichment.generate_telegram_candidates(poisoned_row)
-    assert all(c.match_type != "explicit_telegram" for c in gen_cands)
 
     # C) yc_ph_leads rejects namesake @davidscott without company/domain in TG bio/name, bots, and channels,
     #    and validate_lead rejects raw cohort tags, empty product, insufficient info, and <40 char pitches

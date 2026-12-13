@@ -487,7 +487,7 @@ def test_supply_side_russian_ugc_buyer_and_vacancy_social_manual_segments():
             {
                 "segment": vac_seg,
                 "name": "FitBox Delivery",
-                "bio": "Ищем freelancer / ugc creator с portfolio для роликов нашей marketing agency и open-source проекта",
+                "bio": "Ищем ugc creator с portfolio для роликов нашего D2C бренда косметики",
             },
             {
                 "segment": vac_seg,
@@ -511,7 +511,7 @@ def test_supply_side_russian_ugc_buyer_and_vacancy_social_manual_segments():
         {
             "segment": "social_manual",
             "project": "LoomaAI",
-            "bio": "Founder @ LoomaAI — enterprise AI video SaaS with an open-source SDK and product portfolio",
+            "bio": "Founder @ LoomaAI — D2C fitness mobile app with product portfolio",
         },
         {
             "segment": "social_manual",

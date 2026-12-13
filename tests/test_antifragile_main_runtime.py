@@ -14,7 +14,7 @@ from app.main import (
     stop_inbox_watches,
     sync_live_tg_read_receipts_once,
 )
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -222,61 +222,6 @@ def test_systemd_service_enables_persistent_tg_watches():
     """Reproduces dead live-inbox on Contabo VPS: deploy/systemd/crmtg.service omitted ENABLE_TG_PERSISTENT_WATCHES=1."""
     unit_text = (ROOT / "deploy" / "systemd" / "crmtg.service").read_text(encoding="utf-8")
     assert 'Environment="ENABLE_TG_PERSISTENT_WATCHES=1"' in unit_text
-
-
-def test_airtable_sync_endpoint_does_not_hold_global_db_lock_during_slow_http(tmp_path):
-    """Reproduces global CRM freeze: POST /api/airtable/sync held app.state.conn._lock across slow HTTP I/O."""
-    db_file = tmp_path / "nonblocking_airtable.db"
-    conn = connect(db_file)
-    init_db(conn)
-    now = utc_now()
-    for k, v in (
-        ("airtable_api_key", "pat_fake_key"),
-        ("airtable_base_id", "appFakeBase"),
-        ("airtable_table_name", "Leads"),
-    ):
-        conn.execute(
-            "INSERT OR REPLACE INTO kv_settings (key, value, updated_at) VALUES (?, ?, ?)",
-            (k, v, now),
-        )
-    conn.commit()
-
-    class SlowAirtableClient:
-        def list_records(self, *_a, **_kw):
-            time.sleep(0.55)
-            return []
-
-        def create_records(self, *_a, **_kw):
-            return []
-
-        def update_records(self, *_a, **_kw):
-            return []
-
-    app = create_app(conn=conn, gateway=FakeGateway())
-    app.state.airtable_client = SlowAirtableClient()
-
-    lock_wait_seconds = []
-
-    def _concurrent_reader():
-        time.sleep(0.10)
-        t0 = time.monotonic()
-        with locked_conn(app.state.conn):
-            app.state.conn.execute("SELECT COUNT(*) FROM leads").fetchone()
-        lock_wait_seconds.append(time.monotonic() - t0)
-
-    try:
-        with TestClient(app) as client:
-            reader = threading.Thread(target=_concurrent_reader)
-            reader.start()
-            resp = client.post("/api/airtable/sync", json={"direction": "pull"})
-            reader.join(timeout=2.0)
-            assert resp.status_code == 200
-            assert lock_wait_seconds, "Reader thread did not finish"
-            assert lock_wait_seconds[0] < 0.20, (
-                f"Global DB lock was held during slow HTTP sync ({lock_wait_seconds[0]:.3f}s)!"
-            )
-    finally:
-        conn.close()
 
 
 def test_playable_voice_http_route_falls_back_to_original_ogg_instead_of_empty_200(

@@ -10,7 +10,8 @@ from app.db import connect, init_db
 from app.leads import add_lead_from_dialog, create_lead, search_leads, update_lead
 from app.main import create_app
 from app.reminders import complete_reminder, create_reminder, list_reminders
-from app.telegram_gateway import FakeGateway, GatewayError
+from app.telegram_gateway import GatewayError
+from tests.fake_gateway import FakeGateway
 
 DIALOGS = [
     {"telegram_user_id": 42, "username": "ivan", "name": "Иван Петров"},
@@ -89,10 +90,10 @@ def test_login_states_and_dialog_lead_once(conn):
 def test_api_search_status_reminder_and_page(client):
     page = client.get("/")
     assert page.status_code == 200
-    for word in ("Аккаунт", "Поиск", "Лиды", "Напоминания", "В CRM", "В Telegram"):
+    for word in ("SoftUGC", "Telegram CRM", "Лиды", "Входящие", "Рассылки", "Статистика"):
         assert word in page.text
-    for anchor in ("s04", "s05", "s06", "s07", "s09", "digest"):
-        assert f'id="{anchor}"' in page.text
+    for sheet in ("inbox", "leads", "outreach", "analytics"):
+        assert f'data-sheet-link="{sheet}"' in page.text
     assert "/design/tokens.css" in page.text
     brand = json.loads((Path(__file__).resolve().parents[1] / "replica" / "brand.json").read_text(encoding="utf-8"))
     for host in brand["domains"]:

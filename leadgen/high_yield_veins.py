@@ -29,17 +29,17 @@ import urllib.request
 try:
     from monid_client import check_monid_ready, is_megacorp_app, resolve_app_store_developer, run_monid
     from treg_client import call as treg_call, check_treg_ready
-    from treg_enrich import domain_of, find_company_decision_maker
+    from lead_helpers import domain_of, find_company_decision_maker
     from meta_ad_leads import APP_STORE_HOSTS, _scrape_site_contacts
     from supply_side import is_supply_side, sniper_reject_reason, whale_icp_reject_reason
-    from tg_to_gsheet import email_of_text, linkedin_in_url, whatsapp_url, whatsapp_urls, x_profile_url
+    from lead_helpers import email_of_text, linkedin_in_url, whatsapp_url, whatsapp_urls, x_profile_url
 except ImportError:
     from leadgen.monid_client import check_monid_ready, is_megacorp_app, resolve_app_store_developer, run_monid
     from leadgen.treg_client import call as treg_call, check_treg_ready
-    from leadgen.treg_enrich import domain_of, find_company_decision_maker
+    from leadgen.lead_helpers import domain_of, find_company_decision_maker
     from leadgen.meta_ad_leads import APP_STORE_HOSTS, _scrape_site_contacts
     from leadgen.supply_side import is_supply_side, sniper_reject_reason, whale_icp_reject_reason
-    from leadgen.tg_to_gsheet import email_of_text, linkedin_in_url, whatsapp_url, whatsapp_urls, x_profile_url
+    from leadgen.lead_helpers import email_of_text, linkedin_in_url, whatsapp_url, whatsapp_urls, x_profile_url
 
 
 SEEN_DAYS = 90
@@ -1546,9 +1546,9 @@ def collect_d2c_whatsapp_brands(
 
     try:
         try:
-            from leadgen.contact_waterfall import rank_and_pick_best_email
+            from leadgen.lead_helpers import rank_and_pick_best_email
         except ImportError:
-            from contact_waterfall import rank_and_pick_best_email
+            from lead_helpers import rank_and_pick_best_email
     except Exception:
         rank_and_pick_best_email = None
 

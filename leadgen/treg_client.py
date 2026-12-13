@@ -65,6 +65,31 @@ def check_treg_ready(*, binary_fn=None) -> bool:
     return False
 
 
+def _record_treg_ledger_if_configured(endpoint: str, cost_usd: float, hit: bool) -> None:
+    """Best-effort audit log of treg API calls into SQLite `enrichment_ledger` when DB env is configured."""
+    db_path = (os.environ.get("CRMTG_DB_PATH") or os.environ.get("CRMTG_DB") or "").strip()
+    if not db_path or db_path == ":memory:":
+        return
+    try:
+        import sqlite3
+        from leadgen.budget_guard import record_enrichment_spend
+
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        try:
+            record_enrichment_spend(
+                conn,
+                provider="treg",
+                endpoint=endpoint,
+                lead_key="",
+                cost_usd=max(0.0, float(cost_usd or 0.0)),
+                hit=bool(hit),
+            )
+        finally:
+            conn.close()
+    except Exception:
+        return
+
+
 def call(
     endpoint: str,
     *,
@@ -74,25 +99,17 @@ def call(
     headers: dict[str, str] | None = None,
     timeout: int = 45,
 ) -> dict[str, Any] | None:
-    binary = treg_bin()
-    if not binary or os.getenv("TREG_ENRICH", "1").lower() in {"0", "false", "no"}:
+    status, body, _cost = call_with_cost(
+        endpoint,
+        method=method,
+        data=data,
+        query=query,
+        headers=headers,
+        timeout=timeout,
+    )
+    if status is None or status >= 400:
         return None
-    cmd = [binary, "call", endpoint]
-    if method:
-        cmd += ["--method", method]
-    for key, value in (query or {}).items():
-        cmd += ["--query", f"{key}={value}"]
-    for key, value in (headers or {}).items():
-        cmd += ["--header", f"{key}: {value}"]
-    if data is not None:
-        cmd += ["--data", json.dumps(data, ensure_ascii=False)]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    return _parse_stdout(proc.stdout)
+    return body
 
 
 def call_status(
@@ -107,37 +124,14 @@ def call_status(
 
     A 4xx/5xx keeps the status and drops the body. Stderr is not returned.
     """
-    binary = treg_bin()
-    if not binary or os.getenv("TREG_ENRICH", "1").lower() in {"0", "false", "no"}:
-        return None, None
-    cmd = [binary, "--json", "call", endpoint]
-    if method:
-        cmd += ["--method", method]
-    for key, value in (query or {}).items():
-        cmd += ["--query", f"{key}={value}"]
-    if data is not None:
-        cmd += ["--data", json.dumps(data, ensure_ascii=False)]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return None, None
-    parsed = _parse_stdout(proc.stdout)
-    if not isinstance(parsed, dict):
-        return None, None
-    meta = parsed.get("_treg")
-    if isinstance(meta, dict) and meta.get("http_status") is not None:
-        try:
-            status = int(meta["http_status"])
-        except (TypeError, ValueError):
-            return None, None
-        result = parsed.get("result")
-        body = result if isinstance(result, dict) else None
-        if status >= 400:
-            return status, None
-        return status, body
-    if proc.returncode == 0:
-        return 200, parsed
-    return None, None
+    status, body, _cost = call_with_cost(
+        endpoint,
+        method=method,
+        data=data,
+        query=query,
+        timeout=timeout,
+    )
+    return status, body
 
 
 def call_with_cost(
@@ -149,7 +143,7 @@ def call_with_cost(
     headers: dict[str, str] | None = None,
     timeout: int = 60,
 ) -> tuple[int | None, dict[str, Any] | None, float]:
-    """`treg --json call` with header support and exact settled cost_usd from `_treg.charged_micro`."""
+    """`treg --json call` with header support, settled cost_usd, and best-effort ledger logging."""
     binary = treg_bin()
     if not binary or os.getenv("TREG_ENRICH", "1").lower() in {"0", "false", "no"}:
         return None, None, 0.0
@@ -184,14 +178,21 @@ def call_with_cost(
             try:
                 status = int(meta["http_status"])
             except (TypeError, ValueError):
+                if cost_usd > 0:
+                    _record_treg_ledger_if_configured(endpoint, cost_usd, False)
                 return None, None, cost_usd
             result = parsed.get("result")
             body = result if isinstance(result, dict) else ({"result": result} if result is not None else None)
+            hit = status < 400 and body is not None
+            _record_treg_ledger_if_configured(endpoint, cost_usd, hit)
             if status >= 400:
                 return status, None, cost_usd
             return status, body, cost_usd
     if proc.returncode == 0:
+        _record_treg_ledger_if_configured(endpoint, cost_usd, True)
         return 200, parsed, cost_usd
+    if cost_usd > 0:
+        _record_treg_ledger_if_configured(endpoint, cost_usd, False)
     return None, None, cost_usd
 
 

@@ -171,7 +171,7 @@ import uvicorn
 from pathlib import Path
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 conn = connect(Path({str(db_path)!r}))
 init_db(conn)
@@ -492,16 +492,6 @@ const {{ chromium }} = require('playwright');
   if (!starvedText.includes('SoftUGC — B2B Starved') || !starvedText.includes('0 pending · источники исчерпаны')) {{
     throw new Error(`Leadgen Health Strip starvation text mismatch: ${{starvedText}}`);
   }}
-
-  // Open Direct X Leads drawer
-  await page.locator('#leadgen-direct-x-btn').click();
-  await page.locator('#direct-x-leads-modal').waitFor({{ state: 'visible' }});
-  const dxBodyText = await page.locator('#direct-x-leads-body').textContent();
-  if (!dxBodyText.includes('Granola AI') || !dxBodyText.includes('Wispr Flow')) {{
-    throw new Error(`Direct X drawer missing expected leads: ${{dxBodyText}}`);
-  }}
-  await page.locator('#direct-x-leads-close-btn').click();
-  await page.locator('#direct-x-leads-modal').waitFor({{ state: 'hidden' }});
 
   // Switch to Рассылки -> Аккаунты and check frozen account exclusion from pool (6 active, 120/day NOT 140)
   await page.locator('#outreach-tab-accounts').click();

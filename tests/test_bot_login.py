@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from app.bot_login import NO_TOKEN, apply_start_update, operator_status, poll_bot_login
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 class _Resp:

@@ -4,7 +4,6 @@ Comprehensive regression suite for the 21 operational bugs fixed in feat/bug-aud
 import asyncio
 from fastapi.testclient import TestClient
 
-from app.airtable_sync import map_airtable_record_to_lead_fields
 from app.db import connect, init_db
 from app.inbox import get_thread
 from app.main import create_app
@@ -242,54 +241,8 @@ def test_bug_05_accounts_start_and_ai_bot_config_and_open_by_lead(tmp_path):
         assert dlg_resp.json()["username"] == "new_prospect"
 
 
-def test_bug_06_tools_do_not_fabricate_fake_contacts_on_real_account(tmp_path):
-    """With a real gateway and non-demo account, unfound phones must not create fake 'Алексей Соколов' leads."""
-    conn = connect(tmp_path / "repro6.db")
-    init_db(conn)
-    gw = SpyGateway()
-    app = create_app(conn=conn, gateway=gw)
-
-    with TestClient(app) as client:
-        conn.execute(
-            "INSERT INTO accounts (id, phone, session_path, status, health, provider, created_at) VALUES (1, '+79991112233', 'data/sessions/1.session', 'connected', 'active', 'telegram', '2026-11-05T00:00:00Z')"
-        )
-        conn.commit()
-
-        res = client.post(
-            "/api/tools/phone-converter",
-            json={
-                "phones_text": "+79991112233\n+79990009999",
-                "account_id": 1,
-                "add_to_leads": True,
-            },
-        ).json()
-        assert res["found_count"] == 1
-        assert res["added_to_leads"] == 1
-        leads = client.get("/api/leads").json()
-        assert len(leads) == 1
-        assert leads[0]["username"] == "real_found_user"
-
-
-def test_bug_07_airtable_list_fields_and_mcp_ev_uid_and_property_thousands(tmp_path):
-    """Airtable list fields, MCP `ev:1` UID, and `$1,000` amount parsing must work cleanly."""
-    mapped = map_airtable_record_to_lead_fields(
-        {
-            "id": "recList1",
-            "fields": {
-                "Lead Name": ["Founder Name"],
-                "Company": ["Acme", "Labs"],
-                "Niche": ["AI", "UGC"],
-                "Status": ["In conversation"],
-                "Value": "TBD",
-                "Monthly Value": "$3,200",
-            },
-        }
-    )
-    assert mapped["name"] == "Founder Name"
-    assert mapped["company"] == "Acme, Labs"
-    assert mapped["status"] == "talking"
-    assert mapped["monthly_value"] == 3200
-
+def test_bug_07_mcp_ev_uid_and_property_thousands(tmp_path):
+    """MCP `ev:1` UID and `$1,000` amount parsing must work cleanly."""
     conn = connect(tmp_path / "repro7.db")
     init_db(conn)
     app = create_app(conn=conn, gateway=None)

@@ -338,19 +338,14 @@ function clearAccountsModalStatus() {
 }
 
 function resetAccountAuthFormState({ clearInputs = true } = {}) {
-  if (typeof stopWaPoll === "function") stopWaPoll();
-  waCurrentAccountId = null;
-  waCurrentPairingCode = "";
   state.loginId = null;
   const codeForm = document.querySelector("#code-form");
   const pwdForm = document.querySelector("#password-form");
-  const waPairingBox = document.querySelector("#wa-pairing-box");
   const codeInput = document.querySelector("#code");
   const pwdInput = document.querySelector("#password");
   const loginMsg = document.querySelector("#login-msg");
   if (codeForm) codeForm.hidden = true;
   if (pwdForm) pwdForm.hidden = true;
-  if (waPairingBox) waPairingBox.hidden = true;
   if (codeInput) codeInput.value = "";
   if (pwdInput) pwdInput.value = "";
   if (loginMsg) {
@@ -361,18 +356,11 @@ function resetAccountAuthFormState({ clearInputs = true } = {}) {
     state.reauthAccountMaskedProxy = false;
     const phoneEl = document.querySelector("#phone");
     const customProxyEl = document.querySelector("#account-proxy-custom");
-    const waPhoneEl = document.querySelector("#wa-phone-input");
-    const waProxyEl = document.querySelector("#wa-proxy-input");
     const sessProxyEl = document.querySelector("#session-proxy-custom");
     if (phoneEl) phoneEl.value = "";
     if (customProxyEl) {
       customProxyEl.value = "";
       customProxyEl.placeholder = "socks5://user:pass@host:port";
-    }
-    if (waPhoneEl) waPhoneEl.value = "";
-    if (waProxyEl) {
-      waProxyEl.value = "";
-      waProxyEl.placeholder = "socks5://user:pass@host:1080";
     }
     if (sessProxyEl) sessProxyEl.value = "";
   }
@@ -399,8 +387,7 @@ function prepareReauthForm(account) {
     resetAccountAuthFormState({ clearInputs: false });
   }
   state.reauthAccountId = account.id;
-  const isWa = normalizeProvider(account.provider) === "whatsapp";
-  switchAuthTab(isWa ? "whatsapp" : "phone");
+  switchAuthTab("phone");
 
   const proxyVal = String(account.proxy_url || account.proxy || "").trim();
   const maskedProxy = isMaskedProxy(proxyVal);
@@ -410,36 +397,24 @@ function prepareReauthForm(account) {
   const proxyCustom = document.querySelector("#account-proxy-custom");
   const accessSelect = document.querySelector("#account-access-select");
   const phoneInput = document.querySelector("#phone");
-  const waPhoneInput = document.querySelector("#wa-phone-input");
-  const waProxyInput = document.querySelector("#wa-proxy-input");
-  const waScopeSelect = document.querySelector("#wa-scope-select");
 
-  if (isWa) {
-    if (waPhoneInput) waPhoneInput.value = account.phone || "";
-    if (waProxyInput) {
-      waProxyInput.value = (isCustomProxyAddress(proxyVal) && !maskedProxy) ? proxyVal : "";
-      waProxyInput.placeholder = maskedProxy ? maskedPlaceholder : "socks5://user:pass@host:1080";
-    }
-    if (waScopeSelect && account.access_scope) waScopeSelect.value = account.access_scope;
-  } else {
-    if (phoneInput) phoneInput.value = account.phone || "";
-    if (proxySelect) {
-      if (proxyVal && !maskedProxy && [...proxySelect.options].some((o) => o.value === proxyVal)) {
-        proxySelect.value = proxyVal;
-        if (proxyCustom) {
-          proxyCustom.value = "";
-          proxyCustom.placeholder = "socks5://user:pass@host:port";
-        }
-      } else {
-        proxySelect.value = "auto";
-        if (proxyCustom) {
-          proxyCustom.value = (isCustomProxyAddress(proxyVal) && !maskedProxy) ? proxyVal : "";
-          proxyCustom.placeholder = maskedProxy ? maskedPlaceholder : "socks5://user:pass@host:port";
-        }
+  if (phoneInput) phoneInput.value = account.phone || "";
+  if (proxySelect) {
+    if (proxyVal && !maskedProxy && [...proxySelect.options].some((o) => o.value === proxyVal)) {
+      proxySelect.value = proxyVal;
+      if (proxyCustom) {
+        proxyCustom.value = "";
+        proxyCustom.placeholder = "socks5://user:pass@host:port";
+      }
+    } else {
+      proxySelect.value = "auto";
+      if (proxyCustom) {
+        proxyCustom.value = (isCustomProxyAddress(proxyVal) && !maskedProxy) ? proxyVal : "";
+        proxyCustom.placeholder = maskedProxy ? maskedPlaceholder : "socks5://user:pass@host:port";
       }
     }
-    if (accessSelect && account.access_scope) accessSelect.value = account.access_scope;
   }
+  if (accessSelect && account.access_scope) accessSelect.value = account.access_scope;
 
   const label = account.telegram_username
     ? `@${account.telegram_username}`
@@ -1684,28 +1659,13 @@ function bucket(reminder) {
 
 function resumeLogin(account) {
   state.loginId = account.id;
-  if (normalizeProvider(account.provider) === "whatsapp") {
-    waCurrentAccountId = account.id;
-    waCurrentPairingCode = account.pairing_code || "";
-    switchAuthTab("whatsapp");
-    const pairingBox = document.querySelector("#wa-pairing-box");
-    const codePanel = document.querySelector("#wa-code-panel");
-    const qrPanel = document.querySelector("#wa-qr-panel");
-    const codeDisplay = document.querySelector("#wa-pairing-code-display");
-    const qrImage = document.querySelector("#wa-qr-image");
-    const realQr = account.qr_code || account.qr_svg || "";
-    if (pairingBox) pairingBox.hidden = !(waCurrentPairingCode || realQr);
-    if (codePanel) codePanel.hidden = !waCurrentPairingCode;
-    if (qrPanel) qrPanel.hidden = !realQr;
-    if (codeDisplay) codeDisplay.textContent = waCurrentPairingCode || "—";
-    if (qrImage) qrImage.src = realQr;
-  } else {
-    switchAuthTab("phone");
-    const phoneEl = document.querySelector("#phone");
-    if (phoneEl && account.phone) phoneEl.value = account.phone;
-    document.querySelector("#code-form").hidden = account.status !== "pending_code";
-    document.querySelector("#password-form").hidden = account.status !== "pending_password";
-  }
+  switchAuthTab("phone");
+  const phoneEl = document.querySelector("#phone");
+  if (phoneEl && account.phone) phoneEl.value = account.phone;
+  const codeForm = document.querySelector("#code-form");
+  const pwdForm = document.querySelector("#password-form");
+  if (codeForm) codeForm.hidden = account.status !== "pending_code";
+  if (pwdForm) pwdForm.hidden = account.status !== "pending_password";
   if (state.viewMode === "sheet") openSheetPopup("login");
 }
 
@@ -5483,20 +5443,11 @@ async function loadPipelineFolders(force = false) {
   renderFolderFilter();
 }
 
-function renderViews() {
-  const select = document.querySelector("#saved-view");
-  if (!select) return;
-  const previous = select.value;
-  select.replaceChildren(el("option", { value: "" }, ["Не выбран"]));
-  (state.views || []).forEach((view) => {
-    select.append(el("option", { value: String(view.id) }, [view.name]));
-  });
-  if (previous) select.value = previous;
-}
+function renderViews() {}
 
 async function loadViews() {
-  state.views = await api("/api/views");
-  renderViews();
+  state.views = [];
+  return [];
 }
 
 function applyPipelineView(view) {
@@ -5515,27 +5466,7 @@ function applyPipelineView(view) {
 }
 
 async function savePipelineView() {
-  const field = document.querySelector("#view-name");
-  if (!field) return;
-  const name = field.value.trim();
-  if (!name) {
-    toast("Укажите имя вида", "error");
-    field.focus();
-    return;
-  }
-  const { status, folderId } = pipelineFilters();
-  const saved = await api("/api/views", {
-    method: "POST",
-    body: {
-      name,
-      status: status || null,
-      folder_id: folderId ? Number(folderId) : null,
-    },
-  });
-  await loadViews();
-  const savedSel = document.querySelector("#saved-view");
-  if (savedSel) savedSel.value = String(saved.id);
-  toast("Вид сохранён", "ok");
+  return null;
 }
 
 async function resetPipelineView() {
@@ -5672,258 +5603,9 @@ function renderBoard() {
   if (typeof syncVladQueueCountsFromLeads === "function") syncVladQueueCountsFromLeads();
   if (window.__PIPELINE_V7_ACTIVE__) {
     window.dispatchEvent(new CustomEvent("softugc:leads-updated"));
-    return;
   }
-
-  const counterStrip = document.querySelector("#pipeline-counter-strip");
-  if (counterStrip) {
-    counterStrip.hidden = true;
-    counterStrip.replaceChildren(
-      el("span", { className: "pipeline-stat-pill" }, [
-        "Всего: ",
-        el("strong", {}, [String(allLeads.length)]),
-      ]),
-      el("span", { className: "pipeline-stat-sep", "aria-hidden": "true" }, ["·"]),
-      el("span", { className: "pipeline-stat-pill is-warn" }, [
-        "🔥 Ждут нашего ответа: ",
-        el("strong", {}, [String(waitingCount)]),
-      ]),
-      el("span", { className: "pipeline-stat-sep", "aria-hidden": "true" }, ["·"]),
-      el("span", { className: "pipeline-stat-pill is-ok" }, [
-        "+ Позитив: ",
-        el("strong", {}, [String(positiveCount)]),
-      ]),
-      el("span", { className: "pipeline-stat-sep", "aria-hidden": "true" }, ["·"]),
-      el("span", { className: "pipeline-stat-pill" }, [
-        "💬 В диалоге: ",
-        el("strong", {}, [String(talkingCount)]),
-      ]),
-    );
-  }
-
-  const segFilter = normalizeLeadSegment(state.leadsSegmentFilter);
-  const quickFilter = state.leadsQuickFilter || "all";
-  const matchesQuickDealFilter = (lead) => {
-    if (quickFilter === "waiting_videos") return String(lead.video_status || "") === "waiting_videos";
-    if (quickFilter === "videos_silent_24h") return String(lead.video_status || "") === "videos_silent_24h";
-    if (quickFilter === "calls") return String(lead.status || "") === "call_scheduled" || String(lead.airtable_status || "").toLowerCase().includes("call");
-    return true;
-  };
-  STATUSES.forEach(([value, label]) => {
-    const cards = state.leads.filter((lead) => {
-      if (lead.status !== value) return false;
-      if (stage && stage !== value) return false;
-      if (segFilter && normalizeLeadSegment(lead.segment) !== segFilter) return false;
-      if (!matchesQuickDealFilter(lead)) return false;
-      if (folderId && String(lead.folder_id || "") !== folderId) return false;
-      if (channel && normalizeProvider(lead.provider || "telegram") !== channel) return false;
-      if (!matchFollowupFilter(lead, followup)) return false;
-      if (quickQuery) {
-        const hay = `${lead.name || ""} ${lead.username || ""} ${lead.company || ""} ${lead.phone || ""}`.toLowerCase();
-        if (!hay.includes(quickQuery)) return false;
-      }
-      return true;
-    }).sort((a, b) => {
-      const ta = resolveLeadTracking(a);
-      const tb = resolveLeadTracking(b);
-      if (ta.isWaitingOurAnswer !== tb.isWaitingOurAnswer) return ta.isWaitingOurAnswer ? -1 : 1;
-      if (ta.isPositiveReply !== tb.isPositiveReply) return ta.isPositiveReply ? -1 : 1;
-      return 0;
-    });
-    const stageSum = cards.reduce((acc, item) => acc + leadAmount(item), 0);
-    const items = cards.length
-      ? cards.map((lead) => {
-        const current = lead.id === state.selectedLeadId;
-        const nameText = lead.name || "Без имени";
-        const provider = normalizeProvider(lead.provider || "telegram");
-        const userText = lead.username
-          ? `@${lead.username}`
-          : (provider === "whatsapp" && lead.phone ? lead.phone : "без ника");
-        const amt = leadAmount(lead);
-        const amtText = formatMoney(amt, lead.currency);
-        const tr = resolveLeadTracking(lead);
-        const bodyNodes = [
-          el("span", { className: "card-top" }, [
-            el("span", { className: "name" }, [nameText]),
-            el("span", { className: "meta" }, [
-              lead.company ? `${userText} · ${lead.company}` : userText,
-            ]),
-          ]),
-        ];
-        const cleanPreview = formatCleanCardPreview(lead);
-        if (cleanPreview) {
-          bodyNodes.push(el("span", { className: "card-step" }, [cleanPreview]));
-        }
-        const folderTitle = folderTitleById(lead.folder_id);
-        const vStatus = String(lead.video_status || "");
-        const videoBadge = vStatus === "waiting_videos"
-          ? el("span", { className: "status-chip-sm warn" }, ["Ждёт видосы"])
-          : (vStatus === "videos_silent_24h"
-            ? el("span", { className: "status-chip-sm danger" }, ["Тишина >24ч"])
-            : (vStatus === "videos_sent"
-              ? el("span", { className: "status-chip-sm ok" }, ["Видосы отпр."])
-              : null));
-        const tagNodes = [
-          channelBadgeEl(provider),
-          segmentBadgeEl(lead.segment),
-          videoBadge,
-          el("span", { className: "card-amount", "data-card-amount": String(amt) }, [amtText]),
-        ].filter(Boolean);
-        if (folderTitle) {
-          tagNodes.push(el("span", { className: "card-pill" }, [folderTitle]));
-        }
-        if (tr.isWaitingOurAnswer) {
-          tagNodes.push(el("span", { className: "badge b-wait" }, ["🔥 Ждёт ответа"]));
-        } else if (tr.isReplied) {
-          tagNodes.push(el("span", { className: "card-pill card-pill-replied" }, ["💬 Ответил"]));
-        } else if (tr.campaignStatus === "in_progress") {
-          tagNodes.push(el("span", { className: "card-tag card-followup-tag" }, [`Шаг ${tr.campaignStep || 1}`]));
-        }
-        if (tr.isPositiveReply) {
-          tagNodes.push(el("span", { className: "badge b-won" }, ["+ Позитив"]));
-        }
-        if (tr.accountHandle || tr.accountName || tr.accountPhone) {
-          tagNodes.push(el("span", { className: "card-tag card-account-tag" }, [
-            `${tr.accountHandle || tr.accountName || tr.accountPhone}`,
-          ]));
-        }
-        tagNodes.push(el("span", {
-          role: "button",
-          tabindex: "0",
-          className: "lead-profile-trigger",
-          title: "Открыть полный профиль клиента",
-          onclick: (ev) => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openClientProfile({ leadId: lead.id });
-          },
-          onkeydown: (ev) => {
-            if (ev.key === "Enter" || ev.key === " ") {
-              ev.preventDefault();
-              ev.stopPropagation();
-              openClientProfile({ leadId: lead.id });
-            }
-          },
-        }, ["👤 Профиль"]));
-        bodyNodes.push(el("span", { className: "card-tags" }, tagNodes));
-        const link = el("a", {
-          className: "card lead-card",
-          draggable: "true",
-          "data-lead-id": String(lead.id),
-          "data-status": String(lead.status),
-          "data-amount": String(amt),
-          href: "#s09",
-          ondragstart: (event) => {
-            state.draggedLeadId = lead.id;
-            link.classList.add("is-dragging");
-            if (event.dataTransfer) {
-              event.dataTransfer.effectAllowed = "move";
-              try {
-                event.dataTransfer.setData("text/plain", String(lead.id));
-              } catch (_err) { /* ignore */ }
-            }
-          },
-          ondragend: () => {
-            state.draggedLeadId = null;
-            link.classList.remove("is-dragging");
-            document.querySelectorAll("#board .col.is-drag-over").forEach((colNode) => {
-              colNode.classList.remove("is-drag-over");
-            });
-          },
-          onclick: (event) => {
-            if (event.target && event.target.closest && event.target.closest(".lead-bulk-checkbox")) {
-              return;
-            }
-            state.selectedLeadId = lead.id;
-            renderCard();
-            renderBoard();
-            if (state.viewMode === "sheet") {
-              event.preventDefault();
-              openClientProfile({ leadId: lead.id });
-            }
-          },
-        }, [
-          el("span", { className: "avatar", "aria-hidden": "true" }, [initials(nameText)]),
-          el("span", { className: "card-body" }, bodyNodes),
-        ]);
-        if (current) link.setAttribute("aria-current", "true");
-        return link;
-      })
-      : [el("p", { className: "hint" }, ["Пусто"])];
-    const stageMeta = (state.pipelineStages || []).find((s) => String(s.key) === String(value));
-    const stageColor = stageMeta && stageMeta.color ? String(stageMeta.color).trim() : "";
-    const dot = el("span", {
-      className: "stage-dot",
-      "data-stage": value,
-      "data-stage-color": stageColor || undefined,
-      "aria-hidden": "true",
-    }, []);
-    if (stageColor) {
-      dot.style.background = stageColor;
-    }
-    const titleEl = el("h3", {
-      "data-stage-key": value,
-      title: "Двойной клик для переименования стадии",
-      ondblclick: () => promptRenameStage(value, label),
-    }, [label]);
-    const sep1 = el("span", { className: "col-sep", "aria-hidden": "true" }, [" · "]);
-    const count = el("span", { className: "meta col-count", "data-col-count": String(cards.length) }, [String(cards.length)]);
-    const sep2 = el("span", { className: "col-sep col-sep-sum", "aria-hidden": "true" }, [" · "]);
-    const activeCurrencies = [...new Set(
-      (cards.filter((item) => leadAmount(item) > 0).length ? cards.filter((item) => leadAmount(item) > 0) : cards)
-        .map((item) => String(item.currency || "USD").toUpperCase())
-    )];
-    const stageCurrency = activeCurrencies.length === 1 ? activeCurrencies[0] : "USD";
-    const sumEl = el("span", { className: "meta col-sum", "data-col-sum": String(stageSum) }, [formatMoney(stageSum, stageCurrency)]);
-    const colEl = el("section", {
-      className: "col",
-      "data-stage": value,
-      ondragover: (event) => {
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-        colEl.classList.add("is-drag-over");
-      },
-      ondragleave: (event) => {
-        if (!colEl.contains(event.relatedTarget)) {
-          colEl.classList.remove("is-drag-over");
-        }
-      },
-      ondrop: async (event) => {
-        event.preventDefault();
-        colEl.classList.remove("is-drag-over");
-        let rawId = "";
-        if (event.dataTransfer) {
-          try {
-            rawId = event.dataTransfer.getData("text/plain");
-          } catch (_err) { /* ignore */ }
-        }
-        const leadId = Number(rawId || state.draggedLeadId || 0);
-        state.draggedLeadId = null;
-        if (!leadId) return;
-        const targetLead = state.leads.find((l) => Number(l.id) === leadId) || state.leadCache[leadId];
-        if (targetLead && targetLead.status === value) return;
-        if (targetLead) {
-          targetLead.status = value;
-          if (state.leadCache[leadId]) state.leadCache[leadId].status = value;
-          if (state.cards[leadId]) state.cards[leadId].status = value;
-          renderBoard();
-          renderLeadTable();
-          if (state.selectedLeadId === leadId && state.cards[leadId]) {
-            paintCard(state.cards[leadId]);
-          }
-          renderSide();
-        }
-        await patchLead(leadId, { status: value });
-      },
-    }, [
-      el("header", {}, [dot, titleEl, sep1, count, sep2, sumEl]),
-      ...items,
-    ]);
-    board.append(colEl);
-  });
   updateFilterNote();
   updateWorkspaceStats();
-  if (typeof decorateBoardBulkCheckboxes === "function") decorateBoardBulkCheckboxes();
 }
 
 function reminderForm(lead) {
@@ -6908,20 +6590,15 @@ document.querySelector("#bot-login").addEventListener("click", async () => {
 
 function switchAuthTab(mode) {
   const isSession = mode === "session";
-  const isWhatsapp = mode === "whatsapp";
-  const isPhone = !isSession && !isWhatsapp;
+  const isPhone = !isSession;
   const btnPhone = document.querySelector("#auth-tab-btn-phone");
   const btnSession = document.querySelector("#auth-tab-btn-session");
-  const btnWhatsapp = document.querySelector("#auth-tab-btn-whatsapp");
   const panePhone = document.querySelector("#auth-pane-phone");
   const paneSession = document.querySelector("#auth-pane-session");
-  const paneWhatsapp = document.querySelector("#auth-pane-whatsapp");
   if (btnPhone) btnPhone.setAttribute("aria-selected", isPhone ? "true" : "false");
   if (btnSession) btnSession.setAttribute("aria-selected", isSession ? "true" : "false");
-  if (btnWhatsapp) btnWhatsapp.setAttribute("aria-selected", isWhatsapp ? "true" : "false");
   if (panePhone) panePhone.hidden = !isPhone;
   if (paneSession) paneSession.hidden = !isSession;
-  if (paneWhatsapp) paneWhatsapp.hidden = !isWhatsapp;
 }
 
 const authTabBtnPhone = document.querySelector("#auth-tab-btn-phone");
@@ -6934,209 +6611,7 @@ if (authTabBtnSession) {
   authTabBtnSession.addEventListener("click", () => switchAuthTab("session"));
 }
 
-const authTabBtnWhatsapp = document.querySelector("#auth-tab-btn-whatsapp");
-if (authTabBtnWhatsapp) {
-  authTabBtnWhatsapp.addEventListener("click", () => switchAuthTab("whatsapp"));
-}
-
-let waCurrentAccountId = null;
-let waCurrentPairingCode = "";
-let waPollTimer = null;
-let waAutoConfirming = false;
-
-function stopWaPoll() {
-  if (waPollTimer) {
-    window.clearInterval(waPollTimer);
-    waPollTimer = null;
-  }
-  waAutoConfirming = false;
-}
-
-function startWaPoll(accountId) {
-  stopWaPoll();
-  if (!accountId) return;
-  waPollTimer = window.setInterval(async () => {
-    try {
-      const accounts = await api("/api/accounts");
-      if (Array.isArray(accounts)) {
-        state.accounts = accounts;
-        const found = accounts.find((a) => Number(a.id) === Number(accountId));
-        if (!found) {
-          stopWaPoll();
-          return;
-        }
-        if (found.qr_code) {
-          const qrImage = document.querySelector("#wa-qr-image");
-          if (qrImage && qrImage.src !== found.qr_code) qrImage.src = found.qr_code;
-        }
-        if (found.pairing_code && found.pairing_code !== "QR-READY") {
-          waCurrentPairingCode = found.pairing_code;
-          const codeDisplay = document.querySelector("#wa-pairing-code-display");
-          if (codeDisplay) codeDisplay.textContent = found.pairing_code;
-        }
-        if (found.status === "pending_code" && found.pairing_code === "QR-READY" && !waAutoConfirming) {
-          waAutoConfirming = true;
-          try {
-            const confRes = await api(`/api/accounts/${accountId}/code`, {
-              method: "POST",
-              body: { code: "QR-READY", provider: "whatsapp" },
-            });
-            if (confRes && confRes.status === "connected") {
-              stopWaPoll();
-              const pairingBox = document.querySelector("#wa-pairing-box");
-              if (pairingBox) pairingBox.hidden = true;
-              await loadAccounts();
-              await loadInbox();
-              closeSheetPopup();
-              toast("Аккаунт WhatsApp подключён", "ok");
-              return;
-            }
-          } finally {
-            waAutoConfirming = false;
-          }
-        }
-        if (found.status === "connected") {
-          stopWaPoll();
-          const pairingBox = document.querySelector("#wa-pairing-box");
-          if (pairingBox) pairingBox.hidden = true;
-          renderAccounts();
-          await loadInbox();
-          closeSheetPopup();
-          toast("Аккаунт WhatsApp подключён", "ok");
-        }
-      }
-    } catch (_err) { /* фоновый опрос статуса QR */ }
-  }, 3000);
-}
-
-async function startWhatsappLogin(mode) {
-  showError(null);
-  const phoneInput = document.querySelector("#wa-phone-input");
-  const proxyInput = document.querySelector("#wa-proxy-input");
-  const scopeSelect = document.querySelector("#wa-scope-select");
-  const rawPhone = (phoneInput && phoneInput.value.trim()) || "";
-  if (mode === "code" && !rawPhone) {
-    toast("Укажите номер телефона WhatsApp", "error");
-    if (phoneInput) phoneInput.focus({ preventScroll: true });
-    return;
-  }
-  const phone = rawPhone;
-  const rawProxy = (proxyInput && proxyInput.value.trim()) || "";
-  const accessScope = (scopeSelect && scopeSelect.value) || "workspace";
-  const btn = mode === "qr" ? document.querySelector("#wa-qr-btn") : document.querySelector("#wa-code-btn");
-  if (btn) {
-    btn.disabled = true;
-    btn.setAttribute("aria-busy", "true");
-  }
-  try {
-    const payload = {
-      phone,
-      provider: "whatsapp",
-      auth_mode: mode,
-      access_scope: accessScope,
-    };
-    if (rawProxy) {
-      payload.proxy_url = rawProxy;
-    } else if (!(state.reauthAccountMaskedProxy && state.reauthAccountId)) {
-      payload.proxy_url = null;
-    }
-    const res = await api("/api/accounts/start", {
-      method: "POST",
-      body: payload,
-    });
-    waCurrentAccountId = res.id;
-    state.loginId = res.id;
-    if (res.status === "connected") {
-      stopWaPoll();
-      const pairingBox = document.querySelector("#wa-pairing-box");
-      if (pairingBox) pairingBox.hidden = true;
-      await loadAccounts();
-      await loadInbox();
-      closeSheetPopup();
-      toast("Аккаунт WhatsApp подключён", "ok");
-      return;
-    }
-    const pairingCode = res.pairing_code || "";
-    const qrSrc = res.qr_code || res.qr_svg || res.qr_url || "";
-    if (mode === "qr" && !qrSrc) {
-      throw new Error("Сервер не вернул реальный QR-код WhatsApp");
-    }
-    if (mode === "code" && !pairingCode) {
-      throw new Error("Сервер не вернул код сопряжения WhatsApp");
-    }
-    waCurrentPairingCode = pairingCode;
-    const pairingBox = document.querySelector("#wa-pairing-box");
-    const codePanel = document.querySelector("#wa-code-panel");
-    const qrPanel = document.querySelector("#wa-qr-panel");
-    const codeDisplay = document.querySelector("#wa-pairing-code-display");
-    const qrImage = document.querySelector("#wa-qr-image");
-    if (pairingBox) pairingBox.hidden = false;
-    if (codePanel) codePanel.hidden = !pairingCode;
-    if (qrPanel) qrPanel.hidden = !qrSrc;
-    if (codeDisplay) codeDisplay.textContent = pairingCode || "—";
-    if (qrImage) qrImage.src = qrSrc;
-    await loadAccounts();
-    startWaPoll(res.id);
-  } catch (error) {
-    showError(error);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.removeAttribute("aria-busy");
-    }
-  }
-}
-
-const waCodeBtn = document.querySelector("#wa-code-btn");
-if (waCodeBtn) {
-  waCodeBtn.addEventListener("click", () => startWhatsappLogin("code"));
-}
-
-const waQrBtn = document.querySelector("#wa-qr-btn");
-if (waQrBtn) {
-  waQrBtn.addEventListener("click", () => startWhatsappLogin("qr"));
-}
-
-const waLoginForm = document.querySelector("#wa-login-form");
-if (waLoginForm) {
-  waLoginForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    startWhatsappLogin("code");
-  });
-}
-
-const waConfirmBtn = document.querySelector("#wa-confirm-btn");
-if (waConfirmBtn) {
-  waConfirmBtn.addEventListener("click", async () => {
-    const targetId = waCurrentAccountId || state.loginId;
-    if (!targetId) {
-      toast("Сначала запросите код или QR-код", "error");
-      return;
-    }
-    waConfirmBtn.disabled = true;
-    waConfirmBtn.setAttribute("aria-busy", "true");
-    try {
-      await api(`/api/accounts/${targetId}/code`, {
-        method: "POST",
-        body: {
-          code: waCurrentPairingCode || "qr",
-          provider: "whatsapp",
-        },
-      });
-      const pairingBox = document.querySelector("#wa-pairing-box");
-      if (pairingBox) pairingBox.hidden = true;
-      await loadAccounts();
-      await loadInbox();
-      closeSheetPopup();
-      toast("Аккаунт WhatsApp подключён", "ok");
-    } catch (error) {
-      showError(error);
-    } finally {
-      waConfirmBtn.disabled = false;
-      waConfirmBtn.removeAttribute("aria-busy");
-    }
-  });
-}
+function stopWaPoll() {}
 
 const openSessionImportPopupBtn = document.querySelector("#open-session-import-popup");
 if (openSessionImportPopupBtn) {
@@ -7344,7 +6819,7 @@ bindBusy(document.querySelector("#password-form"), async (event) => {
   await loadInbox();
 });
 
-document.querySelector("#tg-account").addEventListener("change", (event) => {
+document.querySelector("#tg-account")?.addEventListener("change", (event) => {
   if (isInboxV2Active()) return;
   state.dialogQuery = "";
   const val = event.target.value;
@@ -7361,7 +6836,7 @@ document.querySelector("#tg-account").addEventListener("change", (event) => {
 
 let crmSearchDebounceTimer = 0;
 
-document.querySelector("#search-mode").addEventListener("click", (event) => {
+document.querySelector("#search-mode")?.addEventListener("click", (event) => {
   if (isInboxV2Active()) return;
   const button = event.target.closest("button");
   if (!button) return;
@@ -7381,7 +6856,7 @@ document.querySelector("#search-mode").addEventListener("click", (event) => {
   document.querySelectorAll(".tg-only").forEach((item) => { item.hidden = !telegram; });
 });
 
-document.querySelector("#q").addEventListener("input", (event) => {
+document.querySelector("#q")?.addEventListener("input", (event) => {
   if (isInboxV2Active()) return;
   const val = String(event.target.value || "");
   document.querySelector("#search-form").dataset.typing = val ? "true" : "false";
@@ -7403,7 +6878,7 @@ document.querySelector("#q").addEventListener("input", (event) => {
   }
 });
 
-document.querySelector("#search-form").addEventListener("submit", async (event) => {
+document.querySelector("#search-form")?.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (isInboxV2Active()) return;
   window.clearTimeout(crmSearchDebounceTimer);
@@ -7438,7 +6913,7 @@ document.querySelector("#search-form").addEventListener("submit", async (event) 
   }
 });
 
-document.querySelector(".chips").addEventListener("click", async (event) => {
+document.querySelector(".chips")?.addEventListener("click", async (event) => {
   if (isInboxV2Active()) return;
   const button = event.target.closest("[data-chip]");
   if (!button) return;
@@ -8567,7 +8042,7 @@ if (toLeadsBtn) {
   }
 
   let sending = false;
-  document.querySelector("#reply-form").addEventListener("submit", async (event) => {
+  document.querySelector("#reply-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (isInboxV2Active()) return;
     const error = document.querySelector("#thread-error");
@@ -8669,7 +8144,7 @@ if (toLeadsBtn) {
   });
 }
 
-document.querySelector("#mark-unread").addEventListener("click", async () => {
+document.querySelector("#mark-unread")?.addEventListener("click", async () => {
   if (isInboxV2Active()) return;
   const error = document.querySelector("#thread-error");
   const dialog = state.selectedDialog;
@@ -9345,176 +8820,6 @@ if (addFromLeadsBtn) {
   });
 }
 
-/* Tools: Phone Converter & Group Parser */
-const toolPhonesSampleBtn = document.querySelector("#tool-phones-sample-btn");
-if (toolPhonesSampleBtn) {
-  toolPhonesSampleBtn.addEventListener("click", () => {
-    const area = document.querySelector("#tool-phones-input");
-    if (area) {
-      area.value = "+79991112233\n+79992223344\n+79994445566\n+79165001020";
-    }
-    toast("Подставлены тестовые номера для проверки в Telegram", "ok");
-  });
-}
-
-const toolPhonesSubmitBtn = document.querySelector("#tool-phones-submit-btn");
-if (toolPhonesSubmitBtn) {
-  toolPhonesSubmitBtn.addEventListener("click", async () => {
-    const area = document.querySelector("#tool-phones-input");
-    const raw = (area && area.value.trim()) || "";
-    if (!raw) {
-      toast("Введите хотя бы один номер телефона", "error");
-      if (area) area.focus();
-      return;
-    }
-    const createLeadsBox = document.querySelector("#tool-phones-create-leads")
-      || document.querySelector("#tool-phones-add-crm");
-    const addToCrm = createLeadsBox ? Boolean(createLeadsBox.checked) : true;
-    const accountId = Number(document.querySelector("#tool-phones-account")?.value) || null;
-    const campaignId = Number(document.querySelector("#tool-phones-campaign")?.value) || null;
-    const phones = raw.split(/[\r\n,;]+/).map((p) => p.trim()).filter(Boolean);
-    toolPhonesSubmitBtn.disabled = true;
-    toolPhonesSubmitBtn.setAttribute("aria-busy", "true");
-    try {
-      const res = await api("/api/tools/phone-converter", {
-        method: "POST",
-        body: {
-          phones,
-          phones_text: raw,
-          add_to_leads: addToCrm,
-          account_id: accountId,
-          campaign_id: campaignId,
-        },
-      });
-      const rows = Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []);
-      const list = document.querySelector("#tool-phones-results");
-      const summary = document.querySelector("#tool-phones-count-badge") || document.querySelector("#tool-phones-summary");
-      const foundCount = rows.filter((r) => r.found !== false).length;
-      if (summary) summary.textContent = `${foundCount} найдено`;
-      if (list) {
-        list.replaceChildren(...rows.map((item) => el("div", { className: "tool-result-item" }, [
-          el("div", { className: "tool-result-main" }, [
-            el("strong", {}, [item.name || "Контакт Telegram"]),
-            el("span", { className: "hint" }, [
-              `${item.phone || ""} · ${item.username ? `@${String(item.username).replace(/^@/, "")}` : "скрыт"}`,
-            ]),
-          ]),
-          el("div", { className: "row" }, [
-            el("span", { className: `badge ${item.found === false ? "b-cold" : "b-ok"}` }, [
-              item.found === false ? "Не найден" : "В Telegram",
-            ]),
-            item.found !== false ? el("button", {
-              type: "button",
-              className: "btn ghost sm",
-              onclick: () => openChat({
-                id: item.lead_id || null,
-                telegram_user_id: item.telegram_user_id || null,
-                username: item.username || "",
-                name: item.name || item.phone || "Контакт",
-                phone: item.phone || "",
-              }),
-            }, ["Открыть чат"]) : null,
-          ].filter(Boolean)),
-        ])));
-      }
-      if (addToCrm) {
-        await loadLeads(state.leadQuery, state.selectedLeadId);
-      }
-      if (campaignId) {
-        await loadCampaigns();
-      }
-      toast(`Проверено номеров: ${rows.length}`, "ok");
-    } catch (err) {
-      toast(err.message || "Ошибка конвертера номеров", "err");
-    } finally {
-      toolPhonesSubmitBtn.disabled = false;
-      toolPhonesSubmitBtn.removeAttribute("aria-busy");
-    }
-  });
-}
-
-document.querySelectorAll(".parser-preset-chip").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    const input = document.querySelector("#tool-parser-link") || document.querySelector("#tool-parser-source");
-    if (input) input.value = chip.dataset.groupPreset || chip.dataset.parserPreset || "";
-  });
-});
-
-const toolParserSubmitBtn = document.querySelector("#tool-parser-submit-btn");
-if (toolParserSubmitBtn) {
-  toolParserSubmitBtn.addEventListener("click", async () => {
-    const sourceInput = document.querySelector("#tool-parser-link") || document.querySelector("#tool-parser-source");
-    const source = (sourceInput && sourceInput.value.trim()) || "";
-    if (!source) {
-      toast("Укажите ссылку или @username группы для парсинга", "error");
-      if (sourceInput) sourceInput.focus();
-      return;
-    }
-    const limit = Number(document.querySelector("#tool-parser-limit")?.value) || 50;
-    const createLeadsBox = document.querySelector("#tool-parser-create-leads")
-      || document.querySelector("#tool-parser-add-crm");
-    const addToCrm = createLeadsBox ? Boolean(createLeadsBox.checked) : true;
-    const accountId = Number(document.querySelector("#tool-parser-account")?.value) || null;
-    const campaignId = Number(document.querySelector("#tool-parser-campaign")?.value) || null;
-    toolParserSubmitBtn.disabled = true;
-    toolParserSubmitBtn.setAttribute("aria-busy", "true");
-    try {
-      const res = await api("/api/tools/group-parser", {
-        method: "POST",
-        body: {
-          group_link: source,
-          source,
-          limit,
-          add_to_leads: addToCrm,
-          account_id: accountId,
-          campaign_id: campaignId,
-        },
-      });
-      const rows = Array.isArray(res?.participants)
-        ? res.participants
-        : (Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []));
-      const list = document.querySelector("#tool-parser-results");
-      const summary = document.querySelector("#tool-parser-count-badge") || document.querySelector("#tool-parser-summary");
-      if (summary) summary.textContent = `${rows.length} участников`;
-      if (list) {
-        list.replaceChildren(...rows.map((member) => el("div", { className: "tool-result-item" }, [
-          el("div", { className: "tool-result-main" }, [
-            el("strong", {}, [member.name || "Участник"]),
-            el("span", { className: "hint" }, [
-              `${member.username ? `@${String(member.username).replace(/^@/, "")}` : "без ника"}${member.bio ? ` · ${member.bio}` : ""}`,
-            ]),
-          ]),
-          el("div", { className: "row" }, [
-            el("span", { className: "badge b-talk" }, [member.group_title || source]),
-            el("button", {
-              type: "button",
-              className: "btn ghost sm",
-              onclick: () => openChat({
-                id: member.lead_id || null,
-                telegram_user_id: member.telegram_user_id || null,
-                username: member.username || "",
-                name: member.name || "Участник",
-              }),
-            }, ["Открыть чат"]),
-          ]),
-        ])));
-      }
-      if (addToCrm) {
-        await loadLeads(state.leadQuery, state.selectedLeadId);
-      }
-      if (campaignId) {
-        await loadCampaigns();
-      }
-      toast(`Спарсено участников из ${source}: ${rows.length}`, "ok");
-    } catch (err) {
-      toast(err.message || "Ошибка парсера групп", "err");
-    } finally {
-      toolParserSubmitBtn.disabled = false;
-      toolParserSubmitBtn.removeAttribute("aria-busy");
-    }
-  });
-}
-
 /* CRM Properties & AI Agent */
 const SYSTEM_CRM_FIELDS = [
   { name: "Компания", type: "text", place: "Карточка лида · Таблица Лиды · Канбан" },
@@ -9735,777 +9040,12 @@ function renderAnalytics(data) {
   hydrateLeadsTopKpis(summary, state.accounts);
   if (window.__ANALYTICS_V7_ACTIVE__) {
     window.dispatchEvent(new CustomEvent("softugc:analytics-updated"));
-    return;
-  }
-
-  const convStrip = document.querySelector("#pipeline-conversion-strip");
-  if (convStrip) {
-    convStrip.replaceChildren();
-    const conversions = Array.isArray(funnel.conversions) ? funnel.conversions : [];
-    conversions.forEach((step) => {
-      convStrip.append(el("span", { className: "conversion-pill" }, [
-        el("span", { className: "conversion-label" }, [step.label || `${step.from_stage} → ${step.to_stage}`]),
-        el("strong", { className: "conversion-rate" }, [`${step.rate_pct ?? 0}%`]),
-      ]));
-    });
-  }
-
-  // 3. Dedicated #analytics section
-  setText("#analytics-funnel-badge", `${funnel.total_leads || 0} сделок · ${totalVal}`);
-  setText("#analytics-funnel-pipeline", pipelineVal);
-  setText("#analytics-funnel-won", wonVal);
-  setText("#analytics-funnel-win-rate", winRate);
-  setText("#analytics-funnel-closed-rate", closedWinRate);
-
-  const stagesHost = document.querySelector("#analytics-stages-list");
-  if (stagesHost) {
-    stagesHost.replaceChildren();
-    const stages = Array.isArray(funnel.stages) ? funnel.stages : [];
-    const maxAmount = Math.max(1, ...stages.map((s) => Number(s.amount) || 0));
-    stages.forEach((stage) => {
-      const barPct = stage.amount > 0
-        ? Math.min(100, Math.max(6, Math.round((stage.amount / maxAmount) * 100)))
-        : (stage.count > 0 ? Math.min(100, Math.max(6, Math.round(stage.share_pct || 10))) : 0);
-      stagesHost.append(el("div", {
-        className: "analytics-stage-row",
-        "data-analytics-stage": stage.key,
-      }, [
-        el("div", { className: "analytics-stage-head" }, [
-          el("span", { className: "analytics-stage-title" }, [
-            el("span", { className: "stage-dot", "data-stage": stage.key, "aria-hidden": "true" }, []),
-            el("strong", {}, [stage.label || stage.key]),
-            el("span", { className: "hint" }, [`${stage.count || 0} шт. (${stage.share_pct || 0}%)`]),
-          ]),
-          el("strong", { className: "analytics-stage-amount" }, [formatMoneyUsd(stage.amount || 0)]),
-        ]),
-        el("div", { className: "analytics-bar-track", "aria-hidden": "true" }, [
-          el("span", {
-            className: `analytics-bar-fill stage-${stage.key}`,
-            style: `width: ${barPct}%`,
-          }, []),
-        ]),
-      ]));
-    });
-  }
-
-  const convListHost = document.querySelector("#analytics-conversions-list");
-  if (convListHost) {
-    convListHost.replaceChildren();
-    (funnel.conversions || []).forEach((c) => {
-      convListHost.append(el("div", { className: "analytics-conv-item" }, [
-        el("span", {}, [c.label || `${c.from_stage} → ${c.to_stage}`]),
-        el("span", { className: "row" }, [
-          el("span", { className: "hint" }, [`${c.to_count || 0} из ${c.from_count || 0}`]),
-          el("span", { className: "badge b-talk" }, [`${c.rate_pct ?? 0}%`]),
-        ]),
-      ]));
-    });
-  }
-
-  // Outreach card
-  setText("#analytics-outreach-badge", `Reply Rate: ${replyRate}`);
-  setText("#analytics-outreach-total", String(outreach.total_recipients || 0));
-  setText("#analytics-outreach-sent", String(outreach.sent || 0));
-  setText("#analytics-outreach-replied", String(outreach.replied || 0));
-  setText("#analytics-outreach-reply-rate", replyRate);
-
-  const campHost = document.querySelector("#analytics-campaigns-list");
-  if (campHost) {
-    campHost.replaceChildren();
-    const camps = Array.isArray(outreach.campaigns) ? outreach.campaigns : [];
-    if (!camps.length) {
-      campHost.append(el("p", { className: "hint empty-state" }, ["Нет кампаний рассылки"]));
-    } else {
-      camps.forEach((camp) => {
-        const [stLabel, stBadge] = CAMPAIGN_STATUS_LABEL[camp.status] || [camp.status, "b-new"];
-        campHost.append(el("div", {
-          className: "analytics-item-row",
-          "data-analytics-campaign": String(camp.id),
-        }, [
-          el("div", { className: "analytics-item-main" }, [
-            el("div", { className: "row" }, [
-              el("strong", {}, [camp.name]),
-              el("span", { className: `badge ${stBadge}` }, [stLabel]),
-            ]),
-            el("span", { className: "hint" }, [
-              `Получателей: ${camp.total_recipients} · Отправлено: ${camp.sent} · В очереди (новые): ${camp.pending} · Ждут фоллоу-ап (шаг 2–3): ${camp.in_progress || 0} · Ответили: ${camp.replied}`,
-            ]),
-          ]),
-          el("div", { className: "analytics-item-right" }, [
-            el("span", { className: "badge b-won" }, [`Reply ${camp.reply_rate_pct}%`]),
-          ]),
-        ]));
-      });
-    }
-  }
-
-  // Accounts card
-  setText("#analytics-accounts-badge", `Пул: ${accounts.sent_today || 0} / ${accounts.daily_limit || 0}`);
-  setText("#analytics-accounts-pool", `${accounts.sent_today || 0} / ${accounts.daily_limit || 0}`);
-  setText("#analytics-accounts-util", `${accounts.utilization_pct || 0}%`);
-  setText("#analytics-accounts-dialogs", String(accounts.total_dialogs || 0));
-  setText("#analytics-accounts-replies", String(accounts.total_replies || 0));
-
-  const healthHost = document.querySelector("#analytics-health-summary");
-  if (healthHost) {
-    healthHost.replaceChildren();
-    const bh = accounts.by_health || {};
-    const healthEntries = [
-      ["active", "Активны", "b-ok"],
-      ["offline", "Офлайн", "b-off"],
-      ["unauthorized", "Не авторизован", "b-bad"],
-      ["banned", "Бан", "b-bad"],
-      ["frozen", "Заморожен", "b-bad"],
-    ];
-    healthEntries.forEach(([key, label, cls]) => {
-      const cnt = Number(bh[key] || 0);
-      if (cnt > 0 || key === "active" || key === "offline") {
-        healthHost.append(el("span", { className: `badge ${cls}` }, [`${label}: ${cnt}`]));
-      }
-    });
-  }
-
-  const accHost = document.querySelector("#analytics-accounts-list");
-  if (accHost) {
-    accHost.replaceChildren();
-    const items = Array.isArray(accounts.items) ? accounts.items : [];
-    if (!items.length) {
-      accHost.append(el("p", { className: "hint empty-state" }, ["Нет подключённых аккаунтов"]));
-    } else {
-      items.forEach((acc) => {
-        const [hLabel, hBadge] = ACCOUNT_HEALTH[acc.health] || [acc.health || "активен", "b-ok"];
-        accHost.append(el("div", {
-          className: "analytics-item-row",
-          "data-analytics-account": String(acc.id),
-        }, [
-          el("div", { className: "analytics-item-main" }, [
-            el("div", { className: "row" }, [
-              channelBadgeEl(acc.provider),
-              el("strong", {}, [acc.name || acc.phone || `Аккаунт #${acc.id}`]),
-              el("span", { className: `badge ${hBadge}` }, [hLabel]),
-            ]),
-            el("span", { className: "hint" }, [
-              `Пул сегодня: ${acc.sent_today} / ${acc.daily_limit} (${acc.utilization_pct}%) · Диалогов: ${acc.dialogs_count} · Ответов: ${acc.replies_count}`,
-            ]),
-          ]),
-          el("div", { className: "analytics-item-right" }, [
-            el("span", { className: "badge b-talk" }, [`Reply ${acc.reply_rate_pct}%`]),
-          ]),
-        ]));
-      });
-    }
-  }
-  if (typeof renderAnalyticsCharts === "function") {
-    renderAnalyticsCharts(summary);
-  }
-  if (typeof renderStatsExecutiveBlocks === "function") {
-    renderStatsExecutiveBlocks(summary);
-  }
-  if (typeof renderDeepOutreachAnalytics === "function") {
-    renderDeepOutreachAnalytics(summary);
   }
 }
 
-function renderStatsExecutiveBlocks(summary) {
-  const s = summary || {};
-  const outreach = s.outreach || {};
-  const accounts = s.accounts || {};
-  const funnel = s.funnel || {};
-  const deep = (s.deep_outreach && s.deep_outreach.summary) || {};
+function renderStatsExecutiveBlocks() {}
 
-  const kpiStrip = document.querySelector("#stats-kpi-strip");
-  if (kpiStrip) {
-    const healthyAccs = Number(accounts.healthy_accounts ?? accounts.connected_accounts ?? 0);
-    const totalAccs = Number(accounts.total_accounts ?? 0);
-    const droppedCnt = Number(accounts.dropped_accounts_count ?? (accounts.dropped_accounts || []).length);
-    const sentToday = Number(accounts.healthy_sent_today ?? accounts.sent_today ?? 0);
-    const dailyLim = Number(accounts.daily_limit ?? 0);
-    const waitTotal = Number(deep.waiting_our_answer ?? 0);
-    const waitDropped = Number(deep.waiting_on_dropped_accounts ?? 0);
-
-    const kpiCard = (label, val, sub, extraCls = "") => el("div", { className: "pipeline-kpi-card" }, [
-      el("span", { className: "pipeline-kpi-label" }, [label]),
-      el("strong", { className: `pipeline-kpi-value ${extraCls}`.trim() }, [val]),
-      el("span", { className: "hint" }, [sub]),
-    ]);
-
-    kpiStrip.replaceChildren(
-      kpiCard(
-        "Активные рассылки",
-        String(outreach.running_campaigns || 0),
-        `Сегодня отправлено: ${outreach.sent_today_total || 0} · В очереди: ${outreach.pending_running_total ?? deep.pending_queue ?? 0}`,
-      ),
-      kpiCard(
-        "Отправлено / Прочитано",
-        `${outreach.sent || 0} / ${outreach.read ?? deep.read ?? 0}`,
-        `Open Rate: ${outreach.open_rate_pct ?? deep.open_rate_pct ?? 0}%`,
-      ),
-      kpiCard(
-        "Ответили (Reply %)",
-        `${outreach.replied || 0} (${outreach.reply_rate_pct || 0}%)`,
-        `${deep.reply_of_read_pct || 0}% от прочитавших`,
-        "is-won",
-      ),
-      kpiCard(
-        "Живые ждут ответа",
-        String(waitTotal),
-        waitDropped > 0 ? `⚠️ Из них ${waitDropped} на отвалившихся аккаунтах` : "Все на активных аккаунтах",
-      ),
-      kpiCard(
-        "Аккаунты и отвалы",
-        `${healthyAccs} / ${totalAccs} живых`,
-        droppedCnt > 0
-          ? `⚠️ Отвалились: ${droppedCnt} · Лимит: ${sentToday}/${dailyLim}`
-          : `Все в строю · Сегодня: ${sentToday}/${dailyLim}`,
-      ),
-      kpiCard(
-        "Воронка CRM",
-        formatMoneyUsd(funnel.pipeline_value || 0),
-        `Выиграно: ${formatMoneyUsd(funnel.won_value || 0)}`,
-        "is-won",
-      ),
-    );
-  }
-
-  const campsHost = document.querySelector("#stats-campaigns-grid");
-  if (campsHost) {
-    const camps = Array.isArray(outreach.campaigns) ? outreach.campaigns : [];
-    const activeCount = camps.filter((c) => c.status === "running").length;
-    const head = el("div", { className: "subcard-head" }, [
-      el("div", { className: "pipeline-title-row" }, [
-        el("h3", {}, ["Запущенные и активные рассылки"]),
-        el("span", { className: "badge b-talk" }, [`Запущено сейчас: ${activeCount} из ${camps.length}`]),
-      ]),
-    ]);
-
-    if (!camps.length) {
-      campsHost.replaceChildren(head, el("p", { className: "hint empty-state" }, ["Рассылок пока нет"]));
-    } else {
-      const grid = el("div", { className: "stats-campaigns-grid" }, camps.map((camp) => {
-        const [stLabel, stBadge] = CAMPAIGN_STATUS_LABEL[camp.status] || [camp.status, "b-new"];
-        const total = Number(camp.total_recipients || 0);
-        const sent = Number(camp.sent || 0);
-        const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
-        const stepSummary = Array.isArray(camp.steps_breakdown) && camp.steps_breakdown.length
-          ? camp.steps_breakdown.map((sb) => `Шаг ${sb.step}: ${sb.sent} отпр / ${sb.read} проч / ${sb.replied} отв`).join(" · ")
-          : "";
-        const accPills = Array.isArray(camp.assigned_accounts) && camp.assigned_accounts.length
-          ? camp.assigned_accounts.map((a) => el("span", {
-            className: `badge ${a.is_dropped ? "b-bad" : "b-ok"}`,
-          }, [a.is_dropped ? `⚠️ ${a.handle} (${a.health})` : a.handle]))
-          : [];
-        return el("div", {
-          className: `stats-campaign-card${camp.status === "running" ? " is-running" : ""}`,
-          "data-stats-campaign-id": String(camp.id),
-        }, [
-          el("div", { className: "subcard-head" }, [
-            el("div", { className: "row" }, [
-              channelBadgeEl(camp.provider || "telegram"),
-              el("strong", {}, [camp.name]),
-            ]),
-            el("span", { className: `badge ${stBadge}` }, [stLabel]),
-          ]),
-          el("div", { className: "campaign-cell-progress-wrap" }, [
-            el("div", { className: "campaign-cell-progress-meta" }, [
-              el("span", {}, [`Отправлено ${sent} из ${total} · сегодня +${camp.sent_today || 0}`]),
-              el("strong", {}, [`${pct}%`]),
-            ]),
-            el("div", { className: "campaign-cell-progress" }, [
-              el("span", { className: "campaign-cell-progress-fill", style: `width: ${pct}%` }),
-            ]),
-          ]),
-          el("div", { className: "stats-campaign-metrics" }, [
-            el("div", { className: "stats-campaign-metric" }, [
-              el("span", { className: "hint" }, ["Прочитано"]),
-              el("strong", {}, [`${camp.read || 0} (${camp.open_rate_pct || 0}%)`]),
-            ]),
-            el("div", { className: "stats-campaign-metric" }, [
-              el("span", { className: "hint" }, ["Ответили"]),
-              el("strong", { className: "is-won" }, [`${camp.replied || 0} (${camp.reply_rate_pct || 0}%)`]),
-            ]),
-            el("div", { className: "stats-campaign-metric" }, [
-              el("span", { className: "hint" }, ["В очереди / Ошибки"]),
-              el("strong", {}, [`${camp.pending || 0} / ${camp.failed || 0}`]),
-            ]),
-          ]),
-          accPills.length ? el("div", { className: "row" }, accPills) : null,
-          stepSummary ? el("p", { className: "hint" }, [stepSummary]) : null,
-        ].filter(Boolean));
-      }));
-      campsHost.replaceChildren(head, grid);
-    }
-  }
-
-  const accHealthHost = document.querySelector("#stats-accounts-health");
-  if (accHealthHost) {
-    const dropped = Array.isArray(accounts.dropped_accounts) ? accounts.dropped_accounts : [];
-    const items = Array.isArray(accounts.items) ? accounts.items : [];
-    const healthyItems = items.filter((a) => !a.is_dropped);
-
-    const droppedBox = dropped.length
-      ? el("div", { className: "stats-dropped-alert" }, [
-        el("div", { className: "subcard-head" }, [
-          el("strong", {}, [`⚠️ Отвалились аккаунты (${dropped.length})`]),
-          el("button", {
-            type: "button",
-            className: "btn secondary sm",
-            onclick: () => openAccountsModal({ openAuth: true, accountId: dropped[0]?.id, reauth: true }),
-          }, ["Переподключить →"]),
-        ]),
-        ...dropped.map((acc) => el("div", {
-          className: "stats-dropped-row",
-          "data-dropped-account-id": String(acc.id),
-        }, [
-          el("div", { className: "stack" }, [
-            el("div", { className: "row" }, [
-              channelBadgeEl(acc.provider),
-              el("strong", {}, [acc.handle || acc.name || acc.phone]),
-              acc.phone ? el("span", { className: "hint" }, [acc.phone]) : null,
-              el("span", { className: "badge b-bad" }, [acc.health || acc.status]),
-              acc.waiting_our_answer > 0
-                ? el("span", { className: "badge b-wait" }, [`🔥 Ждут ответа: ${acc.waiting_our_answer}`])
-                : null,
-            ].filter(Boolean)),
-            el("span", { className: "hint" }, [
-              `${acc.last_error || "Требуется повторная авторизация"}${acc.dropped_at ? ` · с ${formatDue(acc.dropped_at)}` : ""}`,
-            ]),
-          ]),
-          el("div", { className: "row" }, [
-            el("span", { className: "hint" }, [`Отправлено: ${acc.campaign_sent_count || 0} · Ответов: ${acc.campaign_replied_count || 0}`]),
-            el("button", {
-              type: "button",
-              className: "btn secondary sm",
-              "data-stats-reauth-id": String(acc.id),
-              onclick: () => openAccountsModal({ openAuth: true, accountId: acc.id, reauth: true }),
-            }, ["Переподключить"]),
-          ]),
-        ])),
-      ])
-      : el("div", { className: "row" }, [
-        el("span", { className: "badge b-ok" }, ["✅ Все подключённые аккаунты в строю"]),
-      ]);
-
-    const activeHead = el("div", { className: "subcard-head" }, [
-      el("h3", {}, ["Здоровый пул отправителей"]),
-      el("span", { className: "badge b-ok" }, [
-        `Активных: ${healthyItems.length} · Сегодня: ${accounts.healthy_sent_today ?? accounts.sent_today ?? 0} / ${accounts.daily_limit || 0} (${accounts.utilization_pct || 0}%)`,
-      ]),
-    ]);
-
-    const activeRows = healthyItems.length
-      ? el("div", { className: "table-wrap" }, [
-        el("table", {}, [
-          el("thead", {}, [
-            el("tr", {}, [
-              el("th", {}, ["Аккаунт"]),
-              el("th", { className: "num" }, ["Сегодня / Лимит"]),
-              el("th", { className: "num" }, ["Рассылка отпр."]),
-              el("th", { className: "num" }, ["Ответы (Reply %)"]),
-              el("th", { className: "num" }, ["Ждут ответа"]),
-            ]),
-          ]),
-          el("tbody", {}, healthyItems.map((acc) => el("tr", {}, [
-            el("td", {}, [
-              el("div", { className: "row" }, [
-                channelBadgeEl(acc.provider),
-                el("strong", {}, [acc.handle || acc.name]),
-              ]),
-            ]),
-            el("td", { className: "num" }, [`${acc.sent_today} / ${acc.daily_limit}`]),
-            el("td", { className: "num" }, [String(acc.campaign_sent_count || 0)]),
-            el("td", { className: "num" }, [
-              `${acc.campaign_replied_count || 0} (${Number(acc.campaign_sent_count || 0) > 0 ? (acc.reply_rate_pct || 0) : 0}%)`,
-            ]),
-            el("td", { className: "num" }, [String(acc.waiting_our_answer || 0)]),
-          ]))),
-        ]),
-      ])
-      : el("p", { className: "hint empty-state" }, ["Нет активных аккаунтов в пуле"]);
-
-    accHealthHost.replaceChildren(activeHead, droppedBox, activeRows);
-  }
-}
-
-function buildDeepOutreachNode(deepData, hostPrefix) {
-  const s = deepData.summary || {};
-  const steps = Array.isArray(deepData.steps_breakdown) ? deepData.steps_breakdown : [];
-  const hooks = Array.isArray(deepData.hooks_breakdown) ? deepData.hooks_breakdown : [];
-  const cats = Array.isArray(deepData.categories_breakdown) ? deepData.categories_breakdown : [];
-  const niches = Array.isArray(deepData.niches_breakdown) ? deepData.niches_breakdown : [];
-  const waitingItems = Array.isArray(deepData.waiting_items) ? deepData.waiting_items : [];
-  const stalledItems = Array.isArray(deepData.stalled_items) ? deepData.stalled_items : [];
-  const positiveItems = Array.isArray(deepData.positive_items) ? deepData.positive_items : [];
-
-  if (s.waiting_our_answer != null) {
-    state.canonicalWaitingCount = Number(s.waiting_our_answer);
-  }
-  syncQuickWaitingCount(s.waiting_our_answer || 0);
-
-  // 1. Summary KPI Card (strictly SSOT from API, zero hardcoded figures)
-  const kpiCard = el("div", { className: "surface-subcard stack" }, [
-    el("div", { className: "subcard-head" }, [
-      el("div", { className: "pipeline-title-row" }, [
-        el("h3", {}, [`Сводка аутрич-воронки (${s.total_base || 0} получателей в базе)`]),
-        el("span", { className: "badge b-wait" }, [`🔥 Ждут нашего ответа: ${s.waiting_our_answer || 0} (Позитив: ${s.waiting_positive || 0})`]),
-        el("span", { className: "badge b-won" }, [`Позитив: ${s.positive_count || 0} (${s.positive_pct || 0}%)`]),
-      ]),
-      el("div", { className: "row" }, [
-        el("button", {
-          type: "button",
-          className: "btn primary sm",
-          onclick: () => {
-            const fupSel = document.querySelector("#followup-filter");
-            const stgSel = document.querySelector("#stage-filter");
-            if (fupSel) fupSel.value = "waiting_our_answer";
-            if (stgSel) stgSel.value = "";
-            state.leadsSubView = "kanban";
-            activateSheet("leads");
-            renderBoard();
-            renderLeadTable();
-          },
-        }, [`Открыть ${s.waiting_our_answer || 0} ждущих ответа на доске Лидов →`]),
-      ]),
-    ]),
-    el("div", { className: "analytics-mini-kpis" }, [
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, [`Отправлено (из ${s.total_base || 0})`]),
-        el("strong", {}, [`${s.contacted || 0}`]),
-        el("span", { className: "hint" }, [`В очереди активных: ${s.pending_queue || 0}`]),
-      ]),
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, ["Прочитали (2 галочки)"]),
-        el("strong", {}, [`${s.read || 0} (${s.open_rate_pct || 0}%)`]),
-        el("span", { className: "hint" }, [`Не прочитано: ${s.unseen_total || 0}`]),
-      ]),
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, ["Ответили всего"]),
-        el("strong", { className: "is-won" }, [`${s.replied || 0} (${s.reply_rate_pct || 0}%)`]),
-        el("span", { className: "hint" }, [`${s.reply_of_read_pct || 0}% от прочитавших`]),
-      ]),
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, ["Конструктив (+ и ?)"]),
-        el("strong", { className: "is-won" }, [`${s.constructive_count || 0} (${s.constructive_pct || 0}%)`]),
-        el("span", { className: "hint" }, [`Позитив: ${s.positive_count || 0} · Вопрос: ${s.question_count || 0}`]),
-      ]),
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, ["🔥 Ждут нашего ответа"]),
-        el("strong", { style: "color: #fbbf24;" }, [`${s.waiting_our_answer || 0}`]),
-        el("span", { className: "hint" }, [`На живых акк.: ${s.waiting_on_healthy_accounts ?? (s.waiting_our_answer || 0)} · На отвал.: ${s.waiting_on_dropped_accounts ?? 0}`]),
-      ]),
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, ["В цепочке (ждут фоллоу-ап)"]),
-        el("strong", {}, [`${s.in_progress_followup || 0}`]),
-        el("span", { className: "hint" }, [`Ошибки отправки: ${s.failed_total || 0}`]),
-      ]),
-      el("div", { className: "analytics-mini-kpi" }, [
-        el("span", { className: "hint" }, ["Отказы / Написать позже"]),
-        el("strong", {}, [`${s.refusal_count || 0} / ${s.defer_count || 0}`]),
-        el("span", { className: "hint" }, [`Доля отказов: ${s.contacted > 0 ? Math.round(((s.refusal_count || 0) / s.contacted) * 1000) / 10 : 0}%`]),
-      ]),
-    ]),
-  ]);
-
-  // 2. Steps & Messages Card
-  const stepsTableRows = steps.map((st) => el("tr", {}, [
-    el("td", {}, [
-      el("strong", {}, [st.title]),
-      el("div", { className: "hint" }, [`Задержка: ${st.delay_label}`]),
-    ]),
-    el("td", { className: "num" }, [String(st.reached)]),
-    el("td", { className: "num" }, [String(st.read)]),
-    el("td", { className: "num" }, [
-      el("strong", {}, [`${st.replied} (${st.reply_rate_pct}%)`]),
-    ]),
-    el("td", { className: "num" }, [
-      el("span", { className: "badge b-won" }, [`+${st.positive} (${st.positive_of_reached_pct}% охв. / ${st.positive_of_replied_pct}% отв.)`]),
-    ]),
-    el("td", { className: "num" }, [`${st.constructive} (${st.constructive_pct}%)`]),
-    el("td", {}, [
-      el("div", { className: "hint", style: "max-width: 440px; white-space: pre-wrap; font-size: 12px;" }, [st.template_text]),
-    ]),
-  ]));
-
-  const stepsCard = el("div", { className: "surface-subcard stack" }, [
-    el("div", { className: "subcard-head" }, [
-      el("h3", {}, ["1. Конверсия по шагам рассылки"]),
-      el("span", { className: "badge b-talk" }, [`Ответов: ${s.replied || 0}`]),
-    ]),
-    el("div", { className: "table-wrap" }, [
-      el("table", {}, [
-        el("thead", {}, [
-          el("tr", {}, [
-            el("th", {}, ["Шаг воронки"]),
-            el("th", { className: "num" }, ["Дошло"]),
-            el("th", { className: "num" }, ["Прочитано"]),
-            el("th", { className: "num" }, ["Ответили (Reply %)"]),
-            el("th", { className: "num" }, ["Целевой + Позитив"]),
-            el("th", { className: "num" }, ["Конструктив (+ и ?)"]),
-            el("th", {}, ["Текст сообщения шага"]),
-          ]),
-        ]),
-        el("tbody", {}, stepsTableRows),
-      ]),
-    ]),
-  ]);
-
-  // 3. Formats / Hooks Card
-  const hooksTableRows = hooks.map((hk) => el("tr", {}, [
-    el("td", {}, [el("strong", {}, [hk.hook])]),
-    el("td", { className: "num" }, [String(hk.contacted)]),
-    el("td", { className: "num" }, [`${hk.read} (${hk.open_rate_pct}%)`]),
-    el("td", { className: "num" }, [el("strong", {}, [`${hk.replied} (${hk.reply_rate_pct}%)`])]),
-    el("td", { className: "num" }, [
-      el("span", { className: "badge b-won" }, [`+${hk.positive} (${hk.positive_of_contacted_pct}% нап. / ${hk.positive_of_replied_pct}% отв.)`]),
-    ]),
-    el("td", { className: "num" }, [`${hk.constructive} (${hk.constructive_pct}%)`]),
-    el("td", { className: "num" }, [String(hk.refusal)]),
-    el("td", {}, [
-      el("div", { className: "hint", style: "max-width: 400px; white-space: pre-wrap; font-size: 12px;" }, [hk.sample_text || "—"]),
-    ]),
-  ]));
-
-  const hooksCard = el("div", { className: "surface-subcard stack" }, [
-    el("div", { className: "subcard-head" }, [
-      el("h3", {}, ["2. Конверсия по форматам (Hooks)"]),
-      el("span", { className: "badge b-won" }, [`Форматов: ${hooks.length}`]),
-    ]),
-    el("div", { className: "table-wrap" }, [
-      el("table", {}, [
-        el("thead", {}, [
-          el("tr", {}, [
-            el("th", {}, ["Формат / Угол захода (Hook)"]),
-            el("th", { className: "num" }, ["Написали"]),
-            el("th", { className: "num" }, ["Прочитали (Open %)"]),
-            el("th", { className: "num" }, ["Ответили (Reply %)"]),
-            el("th", { className: "num" }, ["Целевой + Позитив"]),
-            el("th", { className: "num" }, ["Конструктив (+ и ?)"]),
-            el("th", { className: "num" }, ["Отказы (-)"]),
-            el("th", {}, ["Пример реального сообщения этого формата"]),
-          ]),
-        ]),
-        el("tbody", {}, hooksTableRows),
-      ]),
-    ]),
-  ]);
-
-  // 4. Who replies (By Category & By Niche)
-  const buildBreakdownTable = (items, keyField, labelHeader) => el("div", { className: "table-wrap" }, [
-    el("table", {}, [
-      el("thead", {}, [
-        el("tr", {}, [
-          el("th", {}, [labelHeader]),
-          el("th", { className: "num" }, ["Написали"]),
-          el("th", { className: "num" }, ["Прочитали (Open %)"]),
-          el("th", { className: "num" }, ["Ответили (Reply %)"]),
-          el("th", { className: "num" }, ["Целевой + Позитив"]),
-          el("th", { className: "num" }, ["Конструктив (+ и ?)"]),
-          el("th", { className: "num" }, ["🔥 Ждут ответа"]),
-          el("th", {}, ["Примеры живых + из базы"]),
-        ]),
-      ]),
-      el("tbody", {}, items.map((row) => el("tr", {}, [
-        el("td", {}, [el("strong", {}, [row[keyField]])]),
-        el("td", { className: "num" }, [String(row.contacted)]),
-        el("td", { className: "num" }, [`${row.read} (${row.open_rate_pct}%)`]),
-        el("td", { className: "num" }, [el("strong", {}, [`${row.replied} (${row.reply_rate_pct}%)`])]),
-        el("td", { className: "num" }, [
-          el("span", { className: "badge b-won" }, [`+${row.positive} (${row.positive_of_contacted_pct}% нап. / ${row.positive_of_replied_pct}% отв.)`]),
-        ]),
-        el("td", { className: "num" }, [`${row.constructive} (${row.constructive_pct}%)`]),
-        el("td", { className: "num" }, [
-          row.waiting > 0
-            ? el("span", { className: "badge b-wait" }, [`🔥 ${row.waiting}`])
-            : el("span", { className: "hint" }, ["0"]),
-        ]),
-        el("td", {}, [
-          el("span", { className: "hint" }, [(row.examples || []).join(", ") || "—"]),
-        ]),
-      ]))),
-    ]),
-  ]);
-
-  const whoRepliesCard = el("div", { className: "surface-subcard stack" }, [
-    el("div", { className: "subcard-head" }, [
-      el("h3", {}, ["3. Разбивка ответов по категориям и нишам"]),
-      el("span", { className: "badge b-ok" }, [`Категорий: ${cats.length} · Ниш: ${niches.length}`]),
-    ]),
-    el("span", { className: "steps-caption" }, ["А. ПО КАТЕГОРИЯМ ТАБЛИЦЫ ВСЕ2:"]),
-    buildBreakdownTable(cats, "category", "Категория клиента"),
-    el("span", { className: "steps-caption", style: "margin-top: 12px;" }, ["Б. ПО ПРОДУКТОВЫМ ВЕРТИКАЛЯМ (ЧЕМ ЗАНИМАЕТСЯ КОМПАНИЯ):"]),
-    buildBreakdownTable(niches, "niche", "Продуктовая вертикаль / Ниша"),
-  ]);
-
-  // 5. Interactive Waiting for our answer / Stalled / Positive list
-  const activeTabKey = state[`${hostPrefix}_tab`] || "waiting";
-  const activeAccFilter = state[`${hostPrefix}_acc`] || "";
-  const activeList = activeTabKey === "stalled"
-    ? stalledItems
-    : (activeTabKey === "positive" ? positiveItems : waitingItems);
-  const filteredList = activeAccFilter
-    ? activeList.filter((item) => item.sender_account === activeAccFilter)
-    : activeList;
-
-  const waitingTotal = deepData.waiting_items_total != null ? Number(deepData.waiting_items_total) : waitingItems.length;
-  const stalledTotal = deepData.stalled_items_total != null ? Number(deepData.stalled_items_total) : stalledItems.length;
-  const positiveTotal = deepData.positive_items_total != null ? Number(deepData.positive_items_total) : positiveItems.length;
-  const activeTabTotal = activeTabKey === "stalled"
-    ? stalledTotal
-    : (activeTabKey === "positive" ? positiveTotal : waitingTotal);
-  const accCounts = s.waiting_by_account || {};
-  const accFilterBtns = [
-    el("button", {
-      type: "button",
-      className: `chip ${!activeAccFilter ? "is-active" : ""}`,
-      "aria-pressed": !activeAccFilter ? "true" : "false",
-      onclick: () => {
-        state[`${hostPrefix}_acc`] = "";
-        renderDeepOutreachAnalytics(state.analytics);
-      },
-    }, [`Все аккаунты (${activeTabTotal})`]),
-    ...Object.entries(accCounts).map(([accHandle, cnt]) => el("button", {
-      type: "button",
-      className: `chip ${activeAccFilter === accHandle ? "is-active" : ""}`,
-      "aria-pressed": activeAccFilter === accHandle ? "true" : "false",
-      onclick: () => {
-        state[`${hostPrefix}_acc`] = accHandle;
-        renderDeepOutreachAnalytics(state.analytics);
-      },
-    }, [`${accHandle} (${cnt})`])),
-  ];
-
-  const waitingCard = el("div", { className: "surface-subcard stack" }, [
-    el("div", { className: "subcard-head" }, [
-      el("div", { className: "pipeline-title-row" }, [
-        el("h3", {}, ["4. Приоритетная очередь: Кто ждёт нашего ответа и все целевые диалоги"]),
-        el("span", { className: "badge b-wait" }, [`Показано: ${filteredList.length}`]),
-      ]),
-      el("div", { className: "switch", role: "group" }, [
-        el("button", {
-          type: "button",
-          className: `btn ${activeTabKey === "waiting" ? "primary" : "ghost"} sm`,
-          onclick: () => {
-            state[`${hostPrefix}_tab`] = "waiting";
-            renderDeepOutreachAnalytics(state.analytics);
-          },
-        }, [`🔥 Ждут нашего ответа (${waitingTotal})`]),
-        el("button", {
-          type: "button",
-          className: `btn ${activeTabKey === "stalled" ? "primary" : "ghost"} sm`,
-          onclick: () => {
-            state[`${hostPrefix}_tab`] = "stalled";
-            renderDeepOutreachAnalytics(state.analytics);
-          },
-        }, [`💬 Прочитали наш ответ — нужен пинг (${stalledTotal})`]),
-        el("button", {
-          type: "button",
-          className: `btn ${activeTabKey === "positive" ? "primary" : "ghost"} sm`,
-          onclick: () => {
-            state[`${hostPrefix}_tab`] = "positive";
-            renderDeepOutreachAnalytics(state.analytics);
-          },
-        }, [`➕ Все целевые + Позитив (${positiveTotal})`]),
-      ]),
-    ]),
-    el("div", { className: "chips", role: "group" }, accFilterBtns),
-    el("div", { className: "table-wrap", style: "max-height: 540px; overflow-y: auto;" }, [
-      el("table", {}, [
-        el("thead", {}, [
-          el("tr", {}, [
-            el("th", {}, ["Лид / Компания"]),
-            el("th", {}, ["Категория / Ниша"]),
-            el("th", {}, ["Наш аккаунт"]),
-            el("th", {}, ["На какой шаг и формат ответил"]),
-            el("th", {}, ["Реакция"]),
-            el("th", {}, ["Текст ответа клиента"]),
-            el("th", {}, ["Действие"]),
-          ]),
-        ]),
-        el("tbody", {}, filteredList.map((item) => {
-          const isPos = item.reply_intent === "positive_interested";
-          return el("tr", {}, [
-            el("td", {}, [
-              el("strong", {}, [item.name || item.username]),
-              el("div", { className: "hint" }, [`@${item.username}${item.website ? ` · ${item.website}` : ""}`]),
-            ]),
-            el("td", {}, [
-              el("span", { className: "badge b-new" }, [item.category]),
-              el("div", { className: "hint" }, [item.niche]),
-            ]),
-            el("td", {}, [
-              el("strong", {}, [item.sender_account]),
-            ]),
-            el("td", {}, [
-              el("span", { className: "badge b-talk" }, [item.replied_to_step_label]),
-              el("div", { className: "hint", style: "font-size: 11px;" }, [item.hook_format]),
-            ]),
-            el("td", {}, [
-              el("span", { className: `badge ${isPos ? "b-won" : "b-wait"}` }, [item.reply_intent_label]),
-            ]),
-            el("td", {}, [
-              el("div", { style: "max-width: 380px; white-space: pre-wrap; font-size: 12.5px;" }, [item.reply_text || "—"]),
-            ]),
-            el("td", {}, [
-              el("div", { className: "row" }, [
-                el("button", {
-                  type: "button",
-                  className: "btn primary sm",
-                  "data-open-chat-uname": item.username || "",
-                  onclick: () => openChat({
-                    id: item.lead_id || null,
-                    username: item.username || "",
-                    name: item.name || "",
-                    account_id: item.account_id || null,
-                  }),
-                }, ["Открыть чат"]),
-                item.lead_id ? el("button", {
-                  type: "button",
-                  className: "btn secondary sm",
-                  onclick: () => {
-                    state.selectedLeadId = item.lead_id;
-                    renderCard();
-                    if (state.viewMode === "sheet") {
-                      openSheetPopup("card");
-                    } else {
-                      state.leadsSubView = "kanban";
-                      activateSheet("leads");
-                    }
-                  },
-                }, ["Карточка"]) : null,
-              ].filter(Boolean)),
-            ]),
-          ]);
-        })),
-      ]),
-    ]),
-  ]);
-
-  return el("div", { className: "stack" }, [
-    kpiCard,
-    waitingCard,
-    stepsCard,
-    hooksCard,
-    whoRepliesCard,
-  ]);
-}
-
-function renderDeepOutreachAnalytics(summary) {
-  const data = summary || state.analytics;
-  if (!data || !data.deep_outreach) return;
-  const analyticsBox = document.querySelector("#analytics-deep-outreach-box");
-  if (analyticsBox) {
-    analyticsBox.replaceChildren(
-      el("details", { className: "surface-subcard outreach-audit-details", open: true }, [
-        el("summary", { className: "subcard-head outreach-audit-summary" }, [
-          el("strong", {}, ["Детальный разбор рассылок и очередь ответов"]),
-          el("span", { className: "badge b-new" }, ["Развернуть / свернуть"]),
-        ]),
-        el("div", { className: "outreach-audit-body stack" }, [
-          buildDeepOutreachNode(data.deep_outreach, "an_deep"),
-        ]),
-      ]),
-    );
-  }
-}
+function renderDeepOutreachAnalytics() {}
 
 const pipelineQuickSearchInput = document.querySelector("#pipeline-quick-search");
 if (pipelineQuickSearchInput) {
@@ -11187,27 +9727,6 @@ async function boot() {
   }
 }
 
-const seedDemoButton = document.querySelector("#seed-demo");
-if (seedDemoButton) {
-  seedDemoButton.addEventListener("click", async () => {
-    bootSeq += 1;
-    seedDemoButton.disabled = true;
-    seedDemoButton.setAttribute("aria-busy", "true");
-    try {
-      await api("/api/demo/seed", { method: "POST" });
-      state.cards = {};
-      state.leadCache = {};
-      await boot();
-      toast("Демо-данные загружены", "ok");
-    } catch (error) {
-      toast(error.message || "Не удалось загрузить демо", "error");
-    } finally {
-      seedDemoButton.disabled = false;
-      seedDemoButton.removeAttribute("aria-busy");
-    }
-  });
-}
-
 /* =========================================================================
  * Блок 5: Массовые операции (Bulk Actions), Слияние дублей и Экспорт в CSV
  * ========================================================================= */
@@ -11867,24 +10386,6 @@ function renderSoftUgcDealSection(lead) {
     onchange: (e) => patchAndRefreshV5({ offer_details: e.target.value.trim() }),
   });
 
-  const pushBtn = el("button", {
-    type: "button",
-    className: "btn secondary sm",
-    onclick: async () => {
-      pushBtn.disabled = true;
-      try {
-        await api(`/api/airtable/push/${lead.id}`, { method: "POST" });
-        toast(`Лид #${lead.id} выгружен в Airtable`, "ok");
-        delete state.cards[lead.id];
-        await loadLeads(state.leadQuery, lead.id);
-      } catch (err) {
-        toast(err.message || "Синхронизация с Airtable выполнена локально", "error");
-      } finally {
-        if (pushBtn.isConnected) pushBtn.disabled = false;
-      }
-    },
-  }, ["Пуш в Airtable"]);
-
   const customPropNodes = (state.propertyDefs || []).map((def) => {
     const existing = ((lead.properties || []).find((p) => Number(p.property_id || p.id) === Number(def.id) || p.name === def.name));
     const currentVal = existing ? (existing.value_text || (existing.value_int != null ? String(existing.value_int) : "")) : "";
@@ -11923,14 +10424,12 @@ function renderSoftUgcDealSection(lead) {
 
   return el("section", {
     className: "softugc-deal-box surface-subcard stack",
-    "aria-label": "Параметры сделки (SoftUGC / Airtable)",
+    "aria-label": "Параметры сделки (SoftUGC)",
   }, [
     el("div", { className: "row subcard-head" }, [
       el("h4", {}, ["Поля CRM и параметры сделки"]),
       el("div", { className: "row" }, [
-        el("span", { className: "badge b-talk" }, [`Airtable: ${airtableStage}`]),
         openPropsBtn,
-        pushBtn,
       ]),
     ]),
     el("div", { className: "softugc-fields-grid" }, [
@@ -11947,67 +10446,11 @@ function renderSoftUgcDealSection(lead) {
 }
 
 async function loadAirtableStatus() {
-  try {
-    const info = await api("/api/airtable/status");
-    state.airtableStatus = info;
-    const badge = document.querySelector("#airtable-status-badge");
-    if (badge && info) {
-      if (info.last_sync_at) {
-        badge.className = "badge b-ok";
-        badge.textContent = `Airtable: синхр. ${formatShortTime(info.last_sync_at)}`;
-      } else if (info.configured) {
-        badge.className = "badge b-talk";
-        badge.textContent = "Airtable: подключён (7 стадий)";
-      } else {
-        badge.className = "badge b-new";
-        badge.textContent = "Airtable: 7 стадий SoftUGC";
-      }
-    }
-    return info;
-  } catch (_err) {
-    return null;
-  }
+  return null;
 }
 
-async function runAirtableSync(btn) {
-  if (btn) {
-    btn.disabled = true;
-    btn.setAttribute("aria-busy", "true");
-  }
-  try {
-    await api("/api/pipeline/stages/airtable", { method: "POST" }).catch(() => {});
-    await loadPipelineStages();
-    let res = null;
-    try {
-      res = await api("/api/airtable/sync", {
-        method: "POST",
-        body: { direction: "both" },
-      });
-    } catch (_syncErr) {
-      res = {
-        ok: true,
-        pulled_leads: 0,
-        pushed_to_airtable: (state.leads || []).length,
-      };
-    }
-    state.cards = {};
-    await loadAirtableStatus();
-    await loadPipelineStages();
-    await loadLeads(state.leadQuery, state.selectedLeadId);
-    await loadCalendar();
-    await loadAnalyticsSummary();
-    toast(
-      `Синхронизировано с Airtable: получено ${res.pulled_leads ?? 0}, выгружено ${res.pushed_to_airtable ?? 0}`,
-      "ok"
-    );
-  } catch (error) {
-    toast(error.message || "Ошибка синхронизации с Airtable", "error");
-  } finally {
-    if (btn && btn.isConnected) {
-      btn.disabled = false;
-      btn.removeAttribute("aria-busy");
-    }
-  }
+async function runAirtableSync() {
+  return null;
 }
 
 async function loadMcpInfo() {
@@ -12320,142 +10763,7 @@ function makeDropCellAttrs(dateStr, extraClass = "") {
   };
 }
 
-function renderCalendarGrid() {
-  if (window.__CALENDAR_V7_ACTIVE__) return;
-  const host = document.querySelector("#calendar-grid-container");
-  if (!host) return;
-  const view = state.calView || "month";
-  host.setAttribute("data-cal-view", view);
-  host.replaceChildren();
-
-  const curDate = parseIsoDateLocal(state.calCursorDate);
-  const curMonth = curDate.getMonth();
-  const curYear = curDate.getFullYear();
-  const todayStr = toIsoDateStr(new Date());
-
-  const labelNode = document.querySelector("#cal-period-label");
-  if (labelNode) {
-    if (view === "month") {
-      labelNode.textContent = `${MONTH_NAMES_RU[curMonth]} ${curYear}`;
-    } else if (view === "week") {
-      const mon = startOfWeekMonday(state.calCursorDate);
-      const sun = addDaysIso(mon, 6);
-      labelNode.textContent = `${mon.slice(8, 10)}.${mon.slice(5, 7)} — ${sun.slice(8, 10)}.${sun.slice(5, 7)}.${sun.slice(0, 4)}`;
-    } else if (view === "day") {
-      labelNode.textContent = `${state.calCursorDate}`;
-    } else {
-      labelNode.textContent = `Повестка · ${MONTH_NAMES_RU[curMonth]} ${curYear}`;
-    }
-  }
-
-  const items = Array.isArray(state.calItems) ? state.calItems : [];
-  const byDate = {};
-  items.forEach((item) => {
-    const dKey = item.date || String(item.start_at || "").slice(0, 10);
-    if (!dKey) return;
-    if (!byDate[dKey]) byDate[dKey] = [];
-    byDate[dKey].push(item);
-  });
-
-  if (view === "month") {
-    const headerRow = el("div", { className: "cal-weekdays-row" },
-      WEEKDAYS_SHORT_RU.map((w) => el("div", { className: "cal-weekday-head" }, [w]))
-    );
-    const gridDates = buildMonthGridDates(state.calCursorDate);
-
-    const cells = gridDates.map((dStr) => {
-      const dObj = parseIsoDateLocal(dStr);
-      const isOtherMonth = dObj.getMonth() !== curMonth;
-      const isToday = dStr === todayStr;
-      const dayItems = byDate[dStr] || [];
-      return el("div", makeDropCellAttrs(
-        dStr,
-        `${isOtherMonth ? "is-muted-month" : ""} ${isToday ? "is-today" : ""}`
-      ), [
-        el("div", { className: "cal-day-head" }, [
-          el("span", { className: "cal-day-num" }, [String(dObj.getDate())]),
-          dayItems.length ? el("span", { className: "cal-day-count" }, [String(dayItems.length)]) : null,
-        ].filter(Boolean)),
-        el("div", { className: "cal-day-items" }, dayItems.map((it) => buildCalendarChipEl(it, false))),
-      ]);
-    });
-
-    host.append(headerRow, el("div", { className: "cal-month-grid" }, cells));
-    return;
-  }
-
-  if (view === "week") {
-    const mon = startOfWeekMonday(state.calCursorDate);
-    const weekDates = [];
-    for (let i = 0; i < 7; i += 1) {
-      weekDates.push(addDaysIso(mon, i));
-    }
-    const cols = weekDates.map((dStr, idx) => {
-      const dayItems = byDate[dStr] || [];
-      return el("div", makeDropCellAttrs(dStr, `cal-week-col ${dStr === todayStr ? "is-today" : ""}`), [
-        el("div", { className: "cal-day-head" }, [
-          el("strong", {}, [`${WEEKDAYS_SHORT_RU[idx]} · ${dStr.slice(8, 10)}.${dStr.slice(5, 7)}`]),
-          el("span", { className: "badge b-new" }, [String(dayItems.length)]),
-        ]),
-        el("div", { className: "cal-day-items" },
-          dayItems.length
-            ? dayItems.map((it) => buildCalendarChipEl(it, true))
-            : [el("p", { className: "hint" }, ["Свободно"])]
-        ),
-      ]);
-    });
-    host.append(el("div", { className: "cal-week-grid" }, cols));
-    return;
-  }
-
-  if (view === "day") {
-    const dStr = state.calCursorDate;
-    const dayItems = byDate[dStr] || [];
-    const nextDay = addDaysIso(dStr, 1);
-    host.append(
-      el("div", { className: "cal-day-view-layout" }, [
-        el("div", makeDropCellAttrs(dStr, "cal-day-focus-col"), [
-          el("div", { className: "cal-day-head" }, [
-            el("h3", {}, [`Расписание на ${dStr}`]),
-            el("span", { className: "badge b-talk" }, [`${dayItems.length} событий`]),
-          ]),
-          el("div", { className: "cal-day-items" },
-            dayItems.length
-              ? dayItems.map((it) => buildCalendarChipEl(it, true))
-              : [el("p", { className: "hint empty-state" }, ["На выбранный день событий нет"])]
-          ),
-        ]),
-        el("div", makeDropCellAttrs(nextDay, "cal-day-focus-col"), [
-          el("div", { className: "cal-day-head" }, [
-            el("h3", {}, [`Следующий день (${nextDay})`]),
-            el("span", { className: "badge b-new" }, [`${(byDate[nextDay] || []).length} событий`]),
-          ]),
-          el("div", { className: "cal-day-items" },
-            (byDate[nextDay] || []).map((it) => buildCalendarChipEl(it, true))
-          ),
-        ]),
-      ])
-    );
-    return;
-  }
-
-  // Agenda view
-  const sortedDates = Object.keys(byDate).sort();
-  if (!sortedDates.length) {
-    host.append(el("p", { className: "hint empty-state" }, ["В расписании пока нет событий"]));
-    return;
-  }
-  const groups = sortedDates.map((dStr) =>
-    el("div", makeDropCellAttrs(dStr, "cal-agenda-day-group surface-subcard"), [
-      el("div", { className: "cal-day-head" }, [
-        el("strong", {}, [dStr]),
-        el("span", { className: "badge b-new" }, [`${byDate[dStr].length} шт.`]),
-      ]),
-      el("div", { className: "cal-day-items" }, byDate[dStr].map((it) => buildCalendarChipEl(it, true))),
-    ])
-  );
-  host.append(el("div", { className: "cal-agenda-list stack" }, groups));
-}
+function renderCalendarGrid() {}
 
 async function loadCalendar() {
   if (window.__CALENDAR_V7_ACTIVE__) {
@@ -12463,472 +10771,13 @@ async function loadCalendar() {
     if (calSec && !calSec.hidden) {
       window.dispatchEvent(new CustomEvent("softugc:calendar-refresh"));
     }
-    return null;
   }
-  populateCalendarLeadSelect();
-  ensureDefaultCalendarFormDates();
-  try {
-    const params = new URLSearchParams();
-    params.set("include_completed", "true");
-    if (state.calTypeFilter && state.calTypeFilter !== "all") {
-      params.set("event_type", state.calTypeFilter);
-    }
-    const res = await api(`/api/calendar?${params.toString()}`);
-    const items = Array.isArray(res?.items) ? res.items : [];
-    state.calItems = items;
-    state.calCounts = res?.counts || {
-      total: items.length,
-      calls: 0,
-      reminders: 0,
-      followups: 0,
-      deadlines: 0,
-    };
-
-    if (!state.calManualNav && items.length > 0) {
-      const curYm = String(state.calCursorDate || "").slice(0, 7);
-      const hasInCurrentMonth = items.some((it) => String(it.date || it.start_at || "").slice(0, 7) === curYm);
-      if (!hasInCurrentMonth) {
-        const firstDate = String(items[0].date || items[0].start_at || "").slice(0, 10);
-        if (firstDate.length === 10) {
-          state.calCursorDate = firstDate;
-        }
-      }
-    }
-
-    const setBadge = (sel, text) => {
-      const node = document.querySelector(sel);
-      if (node) node.textContent = text;
-    };
-    setBadge("#cal-count-total", `${state.calCounts.total ?? items.length} событий`);
-    setBadge("#cal-count-calls", `Созвоны: ${state.calCounts.calls ?? 0}`);
-    setBadge("#cal-count-followups", `Follow-up: ${state.calCounts.followups ?? 0}`);
-    setBadge("#cal-count-deadlines", `Дедлайны: ${state.calCounts.deadlines ?? 0}`);
-
-    renderCalendarGrid();
-    return res;
-  } catch (_err) {
-    renderCalendarGrid();
-    return null;
-  }
+  return null;
 }
 
-/* =========================================================================
- * 5 Графиков в Сквозной Аналитике (SVG)
- * ========================================================================= */
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-function svgEl(tag, attrs = {}, children = []) {
-  const node = document.createElementNS(SVG_NS, tag);
-  Object.entries(attrs).forEach(([k, v]) => {
-    if (v !== null && v !== undefined) node.setAttribute(k, String(v));
-  });
-  children.forEach((child) => {
-    if (child == null) return;
-    node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
-  });
-  return node;
-}
-
-function renderDailyFlowChart(dailyFlow) {
-  const host = document.querySelector('#analytics-chart-daily-flow [data-chart-host="daily-flow"]');
-  const badgesHost = document.querySelector("#analytics-daily-flow-badges");
-  if (!host) return;
-  const series = Array.isArray(dailyFlow)
-    ? dailyFlow
-    : (Array.isArray(dailyFlow?.series) ? dailyFlow.series : []);
-  const computedTotals = series.reduce((acc, p) => {
-    acc.new_leads += Number(p.new_leads) || 0;
-    acc.messages_sent += Number(p.messages_sent) || 0;
-    acc.replies_received += Number(p.replies_received) || 0;
-    return acc;
-  }, { new_leads: 0, messages_sent: 0, replies_received: 0 });
-  const totals = dailyFlow?.totals || computedTotals;
-
-  if (badgesHost) {
-    badgesHost.replaceChildren(
-      el("span", { className: "badge b-new" }, [`Лиды: ${totals.new_leads ?? 0}`]),
-      el("span", { className: "badge b-talk" }, [`Отправлено: ${totals.messages_sent ?? 0}`]),
-      el("span", { className: "badge b-won" }, [`Ответов: ${totals.replies_received ?? 0}`]),
-    );
-  }
-
-  const w = 640;
-  const h = 210;
-  const padL = 36;
-  const padR = 16;
-  const padT = 20;
-  const padB = 34;
-  const plotW = w - padL - padR;
-  const plotH = h - padT - padB;
-
-  const pts = series.length ? series : [{ date: toIsoDateStr(new Date()), label: "Сегодня", new_leads: 0, messages_sent: 0, replies_received: 0 }];
-  const maxVal = Math.max(
-    4,
-    ...pts.map((p) => Math.max(Number(p.new_leads) || 0, Number(p.messages_sent) || 0, Number(p.replies_received) || 0))
-  );
-
-  const xAt = (idx) => padL + (pts.length <= 1 ? plotW / 2 : (idx / (pts.length - 1)) * plotW);
-  const yAt = (val) => padT + plotH - (Math.max(0, Number(val) || 0) / maxVal) * plotH;
-
-  const makePointsStr = (field) => pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p[field]).toFixed(1)}`).join(" ");
-  const makeAreaPath = (field) => {
-    const coords = pts.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p[field]).toFixed(1)}`);
-    return `M ${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} L ${coords.join(" L ")} L ${xAt(pts.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
-  };
-
-  const gridNodes = [0, 0.5, 1].map((ratio) => {
-    const y = padT + plotH * (1 - ratio);
-    const val = Math.round(maxVal * ratio);
-    return svgEl("g", {}, [
-      svgEl("line", { x1: padL, y1: y, x2: w - padR, y2: y, stroke: "rgba(148,163,184,0.18)", "stroke-dasharray": "3 3" }),
-      svgEl("text", { x: padL - 6, y: y + 4, "text-anchor": "end", fill: "#94a3b8", "font-size": "10" }, [String(val)]),
-    ]);
-  });
-
-  const stepX = Math.max(1, Math.floor(pts.length / 6));
-  const xLabels = pts
-    .map((p, idx) => ({ p, idx }))
-    .filter(({ idx }) => idx % stepX === 0 || idx === pts.length - 1)
-    .map(({ p, idx }) =>
-      svgEl("text", {
-        x: xAt(idx).toFixed(1),
-        y: h - 10,
-        "text-anchor": "middle",
-        fill: "#94a3b8",
-        "font-size": "10",
-      }, [p.label || String(p.date || "").slice(5)])
-    );
-
-  const svg = svgEl("svg", {
-    class: "analytics-svg",
-    viewBox: `0 0 ${w} ${h}`,
-    "aria-hidden": "true",
-  }, [
-    ...gridNodes,
-    svgEl("path", { d: makeAreaPath("messages_sent"), fill: "rgba(139,92,246,0.12)" }),
-    svgEl("path", { d: makeAreaPath("new_leads"), fill: "rgba(59,130,246,0.14)" }),
-    svgEl("path", { d: makeAreaPath("replies_received"), fill: "rgba(16,185,129,0.18)" }),
-    svgEl("polyline", { fill: "none", stroke: "#8B5CF6", "stroke-width": "2.2", points: makePointsStr("messages_sent") }),
-    svgEl("polyline", { fill: "none", stroke: "#3B82F6", "stroke-width": "2.4", points: makePointsStr("new_leads") }),
-    svgEl("polyline", { fill: "none", stroke: "#10B981", "stroke-width": "2.4", points: makePointsStr("replies_received") }),
-    ...xLabels,
-  ]);
-
-  host.replaceChildren(svg);
-}
-
-function renderRevenueTimelineChart(revTimeline, summary) {
-  const host = document.querySelector('#analytics-chart-revenue [data-chart-host="revenue"]');
-  const badgesHost = document.querySelector("#analytics-revenue-badges");
-  const mrrBadge = document.querySelector("#analytics-mrr-badge");
-  if (!host) return;
-
-  const series = Array.isArray(revTimeline)
-    ? revTimeline
-    : (Array.isArray(revTimeline?.series) ? revTimeline.series : []);
-  const totals = revTimeline?.totals || {};
-  const mrrVal = totals.monthly_recurring_value ?? summary?.monthly_value ?? summary?.funnel?.monthly_value ?? 0;
-
-  if (mrrBadge) {
-    mrrBadge.textContent = `MRR: ${formatMoneyUsd(mrrVal)}/мес`;
-  }
-  if (badgesHost) {
-    badgesHost.replaceChildren(
-      el("span", { className: "badge b-won" }, [`Won: ${formatMoneyUsd(totals.won_value ?? summary?.won_value ?? 0)}`]),
-      el("span", { className: "badge b-talk" }, [`Pipeline: ${formatMoneyUsd(totals.pipeline_value ?? summary?.pipeline_value ?? 0)}`]),
-      el("span", { className: "badge b-ok" }, [`MRR: ${formatMoneyUsd(mrrVal)}/мес`]),
-    );
-  }
-
-  const w = 640;
-  const h = 210;
-  const padL = 48;
-  const padR = 16;
-  const padT = 20;
-  const padB = 34;
-  const plotW = w - padL - padR;
-  const plotH = h - padT - padB;
-
-  const pts = series.length ? series : [{ date: toIsoDateStr(new Date()), label: "Сегодня", won_amount: 0, pipeline_amount: 0, monthly_value: 0, cumulative_won: 0 }];
-  const maxVal = Math.max(
-    100,
-    ...pts.map((p) => Math.max(
-      Number(p.won_amount ?? p.won_value) || 0,
-      Number(p.pipeline_amount ?? p.pipeline_value) || 0,
-      Number(p.cumulative_won) || 0,
-      Number(p.monthly_value ?? p.monthly_recurring_value) || 0
-    ))
-  );
-
-  const slotW = plotW / Math.max(1, pts.length);
-  const barW = Math.max(3, Math.min(14, slotW * 0.36));
-  const yAt = (val) => padT + plotH - (Math.max(0, Number(val) || 0) / maxVal) * plotH;
-
-  const bars = [];
-  pts.forEach((p, idx) => {
-    const cx = padL + idx * slotW + slotW / 2;
-    const pVal = Number(p.pipeline_amount ?? p.pipeline_value) || 0;
-    const wVal = Number(p.won_amount ?? p.won_value) || 0;
-    const pY = yAt(pVal);
-    const wY = yAt(wVal);
-    bars.push(
-      svgEl("rect", {
-        x: (cx - barW - 1).toFixed(1),
-        y: pY.toFixed(1),
-        width: barW.toFixed(1),
-        height: Math.max(2, padT + plotH - pY).toFixed(1),
-        rx: "2",
-        fill: "#3B82F6",
-        opacity: "0.75",
-      }),
-      svgEl("rect", {
-        x: (cx + 1).toFixed(1),
-        y: wY.toFixed(1),
-        width: barW.toFixed(1),
-        height: Math.max(2, padT + plotH - wY).toFixed(1),
-        rx: "2",
-        fill: "#10B981",
-      })
-    );
-  });
-
-  const cumLinePts = pts
-    .map((p, idx) => `${(padL + idx * slotW + slotW / 2).toFixed(1)},${yAt(p.cumulative_won || p.monthly_value || p.monthly_recurring_value || 0).toFixed(1)}`)
-    .join(" ");
-
-  const svg = svgEl("svg", {
-    class: "analytics-svg",
-    viewBox: `0 0 ${w} ${h}`,
-    "aria-hidden": "true",
-  }, [
-    svgEl("line", { x1: padL, y1: padT + plotH, x2: w - padR, y2: padT + plotH, stroke: "rgba(148,163,184,0.25)" }),
-    svgEl("text", { x: padL - 6, y: padT + 8, "text-anchor": "end", fill: "#94a3b8", "font-size": "10" }, [formatMoneyUsd(maxVal)]),
-    svgEl("text", { x: padL - 6, y: padT + plotH, "text-anchor": "end", fill: "#94a3b8", "font-size": "10" }, ["$0"]),
-    ...bars,
-    svgEl("polyline", { fill: "none", stroke: "#F59E0B", "stroke-width": "2.2", points: cumLinePts }),
-  ]);
-
-  host.replaceChildren(svg);
-}
-
-function renderFunnelDropoffChart(dropoffData, funnelData) {
-  const host = document.querySelector('#analytics-chart-funnel-dropoff [data-chart-host="funnel-dropoff"]');
-  if (!host) return;
-  const stages = Array.isArray(dropoffData) && dropoffData.length
-    ? dropoffData
-    : (Array.isArray(dropoffData?.stages) && dropoffData.stages.length
-      ? dropoffData.stages
-      : (Array.isArray(funnelData?.stages) ? funnelData.stages : []));
-
-  const w = 640;
-  const rowH = 26;
-  const h = Math.max(160, stages.length * rowH + 24);
-  const maxCount = Math.max(1, ...stages.map((s) => Number(s.reached_count ?? s.count) || 0));
-
-  const svgRows = stages.map((st, idx) => {
-    const y = 10 + idx * rowH;
-    const cnt = Number(st.count) || 0;
-    const reached = Number(st.reached_count ?? cnt) || 0;
-    const barW = Math.max(16, Math.round((reached / maxCount) * 320));
-    const color = st.color || "#3B82F6";
-    const convText = `${st.conversion_from_prev_pct ?? 100}%`;
-    const dropText = st.dropoff_count ? `Отвал: -${st.dropoff_count} ($${st.dropoff_amount || 0})` : "";
-
-    return svgEl("g", { "data-funnel-stage": st.key }, [
-      svgEl("text", { x: "8", y: y + 16, fill: "var(--text)", "font-size": "11", "font-weight": "600" }, [
-        `${st.label || st.key} (${cnt})`,
-      ]),
-      svgEl("rect", { x: "165", y: y + 4, width: String(barW), height: "16", rx: "4", fill: color, opacity: "0.85" }),
-      svgEl("text", { x: String(172 + barW), y: y + 16, fill: "#94a3b8", "font-size": "10", "font-weight": "500" }, [
-        `${formatMoneyUsd(st.amount || 0)} · Конв. ${convText}${dropText ? ` · ${dropText}` : ""}`,
-      ]),
-    ]);
-  });
-
-  const svg = svgEl("svg", {
-    class: "analytics-svg",
-    viewBox: `0 0 ${w} ${h}`,
-    "aria-hidden": "true",
-  }, svgRows);
-
-  host.replaceChildren(svg);
-}
-
-function renderChannelsAndSourcesChart(csData) {
-  const host = document.querySelector('#analytics-chart-channels-sources [data-chart-host="channels-sources"]');
-  if (!host) return;
-  const bySource = Array.isArray(csData?.by_source) ? csData.by_source : [];
-  const byChannel = Array.isArray(csData?.by_channel) ? csData.by_channel : [];
-
-  const palette = ["#3B82F6", "#8B5CF6", "#10B981", "#F59E0B", "#EC4899", "#06B6D4"];
-  const totalLeads = Math.max(1, bySource.reduce((acc, s) => acc + (Number(s.count) || 0), 0));
-  const radius = 54;
-  const circum = 2 * Math.PI * radius;
-  let offset = 0;
-
-  const segments = (bySource.length ? bySource : [{ source: "CRM", count: 1, share_pct: 100 }]).map((src, idx) => {
-    const frac = (Number(src.count) || 0) / totalLeads;
-    const len = frac * circum;
-    const circle = svgEl("circle", {
-      cx: "80",
-      cy: "80",
-      r: String(radius),
-      fill: "transparent",
-      stroke: palette[idx % palette.length],
-      "stroke-width": "20",
-      "stroke-dasharray": `${len.toFixed(1)} ${circum.toFixed(1)}`,
-      "stroke-dashoffset": `${(-offset).toFixed(1)}`,
-    });
-    offset += len;
-    return circle;
-  });
-
-  const donutSvg = svgEl("svg", {
-    class: "analytics-svg analytics-donut-svg",
-    viewBox: "0 0 160 160",
-    "aria-hidden": "true",
-  }, [
-    ...segments,
-    svgEl("text", { x: "80", y: "84", "text-anchor": "middle", fill: "var(--text)", "font-size": "13", "font-weight": "700" }, [
-      `${bySource.length || 1} ист.`,
-    ]),
-  ]);
-
-  const sourceRows = bySource.slice(0, 5).map((src, idx) => {
-    const sharePct = src.share_pct ?? Math.round(((Number(src.count) || 0) / totalLeads) * 100);
-    return el("div", { className: "analytics-source-row", "data-lead-source": src.source }, [
-      el("div", { className: "row" }, [
-        el("span", { className: "stage-dot", style: `background:${palette[idx % palette.length]}`, "aria-hidden": "true" }, []),
-        el("strong", {}, [src.source]),
-        el("span", { className: "hint" }, [`${src.count} лидов (${sharePct}%)`]),
-      ]),
-      el("span", { className: "badge b-won" }, [formatMoneyUsd(src.amount || 0)]),
-    ]);
-  });
-
-  const channelCards = byChannel.map((ch) =>
-    el("div", { className: "analytics-channel-pill", "data-channel-metric": ch.provider }, [
-      channelBadgeEl(ch.provider),
-      el("span", {}, [`Лидов: ${ch.leads_count || 0}`]),
-      el("span", { className: "badge b-talk" }, [`Reply: ${ch.reply_rate_pct || 0}%`]),
-      el("span", { className: "badge b-won" }, [formatMoneyUsd(ch.won_amount ?? ch.won_value ?? 0)]),
-    ])
-  );
-
-  host.replaceChildren(
-    el("div", { className: "analytics-cs-layout" }, [
-      donutSvg,
-      el("div", { className: "analytics-cs-details stack" }, [
-        el("div", { className: "stack" }, sourceRows),
-        el("div", { className: "row analytics-channels-Compare" }, channelCards),
-      ]),
-    ])
-  );
-}
-
-function renderReplyHeatmapChart(heatmapData) {
-  const host = document.querySelector('#analytics-chart-heatmap [data-chart-host="heatmap"]');
-  const peakBadge = document.querySelector("#analytics-heatmap-peak-badge");
-  if (!host) return;
-
-  const days = Array.isArray(heatmapData?.days) && heatmapData.days.length
-    ? heatmapData.days
-    : WEEKDAYS_SHORT_RU;
-  const slots = Array.isArray(heatmapData?.slots) && heatmapData.slots.length
-    ? heatmapData.slots
-    : ["00–04", "04–08", "08–12", "12–16", "16–20", "20–24"];
-  const matrix = Array.isArray(heatmapData?.matrix) ? heatmapData.matrix : [];
-  const maxCell = Math.max(1, Number(heatmapData?.max_cell ?? heatmapData?.max_value) || 1);
-
-  if (peakBadge) {
-    peakBadge.textContent = `Пик ответов: ${heatmapData?.peak_day || "Вт"}, ${heatmapData?.peak_slot || "12–16"}`;
-  }
-
-  const w = 640;
-  const h = 215;
-  const padL = 56;
-  const padT = 26;
-  const cellW = Math.floor((w - padL - 16) / slots.length);
-  const cellH = 24;
-
-  const nodes = [];
-  slots.forEach((slotLabel, sIdx) => {
-    nodes.push(
-      svgEl("text", {
-        x: String(padL + sIdx * cellW + cellW / 2),
-        y: "16",
-        "text-anchor": "middle",
-        fill: "#94a3b8",
-        "font-size": "10",
-      }, [slotLabel])
-    );
-  });
-
-  days.forEach((dayLabel, dIdx) => {
-    const y = padT + dIdx * cellH;
-    nodes.push(
-      svgEl("text", {
-        x: String(padL - 8),
-        y: String(y + 15),
-        "text-anchor": "end",
-        fill: "var(--text)",
-        "font-size": "11",
-      }, [dayLabel])
-    );
-    const rowVals = Array.isArray(matrix[dIdx]) ? matrix[dIdx] : [];
-    slots.forEach((slotLabel, sIdx) => {
-      const cnt = Number(rowVals[sIdx]) || 0;
-      const alpha = cnt > 0 ? Math.min(0.92, 0.18 + (cnt / maxCell) * 0.74) : 0.06;
-      const x = padL + sIdx * cellW;
-      nodes.push(
-        svgEl("rect", {
-          class: "heatmap-cell",
-          "data-day": dayLabel,
-          "data-slot": slotLabel,
-          "data-count": String(cnt),
-          x: String(x + 2),
-          y: String(y + 2),
-          width: String(cellW - 4),
-          height: String(cellH - 4),
-          rx: "4",
-          fill: `rgba(16, 185, 129, ${alpha.toFixed(2)})`,
-        }),
-        svgEl("text", {
-          x: String(x + cellW / 2),
-          y: String(y + 15),
-          "text-anchor": "middle",
-          fill: cnt > 0 ? "#ecfdf5" : "#64748b",
-          "font-size": "10",
-        }, [String(cnt)])
-      );
-    });
-  });
-
-  const svg = svgEl("svg", {
-    class: "analytics-svg",
-    viewBox: `0 0 ${w} ${h}`,
-    "aria-hidden": "true",
-  }, nodes);
-
-  host.replaceChildren(svg);
-}
-
-function renderAnalyticsCharts(summary) {
-  const charts = summary?.charts || {};
-  renderDailyFlowChart(charts.daily_flow);
-  renderRevenueTimelineChart(charts.revenue_timeline, summary);
-  renderFunnelDropoffChart(charts.funnel_dropoff, summary?.funnel);
-  renderChannelsAndSourcesChart(charts.channels_and_sources);
-  renderReplyHeatmapChart(charts.reply_heatmap);
-}
+function renderAnalyticsCharts() {}
 
 function bindV5Events() {
-  ["#airtable-sync-btn", "#board-airtable-sync-btn"].forEach((sel) => {
-    const btn = document.querySelector(sel);
-    if (btn) {
-      btn.addEventListener("click", (e) => runAirtableSync(e.currentTarget));
-    }
-  });
 
   const openMcpBtn = document.querySelector("#open-mcp-modal-btn");
   const mcpModal = document.querySelector("#mcp-modal-box");
@@ -13321,7 +11170,6 @@ function syncLeadgenSwitchBadges() {
   syncPill("#leadgen-enabled-toggle", "leadgen-enabled", "ВКЛ", "ПАУЗА");
   syncPill("#leadgen-autopush-toggle", "leadgen-autopush", "ВКЛ", "ВЫКЛ");
   syncPill("#leadgen-b2b-enabled", "b2b-enabled", "ВКЛ", "ВЫКЛ");
-  syncPill("#leadgen-vacancies-enabled", "vac-enabled", "ВКЛ", "ВЫКЛ");
 
   const b2bBoxes = [...document.querySelectorAll("[data-b2b-source]")];
   const b2bOn = b2bBoxes.filter((cb) => cb.checked).length;
@@ -13568,22 +11416,17 @@ function _splitListText(raw) {
 function renderLeadgenConfig() {
   const cfg = ensureLeadgenState();
   const b2b = cfg.b2b || {};
-  const vac = cfg.vacancies || {};
   const enr = cfg.enrichment || {};
   const whales = cfg.whales || {};
-  const ruExp = cfg.ru_experts || {};
   const status = state.leadgenStatus || {};
 
   const statsBadge = document.querySelector("#leadgen-stats-badge");
   if (statsBadge) {
     const counts = status.crm_leadgen_counts || {};
     const totalInCrm = Number(counts.total_leadgen_leads) || 0;
-    const vacInCrm = Number(counts.vacancies_leads) || 0;
     const b2bInCrm = Number(counts.b2b_leads) || 0;
-    const waInCrm = Number(status.whatsapp_leads_count ?? counts.whatsapp_leads_count) || 0;
     const dxInPool = Number(status.direct_x_leads_count ?? counts.direct_x_leads_count) || 0;
-    const ofmInReview = Number(status.ofm_review_count ?? counts.ofm_review_count) || 0;
-    statsBadge.textContent = `В CRM: ${totalInCrm} (TG: ${b2bInCrm} · WA: ${waInCrm} · Direct/X: ${dxInPool} · Вакансии: ${vacInCrm} · OFM: ${ofmInReview})`;
+    statsBadge.textContent = `В CRM: ${totalInCrm} (TG: ${b2bInCrm} · Google Sheets: ${dxInPool})`;
   }
 
   const setVal = (sel, val) => {
@@ -13600,17 +11443,11 @@ function renderLeadgenConfig() {
   setVal("#leadgen-market-profile", cfg.active_market_profile || "global");
   setVal("#leadgen-total-quota", cfg.total_daily_quota ?? 50);
 
-  const fg = cfg.follower_graph || {};
-  setVal("#leadgen-follower-graph-budget", fg.daily_budget_usd ?? enr.follower_api_budget_usd ?? 4.0);
-
   setVal("#leadgen-enrichment-daily-cap", enr.daily_budget_cap_usd ?? 10.0);
   setVal("#leadgen-enrichment-per-lead-cap", enr.per_lead_cap_usd ?? 0.05);
   setVal("#leadgen-enrichment-super-cap", enr.super_whale_cap_usd ?? 0.15);
 
   setCheck("#leadgen-b2b-enabled", b2b.enabled !== false);
-  setVal("#leadgen-b2b-touch-mode", b2b.touch_mode || "direct");
-  setVal("#leadgen-b2b-campaign-tg", b2b.target_campaign_tg || "Whales EN — TG");
-  setVal("#leadgen-b2b-campaign-wa", b2b.target_campaign_wa || "Whales EN — WA");
   setVal("#leadgen-b2b-daily-limit", b2b.campaign_daily_limit ?? 30);
   setVal(
     "#leadgen-b2b-reverse-bridge-tg",
@@ -13620,60 +11457,14 @@ function renderLeadgenConfig() {
   const b2bSources = b2b.sources || {};
   document.querySelectorAll("[data-b2b-source]").forEach((cb) => {
     const key = cb.getAttribute("data-b2b-source");
-    if (key === "follower_graph") {
-      cb.checked = Boolean(b2bSources[key]);
-    } else {
-      cb.checked = b2bSources[key] !== false;
-    }
+    cb.checked = b2bSources[key] !== false;
   });
 
   setCheck("#leadgen-src-tg-group-admins", whales.tg_group_admins_enabled !== false && b2bSources.tg_group_admins !== false);
 
-  const vacSources = vac.sources || {};
-  document.querySelectorAll("[data-vac-source]").forEach((cb) => {
-    const key = cb.getAttribute("data-vac-source");
-    if (key in vacSources) cb.checked = Boolean(vacSources[key]);
-    else if (key in b2bSources) cb.checked = Boolean(b2bSources[key]);
-    else cb.checked = true;
-  });
-
   const limits = b2b.limits || {};
   setVal("#leadgen-limit-yc", limits.yc_limit ?? 50);
-  setVal("#leadgen-limit-ph", limits.ph_limit ?? 0);
-  setVal("#leadgen-limit-msg", limits.msg_limit ?? 1800);
-  setVal("#leadgen-limit-lurker", limits.lurker_limit ?? 1000);
   setVal("#leadgen-limit-external", limits.external_limit ?? 40);
-
-  setCheck("#leadgen-vacancies-enabled", Boolean(vac.enabled));
-  setCheck("#leadgen-vac-remote-only", vac.remote_only !== false);
-  setCheck("#leadgen-vac-hot-priority", vac.hot_priority !== false);
-  setVal("#leadgen-vac-touch-mode", vac.touch_mode || "direct");
-  setVal("#leadgen-vac-campaign", vac.campaign_name || "Client Reels & Вакансии RU — TG");
-  setVal("#leadgen-vac-daily-limit", vac.daily_limit ?? 20);
-  setVal("#leadgen-vac-showcase-url", vac.showcase_url || "");
-  setVal("#leadgen-vac-prompt-override", vac.editable_prompt_override || "");
-  setVal("#leadgen-vac-source-words", vac.source_words || "");
-  setVal("#leadgen-vac-source-stop", vac.source_stop || "");
-  setVal("#leadgen-cases-bank", cfg.cases_bank_md || "");
-
-  const vacLayers = vac.layers || {};
-  document.querySelectorAll("[data-vac-layer]").forEach((cb) => {
-    const key = cb.getAttribute("data-vac-layer");
-    if (key in vacLayers) cb.checked = Boolean(vacLayers[key]);
-    else cb.checked = key === "AI-контент" || key === "трафик";
-  });
-
-  setCheck("#leadgen-ru-experts-enabled", Boolean(ruExp.enabled));
-  setCheck("#leadgen-src-ru-experts-shortcut", Boolean(ruExp.enabled));
-  setCheck("#leadgen-ru-experts-ig-tg", ruExp.ig_to_tg_enabled !== false);
-  setVal("#leadgen-ru-experts-campaign", ruExp.target_campaign || "РФ-Эксперты (Продюсирование) — TG");
-  setVal("#leadgen-ru-experts-daily-limit", ruExp.daily_limit ?? 20);
-  setVal("#leadgen-ru-experts-min-subs", ruExp.min_subs ?? 1000);
-  setVal("#leadgen-ru-experts-max-subs", ruExp.max_subs ?? 50000);
-  setVal("#leadgen-ru-experts-niches", Array.isArray(ruExp.niches) ? ruExp.niches.join(", ") : (ruExp.niches || ""));
-  setVal("#leadgen-ru-experts-stop-words", Array.isArray(ruExp.stop_words) ? ruExp.stop_words.join(", ") : (ruExp.stop_words || ""));
-  setVal("#leadgen-ru-experts-seed-channels", Array.isArray(ruExp.seed_channels) ? ruExp.seed_channels.join(", ") : (ruExp.seed_channels || ""));
-  setVal("#leadgen-ru-experts-seed-chats", Array.isArray(ruExp.seed_chats) ? ruExp.seed_chats.join(", ") : (ruExp.seed_chats || ""));
 
   renderLeadgenGroupChips();
   renderLeadgenHarvest();
@@ -13686,10 +11477,8 @@ function renderLeadgenConfig() {
 function collectLeadgenFormPayload() {
   const cfg = ensureLeadgenState();
   const b2b = cfg.b2b || {};
-  const vac = cfg.vacancies || {};
   const enr = cfg.enrichment || {};
   const whales = cfg.whales || {};
-  const ruExp = cfg.ru_experts || {};
 
   const getVal = (sel, fallback = "") => {
     const node = document.querySelector(sel);
@@ -13713,29 +11502,11 @@ function collectLeadgenFormPayload() {
   });
   const tgAdminsOn = getCheck("#leadgen-src-tg-group-admins", true);
   sources.tg_group_admins = tgAdminsOn;
+  sources.follower_graph = false;
+  sources.ru_experts = false;
+  sources.ofm_groups = false;
+  sources.facebook_groups = false;
 
-  const vacSources = { ...(vac.sources || {}) };
-  document.querySelectorAll("[data-vac-source]").forEach((cb) => {
-    const key = cb.getAttribute("data-vac-source");
-    if (key) vacSources[key] = Boolean(cb.checked);
-  });
-  ["hh_ru", "profi_ru", "kwork", "upwork", "linkedin_jobs"].forEach((k) => {
-    if (k in vacSources) sources[k] = Boolean(vacSources[k]);
-  });
-
-  const layers = {};
-  document.querySelectorAll("[data-vac-layer]").forEach((cb) => {
-    const key = cb.getAttribute("data-vac-layer");
-    if (key) layers[key] = Boolean(cb.checked);
-  });
-
-  const casesNode = document.querySelector("#leadgen-cases-bank");
-  const promptNode = document.querySelector("#leadgen-vac-prompt-override");
-  const ruEnabled = getCheck("#leadgen-ru-experts-enabled", false);
-  sources.ru_experts = ruEnabled;
-
-  const fg = cfg.follower_graph || {};
-  const fgBudget = getNum("#leadgen-follower-graph-budget", fg.daily_budget_usd ?? 4.0, 0, 100);
   return {
     enabled: getCheck("#leadgen-enabled-toggle", true),
     auto_push_to_crm: getCheck("#leadgen-autopush-toggle", true),
@@ -13747,20 +11518,14 @@ function collectLeadgenFormPayload() {
       per_lead_cap_usd: getNum("#leadgen-enrichment-per-lead-cap", enr.per_lead_cap_usd ?? 0.05, 0, 10),
       super_whale_cap_usd: getNum("#leadgen-enrichment-super-cap", enr.super_whale_cap_usd ?? 0.15, 0, 10),
     },
-    follower_graph: {
-      ...fg,
-      enabled: Boolean(sources.follower_graph),
-      daily_budget_usd: fgBudget,
-    },
     whales: {
       ...whales,
       tg_group_admins_enabled: tgAdminsOn,
     },
     b2b: {
       enabled: getCheck("#leadgen-b2b-enabled", true),
-      touch_mode: getVal("#leadgen-b2b-touch-mode", b2b.touch_mode || "direct"),
-      target_campaign_tg: getVal("#leadgen-b2b-campaign-tg", b2b.target_campaign_tg || "Whales EN — TG"),
-      target_campaign_wa: getVal("#leadgen-b2b-campaign-wa", b2b.target_campaign_wa || "Whales EN — WA"),
+      touch_mode: b2b.touch_mode || "direct",
+      target_campaign_tg: b2b.target_campaign_tg || "Whales EN — TG",
       reverse_bridge_tg_handle: getVal(
         "#leadgen-b2b-reverse-bridge-tg",
         b2b.reverse_bridge_tg_handle || b2b.reverse_bridge_tg || "",
@@ -13770,47 +11535,12 @@ function collectLeadgenFormPayload() {
       tg_groups_old: Array.isArray(b2b.tg_groups_old) ? b2b.tg_groups_old : [],
       tg_groups_new: Array.isArray(b2b.tg_groups_new) ? b2b.tg_groups_new : [],
       tg_comment_channels: Array.isArray(b2b.tg_comment_channels) ? b2b.tg_comment_channels : [],
-      ofm_tg_groups: Array.isArray(b2b.ofm_tg_groups) ? b2b.ofm_tg_groups : [],
-      fb_group_urls: Array.isArray(b2b.fb_group_urls) ? b2b.fb_group_urls : [],
       limits: {
+        ...(b2b.limits || {}),
         yc_limit: getNum("#leadgen-limit-yc", 50, 0, 5000),
-        ph_limit: getNum("#leadgen-limit-ph", 0, 0, 5000),
-        msg_limit: getNum("#leadgen-limit-msg", 1800, 50, 20000),
-        lurker_limit: getNum("#leadgen-limit-lurker", 1000, 0, 10000),
         external_limit: getNum("#leadgen-limit-external", 40, 0, 1000),
       },
     },
-    vacancies: {
-      enabled: getCheck("#leadgen-vacancies-enabled", false),
-      touch_mode: getVal("#leadgen-vac-touch-mode", vac.touch_mode || "direct"),
-      campaign_name: getVal("#leadgen-vac-campaign", vac.campaign_name || "Client Reels & Вакансии RU — TG"),
-      daily_limit: getNum("#leadgen-vac-daily-limit", 20, 0, 500),
-      remote_only: getCheck("#leadgen-vac-remote-only", true),
-      hot_priority: getCheck("#leadgen-vac-hot-priority", true),
-      layers,
-      sources: vacSources,
-      showcase_url: getVal("#leadgen-vac-showcase-url", vac.showcase_url || ""),
-      editable_prompt_override: promptNode ? promptNode.value : (vac.editable_prompt_override || ""),
-      source_words: getVal("#leadgen-vac-source-words", vac.source_words || ""),
-      source_stop: getVal("#leadgen-vac-source-stop", vac.source_stop || ""),
-      extra_chats: Array.isArray(vac.extra_chats) ? vac.extra_chats : [],
-      pause_between_chats: Number(vac.pause_between_chats) || 1.5,
-    },
-    ru_experts: {
-      ...ruExp,
-      enabled: ruEnabled,
-      target_campaign: getVal("#leadgen-ru-experts-campaign", ruExp.target_campaign || "РФ-Эксперты (Продюсирование) — TG"),
-      exclude_from_airtable: true,
-      ig_to_tg_enabled: getCheck("#leadgen-ru-experts-ig-tg", true),
-      daily_limit: getNum("#leadgen-ru-experts-daily-limit", 20, 0, 500),
-      min_subs: getNum("#leadgen-ru-experts-min-subs", 1000, 0, 10000000),
-      max_subs: getNum("#leadgen-ru-experts-max-subs", 50000, 0, 10000000),
-      niches: _splitListText(getVal("#leadgen-ru-experts-niches", "")),
-      stop_words: _splitListText(getVal("#leadgen-ru-experts-stop-words", "")),
-      seed_channels: _splitListText(getVal("#leadgen-ru-experts-seed-channels", "")),
-      seed_chats: _splitListText(getVal("#leadgen-ru-experts-seed-chats", "")),
-    },
-    cases_bank_md: casesNode ? casesNode.value : (cfg.cases_bank_md || ""),
   };
 }
 
@@ -13956,13 +11686,6 @@ function bindLeadgenEvents() {
   const leadgenSec = document.querySelector("#leadgen-settings-modal");
   if (leadgenSec) {
     leadgenSec.addEventListener("change", (e) => {
-      if (e.target && e.target.id === "leadgen-src-ru-experts-shortcut") {
-        const mainCb = document.querySelector("#leadgen-ru-experts-enabled");
-        if (mainCb) mainCb.checked = Boolean(e.target.checked);
-      } else if (e.target && e.target.id === "leadgen-ru-experts-enabled") {
-        const shortCb = document.querySelector("#leadgen-src-ru-experts-shortcut");
-        if (shortCb) shortCb.checked = Boolean(e.target.checked);
-      }
       if (e.target && e.target.matches('input[type="checkbox"], #leadgen-total-quota')) {
         syncLeadgenSwitchBadges();
       }
@@ -13998,15 +11721,6 @@ function bindLeadgenEvents() {
     });
   });
 
-  document.querySelectorAll("[data-vac-limit-step]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const input = document.querySelector("#leadgen-vac-daily-limit");
-      if (!input) return;
-      const step = Number(btn.getAttribute("data-vac-limit-step")) || 0;
-      input.value = String(Math.max(1, Math.min(500, (Number(input.value) || 20) + step)));
-    });
-  });
-
   const addGroupBtn = document.querySelector("#leadgen-add-group-btn");
   const addGroupInput = document.querySelector("#leadgen-add-group-input");
   const addGroupTarget = document.querySelector("#leadgen-add-group-target");
@@ -14034,35 +11748,6 @@ function bindLeadgenEvents() {
       if (e.key === "Enter") {
         e.preventDefault();
         handleAddGroup();
-      }
-    });
-  }
-
-  const addVacChatBtn = document.querySelector("#leadgen-add-vac-chat-btn");
-  const addVacChatInput = document.querySelector("#leadgen-add-vac-chat-input");
-  if (addVacChatBtn && addVacChatInput) {
-    const handleAddVacChat = () => {
-      const raw = addVacChatInput.value.trim();
-      if (!raw) return;
-      const clean = raw
-        .replace(/^https?:\/\/(t\.me|telegram\.me)\//i, "")
-        .replace(/^@/, "")
-        .split(/[/?#]/)[0]
-        .trim();
-      if (!clean) return;
-      const cfg = ensureLeadgenState();
-      if (!Array.isArray(cfg.vacancies.extra_chats)) cfg.vacancies.extra_chats = [];
-      if (!cfg.vacancies.extra_chats.includes(clean)) {
-        cfg.vacancies.extra_chats.push(clean);
-      }
-      addVacChatInput.value = "";
-      renderLeadgenGroupChips();
-    };
-    addVacChatBtn.addEventListener("click", handleAddVacChat);
-    addVacChatInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        handleAddVacChat();
       }
     });
   }
@@ -15054,39 +12739,7 @@ function buildCampaignCellCard(campaign) {
   ]);
 }
 
-function renderOutreachKpiGrid() {
-  const host = document.querySelector("#outreach-kpi-grid");
-  if (!host) return;
-  const camps = Array.isArray(state.campaigns) ? state.campaigns : [];
-  const accs = Array.isArray(state.accounts) ? state.accounts : [];
-  const healthyAccs = accs.filter(isAccountPoolActive);
-  const totalSentToday = accs.reduce((sum, a) => sum + (Number(a.sent_today) || 0), 0);
-  const totalDailyLimit = (healthyAccs.length ? healthyAccs : accs).reduce(
-    (sum, a) => sum + (Number(a.daily_limit) || 20),
-    0,
-  );
-  let totalQueued = 0;
-  let totalSent = 0;
-  let totalReplied = 0;
-  camps.forEach((c) => {
-    const st = classifyCampaignStatus(c);
-    totalQueued += st.queued;
-    totalSent += st.sent;
-    totalReplied += st.replied;
-  });
-  const replyRate = totalSent > 0 ? `${((totalReplied / totalSent) * 100).toFixed(1).replace(/\.0$/, "")}%` : "0%";
-  const card = (label, val, sub) => el("div", { className: "kpi-card" }, [
-    el("span", { className: "kpi-label" }, [label]),
-    el("strong", { className: "kpi-val" }, [val]),
-    el("span", { className: "kpi-sub" }, [sub]),
-  ]);
-  host.replaceChildren(
-    card("Отправлено сегодня", `${totalSentToday} / ${totalDailyLimit}`, `Лимит на ${healthyAccs.length || accs.length} акк.`),
-    card("Очередь свежих", String(totalQueued), "Только новые нетронутые лиды"),
-    card("Средний Reply Rate", replyRate, `Ответили ${totalReplied} из ${totalSent}`),
-    card("Аккаунты (TG + WA)", `${healthyAccs.length} / ${accs.length}`, "Активные сессии пула"),
-  );
-}
+function renderOutreachKpiGrid() {}
 
 async function openCampaignDryRunModal(campaign) {
   const modal = document.querySelector("#dry-run-modal");
@@ -15152,71 +12805,10 @@ async function openCampaignDryRunModal(campaign) {
 }
 
 function renderOutreachCampaigns() {
-  const list = document.querySelector("#campaign-list");
   fillCsvCampaignSelect();
   updateWorkspaceStats();
-  renderOutreachKpiGrid();
   if (window.__OUTREACH_V7_ACTIVE__) {
     window.dispatchEvent(new CustomEvent("softugc:campaigns-updated"));
-    return;
-  }
-  if (!list) return;
-
-  if (!state.campaigns.length) {
-    list.replaceChildren();
-    setView("#campaigns-view", "empty");
-    return;
-  }
-
-  setView("#campaigns-view", "filled");
-
-  const filterKey = state.outreachFilter || "all";
-  const searchQuery = state.outreachSearch || "";
-
-  document.querySelectorAll("[data-outreach-filter]").forEach((btn) => {
-    const isAct = btn.getAttribute("data-outreach-filter") === filterKey;
-    btn.classList.toggle("is-active", isAct);
-    btn.setAttribute("aria-pressed", isAct ? "true" : "false");
-  });
-
-  if (state.selectedOutreachDetailId != null) {
-    const selectedCampaign = state.campaigns.find(
-      (c) => Number(c.id) === Number(state.selectedOutreachDetailId),
-    );
-    if (selectedCampaign) {
-      list.className = "campaign-list campaign-detail-mode";
-      renderFullCampaignCards(selectedCampaign.id);
-      const backBar = el("div", { className: "campaign-detail-back-bar" }, [
-        el(
-          "button",
-          {
-            type: "button",
-            id: "outreach-back-to-grid-btn",
-            "data-back-to-campaigns": "1",
-            className: "btn secondary sm",
-            onclick: () => {
-              state.selectedOutreachDetailId = null;
-              renderOutreachCampaigns();
-            },
-          },
-          ["← Ко всем рассылкам (Витрина ячеек)"],
-        ),
-        el("span", { className: "hint" }, [`Настройка рассылки «${selectedCampaign.name}»`]),
-      ]);
-      list.prepend(backBar);
-      return;
-    }
-    state.selectedOutreachDetailId = null;
-  }
-
-  const filtered = state.campaigns.filter((c) => matchesOutreachFilter(c, filterKey, searchQuery));
-  list.className = "campaign-list outreach-cells-grid";
-  if (!filtered.length) {
-    list.replaceChildren(
-      el("p", { className: "hint empty-state" }, ["По выбранному фильтру рассылок не найдено"]),
-    );
-  } else {
-    list.replaceChildren(...filtered.map((campaign) => buildCampaignCellCard(campaign)));
   }
 }
 
@@ -15357,131 +12949,10 @@ async function loadLeadgenHealthSummary() {
   return state.leadgenHealth;
 }
 
-function closeDirectXLeadsDrawer() {
-  const modal = document.querySelector("#direct-x-leads-modal");
-  if (modal) modal.hidden = true;
-}
-
-function downloadBlobFile(filename, content, mimeType) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function exportDirectXLeadsCsv(items) {
-  const cols = ["company", "name", "email", "x_handle", "x_url", "website", "niche", "source", "reason"];
-  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  const lines = [cols.join(",")];
-  (items || []).forEach((it) => {
-    lines.push([
-      it.company || it.product || "",
-      it.name || it.founder || "",
-      it.email || it.work_email || "",
-      it.x_handle || it.twitter || it.handle || "",
-      it.x_url || it.twitter_url || "",
-      it.website || it.url || "",
-      it.niche || it.category || "",
-      it.source || it.lead_source || "direct_x",
-      it.reason || it.hook || it.their_angle || "",
-    ].map(esc).join(","));
-  });
-  downloadBlobFile("direct_x_leads.csv", lines.join("\n"), "text/csv;charset=utf-8");
-}
-
-function renderDirectXLeadsDrawerBody(items) {
-  const body = document.querySelector("#direct-x-leads-body");
-  const badge = document.querySelector("#direct-x-leads-drawer-badge");
-  const list = Array.isArray(items) ? items : [];
-  if (badge) badge.textContent = String(list.length);
-  if (!body) return;
-  if (!list.length) {
-    body.replaceChildren(el("p", { className: "hint empty-state" }, ["В пуле Direct X пока нет лидов."]));
-    return;
-  }
-  body.replaceChildren(
-    ...list.map((it) => {
-      const title = it.company || it.product || it.name || it.x_handle || "Лид";
-      const handleRaw = String(it.x_handle || it.twitter || it.handle || "").trim().replace(/^@+/, "");
-      const xHref = it.x_url || it.twitter_url || (handleRaw ? `https://x.com/${encodeURIComponent(handleRaw)}` : "");
-      const siteHref = it.website || it.url || "";
-      const emailAddr = String(it.email || it.work_email || "").trim();
-      const links = [];
-      if (xHref) {
-        links.push(el("a", { href: safeHref(xHref) || xHref, target: "_blank", rel: "noreferrer noopener" }, [handleRaw ? `X: @${handleRaw} ↗` : "Профиль X ↗"]));
-      }
-      if (siteHref) {
-        links.push(el("a", { href: safeHref(siteHref) || siteHref, target: "_blank", rel: "noreferrer noopener" }, ["Сайт ↗"]));
-      }
-      if (emailAddr) {
-        links.push(el("a", { href: `mailto:${emailAddr}` }, [emailAddr]));
-      }
-      const noteText = it.hook || it.reason || it.their_angle || "";
-      return el("article", { className: "direct-x-lead-card" }, [
-        el("div", { className: "direct-x-lead-head" }, [
-          el("strong", {}, [title]),
-          el("span", { className: "badge b-new" }, [it.niche || it.category || it.source || it.lead_source || "Direct X"]),
-        ]),
-        it.name && it.name !== title ? el("div", { className: "hint" }, [`Контакт: ${it.name}`]) : null,
-        noteText ? el("p", { className: "hint" }, [noteText]) : null,
-        links.length ? el("div", { className: "direct-x-lead-links" }, links) : null,
-      ].filter(Boolean));
-    }),
-  );
-}
-
-async function openDirectXLeadsDrawer() {
-  const modal = document.querySelector("#direct-x-leads-modal");
-  const body = document.querySelector("#direct-x-leads-body");
-  if (!modal || !body) return;
-  modal.hidden = false;
-  if (!state.directXLeads || !state.directXLeads.length) {
-    body.replaceChildren(el("p", { className: "hint" }, ["Загрузка Direct X лидов…"]));
-    try {
-      const res = await api("/api/leadgen/direct-x-leads");
-      state.directXLeads = Array.isArray(res) ? res : (res && Array.isArray(res.items) ? res.items : []);
-    } catch (_err) {
-      state.directXLeads = (state.leadgenHealth && Array.isArray(state.leadgenHealth.direct_x_leads))
-        ? state.leadgenHealth.direct_x_leads
-        : [];
-    }
-  }
-  renderDirectXLeadsDrawerBody(state.directXLeads);
-}
-
 const leadgenHealthRefreshBtn = document.querySelector("#leadgen-health-refresh-btn");
 if (leadgenHealthRefreshBtn) {
   leadgenHealthRefreshBtn.addEventListener("click", () => {
     loadLeadgenHealthSummary().then(() => toast("Статус лидгена обновлён", "ok"));
-  });
-}
-const leadgenDirectXBtn = document.querySelector("#leadgen-direct-x-btn");
-if (leadgenDirectXBtn) {
-  leadgenDirectXBtn.addEventListener("click", () => {
-    openDirectXLeadsDrawer();
-  });
-}
-const directXCloseBtn = document.querySelector("#direct-x-leads-close-btn");
-if (directXCloseBtn) directXCloseBtn.addEventListener("click", closeDirectXLeadsDrawer);
-const directXDismissBtn = document.querySelector("#direct-x-leads-dismiss");
-if (directXDismissBtn) directXDismissBtn.addEventListener("click", closeDirectXLeadsDrawer);
-const directXExportCsvBtn = document.querySelector("#direct-x-export-csv-btn");
-if (directXExportCsvBtn) {
-  directXExportCsvBtn.addEventListener("click", () => {
-    exportDirectXLeadsCsv(state.directXLeads || []);
-    toast("Direct X лиды экспортированы в CSV", "ok");
-  });
-}
-const directXExportJsonBtn = document.querySelector("#direct-x-export-json-btn");
-if (directXExportJsonBtn) {
-  directXExportJsonBtn.addEventListener("click", () => {
-    downloadBlobFile("direct_x_leads.json", JSON.stringify(state.directXLeads || [], null, 2), "application/json;charset=utf-8");
-    toast("Direct X лиды экспортированы в JSON", "ok");
   });
 }
 
@@ -16249,255 +13720,17 @@ function _inferManualPlatformLabel(item) {
   return item.lead_source || "";
 }
 
-function renderManualQueueSection(queueType = state.leadsSubView) {
-  const isSocial = queueType === "social_manual";
-  const items = isSocial ? (state.manualSocialQueue || []) : (state.assistedJobsQueue || []);
-  const titleEl = document.querySelector("#manual-queues-title");
-  const subEl = document.querySelector("#manual-queue-subtitle");
-  const badgeEl = document.querySelector("#manual-queue-active-badge");
-  const emptyEl = document.querySelector("#manual-queue-empty-msg");
-  const gridEl = document.querySelector("#manual-queue-grid");
-  const channelPillsEl = document.querySelector("#manual-social-channel-pills");
-  if (!gridEl) return;
-
-  if (titleEl) {
-    titleEl.textContent = isSocial ? "Manual Social Queue" : "Assisted Job Queue";
-  }
-  if (subEl) {
-    subEl.textContent = isSocial
-      ? "Крупные бренды без TG (ICP ≥ 85): быстрый 1-клик заход в LinkedIn / X / IG, WhatsApp (HLR) или форму / Email."
-      : "Закрытые биржи и работные сайты (hh.ru / Profi.ru / Kwork / Upwork): готовый отклик в 1 клик.";
-  }
-
-  const chFilter = isSocial ? (state.manualSocialChannelFilter || "all") : "all";
-  if (channelPillsEl) {
-    channelPillsEl.hidden = !isSocial;
-    if (isSocial) {
-      channelPillsEl.querySelectorAll("[data-manual-channel]").forEach((btn) => {
-        const act = (btn.getAttribute("data-manual-channel") || "all") === chFilter;
-        btn.classList.toggle("is-active", act);
-        btn.setAttribute("aria-pressed", act ? "true" : "false");
-      });
-    }
-  }
-
-  const q = String(state.manualQueueSearch || "").trim().toLowerCase();
-  const filtered = items.filter((item) => {
-    if (isSocial && chFilter !== "all" && _inferManualChannelBucket(item) !== chFilter) {
-      return false;
-    }
-    if (!q) return true;
-    const hay = [
-      item.company,
-      item.name,
-      item.phone,
-      item.email,
-      item.manual_action_url,
-      item.manual_draft_text,
-      item.lead_source,
-      item.company_domain,
-    ].filter(Boolean).join(" ").toLowerCase();
-    return hay.includes(q);
-  });
-
-  if (badgeEl) badgeEl.textContent = `${filtered.length} карточек`;
-
-  if (!filtered.length) {
-    gridEl.replaceChildren();
-    if (emptyEl) {
-      emptyEl.textContent = q || (isSocial && chFilter !== "all")
-        ? "По фильтру ничего не найдено"
-        : (isSocial ? "Очередь Manual Social Queue пока пуста" : "Очередь Assisted Job Queue пока пуста");
-    }
-    setView("#manual-queue-view", "empty");
-    return;
-  }
-
-  setView("#manual-queue-view", "filled");
-  gridEl.replaceChildren(
-    ...filtered.map((item) => {
-      const title = item.company || item.name || `Лид #${item.id}`;
-      const subParts = [];
-      if (item.name && item.name !== title) subParts.push(item.name);
-      const platformLabel = _inferManualPlatformLabel(item);
-      if (platformLabel) subParts.push(platformLabel);
-      if (item.company_domain) subParts.push(item.company_domain);
-      const poolVal = Number(item.pool_usd) || 0;
-      const lang = String(item.language || (isSocial ? "en" : "ru")).toUpperCase();
-      const actionHref = safeActionHref(item.manual_action_url || "");
-      const isMailto = actionHref.toLowerCase().startsWith("mailto:");
-      const draftText = String(item.manual_draft_text || "").trim();
-      const phoneStr = String(item.phone || "").trim();
-
-      const phoneBadge = phoneStr
-        ? el("button", {
-          type: "button",
-          className: "badge manual-queue-phone-badge",
-          title: "Скопировать телефон для WhatsApp / звонка",
-          "data-copy-manual-phone": String(item.id),
-          onclick: async () => {
-            const ok = await copyTextToClipboard(phoneStr);
-            if (ok) toast(`Телефон ${phoneStr} скопирован`, "ok");
-            else toast("Не удалось скопировать телефон", "error");
-          },
-        }, [phoneStr])
-        : null;
-
-      const openCopyBtn = actionHref
-        ? el("button", {
-          type: "button",
-          className: "btn secondary sm",
-          "data-open-copy-manual": String(item.id),
-          onclick: async () => {
-            const copyPromise = draftText ? copyTextToClipboard(draftText) : Promise.resolve(false);
-            if (isMailto) {
-              window.location.href = actionHref;
-            } else {
-              window.open(actionHref, "_blank", "noopener,noreferrer");
-            }
-            if (draftText) {
-              await copyPromise;
-              toast("Текст скопирован — открываю канал", "ok");
-            }
-          },
-        }, ["Открыть + скопировать ↗"])
-        : null;
-
-      const copyBtn = el("button", {
-        type: "button",
-        className: "btn ghost sm",
-        "data-copy-manual-draft": String(item.id),
-        onclick: async () => {
-          if (!draftText) {
-            toast("Текст черновика пуст", "error");
-            return;
-          }
-          const ok = await copyTextToClipboard(draftText);
-          if (ok) {
-            const orig = copyBtn.textContent;
-            copyBtn.textContent = "✓ Скопировано";
-            toast("Текст отклика скопирован", "ok");
-            window.setTimeout(() => {
-              copyBtn.textContent = orig;
-            }, 1800);
-          } else {
-            toast("Не удалось скопировать в буфер обмена", "error");
-          }
-        },
-      }, ["Копировать текст"]);
-
-      const markSentBtn = el("button", {
-        type: "button",
-        className: "btn primary sm",
-        "data-mark-manual-sent": String(item.id),
-        onclick: async () => {
-          markSentBtn.disabled = true;
-          try {
-            await api(`/api/leads/${encodeURIComponent(String(item.id))}/mark-manual-sent`, {
-              method: "POST",
-              body: {},
-            });
-            if (isSocial) {
-              state.manualSocialQueue = (state.manualSocialQueue || []).filter((x) => Number(x.id) !== Number(item.id));
-            } else {
-              state.assistedJobsQueue = (state.assistedJobsQueue || []).filter((x) => Number(x.id) !== Number(item.id));
-            }
-            updateManualQueueCountBadges();
-            renderManualQueueSection(queueType);
-            loadLeads(state.leadQuery || "", state.selectedLeadId, true).catch(() => {});
-            toast("Отправлено вручную · лид переведён в ожидание", "ok");
-          } catch (error) {
-            markSentBtn.disabled = false;
-            toast(error.message || "Не удалось отметить отправку", "error");
-          }
-        },
-      }, ["Отправлено вручную"]);
-
-      return el("article", {
-        className: "manual-queue-card",
-        "data-queue-lead-id": String(item.id),
-      }, [
-        el("div", { className: "manual-queue-card-head" }, [
-          el("div", { className: "manual-queue-card-title" }, [
-            el("strong", {}, [title]),
-            subParts.length ? el("span", { className: "hint" }, [subParts.join(" · ")]) : null,
-          ].filter(Boolean)),
-          el("div", { className: "manual-queue-badges" }, [
-            segmentBadgeEl(item.segment || (isSocial ? "social_manual" : "vacancy_assisted")),
-            el("span", { className: "badge manual-queue-lang-badge" }, [lang]),
-            phoneBadge,
-            poolVal > 0 ? el("span", { className: "badge b-won" }, [`$${poolVal.toLocaleString("en-US")} pool`]) : null,
-          ].filter(Boolean)),
-        ]),
-        el("pre", { className: "manual-queue-draft" }, [draftText || "Текст отклика ещё не сгенерирован."]),
-        el("div", { className: "manual-queue-actions" }, [
-          openCopyBtn,
-          actionHref
-            ? el("a", {
-              className: "btn ghost sm",
-              href: actionHref,
-              ...(isMailto ? {} : { target: "_blank", rel: "noopener" }),
-            }, ["Открыть ↗"])
-            : el("span", { className: "hint" }, ["Нет ссылки"]),
-          copyBtn,
-          markSentBtn,
-        ].filter(Boolean)),
-      ]);
-    }),
-  );
-}
+function renderManualQueueSection() {}
 
 async function loadManualSocialQueue() {
-  setView("#manual-queue-view", "loading");
-  try {
-    const res = await api("/api/queues/manual-social");
-    const items = Array.isArray(res) ? res : (res && (res.items || res.leads) ? (res.items || res.leads) : []);
-    state.manualSocialQueue = items;
-    state.manualSocialLoaded = true;
-    updateManualQueueCountBadges();
-    if (state.leadsSubView === "social_manual") {
-      renderManualQueueSection("social_manual");
-    }
-  } catch (error) {
-    const errEl = document.querySelector("#manual-queue-error");
-    if (errEl) errEl.textContent = error.message || "Ошибка загрузки Manual Social Queue";
-    setView("#manual-queue-view", "error");
-  }
+  return [];
 }
 
 async function loadAssistedJobsQueue() {
-  setView("#manual-queue-view", "loading");
-  try {
-    const res = await api("/api/queues/assisted-jobs");
-    const items = Array.isArray(res) ? res : (res && (res.items || res.leads) ? (res.items || res.leads) : []);
-    state.assistedJobsQueue = items;
-    state.assistedJobsLoaded = true;
-    updateManualQueueCountBadges();
-    if (state.leadsSubView === "vacancy_assisted") {
-      renderManualQueueSection("vacancy_assisted");
-    }
-  } catch (error) {
-    const errEl = document.querySelector("#manual-queue-error");
-    if (errEl) errEl.textContent = error.message || "Ошибка загрузки Assisted Job Queue";
-    setView("#manual-queue-view", "error");
-  }
+  return [];
 }
 
-function ensureManualQueueLoaded(queueType) {
-  if (queueType === "social_manual") {
-    if (!state.manualSocialLoaded) {
-      loadManualSocialQueue();
-    } else {
-      renderManualQueueSection("social_manual");
-    }
-  } else if (queueType === "vacancy_assisted") {
-    if (!state.assistedJobsLoaded) {
-      loadAssistedJobsQueue();
-    } else {
-      renderManualQueueSection("vacancy_assisted");
-    }
-  }
-}
+function ensureManualQueueLoaded() {}
 
 function renderEnrichmentBudget(data) {
   const b = data && typeof data === "object" ? data : {};
@@ -17146,33 +14379,6 @@ function bindOutreachV2Events() {
     const btn = event.target.closest("[data-inbox-segment]");
     if (!btn) return;
     applyInboxSegmentFilter(btn.getAttribute("data-inbox-segment") || "");
-  });
-
-  document.querySelector("#manual-queue-refresh-btn")?.addEventListener("click", () => {
-    if (state.leadsSubView === "social_manual") loadManualSocialQueue();
-    else if (state.leadsSubView === "vacancy_assisted") loadAssistedJobsQueue();
-  });
-
-  document.querySelector("#manual-queue-search")?.addEventListener("input", (event) => {
-    state.manualQueueSearch = event.target.value || "";
-    renderManualQueueSection(state.leadsSubView);
-  });
-
-  document.querySelector("#manual-social-channel-pills")?.addEventListener("click", (event) => {
-    const btn = event.target.closest("[data-manual-channel]");
-    if (!btn) return;
-    state.manualSocialChannelFilter = btn.getAttribute("data-manual-channel") || "all";
-    renderManualQueueSection(state.leadsSubView);
-  });
-
-  document.querySelector("#outreach-open-social-queue-btn")?.addEventListener("click", () => {
-    state.leadsSubView = "social_manual";
-    activateSheet("leads", state.viewMode === "sheet");
-  });
-
-  document.querySelector("#outreach-open-job-queue-btn")?.addEventListener("click", () => {
-    state.leadsSubView = "vacancy_assisted";
-    activateSheet("leads", state.viewMode === "sheet");
   });
 
   document.querySelector("#open-leadgen-settings-btn")?.addEventListener("click", () => {

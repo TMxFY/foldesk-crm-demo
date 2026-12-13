@@ -390,8 +390,8 @@ def test_mcp_ingest_persists_v2_lead_columns_copy_profiles_and_airtable_exclusio
                     "company": "ClipScale",
                     "username": "derek_clipscale",
                     "website": "https://clipscale.co",
-                    "category": "B2B SaaS",
-                    "their_angle": "Builds automated video analytics for startups",
+                    "category": "Consumer Wellness",
+                    "their_angle": "Daily mindfulness iOS app scaling organic UGC ($12/mo)",
                     "source": "Product Hunt",
                 }
             ],
@@ -580,8 +580,8 @@ def test_push_discovered_now_routes_via_language_router_and_guards_ru_experts(is
                         "segment": "social_manual",
                         "linkedin_url": "https://linkedin.com/in/noahscale",
                         "website": "https://scaleclip.io",
-                        "category": "SaaS",
-                        "their_angle": "B2B video platform scaling paid creator hooks",
+                        "category": "Consumer App",
+                        "their_angle": "Consumer video mobile app scaling paid creator hooks",
                         "source": "linkedin_sales",
                         "icp_score": 90,
                     },
@@ -637,13 +637,3 @@ def test_push_discovered_now_routes_via_language_router_and_guards_ru_experts(is
         (noah_lead["id"],),
     ).fetchone()[0]
     assert int(noah_in_rec) == 0
-
-    # Enable ru_experts -> expert routes to РФ-Эксперты with exclude_from_airtable == 1
-    save_leadgen_config(conn, {"ru_experts": {"enabled": True}})
-    res2 = push_discovered_now(conn)
-    assert res2["ok"] is True
-    assert res2["ingested"] >= 1
-
-    olga_lead = as_dict(conn.execute("SELECT * FROM leads WHERE username = 'olga_edtech'").fetchone())
-    assert int(olga_lead["exclude_from_airtable"]) == 1
-    assert olga_lead["segment"] == "ru_expert"

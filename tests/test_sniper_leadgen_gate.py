@@ -414,9 +414,9 @@ def test_tg_llm_qualify_and_curate_icp_score_70_gate_and_quarantine_file(monkeyp
                 "short_form_fit": True,
                 "category": "SaaS / AI app",
                 "role": "Founder",
-                "project": "MidB2B",
-                "project_url": "https://midb2b.io",
-                "what_they_do": "Niche enterprise ERP connector",
+                "project": "HabitTrack",
+                "project_url": "https://habittrack.app",
+                "what_they_do": "Consumer habit tracker subscription app ($9/mo)",
             },
             {
                 "is_lead": True,
@@ -778,7 +778,6 @@ def test_vps_autonomous_replenish_check_treg_ready_full_sources_and_direct_x_spl
         "buyer_catalogs.py",
         "tg_channel_graph.py",
         "tg_ad_spy.py",
-        "treg_enrich.py",
     ):
         assert any(expected_script in s for s in stages_seen), f"Missing stage: {expected_script}"
 

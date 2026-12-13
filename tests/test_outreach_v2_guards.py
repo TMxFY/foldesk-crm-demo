@@ -1132,21 +1132,21 @@ def test_en_campaign_allows_cyrillic_recipient_name_and_whale_icp_scoped_strictl
         tg_acc = _seed_account(conn, phone="+14155550191", username="en_scope_sender", daily_limit=10)
         camp_en = create_campaign(
             conn,
-            name="B2B Short Greeting Test",
+            name="Whale Short Greeting Test",
             account_ids=[tg_acc],
             daily_limit=10,
-            segment="b2b",
+            segment="whale",
             language="en",
             steps=[{"step_order": 1, "delay_hours": 0, "template_text": "Hey {name}"}],
         )
         _seed_recipient_and_lead(
             conn,
             camp_en["id"],
-            username="konstantin_b2b",
+            username="konstantin_d2c",
             name="Константин",
-            company="SaaS Tools",
-            niche="B2B SaaS",
-            segment="b2b",
+            company="MindBloom App",
+            niche="Consumer Wellness",
+            segment="whale",
             language="en",
         )
         prev_en = preview_outreach_batch(conn, camp_en["id"], strict=False)

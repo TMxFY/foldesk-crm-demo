@@ -100,7 +100,7 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           <span class="sr-only">MCP</span>
         </button>
-        <button type="button" class="rail-icon-btn rail-accounts-btn" id="open-accounts-modal-btn" data-tip="Аккаунты TG и WhatsApp" aria-label="Подключить или переподключить аккаунты Telegram и WhatsApp">
+        <button type="button" class="rail-icon-btn rail-accounts-btn" id="open-accounts-modal-btn" data-tip="Аккаунты Telegram" aria-label="Подключить или переподключить аккаунты Telegram">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span class="rail-acc-dot" aria-hidden="true"></span>
           <span class="sr-only" id="open-accounts-modal-label">Аккаунты</span>
@@ -109,12 +109,6 @@
           <span class="rail-user-avatar" id="crm-user-avatar" aria-hidden="true">👤</span>
           <span class="sr-only" id="crm-user-btn-label">Войти</span>
         </button>
-      </div>
-
-      <div class="sidebar-footer">
-        <div class="row">
-          <button type="button" id="seed-demo" class="btn secondary sm">Демо-данные</button>
-        </div>
       </div>
     </aside>
 
@@ -205,354 +199,12 @@
         </div>
       </div>
 
-      <div id="leads-view-bar" class="leads-view-bar surface-box subview-header" data-sheet="leads">
-        <div class="pipeline-title-row">
-          <div class="subview-title-group">
-            <div class="subview-title-row">
-              <h2 class="subview-title">Воронка сделок SoftUGC</h2>
-              <span id="leads-summary-pill" class="tag-pill">0 сделок · $0</span>
-            </div>
-            <div class="subview-subtitle">Синхронизация с Airtable · Клик по карточке открывает досье лида и быстрый переход в переписку</div>
-          </div>
-          <div class="switch seg-control" id="leads-view-toggle" role="group" aria-label="Вид раздела Лиды">
-            <button type="button" id="leads-view-kanban-btn" data-leads-subview="kanban" class="btn primary sm" aria-pressed="true">Канбан</button>
-            <button type="button" id="leads-view-table-btn" data-leads-subview="table" class="btn ghost sm" aria-pressed="false">Таблица</button>
-            <button type="button" id="leads-view-social-queue-btn" data-leads-subview="social_manual" class="btn ghost sm" aria-pressed="false">Social Queue <span id="manual-social-count-badge" class="badge b-new queue-pill-count">0</span></button>
-            <button type="button" id="leads-view-job-queue-btn" data-leads-subview="vacancy_assisted" class="btn ghost sm" aria-pressed="false">Job Queue <span id="assisted-jobs-count-badge" class="badge b-new queue-pill-count">0</span></button>
-          </div>
-        </div>
-        <div class="leads-filters-stack">
-          <div id="leads-video-pills" class="chip-bar" role="group" aria-label="Быстрый фильтр по видосам и созвонам">
-            <button type="button" class="chip-filter active" data-leads-quick="all" aria-pressed="true">Все сделки</button>
-            <button type="button" class="chip-filter" data-leads-quick="waiting_videos" aria-pressed="false">Ждут видосы</button>
-            <button type="button" class="chip-filter" data-leads-quick="videos_silent_24h" aria-pressed="false">Тишина &gt;24ч</button>
-            <button type="button" class="chip-filter" data-leads-quick="calls" aria-pressed="false">С созвоном</button>
-          </div>
-          <div id="leads-segment-pills" class="segment-filter-bar" role="group" aria-label="Фильтр лидов по сегменту">
-            <button type="button" class="chip seg-filter-pill is-active" data-leads-segment="" aria-pressed="true">Все</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="whale" aria-pressed="false">Whale</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="vacancy" aria-pressed="false">Vacancy</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="client_reels" aria-pressed="false">Client Reels</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="ru_expert" aria-pressed="false">RU Expert</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="social_manual" aria-pressed="false">Social Queue</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="vacancy_assisted" aria-pressed="false">Job Queue</button>
-            <button type="button" class="chip seg-filter-pill" data-leads-segment="ofm" aria-pressed="false">OFM</button>
-          </div>
-        </div>
-      </div>
-
-      <section id="s07" data-sheet="s07" class="surface-box pipeline-section" aria-labelledby="s07-title">
+      <section id="s07" data-sheet="s07" class="surface-box pipeline-section" aria-label="Воронка">
         <div id="pipeline-v7-host" class="pipeline-v7-host"></div>
-        <div class="pipeline-header">
-          <div class="pipeline-title-row">
-            <h2 id="s07-title">Воронка</h2>
-            <p id="filter-note" class="hint filter-badge" hidden>Фильтр применён</p>
-          </div>
-          <div class="row view-bar">
-            <input type="search" id="pipeline-quick-search" class="leads-quick-search pipeline-quick-search" placeholder="Поиск по имени, @username, компании..." aria-label="Поиск на доске воронки">
-            <label class="inline" for="stage-filter">Стадия
-              <select id="stage-filter">
-                <option value="">Все</option>
-                <option value="new">Лид</option>
-                <option value="talking">Разговор</option>
-                <option value="waiting">Ждём</option>
-                <option value="won">Выигран</option>
-                <option value="lost">Проигран</option>
-              </select>
-            </label>
-            <label class="inline" for="folder-filter">Папка
-              <select id="folder-filter">
-                <option value="">Все</option>
-              </select>
-            </label>
-            <label class="inline" for="channel-filter">Канал
-              <select id="channel-filter" aria-label="Канал">
-                <option value="">Все каналы (TG + WA)</option>
-                <option value="telegram">Только Telegram</option>
-                <option value="whatsapp">Только WhatsApp</option>
-              </select>
-            </label>
-            <label class="inline" for="followup-filter">Касание
-              <select id="followup-filter" aria-label="Статус касания">
-                <option value="">Все по касаниям</option>
-                <option value="waiting_our_answer">🔥 Ждут нашего ответа</option>
-                <option value="positive_reply">+ Позитив (Целевой интерес)</option>
-                <option value="replied">Ответили (Авто-стоп)</option>
-                <option value="waiting_reply">Ждём ответа клиента</option>
-                <option value="due_followup">Пора фоллоу-апить</option>
-              </select>
-            </label>
-            <button type="button" class="btn secondary sm" id="quick-waiting-our-answer-btn" title="Показать лидов, которые написали последними и ждут нашего ответа">🔥 Ждут ответа: <strong id="quick-waiting-count">0</strong></button>
-            <button type="button" class="btn secondary sm" id="add-stage-btn">+ Стадия</button>
-            <button type="button" class="btn primary sm sheet-only-btn" id="open-lead-popup-board">+ Сделка</button>
-            <details class="toolbar-more-menu" id="board-more-menu">
-              <summary class="btn secondary sm">⋯ Ещё</summary>
-              <div class="toolbar-more-popover">
-                <button type="button" class="btn secondary sm" id="board-airtable-sync-btn">Синхронизировать с Airtable</button>
-                <button type="button" class="btn secondary sm sheet-only-btn" id="open-views-popup" aria-expanded="false">Сохранённые виды</button>
-                <button type="button" class="btn secondary sm" id="board-select-all-btn">Выбрать все</button>
-                <button type="button" class="btn secondary sm" id="board-export-csv-btn">Экспорт CSV</button>
-                <button type="button" class="btn secondary sm" id="board-merge-dups-btn">Слияние дублей</button>
-                <button type="button" class="btn ghost sm" id="reset-view">Сбросить</button>
-              </div>
-            </details>
-            <div id="views-popup-box" class="views-popup-box" data-popup-box="views">
-              <div class="popup-box-head sheet-only-flex">
-                <strong>Сохранённые виды</strong>
-                <button type="button" class="btn ghost sm popup-close-btn" data-close-popup aria-label="Закрыть">×</button>
-              </div>
-              <div class="views-popup-fields">
-                <label class="inline" for="saved-view">Виды
-                  <select id="saved-view">
-                    <option value="">Не выбран</option>
-                  </select>
-                </label>
-                <label class="inline" for="view-name">Имя вида
-                  <input id="view-name" name="view-name" type="text" autocomplete="off" maxlength="80" placeholder="Название вида">
-                </label>
-                <button type="button" class="btn secondary sm" id="save-view">Сохранить вид</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div id="pipeline-counter-strip" class="pipeline-counter-strip" role="status" aria-label="Сводка воронки">
-          <span>Всего: <strong id="pipeline-cnt-total">0</strong></span>
-          <span class="col-sep" aria-hidden="true">·</span>
-          <span>Ждут нашего ответа: <strong id="pipeline-cnt-waiting">0</strong></span>
-          <span class="col-sep" aria-hidden="true">·</span>
-          <span>Позитив: <strong id="pipeline-cnt-positive">0</strong></span>
-          <span class="col-sep" aria-hidden="true">·</span>
-          <span>В диалоге: <strong id="pipeline-cnt-talking">0</strong></span>
-        </div>
-
-        <div id="pipeline-analytics-bar" class="pipeline-analytics-bar" aria-label="Сквозная сводка воронки и денег">
-          <div class="pipeline-kpi-grid">
-            <div class="pipeline-kpi-card">
-              <span class="pipeline-kpi-label">В работе (Pipeline)</span>
-              <strong id="analytics-kpi-pipeline" class="pipeline-kpi-value">$0</strong>
-              <span id="analytics-kpi-pipeline-sub" class="hint">0 активных сделок</span>
-            </div>
-            <div class="pipeline-kpi-card">
-              <span class="pipeline-kpi-label">Выиграно (Won)</span>
-              <strong id="analytics-kpi-won" class="pipeline-kpi-value is-won">$0</strong>
-              <span id="analytics-kpi-won-sub" class="hint">0 закрытых сделок</span>
-            </div>
-            <div class="pipeline-kpi-card">
-              <span class="pipeline-kpi-label">Win Rate воронки</span>
-              <strong id="analytics-kpi-win-rate" class="pipeline-kpi-value">0%</strong>
-              <span id="analytics-kpi-win-rate-sub" class="hint">Общий объём: $0</span>
-            </div>
-            <div class="pipeline-kpi-card">
-              <span class="pipeline-kpi-label">КПД рассылок (Reply Rate)</span>
-              <strong id="analytics-kpi-reply-rate" class="pipeline-kpi-value">0%</strong>
-              <span id="analytics-kpi-reply-rate-sub" class="hint">Ответили: 0 из 0</span>
-            </div>
-            <div class="pipeline-kpi-card">
-              <span class="pipeline-kpi-label">Пул аккаунтов (сегодня)</span>
-              <strong id="analytics-kpi-pool" class="pipeline-kpi-value">0 / 0</strong>
-              <span id="analytics-kpi-pool-sub" class="hint">Активных: 0</span>
-            </div>
-          </div>
-          <div class="pipeline-conversion-row">
-            <div id="pipeline-conversion-strip" class="pipeline-conversion-strip" aria-label="Конверсия между этапами"></div>
-            <a href="#analytics" data-sheet-link="analytics" class="btn secondary sm">Статистика →</a>
-          </div>
-        </div>
-
-        <div id="board-view" data-state="loading">
-          <div data-when="loading" class="skeleton" aria-hidden="true"><span class="sk"></span><span class="sk"></span></div>
-          <p data-when="error" id="board-error" class="msg" role="alert"></p>
-          <div data-when="empty filled" id="board" class="board" tabindex="0" role="region" aria-label="Доска воронки"></div>
-        </div>
+        <div id="pipeline-analytics-bar" hidden></div>
       </section>
 
-      <div id="inbox-v2-host" class="messenger-grid" data-sheet="inbox">
-        <section id="s04" class="surface-box pane-col" aria-labelledby="s04-title">
-          <div class="pane-head">
-            <div class="row">
-              <h2 id="s04-title">Входящие</h2>
-              <span id="inbox-crm-only-badge" class="badge b-ok" title="Отображаются только чаты сделок CRM и ответившие из рассылок">Только CRM</span>
-            </div>
-            <div class="row">
-              <span id="inbox-active-session-badge" class="badge b-new">Все сессии</span>
-              <button type="button" id="tg-web-sync-btn" class="btn ghost sm" title="Синхронизировать чаты из Telegram">Обновить</button>
-            </div>
-          </div>
-
-          <div id="inbox-session-switcher" class="inbox-session-switcher" role="group" aria-label="Сессии Telegram">
-            <button type="button" class="chip session-pill" data-session-account="all" aria-pressed="true">Все сессии</button>
-          </div>
-
-          <form id="tg-web-new-chat-form" class="tg-web-new-chat-bar" aria-label="Написать новому контакту в Telegram" hidden>
-            <input id="tg-web-handle" name="handle" type="text" autocomplete="off" placeholder="Написать в Telegram: @username или +телефон..." aria-label="Ник или телефон для нового чата">
-            <button type="submit" id="tg-web-open-btn" class="btn primary sm">Начать чат</button>
-          </form>
-          <form id="new-chat-form" class="row tg-web-new-chat-bar" hidden></form>
-
-          <section id="search" class="search-panel" aria-labelledby="search-title">
-            <div class="search-top">
-              <h3 id="search-title">Поиск</h3>
-              <div class="switch" id="search-mode" role="group" aria-label="Где искать">
-                <button type="button" data-mode="crm" class="btn secondary sm" aria-pressed="true">В CRM</button>
-                <button type="button" data-mode="telegram" class="btn ghost sm" aria-pressed="false">В Telegram</button>
-              </div>
-            </div>
-            <form id="search-form" role="search">
-              <label class="tg-only" hidden>Аккаунт
-                <select id="tg-account"></select>
-              </label>
-              <div class="search-row">
-                <label for="q">Запрос</label>
-                <div class="search-input-group">
-                  <input id="q" name="q" type="search" placeholder="Имя или @" autocomplete="off">
-                  <button type="submit" class="btn primary sm">Найти</button>
-                </div>
-              </div>
-            </form>
-            <div class="chips" role="group" aria-label="Фильтр">
-              <button type="button" class="chip" data-chip="waiting" aria-pressed="false">Ждут ответа</button>
-              <button type="button" class="chip" data-chip="our_turn" aria-pressed="false">Ждём лида</button>
-              <button type="button" class="chip" data-chip="unread" aria-pressed="false">Непрочитанные</button>
-              <button type="button" class="chip" data-chip="muted" aria-pressed="false" hidden>Без звука</button>
-            </div>
-            <div id="inbox-segment-pills" class="segment-filter-bar inbox-segment-pills" role="group" aria-label="Фильтр входящих по сегменту" hidden>
-              <button type="button" class="chip seg-filter-pill is-active" data-inbox-segment="" aria-pressed="true">Все</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="whale" aria-pressed="false">Whale</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="vacancy" aria-pressed="false">Vacancy</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="client_reels" aria-pressed="false">Client Reels</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="ru_expert" aria-pressed="false">RU Expert</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="social_manual" aria-pressed="false">Social Queue</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="vacancy_assisted" aria-pressed="false">Job Queue</button>
-              <button type="button" class="chip seg-filter-pill" data-inbox-segment="ofm" aria-pressed="false">OFM</button>
-            </div>
-            <p id="chip-note" class="hint" hidden>В ответе поиска Telegram нет этого признака, поэтому список может опустеть.</p>
-          </section>
-          <div id="inbox-view" data-state="empty">
-            <div data-when="loading" class="skeleton" aria-hidden="true"><span class="sk"></span><span class="sk"></span><span class="sk"></span></div>
-            <p data-when="empty" class="hint empty-state">Разговоров на столе нет</p>
-            <p data-when="none" class="hint empty-state">Ничего не найдено</p>
-            <p data-when="error" id="inbox-error" class="msg" role="alert"></p>
-            <ul data-when="filled" id="dialog-results" class="dialog-list"></ul>
-          </div>
-        </section>
-
-        <section id="s05" class="surface-box pane-col chat-pane" aria-labelledby="s05-title">
-          <div class="pane-head">
-            <div class="row">
-              <button type="button" id="thread-mobile-back-btn" class="btn ghost sm thread-mobile-back-btn" hidden>← Чаты</button>
-              <h2 id="s05-title">Переписка</h2>
-            </div>
-          </div>
-          <div id="thread-view" data-state="empty">
-            <div data-when="loading" class="skeleton" aria-hidden="true"><span class="sk"></span><span class="sk tall"></span></div>
-            <p data-when="empty" class="hint empty-state">Слева ещё не открыт разговор</p>
-            <div data-when="filled" class="thread-active">
-              <div id="thread-head" class="thread-head"></div>
-              <p id="thread-error" class="msg" role="alert" hidden></p>
-              <ol id="messages" class="messages"></ol>
-              <p id="thread-gap" class="hint empty-state">Сообщений пока нет</p>
-              <div id="reply-snippets-bar" class="snippets-bar reply-snippets-bar" aria-label="Быстрые шаблоны для чата">
-                <div class="snippets-bar-top">
-                  <span class="snippets-bar-label">Шаблоны:</span>
-                  <div id="reply-snippets-list" class="snippets-chips-row">
-                    <div class="snippet-chip" data-snippet-shortcut="/price">
-                      <button type="button" class="snippet-chip-btn" data-snippet-shortcut="/price"><code>/price</code> <span>Прайс</span></button>
-                    </div>
-                    <div class="snippet-chip" data-snippet-shortcut="/cases">
-                      <button type="button" class="snippet-chip-btn" data-snippet-shortcut="/cases"><code>/cases</code> <span>Кейсы</span></button>
-                    </div>
-                    <div class="snippet-chip" data-snippet-shortcut="/call">
-                      <button type="button" class="snippet-chip-btn" data-snippet-shortcut="/call"><code>/call</code> <span>Созвон</span></button>
-                    </div>
-                  </div>
-                </div>
-                <div id="reply-snippets-suggest" class="snippets-suggest" hidden></div>
-              </div>
-              <div id="reply-context-bar" class="reply-context-bar" hidden>
-                <div class="reply-context-body">
-                  <strong id="reply-context-title">Ответ на сообщение</strong>
-                  <span id="reply-context-preview" class="hint"></span>
-                </div>
-                <button type="button" id="reply-context-cancel" class="btn ghost sm" aria-label="Отменить">×</button>
-              </div>
-              <form id="reply-form" class="reply-form">
-                <div id="reply-format-bar" class="reply-format-bar" role="toolbar" aria-label="Форматирование и вложения">
-                  <div class="reply-format-group">
-                    <button type="button" class="btn ghost sm fmt-btn" data-fmt="bold" title="Жирный (**текст**)"><strong>B</strong></button>
-                    <button type="button" class="btn ghost sm fmt-btn" data-fmt="italic" title="Курсив (*текст*)"><em>I</em></button>
-                    <button type="button" class="btn ghost sm fmt-btn" data-fmt="code" title="Код (`код`)"><code>&lt;/&gt;</code></button>
-                    <button type="button" class="btn ghost sm fmt-btn" data-fmt="quote" title="Цитата (&gt; текст)">❝</button>
-                    <button type="button" class="btn ghost sm fmt-btn" data-fmt="spoiler" title="Спойлер (||скрытый||)">▒▒</button>
-                  </div>
-                  <div class="reply-media-group">
-                    <input type="file" id="reply-file-input" hidden>
-                    <button type="button" id="reply-attach-btn" class="btn secondary sm" title="Прикрепить файл, фото или аудио">📎 Прикрепить файл</button>
-                    <button type="button" id="reply-voice-btn" class="btn secondary sm" title="Записать голосовое сообщение">🎤 Голосовое</button>
-                    <span id="reply-voice-timer" class="voice-timer" hidden>● 0:00</span>
-                  </div>
-                </div>
-                <label for="reply-text">Ответ</label>
-                <textarea id="reply-text" name="text" placeholder="Напишите сообщение (поддерживается **жирный**, *курсив*, `код`) или введите / для шаблона..."></textarea>
-                <div class="row">
-                  <button type="submit" id="reply-submit-btn" class="btn primary sm">Отправить</button>
-                  <button type="button" class="btn ghost sm" id="mark-unread">Непрочитанное</button>
-                </div>
-              </form>
-            </div>
-          </div>
-        </section>
-
-        <div class="inspector-col">
-          <section id="s06" class="surface-box" aria-labelledby="s06-title">
-            <div class="pane-head row">
-              <h2 id="s06-title">Карточка сделки и заметки</h2>
-              <button type="button" id="close-deal-popup-btn" class="btn ghost sm">✕ Закрыть</button>
-            </div>
-            <div id="side-view" data-state="empty">
-              <p data-when="empty" class="hint empty-state">Выберите разговор</p>
-              <div data-when="nolead" class="stack">
-                <p>К этому чату лид ещё не заведён</p>
-                <div class="row">
-                  <button type="button" id="to-leads" class="btn primary sm">В лиды</button>
-                  <button type="button" id="nolead-client-profile-btn" class="btn secondary sm">👤 Полный профиль</button>
-                </div>
-              </div>
-              <div data-when="filled" id="side-card"></div>
-              <p data-when="error" id="side-error" class="msg" role="alert"></p>
-            </div>
-            <div id="side-snippets-panel" class="snippets-panel" aria-label="Быстрые шаблоны рядом с чатом">
-              <div class="snippets-panel-head">
-                <strong class="snippets-panel-title">Быстрые шаблоны (Snippets)</strong>
-                <span class="hint">Клик подставит <code>{name}</code>, <code>{company}</code> и скопирует для /a/</span>
-              </div>
-              <div id="side-snippets-list" class="snippets-chips-row">
-                <div class="snippet-chip" data-snippet-shortcut="/price">
-                  <button type="button" class="snippet-chip-btn" data-snippet-shortcut="/price"><code>/price</code> <span>Прайс</span></button>
-                </div>
-                <div class="snippet-chip" data-snippet-shortcut="/cases">
-                  <button type="button" class="snippet-chip-btn" data-snippet-shortcut="/cases"><code>/cases</code> <span>Кейсы</span></button>
-                </div>
-                <div class="snippet-chip" data-snippet-shortcut="/call">
-                  <button type="button" class="snippet-chip-btn" data-snippet-shortcut="/call"><code>/call</code> <span>Созвон</span></button>
-                </div>
-              </div>
-              <p id="snippet-copy-status" class="hint snippet-copy-status" role="status" hidden></p>
-              <form id="snippet-create-form" class="snippet-create-form" aria-label="Добавить быстрый шаблон">
-                <div class="snippet-form-row">
-                  <input id="snippet-shortcut" name="shortcut" type="text" autocomplete="off" placeholder="/команда (напр. /demo)" aria-label="Команда шаблона" required>
-                  <input id="snippet-title" name="title" type="text" autocomplete="off" placeholder="Название (Демо)" aria-label="Название шаблона" required>
-                </div>
-                <textarea id="snippet-body" name="body" rows="2" placeholder="Текст шаблона с {name} и {company}..." aria-label="Текст шаблона" required></textarea>
-                <div class="row">
-                  <button type="submit" id="snippet-submit-btn" class="btn secondary sm">+ Добавить шаблон</button>
-                </div>
-              </form>
-            </div>
-          </section>
-
-        </div>
-      </div>
+      <div id="inbox-v2-host" class="messenger-grid" data-sheet="inbox"></div>
 
       <section id="s09" class="surface-box" data-popup-box="card" aria-labelledby="s09-title">
         <div class="pane-head">
@@ -603,7 +255,7 @@
         <div id="outreach-accounts-pane" hidden>
           <section id="accounts" data-sheet="accounts" class="surface-subcard" aria-labelledby="accounts-title">
             <div class="pane-head">
-              <h2 id="accounts-title">Аккаунты для рассылок (TG и WhatsApp)</h2>
+              <h2 id="accounts-title">Аккаунты Telegram для рассылок</h2>
               <div class="row">
                 <button type="button" id="purge-dead-accounts-btn" class="btn ghost sm danger-text" hidden>Удалить слетевшие</button>
                 <button type="button" id="check-accounts-btn" class="btn secondary sm">Проверить связь</button>
@@ -625,7 +277,6 @@
               <div class="auth-mode-tabs" role="tablist" aria-label="Способ подключения аккаунта">
                 <button type="button" class="auth-tab-btn" id="auth-tab-btn-phone" data-auth-tab="phone" role="tab" aria-selected="true">По номеру</button>
                 <button type="button" class="auth-tab-btn" id="auth-tab-btn-session" data-auth-tab="session" role="tab" aria-selected="false">Session + JSON (ZIP)</button>
-                <button type="button" class="auth-tab-btn" id="auth-tab-btn-whatsapp" data-auth-tab="whatsapp" role="tab" aria-selected="false">WhatsApp (QR / Код)</button>
               </div>
 
               <div id="auth-pane-phone" class="auth-tab-pane">
@@ -677,7 +328,6 @@
                   <label for="session-provider-select">Мессенджер (Provider)
                     <select id="session-provider-select">
                       <option value="telegram">Telegram (.session)</option>
-                      <option value="whatsapp">WhatsApp (Multi-Device)</option>
                     </select>
                   </label>
                   <div class="session-dropzone">
@@ -717,43 +367,6 @@
                   </div>
                 </div>
               </div>
-
-              <div id="auth-pane-whatsapp" class="auth-tab-pane" hidden>
-                <form id="wa-login-form" class="compact-form">
-                  <label for="wa-phone-input">Номер WhatsApp
-                    <input id="wa-phone-input" name="phone" type="tel" autocomplete="tel" placeholder="+31612345678">
-                  </label>
-                  <div class="auth-meta-grid">
-                    <label for="wa-proxy-input">Прокси (Proxy URL / Location)
-                      <input id="wa-proxy-input" name="proxy" type="text" autocomplete="off" placeholder="socks5://user:pass@host:1080">
-                    </label>
-                    <label for="wa-scope-select">Доступ (Access)
-                      <select id="wa-scope-select" name="access">
-                        <option value="workspace">Workspace (Общий)</option>
-                        <option value="personal">Personal (Личный)</option>
-                      </select>
-                    </label>
-                  </div>
-                  <div class="row">
-                    <button type="button" id="wa-code-btn" class="btn primary sm">Получить 8-значный код</button>
-                    <button type="button" id="wa-qr-btn" class="btn secondary sm">Показать QR-код</button>
-                  </div>
-                </form>
-
-                <div id="wa-pairing-box" class="wa-pairing-box stack" hidden>
-                  <div id="wa-code-panel" class="wa-pairing-panel stack">
-                    <strong id="wa-pairing-code-display" class="wa-pairing-code-display">—</strong>
-                    <p class="hint">Откройте WhatsApp → Связанные устройства → Связать по номеру телефона</p>
-                  </div>
-                  <div id="wa-qr-panel" class="wa-pairing-panel stack" hidden>
-                    <div class="wa-qr-wrap">
-                      <img id="wa-qr-image" alt="QR-код WhatsApp">
-                    </div>
-                    <p class="hint">Отсканируйте QR-код в приложении WhatsApp на телефоне</p>
-                  </div>
-                  <button type="button" id="wa-confirm-btn" class="btn primary sm">Я ввёл код / отсканировал QR — Проверить подключение</button>
-                </div>
-              </div>
             </div>
             <p id="login-msg" class="msg" role="status"></p>
             <div id="accounts-summary-bar" class="accounts-summary-bar hint" role="status">
@@ -770,7 +383,6 @@
 
         <div id="outreach-campaigns-pane">
           <div id="outreach-v7-host" class="outreach-v7-host"></div>
-          <div id="outreach-kpi-grid" class="kpi-grid-4" aria-label="Показатели рассылок"></div>
 
         <div id="leadgen-health-strip" class="surface-subcard leadgen-health-strip" role="region" aria-label="Состояние лидгена">
           <div class="leadgen-health-head">
@@ -781,9 +393,6 @@
             <div class="row">
               <button type="button" id="open-leadgen-settings-btn" class="btn secondary sm">Настройки лидгена и шаблоны</button>
               <button type="button" id="open-leadgen-funnel-btn" class="btn secondary sm">Воронка и Batch-сбор</button>
-              <button type="button" id="outreach-open-social-queue-btn" class="btn ghost sm">Social Queue (<span id="outreach-social-queue-count">0</span>)</button>
-              <button type="button" id="outreach-open-job-queue-btn" class="btn ghost sm">Job Queue (<span id="outreach-job-queue-count">0</span>)</button>
-              <button type="button" id="leadgen-direct-x-btn" class="btn secondary sm" hidden>Direct X лиды (<span id="leadgen-direct-x-count">0</span>)</button>
               <button type="button" id="leadgen-health-refresh-btn" class="btn ghost sm" title="Обновить статус лидгена">↻ Обновить</button>
             </div>
           </div>
@@ -846,172 +455,6 @@
           </div>
         </div>
 
-        <div class="outreach-grid">
-          <div class="outreach-builder surface-subcard" id="outreach-builder-box" data-popup-box="builder">
-            <div class="subcard-head">
-              <h3>1. Цепочка сообщений</h3>
-              <button type="button" class="btn ghost sm popup-close-btn sheet-only-btn" data-close-popup aria-label="Закрыть">Закрыть ×</button>
-            </div>
-            <form id="campaign-form" class="stack">
-              <div class="outreach-form-row">
-                <label for="campaign-name">Название рассылки
-                  <input id="campaign-name" name="name" type="text" autocomplete="off" placeholder="Web3 Founders">
-                </label>
-                <label for="campaign-account" hidden>Отправитель
-                  <select id="campaign-account" name="account_id" aria-label="Отправитель">
-                    <option value="">Выберите аккаунт</option>
-                  </select>
-                </label>
-                <div class="outreach-limit-inline">
-                  <label for="campaign-limit">Лимит в сутки
-                    <input id="campaign-limit" name="daily_limit" type="number" min="1" max="500" value="20">
-                  </label>
-                  <div class="limit-preset-group" role="group" aria-label="Быстрый выбор лимита кампании">
-                    <button type="button" class="chip campaign-limit-chip" data-campaign-limit="10" data-limit-preset="10" aria-pressed="false">10 / сут</button>
-                    <button type="button" class="chip campaign-limit-chip" data-campaign-limit="20" data-limit-preset="20" aria-pressed="true">20 / сут</button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="campaign-pool-box">
-                <div class="campaign-pool-head">
-                  <span class="steps-caption">Отправители (ротация):</span>
-                  <button type="button" id="select-all-campaign-accounts" class="btn secondary sm">Выбрать все подключённые</button>
-                </div>
-                <div id="campaign-accounts-pool" class="campaign-accounts-pool" role="group" aria-label="Пул аккаунтов рассылки"></div>
-                <p id="campaign-pool-summary" class="hint campaign-pool-summary">Пул: 0 аккаунтов · до 0 сообщ./сутки суммарно</p>
-              </div>
-
-              <div class="campaign-recipients-source-box" id="builder-recipients-box">
-                <div class="campaign-pool-head">
-                  <span class="steps-caption">Кому отправляем (База получателей):</span>
-                  <span id="builder-recipients-badge" class="badge b-new">Загрузите CSV или выберите из лидов CRM</span>
-                </div>
-                <div class="row campaign-recipients-actions">
-                  <label for="csv-file" class="btn secondary sm" id="builder-upload-csv-label">📄 Загрузить CSV</label>
-                  <button type="button" id="builder-sample-csv-btn" class="btn secondary sm">Пример CSV</button>
-                  <button type="button" id="builder-from-leads-btn" class="btn secondary sm">👥 Из лидов CRM</button>
-                </div>
-                <div id="builder-csv-recipients-preview" class="builder-csv-recipients-preview" hidden></div>
-              </div>
-
-              <div id="campaign-steps-list" class="campaign-steps-list"></div>
-
-              <div class="steps-toolbar">
-                <div class="steps-toolbar-head">
-                  <span class="steps-caption">Переменные и Spintax (клик вставит в активный шаг):</span>
-                  <label for="csv-file" class="chip var-chip-upload" id="load-csv-vars-btn">Подтянуть столбцы из CSV</label>
-                </div>
-                <div id="builder-var-chips" class="var-chips" role="group" aria-label="Переменные шаблона">
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{Привет|Добрый день|Здравствуйте}">+ Spintax {Привет|Добрый день}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{audience}" title="Авто-подстановка ЦА по нише лида: buyers / students / users / players / listeners">+ {audience}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{name}">+ {name}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{company}">+ {company}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{username}">+ {username}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{note}">+ {note}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{first_touch}">+ {first_touch}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{followup_1}">+ {followup_1}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{followup_2}">+ {followup_2}</button>
-                  <button type="button" class="chip var-chip" data-default-var="true" data-insert-var="{hook}">+ {hook}</button>
-                </div>
-              </div>
-
-              <div class="row">
-                <button type="button" id="add-campaign-step" class="btn secondary sm">+ Шаг</button>
-                <button type="submit" id="create-campaign-btn" class="btn primary sm">Создать цепочку рассылки</button>
-              </div>
-            </form>
-          </div>
-
-          <div class="outreach-ops stack">
-            <div class="csv-upload-card surface-subcard" id="outreach-csv-box" data-popup-box="csv">
-              <div class="subcard-head">
-                <h3>2. Импорт CSV</h3>
-                <div class="row">
-                  <button type="button" id="fill-sample-csv" class="btn secondary sm">Пример таблицы CSV</button>
-                  <button type="button" class="btn ghost sm popup-close-btn sheet-only-btn" data-close-popup aria-label="Закрыть">Закрыть ×</button>
-                </div>
-              </div>
-              <div class="outreach-form-row">
-                <label for="csv-campaign-select">Рассылка
-                  <select id="csv-campaign-select">
-                    <option value="">Сначала создайте рассылку</option>
-                  </select>
-                </label>
-                <label for="csv-file">Файл CSV
-                  <input id="csv-file" type="file" accept=".csv,.txt">
-                </label>
-              </div>
-              <label for="csv-text">CSV: простой (username, name, phone, company, note) или таблица SoftUGC (Название, Сайт, Контакт, Первое касание, Фоллоуап 1, Фоллоуап 2)
-                <textarea id="csv-text" rows="3" placeholder="Column 1,Приоритет,Статус/Фит,Категория,Название,Сайт,Контакт,Их угол,Наш угол,Хук,Первое касание,Статус,Founder X,Founder PH,Founder LinkedIn,Рынок,Сегмент,Фоллоуап 1,Фоллоуап 2"></textarea>
-              </label>
-
-              <div id="csv-mapping-preview-box" class="csv-mapping-preview-box stack" hidden>
-                <div class="csv-mapping-card">
-                  <div class="subcard-head">
-                    <strong>Сопоставление колонок (Map fields to columns)</strong>
-                    <span id="csv-preview-count-badge" class="badge b-ok">0 строк</span>
-                  </div>
-                  <div class="csv-mapping-grid">
-                    <label for="csv-map-username">Контакт / Username
-                      <select id="csv-map-username" data-map-field="username"></select>
-                    </label>
-                    <label for="csv-map-company">Компания / Название
-                      <select id="csv-map-company" data-map-field="company"></select>
-                    </label>
-                    <label for="csv-map-step1">Первое касание (Шаг 1)
-                      <select id="csv-map-step1" data-map-field="step1_text"></select>
-                    </label>
-                    <label for="csv-map-step2">Фоллоуап 1 (Шаг 2)
-                      <select id="csv-map-step2" data-map-field="step2_text"></select>
-                    </label>
-                    <label for="csv-map-step3">Фоллоуап 2 (Шаг 3)
-                      <select id="csv-map-step3" data-map-field="step3_text"></select>
-                    </label>
-                  </div>
-                </div>
-                <div class="csv-preview-wrap">
-                  <span class="steps-caption">ПРЕДПРОСМОТР ТАБЛИЦЫ (PREVIEW):</span>
-                  <div id="csv-preview-grid" class="csv-preview-grid"></div>
-                </div>
-              </div>
-
-              <p class="hint">Поддерживаются как простые таблицы (<code>username,name,company</code>), так и полные выгрузки SoftUGC с готовыми текстами шагов (<code>Название</code>, <code>Сайт</code>, <code>Контакт</code>, <code>Первое касание</code>, <code>Фоллоуап 1</code>, <code>Фоллоуап 2</code>).</p>
-              <div class="row">
-                <button type="button" id="import-csv-btn" class="btn primary sm">Загрузить CSV в рассылку</button>
-              </div>
-            </div>
-
-            <div class="surface-subcard stack outreach-queue-card">
-              <div class="subcard-head all-only-flex">
-                <h3>3. Витрина рассылок и запуск</h3>
-              </div>
-              <div id="outreach-filter-bar" class="outreach-filter-bar" role="region" aria-label="Фильтр рассылок">
-                <div class="outreach-filter-pills" role="group" aria-label="Статус рассылок">
-                  <button type="button" class="chip is-active" data-outreach-filter="all" aria-pressed="true">Все</button>
-                  <button type="button" class="chip" data-outreach-filter="active" aria-pressed="false">🟢 Активные</button>
-                  <button type="button" class="chip" data-outreach-filter="autopilot" aria-pressed="false">🤖 Автопилот</button>
-                  <button type="button" class="chip" data-outreach-filter="draft" aria-pressed="false">📝 Черновики</button>
-                  <button type="button" class="chip" data-outreach-filter="done" aria-pressed="false">✅ Завершённые</button>
-                </div>
-                <input
-                  type="search"
-                  id="outreach-search-input"
-                  class="outreach-search-input"
-                  autocomplete="off"
-                  placeholder="Поиск рассылки по названию..."
-                  aria-label="Поиск рассылки по названию"
-                >
-              </div>
-              <div id="campaigns-view" data-state="empty">
-                <div data-when="loading" class="skeleton" aria-hidden="true"><span class="sk"></span><span class="sk"></span></div>
-                <p data-when="empty" class="hint empty-state">Нет активных рассылок</p>
-                <p data-when="error" id="campaigns-error" class="msg" role="alert"></p>
-                <div data-when="filled" id="campaign-list" class="campaign-list"></div>
-              </div>
-            </div>
-          </div>
-        </div>
         </div>
       </section>
 
@@ -1019,11 +462,9 @@
         <div class="pane-head">
           <div class="pipeline-title-row">
             <h2 id="leads-title">Лиды (Таблица)</h2>
-            <span id="airtable-status-badge" class="badge b-new">Airtable · SoftUGC</span>
           </div>
           <div class="row leads-toolbar-actions">
             <input type="search" id="leads-quick-search" class="leads-quick-search" placeholder="Поиск по имени, @username, компании, заметке..." aria-label="Быстрый фильтр лидов">
-            <button type="button" id="airtable-sync-btn" class="btn secondary sm">Синхронизировать с Airtable</button>
             <details class="toolbar-more-menu" id="leads-more-menu">
               <summary class="btn secondary sm">⋯ Действия</summary>
               <div class="toolbar-more-popover">
@@ -1109,7 +550,6 @@
             <label>Канал
               <select name="provider" id="manual-lead-provider">
                 <option value="telegram">Telegram (TG)</option>
-                <option value="whatsapp">WhatsApp (WA)</option>
               </select>
             </label>
             <label>Бюджет ($) <input name="amount" id="manual-lead-amount" type="number" min="0" step="1" autocomplete="off" placeholder="2500"></label>
@@ -1142,32 +582,6 @@
               <tbody id="lead-rows"></tbody>
             </table>
           </div>
-        </div>
-      </section>
-
-      <section id="manual-queues-section" data-sheet="leads" class="surface-box manual-queue-section stack" aria-labelledby="manual-queues-title" hidden>
-        <div class="pane-head">
-          <div class="pipeline-title-row">
-            <h2 id="manual-queues-title">Ручная очередь</h2>
-            <span id="manual-queue-active-badge" class="badge b-new">0 карточек</span>
-          </div>
-          <div class="row">
-            <input type="search" id="manual-queue-search" class="leads-quick-search" placeholder="Поиск по бренду, источнику, тексту..." aria-label="Поиск по ручной очереди">
-            <button type="button" id="manual-queue-refresh-btn" class="btn secondary sm">↻ Обновить</button>
-          </div>
-        </div>
-        <div id="manual-social-channel-pills" class="segment-filter-bar" role="group" aria-label="Фильтр ручной очереди по каналу" hidden>
-          <button type="button" class="chip seg-filter-pill is-active" data-manual-channel="all" aria-pressed="true">Все</button>
-          <button type="button" class="chip seg-filter-pill" data-manual-channel="social" aria-pressed="false">LinkedIn / X / IG</button>
-          <button type="button" class="chip seg-filter-pill" data-manual-channel="whatsapp_hlr" aria-pressed="false">WhatsApp (HLR)</button>
-          <button type="button" class="chip seg-filter-pill" data-manual-channel="form_email" aria-pressed="false">Форма / Email</button>
-        </div>
-        <p id="manual-queue-subtitle" class="hint"></p>
-        <div id="manual-queue-view" data-state="empty">
-          <div data-when="loading" class="skeleton" aria-hidden="true"><span class="sk"></span><span class="sk"></span></div>
-          <p data-when="empty" id="manual-queue-empty-msg" class="hint empty-state">В очереди пока нет карточек</p>
-          <p data-when="error" id="manual-queue-error" class="msg" role="alert"></p>
-          <div data-when="filled" id="manual-queue-grid" class="manual-queue-grid"></div>
         </div>
       </section>
 
@@ -1213,244 +627,10 @@
         </div>
       </section>
 
-      <section id="calendar" data-sheet="calendar" class="surface-box calendar-section stack" aria-labelledby="calendar-title">
-        <div class="pane-head">
-          <div class="pipeline-title-row">
-            <h2 id="calendar-title">Календарь и расписание</h2>
-            <span id="cal-count-total" class="badge b-new">0 событий</span>
-            <span id="cal-count-calls" class="badge b-talk">Созвоны: 0</span>
-            <span id="cal-count-followups" class="badge b-ok">Follow-up: 0</span>
-            <span id="cal-count-deadlines" class="badge b-wait">Дедлайны: 0</span>
-          </div>
-          <div class="row calendar-toolbar-actions">
-            <div class="row cal-nav-controls" role="group" aria-label="Навигация по календарю">
-              <button type="button" id="cal-prev-btn" class="btn ghost sm" aria-label="Предыдущий период">←</button>
-              <button type="button" id="cal-today-btn" class="btn secondary sm">Сегодня</button>
-              <button type="button" id="cal-next-btn" class="btn ghost sm" aria-label="Следующий период">→</button>
-              <strong id="cal-period-label" class="cal-period-label">Ноябрь 2026</strong>
-            </div>
-            <div id="cal-view-switch" class="switch" role="group" aria-label="Вид календаря">
-              <button type="button" class="btn secondary sm" data-cal-view="month" aria-pressed="true">Месяц</button>
-              <button type="button" class="btn ghost sm" data-cal-view="week" aria-pressed="false">Неделя</button>
-              <button type="button" class="btn ghost sm" data-cal-view="day" aria-pressed="false">День</button>
-              <button type="button" class="btn ghost sm" data-cal-view="agenda" aria-pressed="false">Повестка</button>
-            </div>
-            <label class="inline" for="cal-type-filter">Тип
-              <select id="cal-type-filter" aria-label="Фильтр типов событий">
-                <option value="all">Все типы</option>
-                <option value="calls">Созвоны и встречи</option>
-                <option value="followups">Follow-up лидов</option>
-                <option value="reminders">Напоминания</option>
-                <option value="deadlines">Дедлайны Airtable</option>
-              </select>
-            </label>
-            <button type="button" id="cal-toggle-form-btn" class="btn primary sm">+ Назначить созвон / событие</button>
-          </div>
-        </div>
+      <section id="calendar" data-sheet="calendar" class="surface-box calendar-section stack" aria-label="Календарь и расписание"></section>
 
-        <form id="calendar-event-form" class="surface-subcard calendar-event-form" aria-label="Назначить созвон или событие">
-          <div class="calendar-form-grid">
-            <label for="cal-ev-title">Название созвона / встречи
-              <input id="cal-ev-title" name="title" type="text" autocomplete="off" placeholder="Демо-созвон по креативам" required>
-            </label>
-            <label for="cal-ev-type">Тип события
-              <select id="cal-ev-type" name="event_type">
-                <option value="call">Созвон</option>
-                <option value="meeting">Встреча</option>
-                <option value="followup">Follow-up</option>
-                <option value="task_deadline">Дедлайн задачи</option>
-              </select>
-            </label>
-            <label for="cal-ev-start">Начало созвона
-              <input id="cal-ev-start" name="start_at" type="datetime-local" required>
-            </label>
-            <label for="cal-ev-end">Окончание созвона
-              <input id="cal-ev-end" name="end_at" type="datetime-local">
-            </label>
-            <label for="cal-ev-lead">Привязка к лиду
-              <select id="cal-ev-lead" name="lead_id">
-                <option value="">Без привязки к лиду</option>
-              </select>
-            </label>
-            <label for="cal-ev-link">Ссылка (Zoom / Meet / TG)
-              <input id="cal-ev-link" name="meet_link" type="text" autocomplete="off" placeholder="https://meet.google.com/...">
-            </label>
-            <label for="cal-ev-notes">Повестка / комментарий
-              <input id="cal-ev-notes" name="notes" type="text" autocomplete="off" placeholder="Обсудить KPI и тестовый пак">
-            </label>
-            <div class="cal-form-submit-cell">
-              <button type="submit" id="cal-ev-submit-btn" class="btn primary sm">Добавить в календарь</button>
-            </div>
-          </div>
-        </form>
-
-        <div id="calendar-grid-container" class="calendar-grid-container" data-cal-view="month"></div>
-      </section>
-
-      <section id="analytics" data-sheet="analytics" class="surface-box analytics-section" aria-labelledby="analytics-title">
+      <section id="analytics" data-sheet="analytics" class="surface-box analytics-section" aria-label="Статистика">
         <div id="analytics-v7-host" class="analytics-v7-host"></div>
-        <div class="pane-head">
-          <div class="pipeline-title-row">
-            <h2 id="analytics-title">Статистика</h2>
-            <span class="badge b-ok">Рассылки · Отвалы · Лиды · Воронка</span>
-            <span id="analytics-mrr-badge" class="badge b-won">MRR: $0/мес</span>
-          </div>
-          <div class="row">
-            <div id="analytics-period-switch" class="switch" role="group" aria-label="Период статистики">
-              <button type="button" class="btn ghost sm analytics-period-btn" data-period="7d" aria-pressed="false">7 дней</button>
-              <button type="button" class="btn secondary sm analytics-period-btn" data-period="30d" aria-pressed="true">30 дней</button>
-              <button type="button" class="btn ghost sm analytics-period-btn" data-period="90d" aria-pressed="false">90 дней</button>
-              <button type="button" class="btn ghost sm analytics-period-btn" data-period="all" aria-pressed="false">Всё время</button>
-            </div>
-            <button type="button" id="analytics-refresh-btn" class="btn secondary sm">Обновить</button>
-          </div>
-        </div>
-
-        <div id="stats-kpi-strip" class="stats-exec-kpis" aria-label="Сводка статистики"></div>
-        <div id="stats-campaigns-grid" class="surface-subcard stack" aria-label="Запущенные и активные рассылки"></div>
-        <div id="stats-accounts-health" class="surface-subcard stack" aria-label="Аккаунты: отвалы и пул"></div>
-
-        <div id="analytics-charts-grid" class="analytics-charts-grid">
-          <div id="analytics-chart-daily-flow" class="surface-subcard analytics-chart-card stack">
-            <div class="subcard-head">
-              <h3>1. Динамика потока по дням: Лиды · Отправки · Ответы</h3>
-              <div id="analytics-daily-flow-badges" class="row"></div>
-            </div>
-            <div class="analytics-svg-host" data-chart-host="daily-flow"></div>
-          </div>
-
-          <div id="analytics-chart-revenue" class="surface-subcard analytics-chart-card stack">
-            <div class="subcard-head">
-              <h3>2. Динамика денег: Won Revenue · Pipeline · MRR ($)</h3>
-              <div id="analytics-revenue-badges" class="row"></div>
-            </div>
-            <div class="analytics-svg-host" data-chart-host="revenue"></div>
-          </div>
-
-          <div id="analytics-chart-funnel-dropoff" class="surface-subcard analytics-chart-card stack">
-            <div class="subcard-head">
-              <h3>3. Сквозная воронка по 7 стадиям и потери (Drop-off)</h3>
-              <span id="analytics-dropoff-badge" class="badge b-talk">Конверсия этапов</span>
-            </div>
-            <div class="analytics-svg-host" data-chart-host="funnel-dropoff"></div>
-          </div>
-
-          <div id="analytics-chart-channels-sources" class="surface-subcard analytics-chart-card stack">
-            <div class="subcard-head">
-              <h3>4. Каналы (TG vs WA) и источники лидов (Lead Source)</h3>
-              <span id="analytics-sources-badge" class="badge b-ok">Источники и каналы</span>
-            </div>
-            <div class="analytics-svg-host" data-chart-host="channels-sources"></div>
-          </div>
-
-          <div id="analytics-chart-heatmap" class="surface-subcard analytics-chart-card stack">
-            <div class="subcard-head">
-              <h3>5. Тепловая карта активности ответов (Дни × Часы)</h3>
-              <span id="analytics-heatmap-peak-badge" class="badge b-won">Пик ответов: —</span>
-            </div>
-            <div class="analytics-svg-host" data-chart-host="heatmap"></div>
-          </div>
-        </div>
-
-        <div class="analytics-dashboard-grid">
-          <div id="analytics-funnel-card" class="surface-subcard stack">
-            <div class="subcard-head">
-              <h3>1. Воронка и деньги</h3>
-              <span id="analytics-funnel-badge" class="badge b-new">0 сделок · $0</span>
-            </div>
-            <div class="analytics-mini-kpis">
-              <div class="analytics-mini-kpi">
-                <span class="hint">В работе (Pipeline)</span>
-                <strong id="analytics-funnel-pipeline">$0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Выиграно (Won)</span>
-                <strong id="analytics-funnel-won" class="is-won">$0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Win Rate</span>
-                <strong id="analytics-funnel-win-rate">0%</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Закрытые (Won/Lost)</span>
-                <strong id="analytics-funnel-closed-rate">0%</strong>
-              </div>
-            </div>
-            <div class="stack">
-              <span class="steps-caption">РАЗБИВКА ПО СТАДИЯМ ВОРОНКИ</span>
-              <div id="analytics-stages-list" class="analytics-list"></div>
-            </div>
-            <div class="stack">
-              <span class="steps-caption">КОНВЕРСИЯ МЕЖДУ ЭТАПАМИ</span>
-              <div id="analytics-conversions-list" class="analytics-conversions-list"></div>
-            </div>
-          </div>
-
-          <div id="analytics-outreach-card" class="surface-subcard stack">
-            <div class="subcard-head">
-              <h3>2. КПД рассылок</h3>
-              <span id="analytics-outreach-badge" class="badge b-talk">Reply Rate: 0%</span>
-            </div>
-            <div class="analytics-mini-kpis">
-              <div class="analytics-mini-kpi">
-                <span class="hint">Получателей</span>
-                <strong id="analytics-outreach-total">0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Отправлено</span>
-                <strong id="analytics-outreach-sent">0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Ответили</span>
-                <strong id="analytics-outreach-replied" class="is-won">0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Reply Rate</span>
-                <strong id="analytics-outreach-reply-rate">0%</strong>
-              </div>
-            </div>
-            <div class="stack">
-              <span class="steps-caption">КАМПАНИИ РАССЫЛОК</span>
-              <div id="analytics-campaigns-list" class="analytics-list">
-                <p class="hint empty-state">Нет кампаний рассылки</p>
-              </div>
-            </div>
-          </div>
-
-          <div id="analytics-accounts-card" class="surface-subcard stack">
-            <div class="subcard-head">
-              <h3>3. Эффективность и здоровье сессий</h3>
-              <span id="analytics-accounts-badge" class="badge b-ok">Пул: 0 / 0</span>
-            </div>
-            <div class="analytics-mini-kpis">
-              <div class="analytics-mini-kpi">
-                <span class="hint">Суточный пул</span>
-                <strong id="analytics-accounts-pool">0 / 0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Загрузка пула</span>
-                <strong id="analytics-accounts-util">0%</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Диалогов</span>
-                <strong id="analytics-accounts-dialogs">0</strong>
-              </div>
-              <div class="analytics-mini-kpi">
-                <span class="hint">Ответов</span>
-                <strong id="analytics-accounts-replies">0</strong>
-              </div>
-            </div>
-            <div id="analytics-health-summary" class="analytics-health-summary"></div>
-            <div class="stack">
-              <span class="steps-caption">ПОКАЗАТЕЛИ ПО АККАУНТАМ</span>
-              <div id="analytics-accounts-list" class="analytics-list">
-                <p class="hint empty-state">Нет подключённых аккаунтов</p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div id="analytics-deep-outreach-box" class="stack" style="margin-top: 16px;"></div>
       </section>
       <div id="funnel" hidden></div>
     </main>
@@ -1495,24 +675,6 @@
   <div id="rail-notif-popover" class="rail-notif-popover" hidden role="dialog" aria-label="Уведомления"></div>
   <div id="rail-tooltip" class="rail-tooltip" aria-hidden="true"></div>
   <div id="dry-run-modal" class="dry-run-modal-backdrop" hidden></div>
-
-  <div id="direct-x-leads-modal" class="client-profile-root" hidden>
-    <button type="button" class="overlay" id="direct-x-leads-dismiss" aria-label="Закрыть Direct X лиды"></button>
-    <aside class="client-profile-drawer" role="dialog" aria-modal="true" aria-labelledby="direct-x-leads-title">
-      <div class="client-profile-topbar">
-        <div class="row">
-          <h2 id="direct-x-leads-title">Direct X лиды (без TG)</h2>
-          <span id="direct-x-leads-drawer-badge" class="badge b-new">0</span>
-        </div>
-        <div class="row">
-          <button type="button" id="direct-x-export-csv-btn" class="btn secondary sm">Экспорт CSV</button>
-          <button type="button" id="direct-x-export-json-btn" class="btn ghost sm">JSON</button>
-          <button type="button" id="direct-x-leads-close-btn" class="btn ghost sm modal-close-circle" aria-label="Закрыть">×</button>
-        </div>
-      </div>
-      <div id="direct-x-leads-body" class="client-profile-body"></div>
-    </aside>
-  </div>
 
   <div id="modal" class="modal-root" hidden>
     <button type="button" class="overlay" id="modal-dismiss" aria-label="Закрыть"></button>
@@ -1559,8 +721,6 @@
 
       <div class="lg-modal-tabs" role="tablist" aria-label="Разделы настроек лидгена">
         <button type="button" class="auth-tab-btn" id="lg-tab-budget" data-lg-tab="budget" role="tab" aria-selected="true">Бюджет и источники</button>
-        <button type="button" class="auth-tab-btn" id="lg-tab-vacancies" data-lg-tab="vacancies" role="tab" aria-selected="false">Вакансии и копирайтинг</button>
-        <button type="button" class="auth-tab-btn" id="lg-tab-ru-experts" data-lg-tab="ru_experts" role="tab" aria-selected="false">РФ-Эксперты</button>
         <button type="button" class="auth-tab-btn" id="lg-tab-templates" data-lg-tab="templates" role="tab" aria-selected="false">Шаблоны кампаний</button>
         <button type="button" class="auth-tab-btn" id="lg-tab-funnel" data-lg-tab="funnel" role="tab" aria-selected="false">Воронка и Batch-сбор</button>
       </div>
@@ -1702,62 +862,6 @@
                 <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
               </label>
               <label class="leadgen-switch-row">
-                <input type="checkbox" data-vac-source="hh_ru" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>hh.ru API</strong>
-                  <span class="hint">TG/WA или Assisted Job Queue</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" data-vac-source="profi_ru" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>Profi.ru</strong>
-                  <span class="hint">Assisted Job Queue (без обхода защит)</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" data-vac-source="kwork" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>Kwork</strong>
-                  <span class="hint">Assisted Job Queue (биржа заказов)</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" data-vac-source="upwork" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>Upwork</strong>
-                  <span class="hint">Assisted Job Queue (EN заказы)</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" data-vac-source="linkedin_jobs" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>LinkedIn Jobs</strong>
-                  <span class="hint">Домен → 2 ЛПР → Phone Waterfall</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" data-vac-source="tg_chats" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>TG-чаты вакансий (VPS)</strong>
-                  <span class="hint">Автономный мониторинг на сервере</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" id="leadgen-src-ru-experts-shortcut">
-                <span class="leadgen-switch-copy">
-                  <strong>РФ-Эксперты (Волна 3)</strong>
-                  <span class="hint">TG-каналы, чаты, IG → TG (без Airtable)</span>
-                </span>
-                <span class="badge b-off leadgen-row-badge">ВЫКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
                 <input type="checkbox" data-b2b-source="tiktok_ads" checked>
                 <span class="leadgen-switch-copy">
                   <strong>TikTok Ads &amp; Shop</strong>
@@ -1781,18 +885,10 @@
                 </span>
                 <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
               </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" id="leadgen-src-follower-graph" data-b2b-source="follower_graph">
-                <span class="leadgen-switch-copy">
-                  <strong>Follower API (X + IG)</strong>
-                  <span class="hint">treg × Jev разбор подписчиков сидов</span>
-                </span>
-                <span class="badge b-off leadgen-row-badge">ВЫКЛ</span>
-              </label>
             </div>
 
             <details class="leadgen-sources-spoiler">
-              <summary id="leadgen-b2b-sources-summary">Дополнительные B2B-источники и лимиты</summary>
+              <summary id="leadgen-b2b-sources-summary">Дополнительные B2C-источники и лимиты</summary>
               <div class="lg-sources-grid lg-sources-extra">
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="yc_ph" checked><span class="leadgen-switch-copy"><strong>YC / Product Hunt</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="buyer_catalogs" checked><span class="leadgen-switch-copy"><strong>Crypto / Buyer Catalogs</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
@@ -1801,16 +897,13 @@
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="tg_comments" checked><span class="leadgen-switch-copy"><strong>TG Comments</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="channel_graph" checked><span class="leadgen-switch-copy"><strong>Channel Graph</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="tg_ad_spy" checked><span class="leadgen-switch-copy"><strong>TG Ad Spy</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-                <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="tg_identity_bridge" checked><span class="leadgen-switch-copy"><strong>TG Identity Bridge</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-                <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="ofm_groups" checked><span class="leadgen-switch-copy"><strong>OFM Groups</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-                <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="facebook_groups" checked><span class="leadgen-switch-copy"><strong>Facebook Groups</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="ats_hiring" checked><span class="leadgen-switch-copy"><strong>ATS Hiring</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="ph_detailed" checked><span class="leadgen-switch-copy"><strong>PH Detailed</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="d2c_whatsapp" checked><span class="leadgen-switch-copy"><strong>D2C WhatsApp</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
                 <label class="leadgen-switch-row"><input type="checkbox" data-b2b-source="social_x_reddit" checked><span class="leadgen-switch-copy"><strong>Social X / Reddit</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
               </div>
               <div class="leadgen-form-row-3 lg-limits-row">
-                <label for="leadgen-b2b-daily-limit">Лимит B2B кампании/сут
+                <label for="leadgen-b2b-daily-limit">Лимит кампании/сут
                   <input id="leadgen-b2b-daily-limit" type="number" min="0" max="500" value="30">
                 </label>
                 <label for="leadgen-limit-external">External / Whales limit
@@ -1819,112 +912,8 @@
                 <label for="leadgen-limit-yc">YC / PH limit
                   <input id="leadgen-limit-yc" type="number" min="0" max="5000" value="50">
                 </label>
-                <label for="leadgen-follower-graph-budget">Бюджет Follower API ($/сут)
-                  <input id="leadgen-follower-graph-budget" type="number" min="0" max="100" step="0.5" value="4.0">
-                </label>
               </div>
             </details>
-          </section>
-        </div>
-
-        <div id="lg-pane-vacancies" class="lg-tab-pane stack" hidden>
-          <section class="surface-subcard stack">
-            <div class="subcard-head">
-              <div>
-                <h3>Поток Client Reels и Вакансии (Волна 2)</h3>
-                <p class="hint">Отдельный пул аккаунтов (`subscale`, `Tim Cros` для RU; `HeatherLopez478`, `vladwilhelm` для EN)</p>
-              </div>
-              <label class="leadgen-pill-toggle">
-                <input type="checkbox" id="leadgen-vacancies-enabled">
-                <strong>Монитор вакансий</strong>
-                <span class="badge b-off" data-switch-pill="vac-enabled">ВЫКЛ</span>
-              </label>
-            </div>
-            <div class="leadgen-form-row-3">
-              <label for="leadgen-vac-campaign">Целевая кампания
-                <input id="leadgen-vac-campaign" type="text" autocomplete="off" value="Client Reels &amp; Вакансии RU — TG">
-              </label>
-              <label for="leadgen-vac-daily-limit">Лимит откликов/сут
-                <input id="leadgen-vac-daily-limit" type="number" min="0" max="500" value="20">
-              </label>
-              <label for="leadgen-vac-showcase-url">Showcase URL (сайт под вакансии, Q20)
-                <input id="leadgen-vac-showcase-url" type="url" autocomplete="off" placeholder="https://tmxfy.github.io/">
-              </label>
-            </div>
-            <div class="lg-sources-grid">
-              <label class="leadgen-switch-row"><input type="checkbox" data-vac-layer="AI-контент" checked><span class="leadgen-switch-copy"><strong>Слой: AI-контент и рилсы</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-              <label class="leadgen-switch-row"><input type="checkbox" data-vac-layer="трафик" checked><span class="leadgen-switch-copy"><strong>Слой: Трафик и контент-заводы</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-              <label class="leadgen-switch-row"><input type="checkbox" data-vac-layer="автоматизация"><span class="leadgen-switch-copy"><strong>Слой: Автоматизация / боты</strong></span><span class="badge b-off leadgen-row-badge">ВЫКЛ</span></label>
-              <label class="leadgen-switch-row"><input type="checkbox" data-vac-layer="AI-роль"><span class="leadgen-switch-copy"><strong>Слой: AI-роли</strong></span><span class="badge b-off leadgen-row-badge">ВЫКЛ</span></label>
-              <label class="leadgen-switch-row"><input type="checkbox" id="leadgen-vac-remote-only" checked><span class="leadgen-switch-copy"><strong>Только удалённо</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-              <label class="leadgen-switch-row"><input type="checkbox" id="leadgen-vac-hot-priority" checked><span class="leadgen-switch-copy"><strong>Приоритет прямых заказчиков</strong></span><span class="badge b-ok leadgen-row-badge">ВКЛ</span></label>
-            </div>
-            <label for="leadgen-vac-prompt-override">Промпт-переопределение для откликов на вакансии (Q20)
-              <textarea id="leadgen-vac-prompt-override" rows="3" placeholder="Системный промпт или финальные тезисы для отклика на вакансии (упоминание кейсов + ссылка на showcase_url, без упоминания старого бренда)..."></textarea>
-            </label>
-            <label for="leadgen-cases-bank">Банк кейсов (Cases Bank Markdown)
-              <textarea id="leadgen-cases-bank" rows="4" placeholder="Кейсы для подстановки в отклики..."></textarea>
-            </label>
-          </section>
-        </div>
-
-        <div id="lg-pane-ru-experts" class="lg-tab-pane stack" hidden>
-          <section class="surface-subcard stack">
-            <div class="subcard-head">
-              <div>
-                <h3>РФ-Эксперты (Продюсирование, Волна 3)</h3>
-                <p class="hint">TG-каналы (similar-channels + channel-info + posts), профильные РФ чаты и IG → TG</p>
-              </div>
-              <span id="ru-experts-isolation-indicator" class="badge b-won" title="Лиды с сегментом ru_expert никогда не синхронизируются в Airtable SoftUGC">Изоляция: exclude_from_airtable = 1</span>
-            </div>
-            <div class="leadgen-form-row-3">
-              <label class="leadgen-switch-row">
-                <input type="checkbox" id="leadgen-ru-experts-enabled">
-                <span class="leadgen-switch-copy">
-                  <strong>Включить поиск РФ-экспертов</strong>
-                  <span class="hint">После заполнения ниш и стоп-слов</span>
-                </span>
-                <span class="badge b-off leadgen-row-badge">ВЫКЛ</span>
-              </label>
-              <label class="leadgen-switch-row">
-                <input type="checkbox" id="leadgen-ru-experts-ig-tg" checked>
-                <span class="leadgen-switch-copy">
-                  <strong>Связка IG → TG</strong>
-                  <span class="hint">Пробив контакта TG из Instagram био</span>
-                </span>
-                <span class="badge b-ok leadgen-row-badge">ВКЛ</span>
-              </label>
-              <label for="leadgen-ru-experts-daily-limit">Лимит РФ-экспертов/сут
-                <input id="leadgen-ru-experts-daily-limit" type="number" min="0" max="200" value="20">
-              </label>
-            </div>
-            <div class="leadgen-form-row-3">
-              <label for="leadgen-ru-experts-campaign">Кампания РФ-экспертов
-                <input id="leadgen-ru-experts-campaign" type="text" autocomplete="off" value="РФ-Эксперты (Продюсирование) — TG">
-              </label>
-              <label for="leadgen-ru-experts-min-subs">Мин. подписчиков
-                <input id="leadgen-ru-experts-min-subs" type="number" min="0" max="10000000" value="1000">
-              </label>
-              <label for="leadgen-ru-experts-max-subs">Макс. подписчиков
-                <input id="leadgen-ru-experts-max-subs" type="number" min="0" max="10000000" value="50000">
-              </label>
-            </div>
-            <div class="lg-two-col-grid">
-              <label for="leadgen-ru-experts-niches">Целевые ниши (через запятую или с новой строки)
-                <textarea id="leadgen-ru-experts-niches" rows="3" placeholder="инфобизнес, психология, фитнес, бьюти, наставничество..."></textarea>
-              </label>
-              <label for="leadgen-ru-experts-stop-words">Стоп-слова (исключить каналы/чаты)
-                <textarea id="leadgen-ru-experts-stop-words" rows="3" placeholder="ставки, казино, арбитраж, крипта, биржа рекламы..."></textarea>
-              </label>
-            </div>
-            <div class="lg-two-col-grid">
-              <label for="leadgen-ru-experts-seed-channels">Seed TG-каналы (@channel)
-                <textarea id="leadgen-ru-experts-seed-channels" rows="2" placeholder="@seed_channel_1, @seed_channel_2"></textarea>
-              </label>
-              <label for="leadgen-ru-experts-seed-chats">Seed РФ TG-чаты (@chat)
-                <textarea id="leadgen-ru-experts-seed-chats" rows="2" placeholder="@seed_chat_1, @seed_chat_2"></textarea>
-              </label>
-            </div>
           </section>
         </div>
 
@@ -2020,7 +1009,7 @@
             </div>
             <form id="lg-batch-scrape-form" class="stack">
               <label for="lg-batch-targets">Цели для сбора (1–10 каналов или чатов, по одному на строке или через запятую)
-                <textarea id="lg-batch-targets" rows="2" placeholder="@saasfounders&#10;https://t.me/productcircle_chat"></textarea>
+                <textarea id="lg-batch-targets" rows="2" placeholder="@consumerai_chat&#10;https://t.me/productcircle_chat"></textarea>
               </label>
               <div class="leadgen-form-row-3 lg-batch-controls-row">
                 <label for="lg-batch-mode">Режим

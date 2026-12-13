@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from app import inbox as inbox_mod
 from app.db import connect, init_db, utc_now
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_connected_account(conn, phone="+79990001122", daily_limit=10, last_from_peer=0):
@@ -365,86 +365,6 @@ def test_multi_account_campaign_round_robin_and_individual_limits(tmp_path):
         assert assigned_counts == {a1: 2, a2: 3}
 
 
-def test_softugc_sample_csv_import_and_personalized_steps(tmp_path):
-    conn = connect(tmp_path / "crm.db")
-    init_db(conn)
-    a1, _ = _seed_connected_account(conn, phone="+79990001010", daily_limit=25)
-    a2, _ = _seed_connected_account(conn, phone="+79990001020", daily_limit=25)
-    app = create_app(conn=conn, gateway=None)
-
-    with TestClient(app) as client:
-        sample_resp = client.get("/api/campaigns/sample-csv")
-        assert sample_resp.status_code == 200
-        csv_text = sample_resp.json()["csv_text"]
-        assert "yorichen" in csv_text
-
-        camp_resp = client.post(
-            "/api/campaigns",
-            json={
-                "name": "SoftUGC B2B Outreach",
-                "account_ids": [a1, a2],
-                "daily_limit": 50,
-                "steps": [
-                    {"step_order": 1, "delay_hours": 0, "template_text": "{first_touch}"},
-                    {"step_order": 2, "delay_hours": 24, "template_text": "{followup_1}"},
-                ],
-            },
-        )
-        assert camp_resp.status_code == 200
-        camp_id = camp_resp.json()["id"]
-
-        imp_resp = client.post(
-            f"/api/campaigns/{camp_id}/csv",
-            json={"csv_text": csv_text},
-        )
-        assert imp_resp.status_code == 200
-        imp_data = imp_resp.json()
-        assert imp_data["imported"] == 39
-        updated_camp = imp_data["campaign"]
-        # Automatically expanded to 3 steps because CSV has Фоллоуап 2
-        assert len(updated_camp["steps"]) == 3
-
-        by_user = {r["username"]: r for r in updated_camp["recipients"]}
-        assert "yorichen" in by_user
-        assert by_user["yorichen"]["company"] == "ClawsGO Science"
-        assert "Getting your research AI tool seen" in by_user["yorichen"]["step1_text"]
-        assert bool(by_user["yorichen"]["step2_text"])
-        assert bool(by_user["yorichen"]["step3_text"])
-
-        # Steno preamble stripped
-        steno_recs = [
-            r for r in updated_camp["recipients"] if "Steno" in (r.get("company") or "")
-        ]
-        assert len(steno_recs) == 1
-        assert "Actually, here's the rewrite" not in (steno_recs[0]["step1_text"] or "")
-        assert (steno_recs[0]["step1_text"] or "").startswith(
-            "Hey,\n\nMarkdown editors are a crowded space"
-        )
-
-        # npmjs refusal row marked failed
-        failed_recs = [r for r in updated_camp["recipients"] if r["status"] == "failed"]
-        assert len(failed_recs) >= 1
-        assert any("npmjs" in (r.get("company") or "").lower() or "ошибка генерации" in (r.get("error_text") or "") for r in failed_recs)
-
-        # Run batch with max_send=10: 10 valid recipients sent, split 5/5 across a1 and a2
-        run1 = client.post(f"/api/campaigns/{camp_id}/run", json={"max_send": 10})
-        assert run1.status_code == 200
-        r1_data = run1.json()
-        assert r1_data["sent"] == 10
-        assert r1_data["sent_by_account"] == {str(a1): 5, str(a2): 5}
-
-        # Verify actual sent message uses recipient's step1_text
-        yori_after = next(
-            r for r in r1_data["campaign"]["recipients"] if r["username"] == "yorichen"
-        )
-        yori_acc = yori_after["assigned_account_id"]
-        inbox = client.get("/api/inbox", params={"account_id": yori_acc}).json()
-        yori_dialog = next(d for d in inbox if d["username"] == "yorichen")
-        msgs = client.get(f"/api/dialogs/{yori_dialog['id']}/messages").json()
-        assert len(msgs) == 1
-        assert "Getting your research AI tool seen" in msgs[0]["text"]
-
-
 def test_auto_stop_on_reply_prevents_followup_and_moves_lead_to_talking(tmp_path):
     from app.inbox import apply_incoming
 
@@ -617,7 +537,7 @@ def test_dynamic_csv_column_variables_and_direct_chat_open(tmp_path):
 
         csv_text = (
             "Контакт,Имя Фаундера,Название,Сайт,Город,Ниша,Их угол\n"
-            "@dmitry_ai,Дмитрий,NeuroFlow,neuroflow.io,Москва,B2B AI,Автоматизация саппорта\n"
+            "@dmitry_ai,Дмитрий,NeuroFlow,neuroflow.io,Москва,Consumer App,Автоматизация саппорта\n"
         )
         imp_res = client.post(
             f"/api/campaigns/{camp_id}/csv",
@@ -640,7 +560,7 @@ def test_dynamic_csv_column_variables_and_direct_chat_open(tmp_path):
         assert len(dmitry_msgs) == 1
         assert (
             dmitry_msgs[0]["text"]
-            == "Привет, Дмитрий! Вижу вы развиваете NeuroFlow в городе Москва (ниша: B2B AI, угол: Автоматизация саппорта). Сайт neuroflow.io отличный!"
+            == "Привет, Дмитрий! Вижу вы развиваете NeuroFlow в городе Москва (ниша: Consumer App, угол: Автоматизация саппорта). Сайт neuroflow.io отличный!"
         )
 
         # 2. Открытие прямого Telegram Web чата по @username через /api/dialogs/start-direct

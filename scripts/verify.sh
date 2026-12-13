@@ -85,7 +85,6 @@ discovery_markers = (
     "vps_autonomous_replenish",
     "tg_pipeline",
     "yc_ph_leads",
-    "job_monitor",
     "tg_channel_graph",
     "discover_",
 )
@@ -215,20 +214,6 @@ if job_mon_file.is_file():
         errors.append(
             "Vacancy Gate violation: leadgen/job_monitor.py must enforce VACANCY_JUNK_RX"
         )
-app_js_file = root / "app" / "static" / "app.js"
-if app_js_file.is_file():
-    app_js_src = app_js_file.read_text(encoding="utf-8")
-    if re.search(r"vacancies\s*:\s*\{\s*enabled\s*:\s*true", app_js_src):
-        errors.append(
-            "Vacancy Gate violation: app/static/app.js must default vacancies.enabled to false"
-        )
-index_html_file = root / "app" / "templates" / "index.html"
-if index_html_file.is_file():
-    index_html_src = index_html_file.read_text(encoding="utf-8")
-    if 'id="leadgen-vacancies-enabled" checked' in index_html_src:
-        errors.append(
-            "Vacancy Gate violation: app/templates/index.html must not pre-check #leadgen-vacancies-enabled"
-        )
 
 # Gate E: Sniper ICP Hygiene & Zero-Hollow-Pipe Server Readiness Gate
 main_py_file = root / "app" / "main.py"
@@ -350,18 +335,14 @@ if (root / "leadgen" / "meta_ad_leads.py").is_file() or "def run_autonomous_repl
     for req_leadgen_mod in (
         "monid_client.py",
         "high_yield_veins.py",
-        "tg_identity_bridge.py",
-        "contact_waterfall.py",
-        "ofm_and_groups.py",
+        "supply_side.py",
+        "sync_manual_outreach_sheet.py",
     ):
         if not (root / "leadgen" / req_leadgen_mod).is_file():
             errors.append(f"Gate G violation: missing required module leadgen/{req_leadgen_mod}")
     if "def run_autonomous_replenish(" in repl_src:
         for req_stage in (
             "high_yield_veins.py",
-            "tg_identity_bridge.py",
-            "contact_waterfall.py",
-            "ofm_and_groups.py",
             "last_run_summary.json",
         ):
             if req_stage not in repl_src:
@@ -382,7 +363,6 @@ if (root / "leadgen" / "meta_ad_leads.py").is_file() or "def run_autonomous_repl
         root / "leadgen" / "tg_enrich_leads.py",
         root / "leadgen" / "tg_llm_qualify.py",
         root / "leadgen" / "tg_curate.py",
-        root / "leadgen" / "tg_to_gsheet.py",
     ):
         if ecom_path.is_file():
             ecom_src = ecom_path.read_text(encoding="utf-8")
@@ -431,30 +411,8 @@ for folder in ("app", "leadgen"):
             if tok in fsrc:
                 errors.append(f"Gate H violation in {fpath}: forbidden fake/stub token '{tok}'")
 
-wa_gw_file = root / "app" / "whatsapp_gateway.py"
-if (root / "app" / "accounts.py").is_file() and not wa_gw_file.is_file():
-    errors.append("Gate H violation: missing app/whatsapp_gateway.py")
-if wa_gw_file.is_file():
-    wa_gw_src = wa_gw_file.read_text(encoding="utf-8")
-    for req_wa_tok in (
-        "ProxySettings",
-        "is_on_whatsapp",
-        "send_chat_presence",
-        "CHAT_PRESENCE_COMPOSING",
-        "def apply_proxy(",
-        "data:image/svg+xml;base64,",
-    ):
-        if req_wa_tok not in wa_gw_src:
-            errors.append(f"Gate H violation in app/whatsapp_gateway.py: missing anti-ban contract '{req_wa_tok}'")
-
-    if main_py_file.is_file() and "apply_proxy" not in main_py_file.read_text(encoding="utf-8"):
-        errors.append("Gate H violation in app/main.py: missing WhatsApp apply_proxy wiring")
-
-    if outreach_file.is_file() and "сессия whatsapp не авторизована" not in outreach_file.read_text(encoding="utf-8"):
-        errors.append("Gate H violation in app/outreach.py: missing WhatsApp error classification")
-
-    if hygiene_py_file.is_file() and "healed_fake_accounts" not in hygiene_py_file.read_text(encoding="utf-8"):
-        errors.append("Gate H violation in app/hygiene.py: missing healed_fake_accounts self-healing")
+if hygiene_py_file.is_file() and "healed_fake_accounts" not in hygiene_py_file.read_text(encoding="utf-8"):
+    errors.append("Gate H violation in app/hygiene.py: missing healed_fake_accounts self-healing")
 
 forbidden_test_tokens = (
     "zip_session_bytes",
@@ -602,10 +560,9 @@ if idx_path.is_file():
                 f"Gate K violation in app/templates/index.html: expected 4 nav tabs {expected_links}, got {cleaned_links}"
             )
     for req_id in (
-        'id="leads-view-toggle"',
+        'id="pipeline-v7-host"',
         'id="outreach-subtabs"',
-        'id="stats-campaigns-grid"',
-        'id="stats-accounts-health"',
+        'id="analytics-v7-host"',
         'id="miniapp-bottom-nav"',
     ):
         if req_id not in idx_html:
@@ -708,8 +665,8 @@ if (root / "app" / "inbox.py").is_file():
 if idx_path.is_file() and js_path.is_file():
     if 'data-chip="groups"' in idx_html:
         errors.append("Gate N violation in app/templates/index.html: dead filter data-chip=\"groups\" must stay removed")
-    if 'id="chip-note"' not in idx_html or 'id="stat-dialogs"' not in idx_html:
-        errors.append("Gate N violation in app/templates/index.html: missing #chip-note or #stat-dialogs")
+    if 'id="inbox-v2-host"' not in idx_html or 'id="stat-dialogs"' not in idx_html:
+        errors.append("Gate N violation in app/templates/index.html: missing #inbox-v2-host or #stat-dialogs")
     js_src_n = js_path.read_text(encoding="utf-8")
     m_chip = re.search(r"function syncChipNote\([\s\S]*?(?=\nfunction |\ndocument\.querySelector)", js_src_n)
     if not m_chip or "#chip-note" not in m_chip.group(0):
@@ -723,40 +680,11 @@ if idx_path.is_file() and js_path.is_file():
     ):
         errors.append("Gate N violation in app/static/app.js: #stat-dialogs must bind to state.workspaceTotalDialogs")
     m_qform = re.search(
-        r'document\.querySelector\("#search-form"\)\.addEventListener\("submit"[\s\S]*?(?=\ndocument\.querySelector\("\.chips"\))',
+        r'document\.querySelector\("#search-form"\)\??\.addEventListener\("submit"[\s\S]*?(?=\ndocument\.querySelector\("\.chips"\))',
         js_src_n,
     )
     if not m_qform or "loadLeads(" in m_qform.group(0) or "loadInbox(" not in m_qform.group(0):
         errors.append("Gate N violation in app/static/app.js: #search-form submit must query loadInbox(), never loadLeads()")
-
-# Gate O: Leads & Airtable Zero-Clobber / Zero-Diff-Loop Invariant
-at_file = root / "app" / "airtable_sync.py"
-if at_file.is_file():
-    at_src = at_file.read_text(encoding="utf-8")
-    at_tree = ast.parse(at_src, filename=str(at_file))
-    pull_fn = next((n for n in at_tree.body if isinstance(n, ast.FunctionDef) and n.name == "pull_from_airtable"), None)
-    if pull_fn is None:
-        errors.append("Gate O violation in app/airtable_sync.py: missing pull_from_airtable")
-    else:
-        diff_lines = []
-        update_lines = []
-        event_lines = []
-        preserve_lines = []
-        for node in ast.walk(pull_fn):
-            if isinstance(node, ast.Call):
-                fn_id = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-                if fn_id == "_compute_effective_lead_patch":
-                    diff_lines.append(node.lineno)
-                elif fn_id == "update_lead":
-                    update_lines.append(node.lineno)
-                elif fn_id == "_should_preserve_local_lead_source":
-                    preserve_lines.append(node.lineno)
-                elif fn_id == "record_lead_event" and any(isinstance(a, ast.Constant) and a.value == "airtable_synced" for a in node.args):
-                    event_lines.append(node.lineno)
-        if not diff_lines or not preserve_lines or (update_lines and min(diff_lines) >= min(update_lines)) or (event_lines and min(diff_lines) >= min(event_lines)):
-            errors.append(
-                "Gate O violation in app/airtable_sync.py: pull_from_airtable must compute _compute_effective_lead_patch & _should_preserve_local_lead_source before update_lead / airtable_synced"
-            )
 
 # Gate P: Leadgen Per-Campaign Starvation & UI Health Strip
 hyg_file = root / "app" / "hygiene.py"
@@ -1092,65 +1020,6 @@ if tg_qual_v_file.is_file():
     else:
         errors.append("Gate V violation in leadgen/tg_llm_qualify.py: missing string SYSTEM_PROMPT")
 
-# V2. Ban 'or has_x or has_personal_email' inside leadgen/contact_waterfall.py Tier 2 trigger
-cw_v_file = root / "leadgen" / "contact_waterfall.py"
-if cw_v_file.is_file():
-    cw_src_v = cw_v_file.read_text(encoding="utf-8")
-    if re.search(r"\bor\s+has_x\b|\bhas_x\s+or\b|not\s*\(\s*has_tg\s+or\s+has_wa\s+or\s+[^\n)]*(?:has_x|has_personal_email)", cw_src_v):
-        errors.append(
-            "Gate V violation in leadgen/contact_waterfall.py: Tier 2 trigger must not include has_x or has_personal_email"
-        )
-    cw_tree = ast.parse(cw_src_v, filename=str(cw_v_file))
-    enrich_fn = next(
-        (n for n in cw_tree.body if isinstance(n, ast.FunctionDef) and n.name == "enrich_lead_contacts"),
-        None,
-    )
-    if enrich_fn is None:
-        errors.append("Gate V violation in leadgen/contact_waterfall.py: missing enrich_lead_contacts")
-    else:
-        tier2_if_nodes = [
-            nd
-            for nd in ast.walk(enrich_fn)
-            if isinstance(nd, ast.If)
-            and any(isinstance(sub, ast.Name) and sub.id == "allow_paid_tier2" for sub in ast.walk(nd.test))
-        ]
-        if not tier2_if_nodes:
-            errors.append("Gate V violation in leadgen/contact_waterfall.py: missing allow_paid_tier2 Tier 2 trigger guard")
-        else:
-            for t_if in tier2_if_nodes:
-                test_names = {sub.id for sub in ast.walk(t_if.test) if isinstance(sub, ast.Name)}
-                if "has_x" in test_names or "has_personal_email" in test_names:
-                    errors.append(
-                        f"Gate V violation in leadgen/contact_waterfall.py:{t_if.lineno}: Tier 2 trigger condition must not block on has_x / has_personal_email"
-                    )
-                if "has_tg" not in test_names or "has_wa" not in test_names:
-                    errors.append(
-                        f"Gate V violation in leadgen/contact_waterfall.py:{t_if.lineno}: Tier 2 trigger condition must gate on has_tg and has_wa"
-                    )
-
-# V3. Verify exclude_from_airtable and ru_expert isolation guards exist in app/airtable_sync.py
-if at_file.is_file():
-    at_src_v = at_file.read_text(encoding="utf-8")
-    for req_at_tok in ("def is_lead_airtable_excluded(", "exclude_from_airtable", "ru_expert"):
-        if req_at_tok not in at_src_v:
-            errors.append(f"Gate V violation in app/airtable_sync.py: missing Airtable isolation guard '{req_at_tok}'")
-    at_tree_v = ast.parse(at_src_v, filename=str(at_file))
-    at_fns_v = {n.name: n for n in at_tree_v.body if isinstance(n, ast.FunctionDef)}
-    for req_fn_v in ("_select_airtable_push_candidates", "push_lead_to_airtable", "sync_airtable"):
-        if req_fn_v not in at_fns_v:
-            errors.append(f"Gate V violation in app/airtable_sync.py: missing {req_fn_v}")
-    cand_fn = at_fns_v.get("_select_airtable_push_candidates")
-    if cand_fn is not None:
-        cand_calls = {
-            (n.func.id if isinstance(n.func, ast.Name) else n.func.attr)
-            for n in ast.walk(cand_fn)
-            if isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))
-        }
-        if "_sql_lead_not_excluded_clause" not in cand_calls or "_is_db_lead_airtable_excluded" not in cand_calls:
-            errors.append(
-                "Gate V violation in app/airtable_sync.py: _select_airtable_push_candidates must call _sql_lead_not_excluded_clause and _is_db_lead_airtable_excluded"
-            )
-
 # V4. Verify REVSHARE_OFFER_TEXT is NOT used in whale_mass Step 1 (leadgen/outreach_copy.py)
 oc_v_file = root / "leadgen" / "outreach_copy.py"
 if oc_v_file.is_file():
@@ -1281,32 +1150,6 @@ if main_v_file.is_file():
                 "Gate V violation in app/main.py:_save_campaign_templates: must call _validate_template_text_language"
             )
 
-pmr_v_file = root / "leadgen" / "phone_messenger_resolver.py"
-if pmr_v_file.is_file():
-    pmr_tree_v = ast.parse(pmr_v_file.read_text(encoding="utf-8"), filename=str(pmr_v_file))
-    pmr_fn = next(
-        (
-            nd for nd in ast.walk(pmr_tree_v)
-            if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef)) and nd.name == "resolve_phones_telegram"
-        ),
-        None,
-    )
-    if pmr_fn is None:
-        errors.append("Gate V violation in leadgen/phone_messenger_resolver.py: missing resolve_phones_telegram")
-    else:
-        kw_defaults = dict(zip([a.arg for a in pmr_fn.args.kwonlyargs], pmr_fn.args.kw_defaults))
-        pos_defaults = dict(
-            zip(
-                [a.arg for a in pmr_fn.args.args[-len(pmr_fn.args.defaults):]],
-                pmr_fn.args.defaults,
-            )
-        ) if pmr_fn.args.defaults else {}
-        chk_def = kw_defaults.get("is_checker_session") or pos_defaults.get("is_checker_session")
-        if not (isinstance(chk_def, ast.Constant) and chk_def.value is False):
-            errors.append(
-                "Gate V violation in leadgen/phone_messenger_resolver.py:resolve_phones_telegram must default is_checker_session=False"
-            )
-
 bg_v_file = root / "leadgen" / "budget_guard.py"
 if bg_v_file.is_file():
     bg_tree_v = ast.parse(bg_v_file.read_text(encoding="utf-8"), filename=str(bg_v_file))
@@ -1331,59 +1174,6 @@ if bg_v_file.is_file():
         if not (isinstance(allow_def, ast.Constant) and allow_def.value is False):
             errors.append(
                 "Gate V violation in leadgen/budget_guard.py:check_balances_and_alert must default allow_unavailable=False"
-            )
-
-bridge_v_file = root / "leadgen" / "tg_identity_bridge.py"
-if bridge_v_file.is_file():
-    bridge_src_v = bridge_v_file.read_text(encoding="utf-8")
-    bridge_tree_v = ast.parse(bridge_src_v, filename=str(bridge_v_file))
-    bridge_fns = {nd.name: nd for nd in ast.walk(bridge_tree_v) if isinstance(nd, ast.FunctionDef)}
-    if bridge_fns or (root / "app" / "outreach.py").is_file():
-        for b_fn_name in ("bridge_lead_to_telegram", "enrich_rows_with_telegram_bridge", "_default_x_profile", "_default_search"):
-            b_fn = bridge_fns.get(b_fn_name)
-            if b_fn is None:
-                errors.append(f"Gate V violation in leadgen/tg_identity_bridge.py: missing {b_fn_name}")
-            else:
-                b_arg_names = {a.arg for a in (*b_fn.args.args, *b_fn.args.kwonlyargs)}
-                if "allow_paid" not in b_arg_names or "budget_guard_fn" not in b_arg_names:
-                    errors.append(
-                        f"Gate V violation in leadgen/tg_identity_bridge.py:{b_fn_name}: must accept allow_paid and budget_guard_fn"
-                    )
-                if b_fn_name in ("_default_x_profile", "_default_search"):
-                    b_calls = {
-                        (c.func.id if isinstance(c.func, ast.Name) else c.func.attr if isinstance(c.func, ast.Attribute) else "")
-                        for c in ast.walk(b_fn)
-                        if isinstance(c, ast.Call)
-                    }
-                    if "_check_bridge_budget_guard" not in b_calls:
-                        errors.append(
-                            f"Gate V violation in leadgen/tg_identity_bridge.py:{b_fn_name}: must enforce _check_bridge_budget_guard"
-                        )
-
-if cw_v_file.is_file():
-    cw_tree_v = ast.parse(cw_v_file.read_text(encoding="utf-8"), filename=str(cw_v_file))
-    cw_elc = next(
-        (nd for nd in ast.walk(cw_tree_v) if isinstance(nd, ast.FunctionDef) and nd.name == "enrich_lead_contacts"),
-        None,
-    )
-    if cw_elc is not None:
-        cw_args = {a.arg for a in (*cw_elc.args.args, *cw_elc.args.kwonlyargs)}
-        if "allow_paid_tier2" not in cw_args or "budget_guard_fn" not in cw_args:
-            errors.append(
-                "Gate V violation in leadgen/contact_waterfall.py:enrich_lead_contacts must accept allow_paid_tier2 and budget_guard_fn"
-            )
-        bridge_calls_in_cw = [
-            c for c in ast.walk(cw_elc)
-            if isinstance(c, ast.Call)
-            and ((isinstance(c.func, ast.Name) and c.func.id == "bridge_lead_to_telegram")
-                 or (isinstance(c.func, ast.Attribute) and c.func.attr == "bridge_lead_to_telegram"))
-        ]
-        if bridge_calls_in_cw and not all(
-            any(kw.arg == "allow_paid" for kw in c.keywords) and any(kw.arg == "budget_guard_fn" for kw in c.keywords)
-            for c in bridge_calls_in_cw
-        ):
-            errors.append(
-                "Gate V violation in leadgen/contact_waterfall.py:enrich_lead_contacts must pass allow_paid and budget_guard_fn to bridge_lead_to_telegram"
             )
 
 hygiene_v_file = root / "app" / "hygiene.py"
@@ -1425,11 +1215,10 @@ if repl_file.is_file() and "def _run_autonomous_replenish_locked(" in repl_src:
             for c in ast.walk(repl_locked_fn)
             if isinstance(c, ast.Call) and isinstance(c.func, (ast.Name, ast.Attribute))
         }
-        for req_call_w in ("ensure_whales_tg_campaign_ready", "_retro_bridge_direct_x_leads"):
-            if req_call_w not in locked_calls:
-                errors.append(
-                    f"Gate W violation in leadgen/vps_autonomous_replenish.py:_run_autonomous_replenish_locked must call {req_call_w}"
-                )
+        if "ensure_whales_tg_campaign_ready" not in locked_calls:
+            errors.append(
+                "Gate W violation in leadgen/vps_autonomous_replenish.py:_run_autonomous_replenish_locked must call ensure_whales_tg_campaign_ready"
+            )
 
 if lg_settings_file.is_file():
     lg_src_w = lg_settings_file.read_text(encoding="utf-8")
@@ -1580,9 +1369,9 @@ if repl_file_y.is_file():
                         wf_lines_y.append(int(node.lineno))
                     elif callee_name == "enrich_whales_with_tg_group_admins":
                         admin_lines_y.append(int(node.lineno))
-            if not wf_lines_y or not admin_lines_y or min(admin_lines_y) <= min(wf_lines_y):
+            if not admin_lines_y:
                 errors.append(
-                    f"Gate Y violation in leadgen/vps_autonomous_replenish.py:_run_autonomous_replenish_locked must call enrich_whales_with_tg_group_admins after run_contact_waterfall_with_budget (wf={wf_lines_y}, admins={admin_lines_y})"
+                    "Gate Y violation in leadgen/vps_autonomous_replenish.py:_run_autonomous_replenish_locked must call enrich_whales_with_tg_group_admins"
                 )
 
 gw_file_y = root / "app" / "telegram_gateway.py"
@@ -1662,12 +1451,6 @@ if cat_file_z.is_file():
     if "fcntl.flock" not in cat_src_z or "def _try_reserve_join_slot(" not in cat_src_z or "phone_checker_1" not in cat_src_z:
         errors.append("Gate Z violation in leadgen/tg_catalog_discovery.py: must use fcntl.flock, _try_reserve_join_slot, and phone_checker_1 guard")
 
-gsheet_file_z = root / "leadgen" / "tg_to_gsheet.py"
-if gsheet_file_z.is_file():
-    gsheet_src_z = gsheet_file_z.read_text(encoding="utf-8")
-    if "def _catalog_site_url(" in gsheet_src_z and '"tma_apps"' not in gsheet_src_z:
-        errors.append("Gate Z violation in leadgen/tg_to_gsheet.py: _catalog_site_url must admit tma_apps")
-
 qual_file_z = root / "leadgen" / "tg_llm_qualify.py"
 if qual_file_z.is_file():
     qual_src_z = qual_file_z.read_text(encoding="utf-8")
@@ -1723,14 +1506,6 @@ if db_file_aa.is_file():
         "_explicit_tx_depth" not in db_src_aa or "_is_sqlite_locked_error" not in db_src_aa
     ):
         errors.append("Gate AA violation in app/db.py: missing WAL SQLITE_BUSY_SNAPSHOT recovery guard in ThreadSafeCursor")
-
-fg_file_aa = root / "leadgen" / "follower_graph_leads.py"
-if fg_file_aa.is_file():
-    fg_src_aa = fg_file_aa.read_text(encoding="utf-8")
-    if "def collect_follower_leads(" in fg_src_aa:
-        for req_fg in ("--max-runtime-sec", "seed_rr_offsets", "checkpoint_fn", "busy_timeout"):
-            if req_fg not in fg_src_aa:
-                errors.append(f"Gate AA violation in leadgen/follower_graph_leads.py: missing {req_fg}")
 
 if repl_file_y.is_file():
     repl_src_aa = repl_file_y.read_text(encoding="utf-8")
@@ -1805,43 +1580,6 @@ if _tg_guards_wc.is_file():
         errors.append(
             "Gate AA (Wave C) violation in app/tg_outreach_guards.py: missing evaluate_contact_requirement ($0 Paid Stars guard)"
         )
-
-_fg_svc_wc = root / "deploy" / "systemd" / "crmtg-follower-graph.service"
-if _fg_svc_wc.is_file():
-    _fg_svc_src = _fg_svc_wc.read_text(encoding="utf-8")
-    if "HOME=/root" not in _fg_svc_src:
-        errors.append(
-            "Gate AA (Wave C) violation in deploy/systemd/crmtg-follower-graph.service: missing HOME=/root (Gate E)"
-        )
-    if not re.search(r'PATH=[^\n"\']*\.venv/bin', _fg_svc_src):
-        errors.append(
-            "Gate AA (Wave C) violation in deploy/systemd/crmtg-follower-graph.service: missing .venv/bin in PATH (Gate E)"
-        )
-
-_wa_gw_wc = root / "app" / "whatsapp_gateway.py"
-if _wa_gw_wc.is_file():
-    _wa_gw_src = _wa_gw_wc.read_text(encoding="utf-8")
-    _wa_wave_c_updated = (
-        any(
-            tok in _wa_gw_src
-            for tok in ("is_us_cold_wa_blocked", "check_wa_reply_ratio_breaker", "131049", "reply_ratio")
-        )
-        or (root / "app" / "warmbly_bridge.py").is_file()
-        or (root / "app" / "x_dm_worker.py").is_file()
-    )
-    if _wa_wave_c_updated:
-        if "is_us_cold_wa_blocked" not in _wa_gw_src and "131049" not in _wa_gw_src:
-            errors.append(
-                "Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing US +1 cold WA block (is_us_cold_wa_blocked / 131049)"
-            )
-        if "463" not in _wa_gw_src:
-            errors.append(
-                "Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing Error 463 instant-stop guard"
-            )
-        if "check_wa_reply_ratio_breaker" not in _wa_gw_src and "reply_ratio" not in _wa_gw_src:
-            errors.append(
-                "Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing reply-ratio circuit breaker"
-            )
 
 if main_py_file.is_file():
     _main_wc_src = main_py_file.read_text(encoding="utf-8")
@@ -1992,188 +1730,6 @@ def _find_unguarded_nodes_ab(
         )
     return bad_lines
 
-
-_x_sidecar_dir_ab = root / "deploy" / "x-sidecar"
-_x_sidecar_df_ab = _x_sidecar_dir_ab / "Dockerfile"
-_x_sidecar_compose_ab = _x_sidecar_dir_ab / "docker-compose.yml"
-_x_sidecar_browser_ab = _x_sidecar_dir_ab / "app" / "browser.py"
-_x_sidecar_reqs_ab = _x_sidecar_dir_ab / "requirements.txt"
-
-if _x_sidecar_dir_ab.is_dir():
-    if not _x_sidecar_df_ab.is_file():
-        errors.append("Gate AB violation: missing deploy/x-sidecar/Dockerfile")
-    if not _x_sidecar_compose_ab.is_file():
-        errors.append("Gate AB violation: missing deploy/x-sidecar/docker-compose.yml")
-    if not _x_sidecar_browser_ab.is_file():
-        errors.append("Gate AB violation: missing deploy/x-sidecar/app/browser.py")
-
-if _x_sidecar_df_ab.is_file():
-    _df_src_ab = _x_sidecar_df_ab.read_text(encoding="utf-8")
-    _user_dirs_ab = [
-        _m.group(1)
-        for _ln in _df_src_ab.splitlines()
-        for _m in (re.match(r"^\s*USER\s+(\S+)\s*$", _ln, flags=re.IGNORECASE),)
-        if _m
-    ]
-    if not _user_dirs_ab or _user_dirs_ab[-1] != "softugc":
-        errors.append(
-            "Gate AB violation in deploy/x-sidecar/Dockerfile: final runtime USER must be 'USER softugc'"
-        )
-
-if _x_sidecar_compose_ab.is_file():
-    _compose_src_ab = _x_sidecar_compose_ab.read_text(encoding="utf-8")
-    _in_ports_ab = False
-    _ports_indent_ab = 0
-    _port_mappings_ab: list[str] = []
-    for _raw_ln_ab in _compose_src_ab.splitlines():
-        _stripped_ab = _raw_ln_ab.strip()
-        if not _stripped_ab or _stripped_ab.startswith("#"):
-            continue
-        _indent_ab = len(_raw_ln_ab) - len(_raw_ln_ab.lstrip(" "))
-        if re.match(r"^ports\s*:\s*(?:#.*)?$", _stripped_ab):
-            _in_ports_ab = True
-            _ports_indent_ab = _indent_ab
-            continue
-        if _in_ports_ab:
-            if _indent_ab <= _ports_indent_ab and not _stripped_ab.startswith("-"):
-                _in_ports_ab = False
-                continue
-            _m_port_ab = re.match(r"^-\s*['\"]?([^'\"#\s]+)['\"]?", _stripped_ab)
-            if _m_port_ab:
-                _port_mappings_ab.append(_m_port_ab.group(1))
-    for _req_port_ab in ("127.0.0.1:8821:", "127.0.0.1:6080:"):
-        if not any(_pm.startswith(_req_port_ab) for _pm in _port_mappings_ab):
-            errors.append(
-                f"Gate AB violation in deploy/x-sidecar/docker-compose.yml: missing loopback port bind '{_req_port_ab[:-1]}'"
-            )
-    for _pm_ab in _port_mappings_ab:
-        if not _pm_ab.startswith("127.0.0.1:"):
-            errors.append(
-                f"Gate AB violation in deploy/x-sidecar/docker-compose.yml: non-loopback port bind '{_pm_ab}' forbidden"
-            )
-
-_forbidden_captcha_libs_ab = (
-    "2captcha",
-    "anticaptcha",
-    "capsolver",
-    "playwright_stealth",
-    "playwright-stealth",
-)
-if _x_sidecar_browser_ab.is_file():
-    _browser_src_ab = _x_sidecar_browser_ab.read_text(encoding="utf-8")
-    _browser_low_ab = _browser_src_ab.lower()
-    for _clib_ab in _forbidden_captcha_libs_ab:
-        if _clib_ab in _browser_low_ab:
-            errors.append(
-                f"Gate AB violation in deploy/x-sidecar/app/browser.py: forbidden CAPTCHA/stealth bypass library '{_clib_ab}'"
-            )
-    try:
-        _browser_tree_ab = ast.parse(_browser_src_ab, filename=str(_x_sidecar_browser_ab))
-    except SyntaxError as _exc_ab:
-        errors.append(f"Gate AB violation in deploy/x-sidecar/app/browser.py: SyntaxError: {_exc_ab}")
-        _browser_tree_ab = None
-    if _browser_tree_ab is not None:
-        _launch_fn_ab = next(
-            (
-                _n
-                for _n in _browser_tree_ab.body
-                if isinstance(_n, ast.FunctionDef) and _n.name == "build_launch_options"
-            ),
-            None,
-        )
-        _headless_scope_ab: ast.AST = _launch_fn_ab if _launch_fn_ab is not None else _browser_tree_ab
-        _has_headless_false_ab = False
-        _bad_headless_lines_ab: list[int] = []
-        for _node_ab in ast.walk(_headless_scope_ab):
-            if isinstance(_node_ab, ast.Dict):
-                for _k_ab, _v_ab in zip(_node_ab.keys, _node_ab.values):
-                    if isinstance(_k_ab, ast.Constant) and _k_ab.value == "headless":
-                        if isinstance(_v_ab, ast.Constant) and _v_ab.value is False:
-                            _has_headless_false_ab = True
-                        else:
-                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
-            elif isinstance(_node_ab, ast.Call):
-                for _kw_ab in _node_ab.keywords:
-                    if _kw_ab.arg == "headless":
-                        if isinstance(_kw_ab.value, ast.Constant) and _kw_ab.value.value is False:
-                            _has_headless_false_ab = True
-                        else:
-                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
-        for _node_ab in ast.walk(_browser_tree_ab):
-            if isinstance(_node_ab, ast.Dict):
-                for _k_ab, _v_ab in zip(_node_ab.keys, _node_ab.values):
-                    if isinstance(_k_ab, ast.Constant) and _k_ab.value == "headless":
-                        if not (isinstance(_v_ab, ast.Constant) and _v_ab.value is False):
-                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
-            elif isinstance(_node_ab, ast.Call):
-                for _kw_ab in _node_ab.keywords:
-                    if _kw_ab.arg == "headless":
-                        if not (isinstance(_kw_ab.value, ast.Constant) and _kw_ab.value.value is False):
-                            _bad_headless_lines_ab.append(int(getattr(_node_ab, "lineno", 0)))
-        if not _has_headless_false_ab or _bad_headless_lines_ab:
-            errors.append(
-                'Gate AB violation in deploy/x-sidecar/app/browser.py: must enforce "headless": False with zero headless=True overrides'
-            )
-
-if _x_sidecar_reqs_ab.is_file():
-    _reqs_low_ab = _x_sidecar_reqs_ab.read_text(encoding="utf-8").lower()
-    for _clib_ab in _forbidden_captcha_libs_ab:
-        if _clib_ab in _reqs_low_ab:
-            errors.append(
-                f"Gate AB violation in deploy/x-sidecar/requirements.txt: forbidden CAPTCHA/stealth bypass library '{_clib_ab}'"
-            )
-
-_xdm_file_ab = root / "app" / "x_dm_worker.py"
-if _xdm_file_ab.is_file():
-    _xdm_src_ab = _xdm_file_ab.read_text(encoding="utf-8")
-    try:
-        _xdm_tree_ab = ast.parse(_xdm_src_ab, filename=str(_xdm_file_ab))
-    except SyntaxError:
-        _xdm_tree_ab = None
-    if _xdm_tree_ab is not None:
-        _disabled_defs_ab = [
-            _n
-            for _n in ast.walk(_xdm_tree_ab)
-            if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and _n.name == "_disabled_local_driver"
-        ]
-        _disabled_loaded_ab = any(
-            isinstance(_n, ast.Name) and _n.id == "_disabled_local_driver" and isinstance(_n.ctx, ast.Load)
-            for _n in ast.walk(_xdm_tree_ab)
-        )
-        _disabled_raises_ab = any(
-            isinstance(_sub, ast.Raise) for _fn in _disabled_defs_ab for _sub in ast.walk(_fn)
-        )
-        if not _disabled_defs_ab or not _disabled_loaded_ab or not _disabled_raises_ab:
-            errors.append(
-                "Gate AB violation in app/x_dm_worker.py: missing fail-closed _disabled_local_driver default when X_SIDECAR_URL is unset"
-            )
-        _xdm_str_lits_ab = {
-            _n.value
-            for _n in ast.walk(_xdm_tree_ab)
-            if isinstance(_n, ast.Constant) and isinstance(_n.value, str)
-        }
-        if "X_SIDECAR_URL" not in _xdm_str_lits_ab or "CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT" not in _xdm_str_lits_ab:
-            errors.append(
-                "Gate AB violation in app/x_dm_worker.py: must route via X_SIDECAR_URL and gate local Playwright behind CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT"
-            )
-        if _env_get_has_truthy_default_ab(_xdm_tree_ab, "CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT"):
-            errors.append(
-                "Gate AB violation in app/x_dm_worker.py: CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT must default to disabled (empty/false)"
-            )
-        _unguarded_pw_ab = _find_unguarded_nodes_ab(
-            _xdm_tree_ab,
-            is_target_fn=lambda _n: (
-                isinstance(_n, ast.Name)
-                and _n.id == "send_x_dm_via_playwright"
-                and isinstance(_n.ctx, ast.Load)
-            ),
-            gate_predicate=lambda _t: _if_test_gates_flag_ab(_t, env_var="CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT"),
-        )
-        if _unguarded_pw_ab:
-            errors.append(
-                f"Gate AB violation in app/x_dm_worker.py: unguarded send_x_dm_via_playwright fallback at lines {_unguarded_pw_ab} (must require CRMTG_ALLOW_LOCAL_X_PLAYWRIGHT)"
-            )
 
 _outreach_file_ab = root / "app" / "outreach.py"
 if _outreach_file_ab.is_file():

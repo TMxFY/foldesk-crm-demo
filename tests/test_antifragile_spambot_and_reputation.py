@@ -24,7 +24,12 @@ from app.outreach import (
     run_campaign_batch,
     update_outreach_schedule,
 )
-from app.telegram_gateway import FakeGateway, TelegramGateway, TelethonGateway, _parse_spambot_reply
+from app.telegram_gateway import (
+    TelegramGateway,
+    TelethonGateway,
+    _parse_spambot_reply,
+)
+from tests.fake_gateway import FakeGateway
 
 
 VALID_PITCH = (

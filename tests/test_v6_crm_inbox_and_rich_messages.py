@@ -36,11 +36,11 @@ from app.inbox import (
 from app.leads import create_lead
 from app.outreach import _sync_campaign_replies, create_campaign, run_campaign_batch
 from app.telegram_gateway import (
-    FakeGateway,
     TelethonGateway,
     listening_event,
     render_formatted_html,
 )
+from tests.fake_gateway import FakeGateway
 
 
 @pytest.fixture
@@ -508,7 +508,7 @@ def test_crm_only_strict_filter_and_auto_create_lead_on_outreach_reply(conn):
         INSERT INTO campaign_recipients (
             campaign_id, lead_id, telegram_user_id, username, name, company, note,
             current_step, status, last_sent_at, created_at, updated_at
-        ) VALUES (?, NULL, 70006, 'replied_prospect', 'Ответивший Фаундер', 'FounderAI', 'B2B AI SaaS', 1, 'in_progress', ?, ?, ?)
+        ) VALUES (?, NULL, 70006, 'replied_prospect', 'Ответивший Фаундер', 'MindBloom App', 'Consumer wellness iOS app', 1, 'in_progress', ?, ?, ?)
         """,
         (camp["id"], now, now, now),
     )
@@ -540,7 +540,7 @@ def test_crm_only_strict_filter_and_auto_create_lead_on_outreach_reply(conn):
     assert lead_after["status"] == "talking"
     assert lead_after["airtable_status"] == "In conversation"
     assert lead_after["username"] == "replied_prospect"
-    assert lead_after["company"] == "FounderAI"
+    assert lead_after["company"] == "MindBloom App"
     assert replied_dlg["lead_id"] == auto_lead_id
 
     # Now check `list_inbox(..., crm_only=True)` vs `list_inbox(..., crm_only=False)`
@@ -815,7 +815,7 @@ const {{ chromium }} = require('playwright');
   }});
 
   await page.request.post('{base_url}/api/test/reset');
-  await page.request.post('{base_url}/api/demo/seed');
+  await page.request.post('{base_url}/api/test/seed-e2e');
   await page.goto('{base_url}/#inbox');
   await page.locator('#inbox-v2-host[data-inbox-v2="mounted"]').waitFor({{ state: 'visible', timeout: 15000 }});
 
@@ -830,16 +830,20 @@ const {{ chromium }} = require('playwright');
   await page.locator('#messages li.out code', {{ hasText: 'ПРОМО2026' }}).waitFor();
 
   // Edit the outgoing message via .msg-edit-btn (revealed on hover)
-  await page.locator('#messages li.out').last().hover();
-  await page.locator('#messages li.out .msg-edit-btn').last().click();
+  const lastOutMsg = page.locator('#messages li.out').last();
+  await lastOutMsg.scrollIntoViewIfNeeded();
+  await lastOutMsg.hover();
+  await lastOutMsg.locator('.msg-edit-btn').waitFor({{ state: 'visible' }});
+  await lastOutMsg.locator('.msg-edit-btn').click();
   await page.locator('#reply-context-bar').waitFor({{ state: 'visible' }});
   await page.locator('#reply-text').fill('Привет! Вот **обновлённое КП** и `ПРОМО2026`');
   await page.locator('#reply-submit-btn').click();
   await page.locator('#messages li.out .msg-edited-badge', {{ hasText: 'изменено' }}).waitFor();
 
-  // Send a voice message via #reply-voice-btn click (start -> stop)
+  // Send a voice message via #reply-voice-btn click (start -> emit first 250ms chunk -> stop)
   await page.locator('#reply-voice-btn').click();
-  await page.waitForTimeout(300);
+  await page.locator('#reply-voice-btn[data-recording="true"]').waitFor({{ state: 'visible' }});
+  await page.waitForTimeout(700);
   await page.locator('#reply-voice-btn').click();
   await page.locator('#messages .voice-player').first().waitFor({{ state: 'visible' }});
   const rateBtn = page.locator('#messages .voice-rate-btn').first();

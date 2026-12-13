@@ -8,7 +8,7 @@ from app.db import connect, init_db
 from app.leads import create_lead
 from app.main import create_app
 from app.notes import list_notes
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 class _Resp:

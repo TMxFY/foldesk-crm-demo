@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _make_app(tmp_path):
@@ -399,23 +399,10 @@ def test_merge_edge_cases_and_ui_elements(tmp_path):
         assert merged.status_code == 200
         assert merged.json()["phone"] == "+79995556666"
 
-        # Verify UI elements exist in index.html
-        html = client.get("/").text
-        for element_id in (
-            "leads-bulk-bar",
-            "leads-duplicates-modal",
-            "leads-export-csv-btn",
-            "board-export-csv-btn",
-            "leads-merge-dups-btn",
-            "board-merge-dups-btn",
-            "leads-select-all-checkbox",
-            "bulk-apply-status-btn",
-            "bulk-apply-folder-btn",
-            "bulk-apply-amount-btn",
-            "bulk-apply-campaign-btn",
-            "bulk-delete-btn",
-        ):
-            assert f'id="{element_id}"' in html
+        # Verify slim React shell serves cleanly on /
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "SoftUGC CRM" in home.text
 
 
 def test_chain_merge_3_duplicates_with_conflicting_campaign_recipients_and_constraints(tmp_path):

@@ -3535,15 +3535,6 @@ def list_unified_inbox(
             leads_by_id[int(lrow["id"])] = as_dict(lrow)
 
     at_base_id: str | None = None
-    try:
-        from app.airtable_sync import get_airtable_config
-
-        at_base_id = (
-            str(get_airtable_config(conn).get("base_id") or "").strip() or None
-        )
-    except Exception as exc:
-        logger.debug("get_airtable_config skipped in list_unified_inbox: %s", exc)
-        at_base_id = None
 
     groups_by_key: dict[tuple, list[dict]] = {}
     for r in all_scope_rows:

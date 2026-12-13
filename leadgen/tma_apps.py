@@ -50,7 +50,7 @@ try:
         is_bot_handle,
         parse_channel_founder_info,
     )
-    from leadgen.tg_to_gsheet import email_of_text
+    from leadgen.lead_helpers import email_of_text
     from leadgen.treg_client import call as treg_call, check_treg_ready
 except ImportError:  # pragma: no cover - direct script execution fallback
     import tg_web_client  # type: ignore[no-redef]
@@ -61,7 +61,7 @@ except ImportError:  # pragma: no cover - direct script execution fallback
         is_bot_handle,
         parse_channel_founder_info,
     )
-    from tg_to_gsheet import email_of_text  # type: ignore[no-redef]
+    from lead_helpers import email_of_text  # type: ignore[no-redef]
     from treg_client import call as treg_call, check_treg_ready  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)

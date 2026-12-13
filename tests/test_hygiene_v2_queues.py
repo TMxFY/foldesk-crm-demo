@@ -14,7 +14,7 @@ from app.db import connect, init_db, utc_now
 from app.hygiene import audit_crm_hygiene, heal_crm_hygiene
 from app.main import create_app
 from app.outreach import create_campaign
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _insert_lead(
@@ -105,8 +105,8 @@ def test_heal_crm_hygiene_preserves_v2_queues_and_segments_while_quarantining_b2
         language="en",
         manual_action_url="",
         manual_draft_text="Want 3 sample reels for Nordic Labs?",
-        niche="SaaS",
-        description="Open-source AI SDK & subscription workflow platform, portfolio of 4 apps, ищем ugc creator",
+        niche="Consumer App",
+        description="Subscription photo editing mobile app ($12/mo), portfolio of 4 apps, ищем ugc creator",
         url="https://linkedin.com/in/nordic_founder",
         lead_source="",
     )
@@ -131,7 +131,7 @@ def test_heal_crm_hygiene_preserves_v2_queues_and_segments_while_quarantining_b2
         manual_draft_text="Добрый день! Сделаем серию AI Reels под ключ.",
         niche="Vacancy",
         note="Подработка: монтаж коротких видео, ищу человека на серию роликов",
-        description="Нужен freelancer с portfolio для marketing agency или бренда, ищем ugc creator, open-source проект",
+        description="Нужен ugc creator с portfolio для роликов нашего D2C бренда, ищем ugc creator",
         lead_source="tg jobs",
     )
     vac_assisted_blank_url_id = _insert_lead(
@@ -143,7 +143,7 @@ def test_heal_crm_hygiene_preserves_v2_queues_and_segments_while_quarantining_b2
         manual_action_url="",
         manual_draft_text="Добрый день! Отклик по заказу на ролики.",
         niche="Vacancy",
-        description="Нужен freelancer для монтажа роликов, отправьте portfolio, ищем ugc creator",
+        description="Нужен AI-видеомейкер для монтажа роликов, отправьте portfolio, ищем ugc creator",
         url="https://profi.ru/order/12345",
         lead_source="",
     )
@@ -155,8 +155,8 @@ def test_heal_crm_hygiene_preserves_v2_queues_and_segments_while_quarantining_b2
         segment="vacancy",
         language="ru",
         niche="Вакансии",
-        note="Ищу человека на монтаж Reels, 25 роликов в месяц, нужен freelancer / portfolio",
-        description="Вакансия из TG-канала: marketing agency / open-source startup, ищем ugc creator",
+        note="Ищу человека на монтаж Reels, 25 роликов в месяц, нужен ugc creator / portfolio",
+        description="Вакансия из TG-канала: D2C косметика / Consumer App стартап, ищем ugc creator",
         lead_source="tg_jobs",
     )
     client_reels_id = _insert_lead(
@@ -168,7 +168,7 @@ def test_heal_crm_hygiene_preserves_v2_queues_and_segments_while_quarantining_b2
         language="en",
         niche="Vacancy",
         note="Looking for ongoing short-form reels production, send portfolio",
-        description="Job post for AI UGC / Reels freelancer on open-source SaaS",
+        description="Job post for AI UGC / Reels creator on Consumer App",
         lead_source="vacancies_en",
     )
     ru_expert_id = _insert_lead(

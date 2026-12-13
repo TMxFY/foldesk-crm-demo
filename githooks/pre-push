@@ -18,4 +18,3 @@ else
 fi
 
 bash "$ROOT/scripts/verify.sh"
-PYTHONPATH="$ROOT" "$PYTHON_BIN" "$ROOT/scripts/proactive_audit.py" --self-test

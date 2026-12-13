@@ -44,7 +44,6 @@ from app.accounts import (  # noqa: E402
     compute_account_pool_summary,
     reconcile_disk_sessions_with_db,
 )
-from app.airtable_sync import prune_redundant_airtable_synced_events  # noqa: E402
 from app.analytics import _sync_running_and_all_campaign_replies, get_analytics_summary  # noqa: E402
 from app.db import (  # noqa: E402
     DEFAULT_DB,
@@ -360,68 +359,6 @@ def _audit_session_auth_keys_and_parity(
         "duplicate_auth_keys": duplicate_auth_keys,
         "session_parity_mismatch_count": len(parity_mismatches),
         "session_parity_mismatches": parity_mismatches,
-    }
-
-
-def _audit_airtable_sync_bloat(
-    conn: sqlite3.Connection,
-    *,
-    max_24h_events: int = AIRTABLE_SYNCED_24H_MAX,
-    max_table_bytes: int = LEAD_EVENTS_MAX_BYTES,
-) -> dict:
-    """Verify airtable_synced event count < 500 in 24h and lead_events size < 10 MB."""
-    from datetime import datetime, timedelta, timezone
-
-    try:
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(lead_events)").fetchall()}
-    except sqlite3.Error:
-        cols = set()
-    if not cols:
-        return {"ok": True, "issues": [], "airtable_synced_24h": 0, "lead_events_bytes": 0}
-
-    cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-    recent_cnt = int(
-        conn.execute(
-            """
-            SELECT COUNT(*) FROM lead_events
-            WHERE event_type = 'airtable_synced'
-              AND replace(substr(created_at, 1, 19), 'T', ' ') >= ?
-            """,
-            (cutoff_24h,),
-        ).fetchone()[0]
-        or 0
-    )
-
-    table_bytes = 0
-    try:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = 'lead_events'"
-        ).fetchone()
-        if row is not None and row[0] is not None:
-            table_bytes = int(row[0])
-    except sqlite3.OperationalError:
-        text_cols = [c for c in ("event_type", "title", "meta_json", "created_at") if c in cols]
-        sum_expr = " + ".join(f"length(CAST(COALESCE({c}, '') AS BLOB))" for c in text_cols)
-        if sum_expr:
-            sum_expr = f"{sum_expr} + 64"
-        else:
-            sum_expr = "64"
-        table_bytes = int(
-            conn.execute(f"SELECT COALESCE(SUM({sum_expr}), 0) FROM lead_events").fetchone()[0]
-            or 0
-        )
-
-    issues: list[str] = []
-    if recent_cnt >= int(max_24h_events):
-        issues.append(f"airtable_synced_24h({recent_cnt})>={max_24h_events}")
-    if table_bytes >= int(max_table_bytes):
-        issues.append(f"lead_events_bytes({table_bytes})>={max_table_bytes}")
-
-    return {
-        "ok": not issues,
-        "issues": issues,
-        "airtable_synced_24h": recent_cnt,
-        "lead_events_bytes": table_bytes,
     }
 
 
@@ -962,170 +899,6 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
     except sqlite3.Error:
         return set()
     return {str(r[1]) for r in rows if len(r) > 1}
-
-
-def _audit_ru_expert_airtable_isolation(conn: sqlite3.Connection) -> dict:
-    """Verify every ru_expert lead and campaign enforces exclude_from_airtable == 1."""
-    lead_cols = _table_columns(conn, "leads")
-    camp_cols = _table_columns(conn, "campaigns")
-    rec_cols = _table_columns(conn, "campaign_recipients")
-    violations: list[dict] = []
-
-    bad_leads_count = 0
-    if "segment" in lead_cols:
-        if "exclude_from_airtable" in lead_cols:
-            rows = conn.execute(
-                """
-                SELECT id, name, username, segment, COALESCE(exclude_from_airtable, 0) AS excl
-                FROM leads
-                WHERE lower(trim(COALESCE(segment, ''))) = 'ru_expert'
-                  AND COALESCE(exclude_from_airtable, 0) != 1
-                ORDER BY id ASC
-                """
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT id, name, username, segment, 0 AS excl
-                FROM leads
-                WHERE lower(trim(COALESCE(segment, ''))) = 'ru_expert'
-                ORDER BY id ASC
-                """
-            ).fetchall()
-        bad_leads_count = len(rows)
-        for r in rows[:20]:
-            violations.append(
-                {
-                    "kind": "ru_expert_lead_not_excluded",
-                    "lead_id": int(r["id"]),
-                    "username": r["username"],
-                    "exclude_from_airtable": int(r["excl"]),
-                }
-            )
-
-    bad_camps_count = 0
-    if "segment" in camp_cols:
-        if "exclude_from_airtable" in camp_cols:
-            c_rows = conn.execute(
-                """
-                SELECT id, name, segment, COALESCE(exclude_from_airtable, 0) AS excl
-                FROM campaigns
-                WHERE lower(trim(COALESCE(segment, ''))) = 'ru_expert'
-                  AND COALESCE(exclude_from_airtable, 0) != 1
-                ORDER BY id ASC
-                """
-            ).fetchall()
-        else:
-            c_rows = conn.execute(
-                """
-                SELECT id, name, segment, 0 AS excl
-                FROM campaigns
-                WHERE lower(trim(COALESCE(segment, ''))) = 'ru_expert'
-                ORDER BY id ASC
-                """
-            ).fetchall()
-        bad_camps_count = len(c_rows)
-        for cr in c_rows[:20]:
-            violations.append(
-                {
-                    "kind": "ru_expert_campaign_not_excluded",
-                    "campaign_id": int(cr["id"]),
-                    "name": cr["name"],
-                    "exclude_from_airtable": int(cr["excl"]),
-                }
-            )
-
-    bad_linked_count = 0
-    if (
-        "segment" in camp_cols
-        and "lead_id" in rec_cols
-        and "campaign_id" in rec_cols
-        and "exclude_from_airtable" in lead_cols
-    ):
-        linked_rows = conn.execute(
-            """
-            SELECT DISTINCT l.id AS lead_id, l.username, c.id AS campaign_id,
-                   COALESCE(l.exclude_from_airtable, 0) AS excl
-            FROM campaign_recipients cr
-            JOIN campaigns c ON c.id = cr.campaign_id
-            JOIN leads l ON l.id = cr.lead_id
-            WHERE lower(trim(COALESCE(c.segment, ''))) = 'ru_expert'
-              AND COALESCE(l.exclude_from_airtable, 0) != 1
-            ORDER BY l.id ASC
-            """
-        ).fetchall()
-        bad_linked_count = len(linked_rows)
-        for lr in linked_rows[:20]:
-            violations.append(
-                {
-                    "kind": "ru_expert_campaign_lead_not_excluded",
-                    "lead_id": int(lr["lead_id"]),
-                    "campaign_id": int(lr["campaign_id"]),
-                    "username": lr["username"],
-                    "exclude_from_airtable": int(lr["excl"]),
-                }
-            )
-
-    return {
-        "ok": len(violations) == 0,
-        "unisolated_ru_expert_lead_count": bad_leads_count,
-        "unisolated_ru_expert_campaign_count": bad_camps_count,
-        "unisolated_linked_lead_count": bad_linked_count,
-        "violations": violations[:20],
-    }
-
-
-def _heal_ru_expert_airtable_isolation(conn: sqlite3.Connection) -> dict:
-    """Ensure every ru_expert lead and campaign sets exclude_from_airtable = 1."""
-    lead_cols = _table_columns(conn, "leads")
-    camp_cols = _table_columns(conn, "campaigns")
-    rec_cols = _table_columns(conn, "campaign_recipients")
-    healed_leads = 0
-    healed_camps = 0
-    if "segment" in lead_cols and "exclude_from_airtable" in lead_cols:
-        cur = conn.execute(
-            """
-            UPDATE leads
-            SET exclude_from_airtable = 1
-            WHERE lower(trim(COALESCE(segment, ''))) = 'ru_expert'
-              AND COALESCE(exclude_from_airtable, 0) != 1
-            """
-        )
-        healed_leads += int(cur.rowcount or 0)
-    if "segment" in camp_cols and "exclude_from_airtable" in camp_cols:
-        cur_c = conn.execute(
-            """
-            UPDATE campaigns
-            SET exclude_from_airtable = 1
-            WHERE lower(trim(COALESCE(segment, ''))) = 'ru_expert'
-              AND COALESCE(exclude_from_airtable, 0) != 1
-            """
-        )
-        healed_camps += int(cur_c.rowcount or 0)
-    if (
-        "segment" in camp_cols
-        and "lead_id" in rec_cols
-        and "campaign_id" in rec_cols
-        and "exclude_from_airtable" in lead_cols
-    ):
-        cur_l = conn.execute(
-            """
-            UPDATE leads
-            SET exclude_from_airtable = 1
-            WHERE id IN (
-                SELECT DISTINCT cr.lead_id
-                FROM campaign_recipients cr
-                JOIN campaigns c ON c.id = cr.campaign_id
-                WHERE cr.lead_id IS NOT NULL
-                  AND lower(trim(COALESCE(c.segment, ''))) = 'ru_expert'
-            )
-              AND COALESCE(exclude_from_airtable, 0) != 1
-            """
-        )
-        healed_leads += int(cur_l.rowcount or 0)
-    if healed_leads or healed_camps:
-        conn.commit()
-    return {"healed_leads": healed_leads, "healed_campaigns": healed_camps}
 
 
 def _has_non_placeholder_prose(text: str) -> bool:
@@ -1849,9 +1622,8 @@ def audit_wave_c_hygiene(
     }
 
 
-def _collect_v2_audit_reports(conn: sqlite3.Connection) -> tuple[dict, dict, dict]:
+def _collect_v2_audit_reports(conn: sqlite3.Connection) -> tuple[dict, dict]:
     return (
-        _audit_ru_expert_airtable_isolation(conn),
         _audit_ru_language_campaigns(conn),
         _audit_enrichment_ledger_bounds(conn),
     )
@@ -1882,10 +1654,8 @@ def _audit_local_db(
             _sync_running_and_all_campaign_replies(conn)
             healed_hygiene = _heal_crm_hygiene(conn)
             healed_drift = repair_dialog_last_from_peer_drift(conn)
-            healed_events = prune_redundant_airtable_synced_events(conn)
             healed_sessions = reconcile_disk_sessions_with_db(conn)
             healed_links = _heal_lead_dialog_links(conn)
-            healed_ru_iso = _heal_ru_expert_airtable_isolation(conn)
             print(
                 "proactive_audit: healed "
                 + json.dumps(
@@ -1893,10 +1663,8 @@ def _audit_local_db(
                         "reply_notifications": healed_replies,
                         "crm_hygiene": healed_hygiene,
                         "dialog_drift": healed_drift,
-                        "airtable_events_pruned": healed_events,
                         "session_parity": healed_sessions,
                         "lead_dialog_links": healed_links,
-                        "ru_expert_isolation": healed_ru_iso,
                     },
                     ensure_ascii=False,
                 )
@@ -1908,13 +1676,12 @@ def _audit_local_db(
             sess_report = _audit_session_auth_keys_and_parity(
                 conn, db_path=db_path, scraper_sessions_dir=scraper_sessions_dir
             )
-            bloat_report = _audit_airtable_sync_bloat(conn)
             drift_report = _audit_dialog_last_from_peer_drift(conn)
             leadgen_anomalies = _audit_leadgen_starvation_and_anomalies(
                 conn, db_path=db_path, state_dir=leadgen_state_dir
             )
             proxy_report = _audit_proxy_modes(conn, strict_static_proxy=strict_static_proxy)
-            ru_iso_report, ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
+            ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
             wave_c_report = audit_wave_c_hygiene(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
@@ -1934,13 +1701,12 @@ def _audit_local_db(
             sess_report = _audit_session_auth_keys_and_parity(
                 conn, db_path=db_path, scraper_sessions_dir=scraper_sessions_dir
             )
-            bloat_report = _audit_airtable_sync_bloat(conn)
             drift_report = _audit_dialog_last_from_peer_drift(conn)
             leadgen_anomalies = _audit_leadgen_starvation_and_anomalies(
                 conn, db_path=db_path, state_dir=leadgen_state_dir
             )
             proxy_report = _audit_proxy_modes(conn, strict_static_proxy=strict_static_proxy)
-            ru_iso_report, ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
+            ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
             wave_c_report = audit_wave_c_hygiene(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
@@ -1958,11 +1724,9 @@ def _audit_local_db(
             and bool(stats_report.get("ok"))
             and bool(vis_report.get("ok"))
             and bool(sess_report.get("ok"))
-            and bool(bloat_report.get("ok"))
             and bool(drift_report.get("ok"))
             and bool(leadgen_anomalies.get("ok"))
             and bool(proxy_report.get("ok"))
-            and bool(ru_iso_report.get("ok"))
             and bool(ru_lang_report.get("ok"))
             and bool(ledger_report.get("ok"))
             and bool(wave_c_report.get("ok"))
@@ -1980,16 +1744,12 @@ def _audit_local_db(
     combined["message_visibility"] = vis_report
     combined["sessions_integrity_ok"] = bool(sess_report.get("ok"))
     combined["sessions_integrity"] = sess_report
-    combined["airtable_sync_bloat_ok"] = bool(bloat_report.get("ok"))
-    combined["airtable_sync_bloat"] = bloat_report
     combined["dialog_direction_drift_ok"] = bool(drift_report.get("ok"))
     combined["dialog_direction_drift"] = drift_report
     combined["leadgen_starvation_and_anomalies_ok"] = bool(leadgen_anomalies.get("ok"))
     combined["leadgen_starvation_and_anomalies"] = leadgen_anomalies
     combined["proxy_modes_ok"] = bool(proxy_report.get("ok"))
     combined["proxy_modes"] = proxy_report
-    combined["ru_expert_isolation_ok"] = bool(ru_iso_report.get("ok"))
-    combined["ru_expert_isolation"] = ru_iso_report
     combined["ru_language_campaigns_ok"] = bool(ru_lang_report.get("ok"))
     combined["ru_language_campaigns"] = ru_lang_report
     combined["enrichment_ledger_bounds_ok"] = bool(ledger_report.get("ok"))
@@ -2039,8 +1799,6 @@ def _audit_local_db(
                 f"duplicate_auth_keys={sess_report.get('duplicate_auth_key_count', 0)}, "
                 f"parity_mismatches={sess_report.get('session_parity_mismatch_count', 0)})"
             )
-        if not bloat_report.get("ok"):
-            reasons.append(f"airtable_bloat({', '.join(bloat_report.get('issues') or [])})")
         if not drift_report.get("ok"):
             reasons.append(f"dialog_direction_drift({drift_report.get('drift_count', 0)})")
         if not leadgen_anomalies.get("ok"):
@@ -2048,13 +1806,6 @@ def _audit_local_db(
         if not proxy_report.get("ok"):
             reasons.append(
                 f"strict_static_proxy(rotating_accounts={proxy_report.get('rotating_proxy_count', 0)})"
-            )
-        if not ru_iso_report.get("ok"):
-            reasons.append(
-                "ru_expert_isolation("
-                f"leads={ru_iso_report.get('unisolated_ru_expert_lead_count', 0)}, "
-                f"campaigns={ru_iso_report.get('unisolated_ru_expert_campaign_count', 0)}, "
-                f"linked={ru_iso_report.get('unisolated_linked_lead_count', 0)})"
             )
         if not ru_lang_report.get("ok"):
             reasons.append(
@@ -2366,13 +2117,13 @@ def _run_self_test() -> int:
                 print(f"SELFTEST FAILED: clean sessions failed: {sess_clean}", file=sys.stderr)
                 return 1
 
-            # (c) Airtable sync bloat (>= 500 in 24h & lead_events byte threshold)
+            # (c) Lead fixture for downstream drift & SSOT tests
             bloat_lead_id = int(
                 create_lead(
                     conn,
-                    name="Acme SaaS Co",
-                    company="Acme SaaS Co",
-                    niche="B2B SaaS",
+                    name="Acme Consumer Co",
+                    company="Acme Consumer Co",
+                    niche="Mobile Apps",
                     lead_source="yc",
                     username="acme_founder_clean",
                     telegram_user_id=7010,
@@ -2380,25 +2131,6 @@ def _run_self_test() -> int:
                     account_id=acc_id,
                 )["id"]
             )
-            conn.executemany(
-                "INSERT INTO lead_events (lead_id, event_type, title, meta_json, created_at) "
-                "VALUES (?, 'airtable_synced', 'Synced', '{}', ?)",
-                [(bloat_lead_id, now) for _ in range(505)],
-            )
-            conn.commit()
-            bloat_fail = _audit_airtable_sync_bloat(conn)
-            if bloat_fail.get("ok") is not False or bloat_fail.get("airtable_synced_24h", 0) < 500:
-                print(f"SELFTEST FAILED: airtable bloat 500+ missed: {bloat_fail}", file=sys.stderr)
-                return 1
-            if _audit_airtable_sync_bloat(conn, max_table_bytes=128).get("ok") is not False:
-                print("SELFTEST FAILED: lead_events byte limit missed", file=sys.stderr)
-                return 1
-            prune_redundant_airtable_synced_events(conn)
-            conn.commit()
-            bloat_clean = _audit_airtable_sync_bloat(conn)
-            if bloat_clean.get("ok") is not True:
-                print(f"SELFTEST FAILED: bloat persisted after prune: {bloat_clean}", file=sys.stderr)
-                return 1
 
             # (d) Per-campaign B2B starvation (not masked by OFM!) & (e) 0-bridge streak / static dump / rc!=0
             camp_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(campaigns)").fetchall()}
@@ -2720,35 +2452,6 @@ def _run_self_test() -> int:
             try:
                 init_db(v2_conn)
                 ensure_funnel_columns(v2_conn)
-
-                # (j) ru_expert lead with exclude_from_airtable == 0 MUST fail exit != 0
-                ru_lead = create_lead(
-                    v2_conn,
-                    name="Иван Эксперт",
-                    company="Школа Эксперта",
-                    niche="Образование",
-                    lead_source="ru_experts",
-                    username="ivan_expert_ru",
-                    telegram_user_id=9101,
-                    status="new",
-                )
-                v2_conn.execute(
-                    "UPDATE leads SET segment = 'ru_expert', language = 'ru', exclude_from_airtable = 0 WHERE id = ?",
-                    (int(ru_lead["id"]),),
-                )
-                v2_conn.commit()
-                if _audit_ru_expert_airtable_isolation(v2_conn).get("ok") is not False:
-                    print("SELFTEST FAILED: _audit_ru_expert_airtable_isolation missed exclude_from_airtable=0", file=sys.stderr)
-                    return 1
-                rc_ru_bad, err_ru_bad = _run_v2_db_audit()
-                if rc_ru_bad == 0 or "ru_expert_isolation" not in err_ru_bad:
-                    print(f"SELFTEST FAILED: _audit_local_db missed ru_expert exclude_from_airtable=0: rc={rc_ru_bad} err={err_ru_bad!r}", file=sys.stderr)
-                    return 1
-                v2_conn.execute("UPDATE leads SET exclude_from_airtable = 1 WHERE id = ?", (int(ru_lead["id"]),))
-                v2_conn.commit()
-                if _audit_ru_expert_airtable_isolation(v2_conn).get("ok") is not True:
-                    print("SELFTEST FAILED: ru_expert isolation did not pass when exclude_from_airtable=1", file=sys.stderr)
-                    return 1
 
                 # (k) RU-language campaign with English-only Step 1 or CreatorOS MUST fail exit != 0
                 ru_camp_id = int(

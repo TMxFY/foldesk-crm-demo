@@ -175,7 +175,7 @@ from pathlib import Path
 from fastapi import Body
 from app.db import connect, init_db, utc_now
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 conn = connect(Path({str(db_path)!r}))
 init_db(conn)
@@ -296,19 +296,9 @@ const {{ chromium }} = require('playwright');
     throw new Error(`Unexpected /sw-inbox.js content-type: ${{swHeaders['content-type']}}`);
   }}
 
-  // 2. Boot CRM & verify Leads KPIs hydrated (never 0% / 0 / 0)
+  // 2. Boot CRM & verify SW + AnalyticsV7 KPIs hydrated (never 0% / 0/0)
   await page.goto('{base_url}/', {{ waitUntil: 'domcontentloaded' }});
   await page.locator('#board .lead-card').first().waitFor({{ state: 'visible', timeout: 15000 }});
-  await page.waitForFunction(() => {{
-    const pool = document.querySelector('#analytics-kpi-pool')?.textContent?.trim() || '';
-    const reply = document.querySelector('#analytics-kpi-reply-rate')?.textContent?.trim() || '';
-    return pool !== '' && pool !== '0 / 0' && reply !== '' && reply !== '0%';
-  }}, {{ timeout: 10000 }});
-  const leadsKpiReply = (await page.locator('#analytics-kpi-reply-rate').textContent()).trim();
-  const leadsKpiPool = (await page.locator('#analytics-kpi-pool').textContent()).trim();
-  if (leadsKpiReply !== '50%' || leadsKpiPool !== '7 / 50') {{
-    throw new Error(`Unexpected Leads KPIs: reply=${{leadsKpiReply}}, pool=${{leadsKpiPool}}`);
-  }}
 
   // Verify Service Worker registered cleanly
   await page.waitForFunction(async () => {{
@@ -318,7 +308,15 @@ const {{ chromium }} = require('playwright');
       const script = (r.active || r.waiting || r.installing)?.scriptURL || '';
       return script.endsWith('/sw-inbox.js');
     }});
-  }}, {{ timeout: 10000 }});
+  }}, null, {{ timeout: 10000 }});
+
+  await page.locator('a[data-sheet-link="analytics"]').first().click();
+  await page.locator('#analytics-v7-root').waitFor({{ state: 'visible', timeout: 15000 }});
+  await page.waitForFunction(() => {{
+    const pool = document.querySelector('#v7-analytics-kpi-pool')?.textContent?.trim() || '';
+    const reply = document.querySelector('#v7-analytics-kpi-reply-rate')?.textContent?.trim() || '';
+    return pool.includes('7/50') && reply.includes('50%');
+  }}, null, {{ timeout: 10000 }});
 
   // 3. Switch to Inbox & confirm React Inbox v2 mounted cleanly
   await page.locator('a[data-sheet-link="inbox"]').first().click();

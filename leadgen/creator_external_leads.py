@@ -39,38 +39,9 @@ try:
 except Exception:  # pragma: no cover - optional in minimal runners
     BeautifulSoup = None
 
-try:
-    from leadgen.typesafe_leads import (
-        creator_filter, qualify_creator_rows, qualify_identity_candidates, identity_filter,
-    )
-    from leadgen.identity_enrichment import (
-        candidate_state,
-        generate_telegram_candidates,
-        verify_telegram_candidates as verify_identity_candidates,
-    )
-except Exception:
-    try:
-        from typesafe_leads import (
-            creator_filter, qualify_creator_rows, qualify_identity_candidates, identity_filter,
-        )
-        from identity_enrichment import (
-            candidate_state,
-            generate_telegram_candidates,
-            verify_telegram_candidates as verify_identity_candidates,
-        )
-    except Exception:
-        try:
-            from scripts.typesafe_leads import (
-                creator_filter, qualify_creator_rows, qualify_identity_candidates, identity_filter,
-            )
-            from scripts.identity_enrichment import (
-                candidate_state,
-                generate_telegram_candidates,
-                verify_telegram_candidates as verify_identity_candidates,
-            )
-        except Exception:  # pragma: no cover
-            creator_filter = qualify_creator_rows = qualify_identity_candidates = None
-            candidate_state = generate_telegram_candidates = identity_filter = verify_identity_candidates = None
+# Legacy TypeSafe / identity_enrichment modules removed in Pareto cleanup.
+creator_filter = qualify_creator_rows = qualify_identity_candidates = None
+candidate_state = generate_telegram_candidates = identity_filter = verify_identity_candidates = None
 
 
 try:

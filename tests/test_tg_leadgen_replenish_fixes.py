@@ -521,7 +521,7 @@ def test_static_ast_local_use_before_def_detector(tmp_path: Path):
 
 
 def test_apply_master_merge_ignores_none_zero_ids_and_platform_project_urls(tmp_path: Path):
-    from leadgen.tg_to_gsheet import apply_master_merge
+    from leadgen.lead_helpers import apply_master_merge
 
     master = tmp_path / "master_ids.jsonl"
     raw1 = tmp_path / "raw1.jsonl"
@@ -976,36 +976,6 @@ def test_tg_llm_qualify_handles_non_dict_json_gracefully(monkeypatch: pytest.Mon
     monkeypatch.setattr(tg_llm_qualify.requests, "post", lambda *a, **k: DummyResp(["not-a-dict"]))
     with pytest.raises(ValueError, match="non-dict response"):
         tg_llm_qualify.call_llm([{"username": "a", "name": "A", "bio": "b"}], "claude-haiku-5-5")
-
-
-def test_ofm_and_groups_accepts_max_groups_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from leadgen import ofm_and_groups
-
-    captured: dict[str, int] = {}
-
-    def fake_collect_fb(*, group_urls=None, state_dir=None, limit=20, max_groups=5, treg_fn=None):
-        captured["max_groups"] = max_groups
-        return {"b2b_rows": [], "ofm_rows": [], "ofm_added": 0}
-
-    monkeypatch.setattr(ofm_and_groups, "collect_facebook_groups", fake_collect_fb)
-    out_file = tmp_path / "fb.jsonl"
-    ofm_file = tmp_path / "ofm.jsonl"
-    rc = ofm_and_groups.main(
-        [
-            "--mode",
-            "fb_groups",
-            "--fb-urls",
-            "https://www.facebook.com/groups/ShopifyStorePros",
-            "--max-groups",
-            "7",
-            "--output",
-            str(out_file),
-            "--ofm-out",
-            str(ofm_file),
-        ]
-    )
-    assert rc == 0
-    assert captured["max_groups"] == 7
 
 
 def test_tg_scrape_posters_skips_sleep_on_cache_and_holds_cursor_on_deadline(

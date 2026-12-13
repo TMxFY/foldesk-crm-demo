@@ -52,7 +52,6 @@ from app.runtime_config import (
     is_ephemeral_runtime,
     is_vps_runtime,
     should_skip_dotenv,
-    should_start_airtable_bg_sync,
 )
 from app.db import (
     INBOX_MEDIA_DIR,
@@ -72,7 +71,6 @@ from app.db import (
     utc_now,
     utc_today,
 )
-from app.demo import seed_demo
 from app.funnel_analytics import (
     apply_read_outbox_update,
     ensure_funnel_columns,
@@ -150,7 +148,6 @@ from app.properties import (
     list_property_defs,
     set_lead_property,
 )
-from app.tools import convert_phones_to_tg, parse_telegram_group
 from app.bot_login import apply_bot_update, handle_bot_reply_to_lead, operator_status, poll_bot_login
 from app.digest import (
     _norm_ts,
@@ -180,9 +177,7 @@ from app.tg_interactions import (
     set_dialog_chat_state,
     upsert_dialog_presence,
 )
-from app.views import list_views, save_view
 from app.snippets import create_snippet, delete_snippet, list_snippets
-from app.whatsapp_gateway import WhatsAppGateway
 from app.analytics import (
     get_analytics_summary,
     get_deep_outreach_bucket,
@@ -312,16 +307,6 @@ class SendSnoozeIn(BaseModel):
     snooze_cancel_on_reply: bool = True
     reply_to: int | None = None
     reply_to_msg_id: int | None = None
-
-
-class XDmPreviewIn(BaseModel):
-    limit: int = 5
-    candidates: list[dict[str, Any]] | None = None
-
-
-class TrojanDecisionIn(BaseModel):
-    decision: str
-    note: str = ""
 
 
 _VALID_AI_DRAFT_MODES = frozenset({"draft", "the_go", "price_deflect", "calm_bump"})
@@ -740,12 +725,6 @@ class PropertyDefIn(BaseModel):
 
 class PropertyValueIn(BaseModel):
     value: str | None = None
-
-
-class ViewIn(BaseModel):
-    name: str
-    status: str | None = None
-    folder_id: int | None = None
 
 
 class AccountLimitPatch(BaseModel):
@@ -2018,11 +1997,7 @@ def _seed_gateway_session_strings(conn, gateway) -> None:
 def _resolve_app_gateway(app, provider: str = "telegram"):
     norm = str(provider or "telegram").strip().lower()
     if norm == "whatsapp":
-        wa_gw = getattr(app.state, "wa_gateway", None)
-        if wa_gw is None:
-            wa_gw = WhatsAppGateway()
-            app.state.wa_gateway = wa_gw
-        return wa_gw
+        return None
     if not getattr(app.state, "tg_lease_ready", True):
         return None
     if app.state.gateway is not None:
@@ -2070,11 +2045,7 @@ def _gateway(request: Request):
 def _gateway_for_provider(request: Request, provider: str = "telegram"):
     norm = str(provider or "telegram").strip().lower()
     if norm == "whatsapp":
-        wa_gw = getattr(request.app.state, "wa_gateway", None)
-        if wa_gw is None:
-            wa_gw = WhatsAppGateway()
-            request.app.state.wa_gateway = wa_gw
-        return wa_gw
+        return None
     return _gateway(request)
 
 
@@ -3077,103 +3048,6 @@ async def stop_autopilot_loop(app: FastAPI) -> None:
         app.state.autopilot_task = None
 
 
-def _schedule_airtable_push_lead(app: FastAPI, lead_id: int) -> None:
-    if not should_start_airtable_bg_sync():
-        return
-    try:
-        from app.airtable_sync import get_airtable_config, push_lead_to_airtable
-
-        conn = getattr(app.state, "conn", None)
-        with locked_conn(conn):
-            cfg = get_airtable_config(conn)
-        if not cfg.get("configured"):
-            return
-    except Exception:
-        return
-
-    def _worker() -> None:
-        bg_conn = connect()
-        try:
-            client = getattr(app.state, "airtable_client", None)
-            push_lead_to_airtable(bg_conn, int(lead_id), client=client)
-        except Exception:
-            pass
-        finally:
-            try:
-                bg_conn.close()
-            except Exception:
-                pass
-
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(asyncio.to_thread(_worker))
-    except RuntimeError:
-        import threading
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-
-def _run_airtable_sync_once(app: FastAPI) -> None:
-    if not should_start_airtable_bg_sync():
-        return
-    from app.airtable_sync import get_airtable_config, sync_airtable
-
-    bg_conn = connect()
-    try:
-        cfg = get_airtable_config(bg_conn)
-        if not cfg.get("configured"):
-            return
-        client = getattr(app.state, "airtable_client", None)
-        sync_airtable(bg_conn, direction="both", client=client)
-    except Exception:
-        pass
-    finally:
-        try:
-            bg_conn.close()
-        except Exception:
-            pass
-
-
-async def airtable_sync_loop(app: FastAPI, interval_seconds: float = 180.0) -> None:
-    try:
-        await asyncio.to_thread(_run_airtable_sync_once, app)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        pass
-    while True:
-        try:
-            await asyncio.sleep(interval_seconds)
-            await asyncio.to_thread(_run_airtable_sync_once, app)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            continue
-
-
-async def start_airtable_sync_loop(app: FastAPI) -> None:
-    if not should_start_airtable_bg_sync():
-        return
-    existing = getattr(app.state, "airtable_sync_task", None)
-    if existing is not None and not existing.done():
-        return
-    interval = float(getattr(app.state, "airtable_sync_interval", 180.0) or 180.0)
-    app.state.airtable_sync_task = asyncio.create_task(
-        airtable_sync_loop(app, interval)
-    )
-
-
-async def stop_airtable_sync_loop(app: FastAPI) -> None:
-    task = getattr(app.state, "airtable_sync_task", None)
-    if task is not None:
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-        app.state.airtable_sync_task = None
-
-
 async def _tg_lease_heartbeat_loop(app: FastAPI) -> None:
     from app.cloud_persistence import (
         check_tg_runtime_lease_owned,
@@ -3323,7 +3197,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             from app.cloud_persistence import schedule_cloud_backup
 
             schedule_cloud_backup(app, delay_seconds=3.0)
-        await start_airtable_sync_loop(app)
         if not ephemeral and is_public_avatar_fetch_enabled():
             prev_warm = getattr(app.state, "avatar_warm_task", None)
             if prev_warm is None or prev_warm.done():
@@ -3346,7 +3219,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 except (asyncio.CancelledError, Exception):
                     pass
                 app.state.tg_lease_boot_task = None
-            await stop_airtable_sync_loop(app)
             await stop_autopilot_loop(app)
             await stop_inbox_watches(app)
             batch_tasks = list(getattr(app.state, "_batch_scrape_tasks", set()) or ())
@@ -3451,18 +3323,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         _heal_crm_hygiene_safe(conn)
     app.state.conn = conn
     app.state.gateway = gateway
-    if wa_gateway is not None:
-        app.state.wa_gateway = wa_gateway
-    else:
-        gw_db_path = None
-        try:
-            for db_row in conn.execute("PRAGMA database_list").fetchall():
-                if str(db_row[1] or "") == "main" and str(db_row[2] or "").strip():
-                    gw_db_path = str(db_row[2]).strip()
-                    break
-        except Exception:
-            gw_db_path = None
-        app.state.wa_gateway = WhatsAppGateway(db_path=gw_db_path)
+    app.state.wa_gateway = wa_gateway
     app.state.inbox_hub = InboxHub()
     app.state.inbox_tasks = {}
     app.state.inbox_synced = set()
@@ -3512,8 +3373,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
     _PUBLIC_EXACT_PATHS.add("/sw-inbox.js")
     _PUBLIC_EXACT_PATHS.add("/api/webhooks/calcom")
-    _PUBLIC_EXACT_PATHS.add("/api/webhooks/warmbly")
-    _PUBLIC_EXACT_PATHS.add("/api/x-dm/report")
     register_security_middleware(app)
 
     def _resolve_db_file_path(conn_obj) -> str | None:
@@ -3733,10 +3592,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 "asset_v": _compute_static_asset_version(),
             },
         )
-
-    @app.get("/landing", response_class=HTMLResponse)
-    def landing(request: Request):
-        return templates.TemplateResponse(request, "landing.html", {"request": request})
 
     def _mask_account_payload_for_caller(request: Request, payload):
         if not (is_auth_enforced() and not has_valid_mcp_api_key(request)):
@@ -4369,8 +4224,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 last_contacted=body.last_contacted,
                 airtable_record_id=body.airtable_record_id,
             )
-        if isinstance(created, dict) and created.get("id"):
-            _schedule_airtable_push_lead(request.app, int(created["id"]))
         return created
 
     @app.get("/api/leads")
@@ -4531,20 +4384,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             },
         )
 
-    @app.get("/api/views")
-    def views_list(request: Request):
-        return _call(list_views, request.app.state.conn)
-
-    @app.post("/api/views")
-    def views_save(body: ViewIn, request: Request):
-        return _call(
-            save_view,
-            request.app.state.conn,
-            body.name,
-            status=body.status,
-            folder_id=body.folder_id,
-        )
-
     class SnippetIn(BaseModel):
         shortcut: str
         title: str
@@ -4594,8 +4433,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             note=body.note if body is not None else None,
             last_contacted=body.last_contacted if body is not None else None,
         )
-        if isinstance(updated, dict) and updated.get("id"):
-            _schedule_airtable_push_lead(request.app, int(updated["id"]))
         return updated
 
     async def _resolve_and_enrich_client_profile(
@@ -4818,9 +4655,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
     @app.post("/api/leads/{lead_id}/notes")
     def lead_note_create(lead_id: int, body: NoteIn, request: Request):
-        created = _call(add_note, request.app.state.conn, lead_id, body.body)
-        _schedule_airtable_push_lead(request.app, int(lead_id))
-        return created
+        return _call(add_note, request.app.state.conn, lead_id, body.body)
 
     @app.post("/api/leads/{lead_id}/tasks")
     def lead_task_create(lead_id: int, body: TaskIn, request: Request):
@@ -4895,8 +4730,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             updated = _call(_apply_v7_lead_fields, request.app.state.conn)
             if isinstance(updated, dict):
                 _normalize_lead_v2_fields(updated)
-        if isinstance(updated, dict) and updated.get("id"):
-            _schedule_airtable_push_lead(request.app, int(updated["id"]))
         return updated
 
     @app.post("/api/leads/{lead_id}/enrich")
@@ -6718,32 +6551,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     def campaigns_preview_csv(body: CampaignCsvIn):
         return _call(preview_campaign_csv, body.csv_text)
 
-    @app.post("/api/tools/phone-converter")
-    async def tools_phone_converter(request: Request):
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
-        return await _call_async(
-            convert_phones_to_tg,
-            request.app.state.conn,
-            request.app.state.gateway,
-            payload,
-        )
-
-    @app.post("/api/tools/group-parser")
-    async def tools_group_parser(request: Request):
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
-        return await _call_async(
-            parse_telegram_group,
-            request.app.state.conn,
-            request.app.state.gateway,
-            payload,
-        )
-
     @app.get("/api/campaigns")
     def campaigns_list(request: Request, include_recipients: bool = True):
         camps = _call(
@@ -6761,10 +6568,13 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
     @app.get("/api/campaigns/sample-csv")
     def campaigns_sample_csv():
-        sample_path = BASE / "softugc_sample.csv"
-        if not sample_path.exists():
-            raise HTTPException(status_code=404, detail="Файл примера CSV не найден")
-        return {"csv_text": sample_path.read_text(encoding="utf-8")}
+        return {
+            "csv_text": (
+                "username,first_name,company,role,hook,step1_text\n"
+                "alex_ugc,Alex,ConsumerAI App,Founder,B2C short-form Reels test,"
+                "\"Hey Alex, saw ConsumerAI App on Product Hunt — happy to share 3 UGC Reel hooks.\"\n"
+            )
+        }
 
     @app.post("/api/campaigns")
     def campaigns_create(body: CampaignIn, request: Request):
@@ -7077,205 +6887,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             )
         return _call(record_fn, request.app.state.conn, payload)
 
-    @app.post("/api/webhooks/warmbly")
-    async def webhook_warmbly(request: Request):
-        raw_body = await request.body()
-        _verify_webhook_hmac_or_raise(
-            request,
-            raw_body,
-            env_var="WARMBLY_WEBHOOK_SECRET",
-            signature_headers=(
-                "x-warmbly-signature",
-                "x-warmbly-signature-256",
-                "x-webhook-signature",
-            ),
-        )
-        try:
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
-        try:
-            warmbly_mod = importlib.import_module("app.warmbly_bridge")
-        except ImportError:
-            return _wave_c_module_unavailable(
-                "app.warmbly_bridge", "handle_warmbly_webhook"
-            )
-        handle_fn = getattr(warmbly_mod, "handle_warmbly_webhook", None)
-        if not callable(handle_fn):
-            return _wave_c_module_unavailable(
-                "app.warmbly_bridge", "handle_warmbly_webhook"
-            )
-        return _call(handle_fn, request.app.state.conn, payload)
-
-    @app.get("/api/x-dm/queue")
-    def x_dm_queue_get(request: Request, limit: int = 50):
-        try:
-            x_dm_mod = importlib.import_module("app.x_dm_worker")
-        except ImportError:
-            return _wave_c_module_unavailable(
-                "app.x_dm_worker", "load_x_dm_candidates"
-            )
-        load_fn = getattr(x_dm_mod, "load_x_dm_candidates", None)
-        if not callable(load_fn):
-            return _wave_c_module_unavailable(
-                "app.x_dm_worker", "load_x_dm_candidates"
-            )
-        state_dir = Path(
-            os.environ.get("LEADGEN_STATE_DIR") or (ROOT / "data" / "leadgen_state")
-        )
-        eff_limit = max(1, min(500, int(limit)))
-        items = _call(load_fn, request.app.state.conn, state_dir, limit=eff_limit)
-        return {"ok": True, "count": len(items or []), "items": items or []}
-
-    @app.post("/api/x-dm/preview")
-    async def x_dm_preview_post(request: Request):
-        raw_body = await request.body()
-        body_in = XDmPreviewIn()
-        if raw_body.strip():
-            try:
-                payload = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
-            if not isinstance(payload, dict):
-                raise HTTPException(status_code=400, detail="Ожидается объект JSON")
-            body_in = XDmPreviewIn(**payload)
-        try:
-            x_dm_mod = importlib.import_module("app.x_dm_worker")
-        except ImportError:
-            return _wave_c_module_unavailable(
-                "app.x_dm_worker", "build_x_dm_preview"
-            )
-        preview_fn = getattr(x_dm_mod, "build_x_dm_preview", None)
-        load_fn = getattr(x_dm_mod, "load_x_dm_candidates", None)
-        if not callable(preview_fn):
-            return _wave_c_module_unavailable(
-                "app.x_dm_worker", "build_x_dm_preview"
-            )
-        eff_limit = max(1, min(50, int(body_in.limit)))
-        candidates = body_in.candidates
-        if candidates is None:
-            if not callable(load_fn):
-                candidates = []
-            else:
-                state_dir = Path(
-                    os.environ.get("LEADGEN_STATE_DIR")
-                    or (ROOT / "data" / "leadgen_state")
-                )
-                candidates = _call(
-                    load_fn,
-                    request.app.state.conn,
-                    state_dir,
-                    limit=max(eff_limit, 20),
-                )
-        previews = preview_fn(list(candidates or []), limit=eff_limit)
-        return {
-            "ok": True,
-            "dry_run": True,
-            "count": len(previews or []),
-            "previews": previews or [],
-        }
-
-    @app.post("/api/x-dm/report")
-    async def x_dm_sidecar_report_post(request: Request):
-        raw_body = await request.body()
-        try:
-            x_dm_mod = importlib.import_module("app.x_dm_worker")
-        except ImportError:
-            return _wave_c_module_unavailable(
-                "app.x_dm_worker", "record_x_dm_sidecar_report"
-            )
-        verify_fn = getattr(x_dm_mod, "verify_x_sidecar_report_auth", None)
-        record_fn = getattr(x_dm_mod, "record_x_dm_sidecar_report", None)
-        if not callable(verify_fn) or not callable(record_fn):
-            return _wave_c_module_unavailable(
-                "app.x_dm_worker", "record_x_dm_sidecar_report"
-            )
-        authed, auth_code, auth_detail = verify_fn(
-            raw_body,
-            authorization=request.headers.get("authorization"),
-            signature=(
-                request.headers.get("x-sidecar-signature")
-                or request.headers.get("x-sidecar-signature-256")
-            ),
-        )
-        if not authed:
-            raise HTTPException(status_code=auth_code, detail=auth_detail)
-        try:
-            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
-        if not isinstance(payload, dict):
-            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
-        try:
-            return _call(record_fn, request.app.state.conn, payload)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    @app.get("/api/trojan/preview-queue")
-    def trojan_preview_queue_get(
-        request: Request,
-        status: str = "pending",
-        limit: int = 50,
-    ):
-        try:
-            trojan_mod = importlib.import_module("leadgen.trojan_demo_queue")
-        except ImportError:
-            return _wave_c_module_unavailable(
-                "leadgen.trojan_demo_queue", "list_trojan_preview_queue"
-            )
-        list_fn = getattr(trojan_mod, "list_trojan_preview_queue", None)
-        if not callable(list_fn):
-            return _wave_c_module_unavailable(
-                "leadgen.trojan_demo_queue", "list_trojan_preview_queue"
-            )
-        eff_limit = max(1, min(200, int(limit)))
-        kwargs: dict[str, Any] = {}
-        try:
-            sig = inspect.signature(list_fn)
-            if "status" in sig.parameters:
-                kwargs["status"] = status
-            if "limit" in sig.parameters:
-                kwargs["limit"] = eff_limit
-        except (TypeError, ValueError):
-            kwargs = {}
-        res = _call(list_fn, request.app.state.conn, **kwargs)
-        if isinstance(res, dict):
-            return {"ok": True, **res}
-        return {"ok": True, "count": len(res or []), "items": res or []}
-
-    @app.post("/api/trojan/{item_id}/decision")
-    def trojan_item_decision_post(
-        item_id: int,
-        body: TrojanDecisionIn,
-        request: Request,
-    ):
-        _require_admin_write_rbac(request)
-        clean_dec = str(body.decision or "").strip().lower()
-        if clean_dec not in ("approved", "rejected"):
-            raise HTTPException(
-                status_code=400, detail="decision должен быть 'approved' или 'rejected'"
-            )
-        try:
-            trojan_mod = importlib.import_module("leadgen.trojan_demo_queue")
-        except ImportError:
-            return _wave_c_module_unavailable(
-                "leadgen.trojan_demo_queue", "decide_trojan_item"
-            )
-        decide_fn = getattr(trojan_mod, "decide_trojan_item", None)
-        if not callable(decide_fn):
-            return _wave_c_module_unavailable(
-                "leadgen.trojan_demo_queue", "decide_trojan_item"
-            )
-        return _call(
-            decide_fn,
-            request.app.state.conn,
-            int(item_id),
-            clean_dec,
-            note=str(body.note or ""),
-        )
-
     def _require_admin_or_mcp_auth(request: Request) -> None:
         from app.crm_auth import resolve_request_crm_user
 
@@ -7319,45 +6930,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
             schedule_cloud_backup(request.app)
         return res
-
-    class AirtableSyncIn(BaseModel):
-        direction: str = "both"
-
-    class AirtableCredentialsIn(BaseModel):
-        api_key: str | None = None
-        base_id: str | None = None
-        table_name: str | None = None
-
-    @app.get("/api/airtable/status")
-    def airtable_status_get(request: Request):
-        from app.airtable_sync import get_airtable_config
-
-        return _call(get_airtable_config, request.app.state.conn)
-
-    @app.post("/api/airtable/credentials")
-    def airtable_credentials_set(body: AirtableCredentialsIn, request: Request):
-        from app.airtable_sync import get_airtable_config
-        from app.db import utc_now
-
-        now = utc_now()
-        conn_obj = request.app.state.conn
-        with locked_conn(conn_obj):
-            for kv_key, raw in (
-                ("airtable_api_key", body.api_key),
-                ("airtable_base_id", body.base_id),
-                ("airtable_table_name", body.table_name),
-            ):
-                if raw is not None and str(raw).strip():
-                    conn_obj.execute(
-                        """
-                        INSERT INTO kv_settings (key, value, updated_at)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                        """,
-                        (kv_key, str(raw).strip(), now),
-                    )
-            conn_obj.commit()
-        return _call(get_airtable_config, conn_obj)
 
     class CloudCredentialsIn(BaseModel):
         account_id: str | None = None
@@ -7422,31 +6994,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                     )
             conn_obj.commit()
         return _call(backup_to_cloud, conn_obj)
-
-    @app.post("/api/airtable/sync")
-    def airtable_sync_run(request: Request, body: AirtableSyncIn | None = None):
-        from app.airtable_sync import sync_airtable
-
-        direction = body.direction if body is not None else "both"
-        client = getattr(request.app.state, "airtable_client", None)
-        return _call_isolated_db(
-            request.app.state.conn,
-            sync_airtable,
-            direction=direction,
-            client=client,
-        )
-
-    @app.post("/api/airtable/push/{lead_id}")
-    def airtable_push_lead(lead_id: int, request: Request):
-        from app.airtable_sync import push_lead_to_airtable
-
-        client = getattr(request.app.state, "airtable_client", None)
-        return _call_isolated_db(
-            request.app.state.conn,
-            push_lead_to_airtable,
-            lead_id,
-            client=client,
-        )
 
     @app.post("/api/pipeline/stages/airtable")
     def pipeline_stages_ensure_airtable(request: Request):
@@ -7546,7 +7093,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     def calendar_item_reschedule(body: CalendarRescheduleIn, request: Request):
         from app.calendar_events import reschedule_calendar_item
 
-        res = _call(
+        return _call(
             reschedule_calendar_item,
             request.app.state.conn,
             uid=body.uid,
@@ -7555,24 +7102,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             new_start_at=body.new_start_at,
             new_end_at=body.new_end_at,
         )
-        if res.get("needs_airtable_push") and not is_ephemeral_runtime():
-            try:
-                from app.airtable_sync import get_airtable_config, push_calendar_date_to_airtable
-
-                with locked_conn(request.app.state.conn):
-                    cfg = get_airtable_config(request.app.state.conn)
-                    if cfg.get("configured"):
-                        client = getattr(request.app.state, "airtable_client", None)
-                        push_calendar_date_to_airtable(
-                            request.app.state.conn,
-                            item_kind=res["item_kind"],
-                            item_id=int(res["item_id"]),
-                            new_date=res["new_date"],
-                            client=client,
-                        )
-            except Exception:
-                pass
-        return res
 
     class AiBotConfigIn(BaseModel):
         enabled: bool = True
@@ -8033,20 +7562,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     from app.mcp_server import register_mcp_routes
 
     register_mcp_routes(app)
-
-    @app.post("/api/demo/seed")
-    def demo_seed(request: Request):
-        if is_vps_runtime() or (
-            is_auth_enforced() and os.getenv("ALLOW_PROD_DEMO_SEED") != "1"
-        ):
-            raise HTTPException(
-                status_code=403, detail="Demo seed is disabled on production"
-            )
-        result = _call(seed_demo, request.app.state.conn)
-        account_id = result.get("account_id")
-        if account_id is not None:
-            request.app.state.inbox_synced.add(account_id)
-        return result
 
     return app
 

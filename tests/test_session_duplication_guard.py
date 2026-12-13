@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from app.db import connect, init_db, utc_now
 from app.main import create_app
-from app.telegram_gateway import FakeGateway, GatewayError, TelethonGateway
+from app.telegram_gateway import GatewayError, TelethonGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _write_sqlite_session(path, dc_id: int = 2, key_byte: bytes = b"\xab"):
@@ -313,21 +314,10 @@ def test_r2_lease_waits_for_old_container_release_before_acquiring(monkeypatch, 
 def test_tg_web_proxy_blocks_path_traversal_and_scrubs_account2_without_legacy_sig(tmp_path, monkeypatch):
     import shutil
     import subprocess
-    import app.tg_web_proxy as twp
 
-    if hasattr(twp, "CACHE_DIR"):
-        monkeypatch.setattr(twp, "CACHE_DIR", tmp_path / "tg_web_cache")
     secret_db = tmp_path / "data" / "crm.db"
     secret_db.parent.mkdir(parents=True, exist_ok=True)
     secret_db.write_bytes(b"SUPER_SECRET_SQLITE_BYTES")
-
-    if hasattr(twp, "_fetch_upstream_asset"):
-        def _forbid_upstream(*args, **kwargs):
-            raise AssertionError("Upstream must never be called on path traversal")
-
-        monkeypatch.setattr(twp.urllib.request, "urlopen", _forbid_upstream)
-        assert twp._fetch_upstream_asset("../../data/crm.db") is None
-        assert twp._fetch_upstream_asset("..%2f..%2fdata/crm.db") is None
 
     conn = connect(tmp_path / "app.db")
     init_db(conn)

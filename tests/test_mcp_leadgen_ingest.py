@@ -11,7 +11,7 @@ if _WORKTREE_ROOT not in sys.path:
 from app.db import connect, init_db, utc_now
 from app.mcp_server import handle_jsonrpc_message
 from app.outreach import get_campaign, prewarm_recipient_stories, run_campaign_batch
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 @pytest.fixture()
@@ -353,8 +353,8 @@ def test_mcp_ingest_mixed_create_update_skip_lead_id_by_index_and_v2_upsert(db_c
                     "name": "Alex Mix",
                     "company": "MixAlpha",
                     "website": "https://mixalpha.ai",
-                    "category": "AI SaaS",
-                    "their_angle": "B2B video analytics for product growth",
+                    "category": "D2C Beauty",
+                    "their_angle": "Consumer skincare brand scaling short-form UGC",
                     "source": "whop_content_rewards",
                     "segment": "whale",
                     "language": "en",
@@ -393,8 +393,8 @@ def test_mcp_ingest_mixed_create_update_skip_lead_id_by_index_and_v2_upsert(db_c
                     "name": "Alex Mix",
                     "company": "MixAlpha",
                     "website": "https://mixalpha.ai",
-                    "category": "AI SaaS",
-                    "their_angle": "B2B video analytics for product growth",
+                    "category": "D2C Consumer App",
+                    "their_angle": "Consumer video growth for short-form Reels",
                     "source": "whop_content_rewards",
                     "segment": "whale",
                     "language": "en",
@@ -411,7 +411,7 @@ def test_mcp_ingest_mixed_create_update_skip_lead_id_by_index_and_v2_upsert(db_c
                     "language": "en",
                     "linkedin_url": "https://linkedin.com/in/noahmanual",
                     "website": "https://scalemanual.io",
-                    "category": "AI SaaS",
+                    "category": "Consumer Mobile App",
                     "their_angle": "Growing paid Reels acquisition on mobile apps",
                     "source": "linkedin_sales",
                 },
@@ -426,11 +426,12 @@ def test_mcp_ingest_mixed_create_update_skip_lead_id_by_index_and_v2_upsert(db_c
                 {
                     "username": "@mix_gamma_ru",
                     "name": "Ирина Громова",
-                    "company": "EdTech Lab",
-                    "segment": "ru_expert",
+                    "company": "FitBloom App",
+                    "segment": "whale",
                     "language": "ru",
-                    "source": "ru_experts",
-                    "their_angle": "Эксперт по запуску автоворонок и Telegram-контенту",
+                    "source": "tg_groups",
+                    "category": "Consumer App",
+                    "their_angle": "Мобильное приложение для фитнес-привычек ($15/мес)",
                 },
             ],
             "enroll_in_campaign": True,
@@ -496,5 +497,5 @@ def test_mcp_ingest_mixed_create_update_skip_lead_id_by_index_and_v2_upsert(db_c
     assert social_row["manual_action_url"] == "https://linkedin.com/in/noahmanual"
 
     gamma_row = db_conn.execute("SELECT * FROM leads WHERE id = ?", (gamma_id,)).fetchone()
-    assert gamma_row["segment"] == "ru_expert"
-    assert int(gamma_row["exclude_from_airtable"]) == 1
+    assert gamma_row["segment"] == "whale"
+    assert gamma_row["language"] == "ru"

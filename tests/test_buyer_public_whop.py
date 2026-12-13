@@ -8,7 +8,6 @@ import sys
 import pytest
 
 from leadgen import buyer_public
-from leadgen import contact_waterfall
 
 
 @pytest.mark.parametrize(
@@ -306,63 +305,6 @@ def test_treg_search_rows_filters_pools_extracts_finished_and_enriches_discord(
     assert row["founder_x"] == "https://x.com/tradepulse_hq"
 
 
-def test_whop_rows_flow_cleanly_into_contact_waterfall():
-    html = """
-    <article class="campaign-card">
-      <h3>KetoBoost Labs</h3>
-      <p>Recently finished · $15,000 budget · Content Rewards</p>
-      <a href="https://whop.com/discover/ketoboost/">Whop</a>
-      <a href="https://ketoboost.com">Website</a>
-      <a href="https://x.com/ketoboost">X</a>
-      <a href="https://discord.gg/ketoboost">Discord</a>
-      <span>Discord Owner: @keto_founder</span>
-    </article>
-    """
-    rows = buyer_public.whop_rows(fetch_fn=lambda _u: html)
-    assert len(rows) == 1
-    lead = rows[0]
-    assert lead["icp_score"] == 92
-    assert lead["pool_usd"] == 15000
-
-    treg_calls: list[tuple[str, dict]] = []
-
-    def _fake_treg(ep: str, **kw):
-        treg_calls.append((ep, kw))
-        if ep == "contactout.people.phone.available":
-            return {"available": True}
-        if ep == "crawl4ai.people.phone.find":
-            return {"phone": "+14155550199"}
-        if ep == "hlrlookup.people.phone.validate":
-            return {"line_type": "MOBILE"}
-        return {}
-
-    enriched = contact_waterfall.enrich_lead_contacts(
-        lead,
-        allow_paid_tier2=True,
-        http_get_fn=lambda u: "<html><a href='mailto:ceo@ketoboost.com'>Email</a></html>",
-        dm_finder_fn=lambda company, domain: {
-            "founder_name": "Samir Patel",
-            "founder_linkedin": "https://www.linkedin.com/in/samirpatel",
-            "work_email": "samir@ketoboost.com",
-        },
-        tg_bridge_fn=lambda _r: {},
-        treg_fn=_fake_treg,
-    )
-
-    assert enriched["source"] == "whop_content_rewards"
-    assert enriched["segment"] == "whale"
-    assert enriched["pool_usd"] == 15000
-    assert enriched["campaign_status"] == "finished"
-    assert enriched["discord_url"] == "https://discord.gg/ketoboost"
-    assert enriched["discord_invite"] == "ketoboost"
-    assert enriched["discord_owner"] == "keto_founder"
-    assert enriched["project_url"] == "https://ketoboost.com"
-    assert enriched["founder_linkedin"] == "https://www.linkedin.com/in/samirpatel"
-    assert enriched["work_email"] in {"ceo@ketoboost.com", "samir@ketoboost.com"}
-    assert enriched["phone"] == "+14155550199"
-    assert any(ep == "crawl4ai.people.phone.find" for ep, _ in treg_calls)
-
-
 def test_buyer_public_cli_writes_jsonl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     out_file = tmp_path / "buyer_out.jsonl"
     monkeypatch.setenv("LEADGEN_STATE_DIR", str(tmp_path))
@@ -405,14 +347,12 @@ def test_anchor_card_bare_domain_boundary_pool_and_super_whale_cap():
     assert r["icp_score"] == 85
     assert r["project_url"] == "https://fundedfox.io"
     assert r["domain"] == "fundedfox.io"
-    assert contact_waterfall.resolve_per_lead_cap_usd(r) == pytest.approx(0.05)
 
     big_rows = buyer_public.whop_rows(
         fetch_fn=lambda _u: '<div class="campaign-card"><h3>MegaApp</h3> $10,000 pool <a href="https://megaapp.ai">Site</a></div>'
     )
     assert len(big_rows) == 1
     assert big_rows[0]["icp_score"] == 92
-    assert contact_waterfall.resolve_per_lead_cap_usd(big_rows[0]) == pytest.approx(0.15)
 
 
 def test_flat_same_handle_merges_and_non_join_loaders_stay_safe():

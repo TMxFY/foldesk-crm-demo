@@ -308,63 +308,6 @@ def test_wave_c_veins_parallel_dispatch_budget_guard_and_lazy_imports(
     assert repl._lazy_import_treg_apollo_collector() is fake_apollo
 
 
-def test_skip_inline_follower_graph_env_flag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn, _state_dir, _db_path = _setup_isolated_env(tmp_path, monkeypatch)
-    _seed_whales_running(conn)
-
-    cfg = get_leadgen_config(conn)
-    cfg["vacancies"]["enabled"] = False
-    cfg["ru_experts"]["enabled"] = False
-    cfg["b2b"]["limits"]["external_limit"] = 0
-    cfg["b2b"]["sources"] = {
-        "meta_ads": False,
-        "social_x_reddit": False,
-        "buyer_catalogs": False,
-        "yc_ph": False,
-        "tg_groups": False,
-        "tma_apps": False,
-        "tg_catalog_discovery": False,
-        "follower_graph": True,
-    }
-    save_leadgen_config(conn, cfg)
-    monkeypatch.setattr(
-        repl, "emit_leadgen_daily_digest", lambda *a, **kw: {"daily_sent": False, "error": None}
-    )
-
-    seen_cmds: list[str] = []
-
-    def tracking_runner(cmd: list[str] | str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen_cmds.append(" ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setenv("CRMTG_SKIP_INLINE_FOLLOWER_GRAPH", "1")
-    res_skip = repl.run_autonomous_replenish(
-        conn,
-        runner=tracking_runner,
-        max_waves=1,
-        budget_treg_balance_fn=lambda: 15.0,
-        budget_monid_balance_fn=lambda: 15.0,
-    )
-    assert res_skip["ok"] is True
-    assert "follower_graph" not in res_skip["stages_run"]
-    assert "skipped_inline_follower_graph_async_timer" in res_skip["reasons"]
-    assert not any("follower_graph_leads.py" in c for c in seen_cmds)
-
-    monkeypatch.delenv("CRMTG_SKIP_INLINE_FOLLOWER_GRAPH", raising=False)
-    res_run = repl.run_autonomous_replenish(
-        conn,
-        runner=tracking_runner,
-        max_waves=1,
-        budget_treg_balance_fn=lambda: 15.0,
-        budget_monid_balance_fn=lambda: 15.0,
-    )
-    assert res_run["ok"] is True
-    assert "follower_graph" in res_run["stages_run"]
-    assert any("follower_graph_leads.py" in c for c in seen_cmds)
-
-
 def test_14_day_zero_roi_auto_deprioritization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,12 +322,12 @@ def test_14_day_zero_roi_auto_deprioritization(
     recent_iso = (now_dt - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S")
 
     # Seed mature DB:
-    # - facebook_groups: old lead 20d ago, 0 leads & 0 replies in last 14d -> MUST deprioritize
+    # - meta_ads: old lead 20d ago, 0 leads & 0 replies in last 14d -> MUST deprioritize
     # - yc_ph: old lead 20d ago, 0 new leads in last 14d, BUT 1 reply 2d ago -> MUST NOT deprioritize
-    # - meta_ads: fresh lead 2d ago -> active & proves DB maturity
+    # - tg_groups: fresh lead 2d ago -> active & proves DB maturity
     conn.execute(
         "INSERT INTO leads (name, username, lead_source, status, created_at, updated_at) "
-        "VALUES ('Old FB', 'old_fb_user', 'facebook_groups', 'new', ?, ?)",
+        "VALUES ('Old Meta', 'old_meta_user', 'meta_ads', 'new', ?, ?)",
         (old_iso, old_iso),
     )
     yc_lid = int(
@@ -396,7 +339,7 @@ def test_14_day_zero_roi_auto_deprioritization(
     )
     conn.execute(
         "INSERT INTO leads (name, username, lead_source, status, created_at, updated_at) "
-        "VALUES ('Fresh Meta', 'fresh_meta_lead', 'meta_ads', 'new', ?, ?)",
+        "VALUES ('Fresh TG', 'fresh_tg_lead', 'tg_groups', 'new', ?, ?)",
         (recent_iso, recent_iso),
     )
     camp_id = int(conn.execute("SELECT id FROM campaigns LIMIT 1").fetchone()[0])
@@ -408,22 +351,21 @@ def test_14_day_zero_roi_auto_deprioritization(
     conn.commit()
 
     dep = repl.compute_zero_roi_deprioritized_sources(conn, state_dir, now_utc=now_dt)
-    assert "facebook_groups" in dep
-    assert dep["facebook_groups"]["reason"] == "deprioritized_zero_roi_14d"
+    assert "meta_ads" in dep
+    assert dep["meta_ads"]["reason"] == "deprioritized_zero_roi_14d"
     assert "yc_ph" not in dep
-    assert "meta_ads" not in dep
+    assert "tg_groups" not in dep
 
-    # End-to-end inside run_autonomous_replenish: facebook_groups skipped & logged
+    # End-to-end inside run_autonomous_replenish: meta_ads skipped & logged
     cfg = get_leadgen_config(conn)
     cfg["vacancies"]["enabled"] = False
     cfg["ru_experts"]["enabled"] = False
     cfg["b2b"]["limits"]["external_limit"] = 0
     cfg["b2b"]["sources"] = {
-        "meta_ads": False,
+        "meta_ads": True,
         "social_x_reddit": False,
         "buyer_catalogs": False,
         "yc_ph": True,
-        "facebook_groups": True,
         "tg_groups": False,
         "tma_apps": False,
         "tg_catalog_discovery": False,
@@ -444,11 +386,11 @@ def test_14_day_zero_roi_auto_deprioritization(
         budget_monid_balance_fn=lambda: 15.0,
     )
     assert res["ok"] is True
-    assert "facebook_groups" not in res["stages_run"]
+    assert "meta_ad_leads" not in res["stages_run"]
     assert "yc_ph_leads" in res["stages_run"]
     assert "deprioritized_zero_roi_14d" in res["reasons"]
-    assert "deprioritized_zero_roi_14d:facebook_groups" in res["reasons"]
-    assert "facebook_groups" in res["deprioritized_sources"]
+    assert "deprioritized_zero_roi_14d:meta_ads" in res["reasons"]
+    assert "meta_ads" in res["deprioritized_sources"]
 
 
 def test_strict_private_dm_only_pre_ingestion_gate_and_draft_rule5(
@@ -671,64 +613,7 @@ def test_verify_sh_gate_aa_wave_c_sacred_invariants(tmp_path: Path) -> None:
     assert "allow_paid_stars" in bad_stars.stderr
     (sb / "app" / "paid_stars_bad.py").unlink()
 
-    # 2) crmtg-follower-graph.service missing HOME=/root or .venv/bin PATH -> MUST FAIL
-    fg_svc = sb / "deploy" / "systemd" / "crmtg-follower-graph.service"
-    fg_svc.write_text(
-        '[Service]\nEnvironment="CRMTG_VPS_RUNTIME=1"\n'
-        'ExecStart=/opt/crmtg/.venv/bin/python -m leadgen.vps_autonomous_replenish\n',
-        encoding="utf-8",
-    )
-    bad_fg = _run_verify_fast(sb)
-    assert bad_fg.returncode == 1
-    assert "HOME=/root" in bad_fg.stderr
-    assert ".venv/bin" in bad_fg.stderr
-
-    # Fix crmtg-follower-graph.service -> PASS
-    fg_svc.write_text(
-        '[Service]\nWorkingDirectory=/opt/crmtg\n'
-        'Environment="HOME=/root"\n'
-        'Environment="PATH=/opt/crmtg/.venv/bin:/usr/local/bin:/usr/bin:/bin"\n'
-        'Environment="CRMTG_VPS_RUNTIME=1"\n'
-        'ExecStart=/opt/crmtg/.venv/bin/python -m leadgen.vps_autonomous_replenish\n',
-        encoding="utf-8",
-    )
-    assert _run_verify_fast(sb).returncode == 0
-
-    # 3) Real merged app/whatsapp_gateway.py passes Gate H + Gate AA;
-    #    regression missing 463 & reply_ratio -> MUST FAIL
-    wa_real = (WORKTREE_ROOT / "app" / "whatsapp_gateway.py").read_text(encoding="utf-8")
-    wa_gw = sb / "app" / "whatsapp_gateway.py"
-    wa_gw.write_text(wa_real, encoding="utf-8")
-    real_wa_ok = _run_verify_fast(sb)
-    assert real_wa_ok.returncode == 0, real_wa_ok.stdout + real_wa_ok.stderr
-
-    wa_gate_h_stub = (
-        "class ProxySettings: pass\n"
-        "CHAT_PRESENCE_COMPOSING = 'composing'\n"
-        "QR_PREFIX = 'data:image/svg+xml;base64,'\n"
-        "def is_on_whatsapp(phone): return True\n"
-        "def send_chat_presence(chat, state): return state\n"
-        "def apply_proxy(client, proxy): return proxy\n"
-        "def is_us_cold_wa_blocked(phone):\n"
-        "    return phone.startswith('+1'), '131049'\n"
-    )
-    wa_gw.write_text(wa_gate_h_stub, encoding="utf-8")
-    bad_wa = _run_verify_fast(sb)
-    assert bad_wa.returncode == 1
-    assert "463" in bad_wa.stderr
-    assert "reply-ratio" in bad_wa.stderr
-
-    wa_gw.write_text(
-        wa_gate_h_stub
-        + "def handle_err(code):\n    return str(code) == '463'\n"
-        + "def check_wa_reply_ratio_breaker():\n    return True\n",
-        encoding="utf-8",
-    )
-    ok_wa = _run_verify_fast(sb)
-    assert ok_wa.returncode == 0, ok_wa.stdout + ok_wa.stderr
-
-    # 4) Updated app/main.py with bare TelegramClient(...) -> MUST FAIL
-    wa_gw.unlink()
+    # 2) Updated app/main.py with bare TelegramClient(...) -> MUST FAIL
     main_py = sb / "app" / "main.py"
     main_py.write_text(
         "ROUTE = '/api/accounts/health-matrix'\n"
@@ -1020,107 +905,6 @@ def test_evaluate_private_dm_candidate_accepts_confirmed_and_verified_bridge_tag
     )[0] is False
 
 
-def test_skip_inline_follower_graph_consumes_async_latest_jsonl_without_duplicates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn, state_dir, _db_path = _setup_isolated_env(tmp_path, monkeypatch)
-    _seed_whales_running(conn)
-
-    cfg = get_leadgen_config(conn)
-    cfg["vacancies"]["enabled"] = False
-    cfg["ru_experts"]["enabled"] = False
-    cfg["b2b"]["limits"]["external_limit"] = 0
-    cfg["b2b"]["sources"] = {
-        "meta_ads": False,
-        "social_x_reddit": False,
-        "buyer_catalogs": False,
-        "yc_ph": False,
-        "tg_groups": False,
-        "tma_apps": False,
-        "tg_catalog_discovery": False,
-        "dexscreener_boosts": False,
-        "rootdata_funded": False,
-        "treg_apollo": False,
-        "follower_graph": True,
-    }
-    save_leadgen_config(conn, cfg)
-    monkeypatch.setattr(
-        repl, "emit_leadgen_daily_digest", lambda *a, **kw: {"daily_sent": False, "error": None}
-    )
-    monkeypatch.setenv("CRMTG_SKIP_INLINE_FOLLOWER_GRAPH", "1")
-
-    fg_latest = state_dir / "follower_graph_latest.jsonl"
-    fg_latest.write_text(
-        json.dumps(
-            {
-                "id": "fg:async:1",
-                "name": "Elena Async",
-                "company": "ScaleClipAI",
-                "username": "elena_scaleclip",
-                "tg_handle_verified": True,
-                "website": "https://scaleclip.ai",
-                "category": "Consumer AI",
-                "their_angle": "AI shorts SaaS scaling TikTok UGC",
-                "segment": "whale",
-                "lead_source": "follower_graph",
-                "icp_score": 90,
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    seen_curate_inputs: list[list[dict[str, Any]]] = []
-    seen_cmds: list[str] = []
-
-    def pipeline_runner(cmd: list[str] | str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        parts = list(cmd) if isinstance(cmd, list) else str(cmd).split()
-        joined = " ".join(str(x) for x in parts)
-        seen_cmds.append(joined)
-        if "tg_curate.py" in joined:
-            inp = Path(parts[parts.index("--input") + 1])
-            outp = Path(parts[parts.index("--output") + 1])
-            rows = [json.loads(ln) for ln in inp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            seen_curate_inputs.append(rows)
-            outp.write_text(inp.read_text(encoding="utf-8"), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    res1 = repl.run_autonomous_replenish(
-        conn,
-        runner=pipeline_runner,
-        max_waves=1,
-        waterfall_enrich_fn=lambda r, **_kw: dict(r),
-        budget_treg_balance_fn=lambda: 15.0,
-        budget_monid_balance_fn=lambda: 15.0,
-    )
-    assert res1["ok"] is True
-    assert "follower_graph" not in res1["stages_run"]
-    assert not any("follower_graph_leads.py" in c for c in seen_cmds)
-    assert "skipped_inline_follower_graph_async_timer" in res1["reasons"]
-    assert "loaded_async_follower_graph_latest" in res1["reasons"]
-    assert res1["async_follower_graph_loaded"] == 1
-    assert res1["per_source_counts"]["follower_graph"] == 1
-    assert len(seen_curate_inputs) == 1
-    assert seen_curate_inputs[0][0]["username"] == "elena_scaleclip"
-    assert res1["ingested_total"] >= 1
-
-    # Second run with identical follower_graph_latest.jsonl does NOT re-consume already-processed row
-    seen_curate_inputs.clear()
-    res2 = repl.run_autonomous_replenish(
-        conn,
-        runner=pipeline_runner,
-        max_waves=1,
-        waterfall_enrich_fn=lambda r, **_kw: dict(r),
-        budget_treg_balance_fn=lambda: 15.0,
-        budget_monid_balance_fn=lambda: 15.0,
-    )
-    assert res2["ok"] is True
-    assert res2["async_follower_graph_loaded"] == 0
-    assert res2["per_source_counts"].get("follower_graph", 0) == 0
-    assert seen_curate_inputs == []
-    conn.close()
-
-
 def test_source_roi_weights_scale_limits_and_deprioritize_low_roi_veins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1237,154 +1021,6 @@ def test_source_roi_weights_scale_limits_and_deprioritize_low_roi_veins(
     assert "rootdata_funded" in res["deprioritized_sources"]
     # Neutral source keeps 40
     assert seen_limits["treg_apollo"] == 40
-    conn.close()
-
-
-def test_post_qualify_enqueues_tier1_whales_into_trojan_pending_approval_queue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    conn, _state_dir, _db_path = _setup_isolated_env(tmp_path, monkeypatch)
-    _seed_whales_running(conn)
-
-    cfg = get_leadgen_config(conn)
-    cfg["vacancies"]["enabled"] = False
-    cfg["ru_experts"]["enabled"] = False
-    cfg["b2b"]["limits"]["external_limit"] = 0
-    cfg["b2b"]["sources"] = {
-        "buyer_catalogs": False,
-        "whop_content_rewards": False,
-        "tiktok_ads": False,
-        "tiktok_shop": False,
-        "app_stores": False,
-        "ats_hiring": False,
-        "ph_detailed": False,
-        "d2c_whatsapp": False,
-        "facebook_groups": False,
-        "meta_ads": False,
-        "social_x_reddit": False,
-        "yc_ph": False,
-        "tg_groups": False,
-        "ofm_groups": False,
-        "channel_graph": False,
-        "tg_ad_spy": False,
-        "tma_apps": False,
-        "tg_catalog_discovery": False,
-        "follower_graph": False,
-        "dexscreener_boosts": False,
-        "rootdata_funded": False,
-        "treg_apollo": True,
-    }
-    save_leadgen_config(conn, cfg)
-    monkeypatch.setattr(
-        repl, "emit_leadgen_daily_digest", lambda *a, **kw: {"daily_sent": False, "error": None}
-    )
-
-    legacy_brand_str = "Creator" + "OS"
-    batch_rows = [
-        {
-            "id": "t1:whale:1",
-            "name": "Marcus Vance",
-            "company": "ApexVideoAI",
-            "username": "marcus_apexvideo",
-            "tg_handle_verified": True,
-            "website": "https://apexvideo.ai",
-            "category": "Consumer AI",
-            "their_angle": "Subscription AI video editor scaling TikTok UGC",
-            "segment": "whale",
-            "lead_source": "treg_apollo",
-            "icp_score": 92,
-        },
-        {
-            "id": "t1:low:2",
-            "name": "Mid Founder",
-            "company": "MidTierApp",
-            "username": "mid_founder_ok",
-            "tg_handle_verified": True,
-            "website": "https://midtier.app",
-            "category": "AI SaaS",
-            "their_angle": "Small utility app",
-            "segment": "whale",
-            "lead_source": "treg_apollo",
-            "icp_score": 82,
-        },
-        {
-            "id": "t1:chan:3",
-            "name": "Public Channel",
-            "company": "PivexFunded",
-            "username": "PivexFundedOfficialCommunity",
-            "website": "https://pivex.io",
-            "category": "Prop Trading",
-            "their_angle": "Funded accounts",
-            "segment": "whale",
-            "lead_source": "treg_apollo",
-            "icp_score": 95,
-        },
-        {
-            "id": "t1:legacy:4",
-            "name": "Legacy Brand",
-            "company": "LegacyCo",
-            "username": "legacy_ceo_ok",
-            "tg_handle_verified": True,
-            "website": "https://legacyco.io",
-            "their_angle": f"Migrating off {legacy_brand_str}",
-            "segment": "whale",
-            "lead_source": "treg_apollo",
-            "icp_score": 94,
-        },
-        {
-            "id": "t1:meme:5",
-            "name": "Meme Dev",
-            "company": "PepeRocket",
-            "username": "pepe_dev_ok",
-            "tg_handle_verified": True,
-            "website": "https://peperocket.fun",
-            "category": "Memecoin",
-            "their_angle": "Solana pump.fun memecoin launch",
-            "segment": "whale",
-            "lead_source": "dexscreener_boosts",
-            "icp_score": 96,
-        },
-    ]
-
-    def fake_apollo(output_path: Path, seen_path: Path, **_kw: Any) -> dict[str, Any]:
-        Path(output_path).write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in batch_rows) + "\n",
-            encoding="utf-8",
-        )
-        return {"collected": len(batch_rows)}
-
-    def passthrough_runner(cmd: list[str] | str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        parts = list(cmd) if isinstance(cmd, list) else str(cmd).split()
-        joined = " ".join(str(x) for x in parts)
-        if any(s in joined for s in ("tg_enrich_leads.py", "tg_llm_qualify.py", "tg_curate.py")):
-            inp = Path(parts[parts.index("--input") + 1])
-            outp = Path(parts[parts.index("--output") + 1])
-            if inp.is_file():
-                outp.write_text(inp.read_text(encoding="utf-8"), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setenv("CRMTG_ENABLE_COLD_TROJAN_DEMO", "1")
-    res = repl.run_autonomous_replenish(
-        conn,
-        runner=passthrough_runner,
-        max_waves=1,
-        treg_apollo_collector_fn=fake_apollo,
-        waterfall_enrich_fn=lambda r, **_kw: dict(r),
-        budget_treg_balance_fn=lambda: 20.0,
-        budget_monid_balance_fn=lambda: 10.0,
-    )
-    assert res["ok"] is True
-    assert res["trojan_demo_queue"]["enqueued"] == 1
-
-    queued_rows = [
-        as_dict(r) for r in conn.execute("SELECT * FROM trojan_demo_queue ORDER BY id ASC").fetchall()
-    ]
-    assert len(queued_rows) == 1
-    assert queued_rows[0]["company"] == "ApexVideoAI"
-    assert queued_rows[0]["contact_handle"] == "marcus_apexvideo"
-    assert queued_rows[0]["status"] == "pending"
-    assert int(queued_rows[0]["auto_send"]) == 0
-    assert queued_rows[0]["icp_score"] >= 88
     conn.close()
 
 

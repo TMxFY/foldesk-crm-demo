@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 from app import inbox as inbox_mod
 from app.db import connect, init_db
 from app.main import create_app
-from app.telegram_gateway import FakeGateway, TelethonGateway
+from app.telegram_gateway import TelethonGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _make_secured_crm(tmp_path, monkeypatch, *, gateway=None):

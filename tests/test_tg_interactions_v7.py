@@ -16,12 +16,12 @@ from telethon.tl.types import (
 
 from app.db import connect, init_db
 from app.telegram_gateway import (
-    FakeGateway,
     GatewayError,
     TelethonGateway,
     _extract_message_media,
     _parse_schedule_date,
 )
+from tests.fake_gateway import FakeGateway
 from app.tg_interactions import (
     _ensure_v7_schema,
     cancel_snooze_on_incoming_reply,

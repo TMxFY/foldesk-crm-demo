@@ -46,7 +46,7 @@ from leadgen.outreach_copy import (
     normalize_tg_handle,
     sanitize_copy_text,
 )
-from leadgen.tg_to_gsheet import whatsapp_url
+from leadgen.lead_helpers import whatsapp_url
 
 logger = logging.getLogger(__name__)
 
@@ -1520,7 +1520,7 @@ def build_segment_campaign_targets(
     wa_ready: bool = False,
 ) -> list[dict[str, Any]]:
     """Build canonical segment campaign definitions for idempotent draft provisioning."""
-    from app.whatsapp_gateway import DEFAULT_WA_DAILY_LIMIT
+    DEFAULT_WA_DAILY_LIMIT = 6
 
     b2b = cfg.get("b2b") or {}
     vac = cfg.get("vacancies") or {}
@@ -2412,7 +2412,7 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
         }
 
     from app.hygiene import is_ofm_campaign_name
-    from app.whatsapp_gateway import DEFAULT_WA_DAILY_LIMIT
+    DEFAULT_WA_DAILY_LIMIT = 6
 
     total_quota = int(cfg.get("total_daily_quota") or 50)
     today = utc_today()
@@ -2453,158 +2453,7 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
     wm_dirty = False
     from app.mcp_server import call_mcp_tool_handler
 
-    # 1. Ready vacancy replies (job_replies_*.json or job_monitor_*.json with prebuilt fields)
     vac_cfg = cfg["vacancies"]
-    vac_enabled_layers = [
-        f"vacancies:{k}" for k, v in (vac_cfg.get("layers") or {}).items() if v
-    ] or ["vacancies"]
-    raw_vac_push_lim = vac_cfg.get("daily_limit")
-    resolved_vac_push_lim = 20 if raw_vac_push_lim is None else int(raw_vac_push_lim)
-    if vac_cfg.get("enabled", False) and resolved_vac_push_lim > 0 and state_dir.is_dir() and remaining_quota > 0:
-        from datetime import datetime, timezone
-        from app.outreach import VACANCY_MAX_STEP1_AGE_HOURS, _VACANCY_JUNK_ROLE_RE
-        from leadgen.job_reply import build_default_followups, build_vacancy_mcp_lead
-
-        reply_files = sorted(
-            glob.glob(str(state_dir / "job_replies_[0-9]*.json")),
-            key=lambda p: (os.path.basename(p), os.path.getmtime(p)),
-        )
-        monitor_files = sorted(
-            glob.glob(str(state_dir / "job_monitor_[0-9]*.json")),
-            key=lambda p: (os.path.basename(p), os.path.getmtime(p)),
-        )
-        if monitor_files:
-            mon_path = Path(monitor_files[-1])
-            mon_st = mon_path.stat()
-            rep_path = Path(reply_files[-1]) if reply_files else None
-            rep_st = rep_path.stat() if rep_path and rep_path.is_file() else None
-            vac_sig = {
-                "mon_mtime_ns": int(mon_st.st_mtime_ns),
-                "mon_size": int(mon_st.st_size),
-                "rep_file": rep_path.name if rep_path else "",
-                "rep_mtime_ns": int(rep_st.st_mtime_ns) if rep_st else 0,
-                "rep_size": int(rep_st.st_size) if rep_st else 0,
-            }
-            prev_vac = wm_vac.get(mon_path.name) if isinstance(wm_vac.get(mon_path.name), dict) else None
-            vac_unchanged_done = bool(
-                prev_vac
-                and prev_vac.get("done") is True
-                and all(prev_vac.get(k) == v for k, v in vac_sig.items())
-            )
-            if not vac_unchanged_done:
-                replies_by_hash: dict[str, dict[str, Any]] = {}
-                if rep_path is not None:
-                    try:
-                        for r in json.loads(rep_path.read_text(encoding="utf-8")):
-                            if isinstance(r, dict) and r.get("hash") and r.get("text"):
-                                replies_by_hash[str(r["hash"])] = r
-                    except (OSError, json.JSONDecodeError) as exc:
-                        logger.debug("Failed reading reply file %s: %s", rep_path, exc)
-
-                try:
-                    mon_items = json.loads(mon_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    mon_items = []
-                enabled_layers = {k for k, v in (vac_cfg.get("layers") or {}).items() if v}
-                vac_leads: list[dict[str, Any]] = []
-                if isinstance(mon_items, list):
-                    if vac_cfg.get("hot_priority", True):
-                        mon_items = sorted(mon_items, key=lambda x: not bool((x or {}).get("hot")))
-                    for item in mon_items:
-                        if not isinstance(item, dict):
-                            continue
-                        posted_raw = str(item.get("posted_at") or item.get("date") or "").strip()
-                        if posted_raw:
-                            try:
-                                p_norm = posted_raw[:-1] + "+00:00" if posted_raw.endswith(("Z", "z")) else posted_raw
-                                p_dt = datetime.fromisoformat(p_norm)
-                                if p_dt.tzinfo is None:
-                                    p_dt = p_dt.replace(tzinfo=timezone.utc)
-                                if (datetime.now(timezone.utc) - p_dt).total_seconds() / 3600.0 > VACANCY_MAX_STEP1_AGE_HOURS:
-                                    continue
-                            except ValueError:
-                                pass
-                        item_blob = f"{item.get('role') or ''} {item.get('why') or ''} {item.get('text') or ''}"
-                        if _VACANCY_JUNK_ROLE_RE.search(item_blob):
-                            continue
-                        layer = str(item.get("layer") or "AI-контент").strip()
-                        if enabled_layers and layer and layer not in enabled_layers:
-                            continue
-                        if vac_cfg.get("remote_only", True) and item.get("remote") is False:
-                            continue
-                        draft_obj = replies_by_hash.get(str(item.get("hash") or ""))
-                        if not draft_obj and item.get("text_reply"):
-                            f1, f2 = build_default_followups(item)
-                            draft_obj = {
-                                "text": str(item["text_reply"]),
-                                "followup_1": str(item.get("followup_1") or f1),
-                                "followup_2": str(item.get("followup_2") or f2),
-                            }
-                        if not draft_obj:
-                            continue
-                        mcp_lead = build_vacancy_mcp_lead(
-                            item,
-                            draft_obj,
-                            touch_mode=str(vac_cfg.get("touch_mode") or "direct"),
-                        )
-                        if mcp_lead is not None:
-                            vac_leads.append(mcp_lead)
-
-                vac_limit = min(remaining_quota, resolved_vac_push_lim)
-                start_vac_idx = (
-                    min(max(0, int(prev_vac.get("offset") or 0)), len(vac_leads))
-                    if (
-                        prev_vac
-                        and not prev_vac.get("done")
-                        and all(prev_vac.get(k) == v for k, v in vac_sig.items())
-                    )
-                    else 0
-                )
-                pending_vac_leads = vac_leads[start_vac_idx:]
-                if pending_vac_leads and vac_limit > 0:
-                    slice_vac = pending_vac_leads[:vac_limit]
-                    vac_buckets: dict[tuple[str, bool, str], list[dict[str, Any]]] = {}
-                    for v_lead in slice_vac:
-                        route = route_lead(v_lead, cfg=cfg)
-                        v_lead.setdefault("segment", route.segment)
-                        v_lead.setdefault("language", route.language)
-                        v_lead.setdefault("provider", route.provider)
-                        is_manual_q = route.segment in ("social_manual", "vacancy_assisted") or route.target_campaign in (
-                            QUEUE_MANUAL_SOCIAL,
-                            QUEUE_ASSISTED_JOB,
-                        )
-                        b_key = (route.target_campaign, not is_manual_q, route.provider)
-                        vac_buckets.setdefault(b_key, []).append(v_lead)
-
-                    vac_lim_val = max(0, min(500, int(vac_cfg.get("daily_limit") or 20)))
-                    for (t_camp, do_enroll, t_prov), bucket_leads in vac_buckets.items():
-                        q_lim = min(vac_lim_val, DEFAULT_WA_DAILY_LIMIT) if t_prov == "whatsapp" else vac_lim_val
-                        added, created_c = _ingest_leads_without_campaign_limit_mutation(
-                            conn,
-                            call_mcp_tool_handler=call_mcp_tool_handler,
-                            leads_slice=bucket_leads,
-                            enroll_in_campaign=bool(cfg.get("auto_push_to_crm", True) and do_enroll),
-                            campaign_name="" if not do_enroll else t_camp,
-                            default_quota=q_lim,
-                            default_sources=vac_enabled_layers,
-                        )
-                        ingested_total += added
-                        campaigns_created += created_c
-                        remaining_quota = max(0, remaining_quota - added)
-                    new_vac_offset = start_vac_idx + len(slice_vac)
-                    wm_vac[mon_path.name] = {
-                        **vac_sig,
-                        "offset": new_vac_offset,
-                        "done": new_vac_offset >= len(vac_leads),
-                    }
-                    wm_dirty = True
-                elif not pending_vac_leads:
-                    wm_vac[mon_path.name] = {
-                        **vac_sig,
-                        "offset": len(vac_leads),
-                        "done": True,
-                    }
-                    wm_dirty = True
 
     # 2. Local JSONL files in state_dir (*.treg.jsonl / *.final.jsonl / discovered_leads.jsonl) with per-file watermark
     b2b_cfg = cfg["b2b"]
@@ -2630,18 +2479,12 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
             pick_best_product_url,
         )
         from leadgen.tg_enrich_leads import classify_role
-        from leadgen.tg_to_gsheet import keep_for_sheet
+        from leadgen.lead_helpers import keep_for_sheet
 
         raw_candidates = (
             glob.glob(str(state_dir / "*.treg.jsonl"))
             + glob.glob(str(state_dir / "*.final.jsonl"))
             + glob.glob(str(state_dir / "discovered_leads*.jsonl"))
-            + (glob.glob(str(state_dir / "ru_experts*.jsonl")) if ru_exp_enabled else [])
-            + (
-                (glob.glob(str(state_dir / "hh_vacancies*.jsonl")) + glob.glob(str(state_dir / "freelance_orders*.jsonl")))
-                if vac_cfg.get("enabled", False)
-                else []
-            )
         )
         jsonl_candidates = sorted(
             [
@@ -3035,7 +2878,7 @@ def push_discovered_now(conn: sqlite3.Connection) -> dict[str, Any]:
                 elif t_seg in ("vacancy", "client_reels"):
                     v_lim_raw = max(0, min(500, int(vac_cfg.get("daily_limit") or 20)))
                     q_val = min(v_lim_raw, DEFAULT_WA_DAILY_LIMIT) if t_prov == "whatsapp" else v_lim_raw
-                    s_list = vac_enabled_layers
+                    s_list = [k for k, v in (vac_cfg.get("layers") or {}).items() if v]
                 elif t_prov == "whatsapp":
                     q_val = min(b2b_quota_default, DEFAULT_WA_DAILY_LIMIT)
                     s_list = b2b_enabled_sources

@@ -15,7 +15,7 @@ from app.digest import send_lead_reply_notification
 from app.inbox import apply_incoming, stop_outreach_on_reply, sync_inbox
 from app.leads import create_lead
 from app.outreach import create_campaign, run_campaign_batch
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 class _FakeHttpResp:
@@ -349,8 +349,8 @@ def test_bot_reply_webhook_rejects_bot_echo_and_wrong_chat_and_pre_followup_stop
         INSERT INTO campaign_recipients (
             campaign_id, lead_id, telegram_user_id, username, name, company, website, category, their_angle,
             step1_text, current_step, status, last_sent_at, assigned_account_id, sent_account_id, created_at, updated_at
-        ) VALUES (?, ?, 555020, 'fup_lead', 'Followup Lead', 'CloudSaaS', 'https://cloudsaas.io', 'SaaS',
-                  'Automated B2B analytics platform for SaaS revenue teams', ?, 1, 'in_progress',
+        ) VALUES (?, ?, 555020, 'fup_lead', 'Followup Lead', 'GlowCo', 'https://glowco.io', 'Skincare',
+                  'D2C skincare e-commerce brand scaling TikTok UGC', ?, 1, 'in_progress',
                   '2026-11-17T10:00:00+00:00', ?, ?, ?, ?)
         """,
         (camp["id"], lead["id"], step1_msg, acc["id"], acc["id"], utc_now(), utc_now()),
@@ -415,23 +415,19 @@ def test_bot_reply_webhook_rejects_bot_echo_and_wrong_chat_and_pre_followup_stop
     assert rec_row["status"] == "replied"
 
 
-def test_bot_webhook_secret_with_httpx_ua_and_whatsapp_monotonic_mid_replay_guard(conn, monkeypatch):
+def test_bot_webhook_secret_with_httpx_ua(conn, monkeypatch):
     from fastapi.testclient import TestClient
 
-    from app.inbox import apply_incoming, apply_live_outgoing
     from app.main import create_app
-    from app.whatsapp_gateway import _wa_monotonic_mid
 
     monkeypatch.setenv("MCP_API_KEY", "test-webhook-secret-123")
     monkeypatch.setenv("BOT_TOKEN", "8685610974:AAFakeColleagueTokenForTests")
     monkeypatch.setenv("BOT_CHAT_ID", "978069541")
 
     acc = _seed_account(conn, phone="+79990001122")
-    conn.execute("UPDATE accounts SET provider = 'whatsapp' WHERE id = ?", (acc["id"],))
-    conn.commit()
     lead = create_lead(
         conn,
-        name="WA Lead",
+        name="TG Lead",
         phone="+79995556677",
         telegram_user_id=79995556677,
         status="talking",
@@ -456,75 +452,3 @@ def test_bot_webhook_secret_with_httpx_ua_and_whatsapp_monotonic_mid_replay_guar
             json={"callback_query": {"data": f"lead:{lead['id']}"}},
         )
         assert auth_ok.status_code == 200
-
-    # WA monotonic IDs: earlier incoming message MUST have smaller mid than newer outgoing message
-    old_in_mid = _wa_monotonic_mid("3EB0_OLD_IN", ts_sec=1700000100)
-    new_out_mid = _wa_monotonic_mid("3EB0_NEW_OUT", ts_sec=1700000500)
-    assert old_in_mid < new_out_mid
-
-    calls: list[dict] = []
-
-    class FakeOpener:
-        def send(self, chat_id, text, reply_markup=None):
-            calls.append({"chat_id": chat_id, "text": text})
-            return {"message_id": 1}
-
-    # Newer outgoing WA message sent first
-    dlg = apply_live_outgoing(
-        conn,
-        acc["id"],
-        {
-            "peer_type": "user",
-            "telegram_user_id": 79995556677,
-            "phone": "+79995556677",
-            "name": "WA Lead",
-            "telegram_message_id": new_out_mid,
-            "external_message_id": "3EB0_NEW_OUT",
-            "text": "Добрый день!",
-            "sent_at": "2026-11-18T12:00:00+00:00",
-            "provider": "whatsapp",
-            "direction": "out",
-        },
-    )
-    # Replaying the exact same outgoing message under a different mid but same external_message_id must NOT duplicate
-    apply_live_outgoing(
-        conn,
-        acc["id"],
-        {
-            "peer_type": "user",
-            "telegram_user_id": 79995556677,
-            "phone": "+79995556677",
-            "name": "WA Lead",
-            "telegram_message_id": new_out_mid + 999,
-            "external_message_id": "3EB0_NEW_OUT",
-            "text": "Добрый день!",
-            "sent_at": "2026-11-18T12:00:00+00:00",
-            "provider": "whatsapp",
-            "direction": "out",
-        },
-    )
-    out_cnt = conn.execute(
-        "SELECT COUNT(*) FROM messages WHERE dialog_id = ? AND direction = 'out'",
-        (dlg["id"],),
-    ).fetchone()[0]
-    assert out_cnt == 1
-
-    # Historical WA incoming replay (older ts & smaller monotonic mid) must NEVER notify
-    apply_incoming(
-        conn,
-        acc["id"],
-        {
-            "peer_type": "user",
-            "telegram_user_id": 79995556677,
-            "phone": "+79995556677",
-            "name": "WA Lead",
-            "telegram_message_id": old_in_mid,
-            "external_message_id": "3EB0_OLD_IN",
-            "text": "Старое сообщение",
-            "sent_at": "2026-11-18T10:00:00+00:00",
-            "provider": "whatsapp",
-            "direction": "in",
-        },
-        opener=FakeOpener(),
-    )
-    assert calls == []

@@ -39,12 +39,9 @@ except ImportError:
         from scripts.supply_side import is_supply_side, sanitize_person_and_company, sniper_reject_reason
 
 try:
-    from treg_enrich import domain_of, find_company_decision_maker
+    from lead_helpers import domain_of, find_company_decision_maker
 except ImportError:
-    try:
-        from leadgen.treg_enrich import domain_of, find_company_decision_maker
-    except ImportError:
-        from scripts.treg_enrich import domain_of, find_company_decision_maker
+    from leadgen.lead_helpers import domain_of, find_company_decision_maker
 
 ENDPOINT = "scrapecreators.x.v1-facebook-adlibrary-search-ads"
 SEARCH_QUERIES = (
@@ -1011,20 +1008,15 @@ def _scrape_site_contacts(project_url: str) -> dict[str, str]:
         return {}
     try:
         import requests
-        from tg_to_gsheet import email_of_text, linkedin_in_url, x_profile_url
+        from lead_helpers import email_of_text, linkedin_in_url, x_profile_url
         from yc_ph_leads import extract_tg_from_html
     except ImportError:
         try:
             import requests
-            from leadgen.tg_to_gsheet import email_of_text, linkedin_in_url, x_profile_url
+            from leadgen.lead_helpers import email_of_text, linkedin_in_url, x_profile_url
             from leadgen.yc_ph_leads import extract_tg_from_html
         except ImportError:
-            try:
-                import requests
-                from scripts.tg_to_gsheet import email_of_text, linkedin_in_url, x_profile_url
-                from scripts.yc_ph_leads import extract_tg_from_html
-            except ImportError:
-                return {}
+            return {}
     try:
         resp = requests.get(
             project_url,

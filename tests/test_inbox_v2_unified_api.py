@@ -10,7 +10,7 @@ from app.accounts import list_accounts
 from app.db import connect, init_db, utc_now, utc_today
 from app.inbox import list_inbox, list_unified_inbox
 from app.main import create_app
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 
 
 def _insert_account(
@@ -329,7 +329,6 @@ def test_list_unified_inbox_cross_account_lead_grouping_and_aggregation(
     assert first["lead_company"] == "UGC Lab"
     assert first["lead_niche"] == "B2B SaaS"
     assert first["lead_airtable_status"] == "In conversation"
-    assert first["lead_airtable_url"] == "https://airtable.com/appTestBase999/recLead001"
     assert [p["dialog_id"] for p in first["peer_dialogs"]] == [d1_new, d1_old]
     assert first["peer_dialogs"][0]["account_health"] == "frozen"
     assert first["peer_dialogs"][1]["account_health"] == "active"

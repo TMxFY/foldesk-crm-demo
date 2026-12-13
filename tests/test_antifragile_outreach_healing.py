@@ -25,11 +25,16 @@ from app.outreach import (
     run_campaign_batch,
     update_outreach_schedule,
 )
-from app.telegram_gateway import FakeGateway, GatewayError, TelegramGateway, TelethonGateway
+from app.telegram_gateway import (
+    GatewayError,
+    TelegramGateway,
+    TelethonGateway,
+)
+from tests.fake_gateway import FakeGateway
 
 
 VALID_B2B_STEP1 = (
-    "Hey,\n\nSaw AcmeCloud. Getting steady B2B signups at predictable CAC is tough — "
+    "Hey,\n\nSaw AcmeGlow. Getting steady consumer signups at predictable CAC is tough — "
     "SoftUGC runs an organic short-video growth engine (183.5M views). Open to test?"
 )
 
@@ -204,7 +209,7 @@ def test_followup_reservation_capped_at_half_daily_limit_prevents_step1_starvati
                 campaign_id, telegram_user_id, username, name, company, category,
                 step1_text, assigned_account_id, sent_account_id, current_step,
                 status, last_sent_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'B2B SaaS', ?, 21, 21, 1, 'in_progress', ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, 'Consumer App', ?, 21, 21, 1, 'in_progress', ?, ?, ?)
             """,
             (camp["id"], peer_id, uname, f"Warm {idx}", f"WarmCo{idx}", VALID_B2B_STEP1, yest_evening, yest_evening, yest_evening),
         )
@@ -215,15 +220,15 @@ def test_followup_reservation_capped_at_half_daily_limit_prevents_step1_starvati
             INSERT INTO campaign_recipients (
                 campaign_id, telegram_user_id, username, name, company, category,
                 step1_text, current_step, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'B2B SaaS', ?, 0, 'pending', '2026-11-16T07:00:00', '2026-11-16T07:00:00')
+            ) VALUES (?, ?, ?, ?, ?, 'Consumer App', ?, 0, 'pending', '2026-11-16T07:00:00', '2026-11-16T07:00:00')
             """,
             (
                 camp["id"],
                 62000 + idx,
-                f"fresh_b2b_{idx}",
+                f"fresh_b2c_{idx}",
                 f"Founder {idx}",
-                f"CloudSaaS{idx}",
-                f"Hey Founder {idx}, saw CloudSaaS{idx}. SoftUGC generated 183.5M organic views without shoots. Worth a quick look?",
+                f"GlowApp{idx}",
+                f"Hey Founder {idx}, saw GlowApp{idx}. SoftUGC generated 183.5M organic views without shoots. Worth a quick look?",
             ),
         )
     conn.commit()
@@ -772,7 +777,7 @@ def test_last_mile_icp_guard_blocks_broken_copy_and_non_icp_on_step1_and_followu
             (camp["id"], 69102, "short_yc", "Sam", "SamAI", "AI", "", "", "YC S26"),
             (camp["id"], 69103, "shiller_guy", "Crypto Max", "ShillDAO", "Web3", "Web3 Shiller", "Web3 Shiller", VALID_B2B_STEP1),
             (camp["id"], 69104, "MatrixReach_bot", "MatrixReach Bot", "MatrixReach", "SaaS", "", "", VALID_B2B_STEP1),
-            (camp["id"], 69105, "real_saas_ceo", "Elena", "LinearFlow", "B2B SaaS", "Workflow SaaS for engineering teams", "B2B SaaS", VALID_B2B_STEP1),
+            (camp["id"], 69105, "real_saas_ceo", "Elena", "MindBloom", "Consumer Wellness", "Daily mindfulness and sleep iOS app", "Consumer Wellness", VALID_B2B_STEP1),
         ],
     )
     conn.commit()
@@ -858,7 +863,7 @@ def test_vacancy_campaign_allows_employer_hiring_ugc_creator_role(tmp_path):
     NOT a freelancer bio — must send cleanly while still blocking UGC creators in B2B campaigns."""
     import asyncio
     from app.outreach import run_campaign_batch
-    from app.telegram_gateway import FakeGateway
+    from tests.fake_gateway import FakeGateway
 
     conn = connect(tmp_path / "vac_icp.db")
     init_db(conn)

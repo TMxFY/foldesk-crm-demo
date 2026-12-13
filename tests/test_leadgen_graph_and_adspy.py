@@ -352,7 +352,7 @@ def test_ad_spy_pipeline_creates_valid_rows_compatible_with_gsheet(tmp_path):
     assert rx["founder_x"] == "https://x.com/vivid_founder"
     assert "x" in rx["contact_channels"]
 
-    from leadgen.tg_to_gsheet import admit_discovered_row
+    from leadgen.lead_helpers import admit_discovered_row
 
     admitted_tg = admit_discovered_row(r1)
     assert admitted_tg is not None

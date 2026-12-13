@@ -235,288 +235,24 @@ def test_replenish_llm_preflight_blocks_paid_treg_and_treg_apollo_disabled_by_co
     assert "LLM Pre-Flight STOP" in alerts[0]
 
 
-def test_apollo_real_per_person_pricing_and_waterfall_wall_clock_cap(tmp_path: Path) -> None:
+def test_apollo_real_per_person_pricing() -> None:
     from leadgen.treg_apollo_vein import (
         BULK_ENRICH_BATCH_SIZE,
         COST_BULK_ENRICH_BATCH_USD,
         COST_BULK_ENRICH_PER_PERSON_USD,
         DEFAULT_LIVE_RUN_SAFETY_CAP_USD,
     )
-    from leadgen.vps_autonomous_replenish import run_contact_waterfall_with_budget
 
     assert COST_BULK_ENRICH_PER_PERSON_USD == 0.026
     assert BULK_ENRICH_BATCH_SIZE == 10
     assert COST_BULK_ENRICH_BATCH_USD == 0.26
     assert DEFAULT_LIVE_RUN_SAFETY_CAP_USD == 0.50
 
-    seen_ids: list[str] = []
 
-    def slow_enrich(row: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        seen_ids.append(str(row["id"]))
-        time.sleep(0.05)
-        out = dict(row)
-        out["enriched"] = True
-        return out
-
-    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
-        conn.row_factory = sqlite3.Row
-        _setup_crm_db(conn)
-        rows = [{"id": f"r{i}", "company": f"Co{i}"} for i in range(4)]
-        out_rows, _state = run_contact_waterfall_with_budget(
-            conn,
-            rows,
-            enrich_fn=slow_enrich,
-            treg_balance_fn=lambda: 10.0,
-            monid_balance_fn=lambda: 8.0,
-            max_wall_clock_sec=0.02,
-        )
-
-    assert len(out_rows) == 4
-    assert len(seen_ids) < 4
-    assert out_rows[0].get("enriched") is True
-    assert "enriched" not in out_rows[-1]
-
-
-# ---------------------------------------------------------------------------
-# 3. Sub-1c Phone Bridge (blitzapi + quickenrich) below ICP 85
-# ---------------------------------------------------------------------------
-
-
-def test_sub_1c_phone_bridge_runs_below_icp_85_without_expensive_treg_phone() -> None:
-    from leadgen import contact_waterfall
-
-    called_eps: list[str] = []
-
-    def mock_treg(ep: str, **kw: Any) -> dict[str, Any]:
-        called_eps.append(ep)
-        if ep == "contactout.people.phone.available":
-            return {"status_code": 200, "profile": {"phone": False}}
-        if ep == "crawl4ai.people.phone.find":
-            return {}
-        if ep == "blitzapi.people.phone.find":
-            assert kw.get("method") == "POST"
-            assert kw.get("data", {}).get("person_linkedin_url") == "https://www.linkedin.com/in/nina-d2c"
-            return {}
-        if ep == "quickenrich.people.phone.find":
-            assert kw.get("query", {}).get("linkedin_url") == "https://www.linkedin.com/in/nina-d2c"
-            return {
-                "success": True,
-                "data": {
-                    "employee_phone": "+447911123456",
-                    "employee_phone_type": "mobile",
-                },
-            }
-        if ep == "hlrlookup.people.phone.validate":
-            return {"status": "valid", "line_type": "MOBILE"}
-        if ep in ("treg.people.phone.find", "contactout.people.contact.phone"):
-            raise AssertionError(f"Expensive endpoint {ep} MUST NOT run for ICP 78")
-        return {}
-
-    recorded: list[dict[str, Any]] = []
-    out = contact_waterfall.enrich_lead_contacts(
-        {
-            "id": "nina_78",
-            "company": "GlowHaus",
-            "project_url": "https://glowhaus.co.uk",
-            "founder_name": "Nina Patel",
-            "founder_linkedin": "https://www.linkedin.com/in/nina-d2c",
-            "work_email": "nina@glowhaus.co.uk",
-            "icp_score": 78,
-        },
-        http_get_fn=lambda *a, **kw: "",
-        treg_fn=mock_treg,
-        dm_finder_fn=lambda c, d: {},
-        tg_bridge_fn=lambda r: r,
-        cost_record_fn=lambda **kw: recorded.append(kw),
-    )
-
-    assert out["phone"] == "+447911123456"
-    assert "blitzapi.people.phone.find" in called_eps
-    assert "quickenrich.people.phone.find" in called_eps
-    assert "treg.people.phone.find" not in called_eps
-    assert any(ev["endpoint"] == "quickenrich.people.phone.find" and ev["cost_usd"] == 0.004834 for ev in recorded)
-
-
-# ---------------------------------------------------------------------------
-# 4. Backfill & Quarantine Rescue CLI (`backfill_email_to_messenger.py`)
-# ---------------------------------------------------------------------------
-
-
-def test_backfill_rescue_quarantine_and_phone_and_email_conversion(tmp_path: Path) -> None:
-    from leadgen.backfill_email_to_messenger import (
-        backfill_email_to_messenger,
-        backfill_phones_to_tg,
-        rescue_quarantined_leads,
-    )
-
-    # A) Quarantine rescue deduplicates & skips non-LLM errors
-    qfile = tmp_path / "quarantined_unqualified.jsonl"
-    out_file = tmp_path / "rescued.jsonl"
-    qrows = [
-        {
-            "company": "SkincareBrand",
-            "website": "https://skincarebrand.com",
-            "email": "ceo@skincarebrand.com",
-            "lead_source": "meta_ads",
-            "quarantine_reason": "llm_batch_error:HTTPError",
-            "qualified": False,
-        },
-        {
-            "company": "SkincareBrand",
-            "website": "https://skincarebrand.com",
-            "email": "ceo@skincarebrand.com",
-            "lead_source": "meta_ads",
-            "quarantine_reason": "llm_batch_error:HTTPError",
-            "qualified": False,
-        },
-        {
-            "company": "RandomAgency",
-            "lead_source": "tg_groups",
-            "quarantine_reason": "typesafe_drop",
-        },
-    ]
-    qfile.write_text("\n".join(json.dumps(r) for r in qrows) + "\n", encoding="utf-8")
-
-    seen_in_qualify: list[dict[str, Any]] = []
-
-    def fake_qualify(cands: list[dict[str, Any]], *, batch_size: int = 12, quarantine_out: Any = None) -> tuple[list[dict[str, Any]], int]:
-        seen_in_qualify.extend(cands)
-        return ([{**c, "qualified": True, "icp_score": 86} for c in cands], 0)
-
-    res_q = rescue_quarantined_leads(qfile, output_path=out_file, qualify_fn=fake_qualify)
-    assert res_q["ok"] is True
-    assert res_q["candidates"] == 1
-    assert res_q["rescued"] == 1
-    assert len(seen_in_qualify) == 1
-    assert "quarantine_reason" not in seen_in_qualify[0]
-    assert out_file.is_file() and len(out_file.read_text(encoding="utf-8").splitlines()) == 1
-
-    # B & C) phones_to_tg + email_to_messenger on real SQLite schema
-    db_path = tmp_path / "crm.db"
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
-        conn.row_factory = sqlite3.Row
-        _setup_crm_db(conn)
-        conn.execute(
-            """
-            INSERT INTO leads (name, company, phone, username, email, status, lead_source, created_at, updated_at)
-            VALUES ('Omar', 'ScentCo', '+971501234567', '', 'omar@scentco.ae', 'new', 'meta_ads', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO leads (name, company, company_domain, phone, username, email, manual_action_url, status, lead_source, created_at, updated_at)
-            VALUES ('Elena Cruz', 'VibeApp', 'vibeapp.io', '', '', 'elena@vibeapp.io', 'https://www.linkedin.com/in/elena-cruz', 'new', 'treg_apollo', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
-            """
-        )
-        # Duplicate phone lead sharing telegram_user_id=9001 verifies IntegrityError safety
-        conn.execute(
-            """
-            INSERT INTO leads (name, company, phone, username, email, status, lead_source, created_at, updated_at)
-            VALUES ('Omar Dup', 'ScentCo', '+971501234567', '', 'omar2@scentco.ae', 'new', 'meta_ads', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
-            """
-        )
-        conn.commit()
-
-        class _FakeUser:
-            def __init__(self, uid: int, phone: str, username: str) -> None:
-                self.id = uid
-                self.phone = phone
-                self.username = username
-
-        class _FakeImportRes:
-            def __init__(self, users: list[Any]) -> None:
-                self.users = users
-
-        async def fake_checker_client(req: Any) -> Any:
-            if hasattr(req, "contacts"):
-                users = []
-                for c in req.contacts:
-                    if "971501234567" in c.phone:
-                        users.append(_FakeUser(9001, "971501234567", "omar_scent"))
-                    elif "447700900123" in c.phone:
-                        users.append(_FakeUser(9002, "447700900123", "elena_vibe"))
-                return _FakeImportRes(users)
-            return None
-
-        # Dry-run first -> no DB mutation
-        dry_ph = backfill_phones_to_tg(conn, apply=False, tg_checker_client=fake_checker_client)
-        assert dry_ph["tg_matched"] == 2
-        assert conn.execute("SELECT username FROM leads WHERE id = 1").fetchone()[0] == ""
-
-        # Apply -> updates both leads' usernames without crashing on telegram_user_id unique index
-        app_ph = backfill_phones_to_tg(conn, apply=True, tg_checker_client=fake_checker_client)
-        assert app_ph["tg_matched"] == 2
-        row1 = conn.execute("SELECT username, telegram_user_id FROM leads WHERE id = 1").fetchone()
-        row3 = conn.execute("SELECT username, telegram_user_id FROM leads WHERE id = 3").fetchone()
-        assert row1[0] == "omar_scent"
-        assert row3[0] == "omar_scent"
-        assert sum(1 for r in (row1, row3) if r[1] == 9001) == 1
-
-        # Email-only lead -> landline rejected by 3-tuple HLR, blitzapi mobile accepted -> TG resolves @elena_vibe + uid=9002
-        def mock_treg_phone(ep: str, **kw: Any) -> tuple[int, dict[str, Any], float]:
-            if ep == "crawl4ai.people.phone.find":
-                return 200, {"phone": "+441134960000"}, 0.00095
-            if ep == "blitzapi.people.phone.find":
-                return 200, {"found": True, "phone": "+447700900123"}, 0.001
-            if ep == "hlrlookup.people.phone.validate":
-                tel = str((kw.get("data") or {}).get("telephone_number") or "")
-                if tel == "441134960000":
-                    return 200, {"status": "valid", "line_type": "LANDLINE"}, 0.0
-                return 200, {"status": "valid", "line_type": "MOBILE"}, 0.0
-            return 200, {}, 0.0
-
-        res_em = backfill_email_to_messenger(
-            conn,
-            apply=True,
-            allow_paid=True,
-            max_usd=0.05,
-            treg_fn=mock_treg_phone,
-            http_get_fn=lambda *a, **kw: "",
-            bridge_fn=lambda *a, **kw: {},
-            tg_checker_client=fake_checker_client,
-        )
-        assert res_em["paid_phone_hits"] == 1
-        assert res_em["tg_via_phone_hits"] == 1
-        assert round(res_em["spent_usd"], 6) == 0.00195
-        row2 = conn.execute("SELECT phone, username, telegram_user_id FROM leads WHERE id = 2").fetchone()
-        assert row2[0] == "+447700900123"
-        assert row2[1] == "elena_vibe"
-        assert row2[2] == 9002
-
-        # Stage A website scrape actually receives site_url: str and resolves TG handle at $0
-        conn.execute(
-            """
-            INSERT INTO leads (name, company, company_domain, phone, username, email, status, lead_source, created_at, updated_at)
-            VALUES ('Ann Site', 'AcmeIO', 'acme.invalid', '', '', 'ann@acme.invalid', 'new', 'meta_ads', '2026-12-01T00:00:00', '2026-12-01T00:00:00')
-            """
-        )
-        conn.commit()
-        fetched_urls: list[str] = []
-
-        def fake_site_get(url: str, **_kw: Any) -> str:
-            fetched_urls.append(url)
-            if "acme.invalid" in url:
-                return '<html><body>Contact: <a href="https://t.me/ann_acme">TG</a></body></html>'
-            return ""
-
-        res_stage_a = backfill_email_to_messenger(
-            conn,
-            apply=True,
-            allow_paid=False,
-            http_get_fn=fake_site_get,
-            bridge_fn=lambda *a, **kw: {},
-        )
-        assert any("acme.invalid" in u for u in fetched_urls)
-        assert res_stage_a["free_site_or_bridge_hits"] == 1
-        row4 = conn.execute("SELECT username FROM leads WHERE id = 4").fetchone()
-        assert row4[0] == "ann_acme"
-
-
-def test_real_rescue_tuple_and_legacy_llm_base_url_and_http200_error_envelopes(
+def test_kie_llm_base_url_and_http200_error_envelopes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from leadgen import followup_agent, ofm_and_groups, outreach_copy, relay_route, tg_llm_qualify, yc_ph_leads
-    from leadgen.backfill_email_to_messenger import rescue_quarantined_leads
+    from leadgen import followup_agent, outreach_copy, relay_route, tg_llm_qualify, yc_ph_leads
 
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("LLM_PROVIDER", "kie")
@@ -588,64 +324,6 @@ def test_real_rescue_tuple_and_legacy_llm_base_url_and_http200_error_envelopes(
             system_prompt="sys", user_items=[{"i": 0}], model="claude-sonnet-5", timeout=10
         )
     assert len(called_urls_auth) == 1 and called_urls_auth[0][0].startswith("https://api.kie.ai/")
-
-    called_urls_auth.clear()
-    passthrough = ofm_and_groups.refine_ofm_buyers_with_llm([{"name": "A", "ofm_tier": "agency_owner"}])
-    assert len(passthrough) == 1
-    assert len(called_urls_auth) == 1
-    assert called_urls_auth[0] == ("https://api.kie.ai/gemini-3-8-flash-openai/v1/chat/completions", "Bearer kie-secret-key")
-
-    # 3. Real tg_llm_qualify.qualify_loaded() 2-tuple unpacking inside rescue_quarantined_leads
-    monkeypatch.setenv("TYPESAFE_ENABLED", "0")
-    qfile = tmp_path / "q.jsonl"
-    out_file = tmp_path / "rescued_real.jsonl"
-    qfile.write_text(
-        json.dumps(
-            {
-                "id": "q1",
-                "name": "Alice Founder",
-                "company": "GlowApp",
-                "website": "https://glowapp.io",
-                "bio": "D2C skincare ecommerce brand running paid Meta video ads daily",
-                "email": "ceo@glowapp.io",
-                "lead_source": "meta_ads",
-                "quarantine_reason": "llm_batch_error:HTTPError",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(
-        "requests.post",
-        lambda url, **_kw: _MockResp(
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "content": json.dumps(
-                                [
-                                    {
-                                        "is_lead": True,
-                                        "category": "E-com / D2C",
-                                        "icp_score": 88,
-                                        "role": "founder",
-                                        "what_they_do": "Skincare D2C skincare ecommerce brand",
-                                        "project_url": "https://glowapp.io",
-                                    }
-                                ]
-                            )
-                        }
-                    }
-                ]
-            }
-        ),
-    )
-    res_real = rescue_quarantined_leads(qfile, output_path=out_file, qualify_fn=None)
-    assert res_real["ok"] is True
-    assert res_real["rescued"] == 1
-    written = [json.loads(ln) for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(written) == 1 and written[0]["company"] == "GlowApp"
 
 
 # ---------------------------------------------------------------------------
@@ -750,7 +428,7 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import http.client
-    from leadgen import followup_agent, job_monitor, ofm_and_groups, outreach_copy, relay_route, tg_llm_qualify, yc_ph_leads
+    from leadgen import followup_agent, outreach_copy, relay_route, tg_llm_qualify, yc_ph_leads
 
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("RELAYFAST_API_KEY", "rf-fallback-key")
@@ -786,7 +464,6 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
         tried: list[str] = []
         relay_route.reset(set(ladder), loaded=True)
         monkeypatch.setattr(relay_route, "chain", lambda preferred_model=None: list(ladder))
-        monkeypatch.setattr(ofm_and_groups, "_llm_model_chain", lambda: list(ladder))
         monkeypatch.setattr(tg_llm_qualify, "chain", lambda: list(ladder))
         monkeypatch.setattr(followup_agent, "chain", lambda: list(ladder))
         monkeypatch.setattr(yc_ph_leads, "chain", lambda: list(ladder))
@@ -799,18 +476,16 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
             if model == "m2":
                 raise urllib.error.HTTPError(url, 503, "Unavailable", {}, io.BytesIO(b"upstream overloaded"))
             if model == "m3":
-                if caller_kind in ("chat", "outreach_copy", "job_monitor"):
+                if caller_kind in ("chat", "outreach_copy"):
                     raise http.client.RemoteDisconnected("Remote end closed connection without response")
                 if caller_kind == "probe":
                     raise TimeoutError("model m3 timed out")
                 return _Resp({"choices": [{"message": {"content": "not json at all"}}]})
-            if caller_kind in ("chat", "job_monitor"):
+            if caller_kind == "chat":
                 return _Resp({"choices": [{"message": {"content": f"{caller_kind}-ok-m4"}}]})
             if caller_kind == "probe":
                 return _Resp({"choices": [{"message": {"content": "ok"}}]})
-            if caller_kind == "outreach_copy":
-                return _Resp({"choices": [{"message": {"content": json.dumps([{"i": 0, "pain": "p", "pitch": "SoftUGC 183.5M", "audience": "founders"}])}}]})
-            return _Resp({"choices": [{"message": {"content": json.dumps([{"index": 0, "is_buyer": True, "ofm_tier": "traffic_buyer", "icp_score": 93}])}}]})
+            return _Resp({"choices": [{"message": {"content": json.dumps([{"i": 0, "pain": "p", "pitch": "SoftUGC 183.5M", "audience": "founders"}])}}]})
 
         def fake_urlopen(req: Any, **_kw: Any) -> _Resp:
             body = json.loads(req.data.decode("utf-8"))
@@ -866,8 +541,6 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
 
         if caller_kind == "chat":
             assert relay_route.chat([{"role": "user", "content": "hi"}]) == "chat-ok-m4"
-        elif caller_kind == "job_monitor":
-            assert job_monitor.ask_llm("hi") == "job_monitor-ok-m4"
         elif caller_kind == "probe":
             ok, reason = relay_route.probe_llm_health()
             assert ok is True and reason == "ok:m4"
@@ -876,11 +549,6 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
                 system_prompt="sys", user_items=[{"i": 0}], model="m1", timeout=10
             )
             assert len(res) == 1 and res[0]["i"] == 0
-        elif caller_kind == "ofm":
-            res = ofm_and_groups.refine_ofm_buyers_with_llm(
-                [{"name": "Alice", "username": "alice_ofm", "ofm_tier": "agency_owner"}]
-            )
-            assert len(res) == 1 and res[0]["icp_score"] == 93
         elif caller_kind == "followup_agent":
             res = followup_agent._post_relay_json("sys", [{"i": 0, "name": "Acme"}])
             assert len(res) == 1 and res[0]["followup_1"] == "f1"
@@ -891,18 +559,12 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
             assert len(res) == 1 and res[0]["icp_score"] == 89
         return tried
 
-    for kind in ("chat", "job_monitor", "probe", "outreach_copy", "ofm", "followup_agent", "yc_ph_leads", "tg_llm_qualify"):
+    for kind in ("chat", "probe", "outreach_copy", "followup_agent", "yc_ph_leads", "tg_llm_qualify"):
         assert _run_sequence(kind) == ["m1", "m2", "m3", "m4"], f"{kind} did not walk full fallback chain"
 
     # Fail-fast on HTTP-200 OpenAI-style {"error": {"code": 402, "message": "Credits insufficient"}} across ALL callers
     openai_402 = {"error": {"code": 402, "message": "Credits insufficient : Please top up"}}
     calls_402: list[str] = []
-    opencode_called = False
-
-    def _boom_opencode(*_a: Any, **_kw: Any) -> str:
-        nonlocal opencode_called
-        opencode_called = True
-        raise AssertionError("_opencode_ask MUST NOT be called when RelayFast returns 402")
 
     def fake_urlopen_openai_402(req: Any, **_kw: Any) -> _Resp:
         calls_402.append(req.full_url)
@@ -916,11 +578,9 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
     monkeypatch.setattr(tg_llm_qualify.requests, "post", fake_req_openai_402)
     monkeypatch.setattr(followup_agent.requests, "post", fake_req_openai_402)
     monkeypatch.setattr(yc_ph_leads.requests, "post", fake_req_openai_402)
-    monkeypatch.setattr(job_monitor, "_opencode_ask", _boom_opencode)
 
     relay_route.reset(set(ladder), loaded=True)
     monkeypatch.setattr(relay_route, "chain", lambda preferred_model=None: list(ladder))
-    monkeypatch.setattr(ofm_and_groups, "_llm_model_chain", lambda: list(ladder))
     monkeypatch.setattr(tg_llm_qualify, "chain", lambda: list(ladder))
     monkeypatch.setattr(followup_agent, "chain", lambda: list(ladder))
     monkeypatch.setattr(yc_ph_leads, "chain", lambda: list(ladder))
@@ -931,7 +591,6 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
 
     for fn_call in (
         lambda: relay_route.chat([{"role": "user", "content": "hi"}]),
-        lambda: job_monitor.ask_llm("hi"),
         lambda: outreach_copy._post_chat_completions(system_prompt="sys", user_items=[{"i": 0}], model="m1", timeout=10),
         lambda: tg_llm_qualify.call_llm_retry([{"name": "Bob", "company": "Acme", "bio": "Founder"}]),
         lambda: yc_ph_leads.llm_chat([{"role": "user", "content": "hi"}]),
@@ -940,20 +599,12 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
         with pytest.raises(Exception):
             fn_call()
         assert len(calls_402) == 1, f"Caller did not fail fast in 1 call: {calls_402}"
-    assert opencode_called is False
-
-    calls_402.clear()
-    ofm_res = ofm_and_groups.refine_ofm_buyers_with_llm(
-        [{"name": "Alice", "ofm_tier": "agency_owner"}, *[{"name": f"B{i}", "ofm_tier": "agency_owner"} for i in range(14)]]
-    )
-    assert len(ofm_res) == 15 and len(calls_402) == 1
 
     calls_402.clear()
     assert followup_agent._post_relay_json("sys", [{"i": 0, "name": "Acme"}]) == []
     assert len(calls_402) == 1
 
     # Standard OpenAI string-code quota error (type=insufficient_quota, code=insufficient_user_quota)
-    # MUST fail fast in 1 call without opencode/kimi-k3 fallback
     openai_str_quota = {
         "error": {
             "message": "You exceeded your current quota, please check your plan and billing details.",
@@ -965,10 +616,6 @@ def test_all_llm_callers_walk_full_relayfast_fallback_and_fail_fast_on_402(
     calls_402.clear()
     ok_q, reason_q = relay_route.probe_llm_health()
     assert ok_q is False and reason_q.startswith("llm_quota_or_auth:402:") and len(calls_402) == 1
-    calls_402.clear()
-    with pytest.raises(relay_route.GatewayResponseError):
-        job_monitor.ask_llm("hi")
-    assert len(calls_402) == 1 and opencode_called is False
 
     # _ensure_catalog() retries after transient /models failure AND survives non-dict /models payload
     relay_route.reset(None, loaded=False)
@@ -1130,191 +777,4 @@ def test_audit_server_leadgen_readiness_detects_llm_quota_block_after_replenish(
         shutil.rmtree(state_dir, ignore_errors=True)
 
 
-def test_linkedin_jobs_and_vacancy_assisted_company_dedup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from app.mcp_server import call_mcp_tool_handler
-    from leadgen import linkedin_jobs as lj
-    from leadgen import vps_autonomous_replenish as repl
 
-    # 1. linkedin_jobs.collect deduplicates cards sharing company (whitespace/case) and backfills domain/links
-    calls = 0
-
-    def fake_call(_ep: str, *, method=None, data=None):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return {
-                "rows": [
-                    {
-                        "job_id": "dlr-1",
-                        "title": "UGC Creator",
-                        "company": "DLR Group",
-                        "location": "New York, NY",
-                        "url": "https://www.linkedin.com/jobs/view/9001",
-                    },
-                    {
-                        "job_id": "dlr-2",
-                        "title": "Performance Creative",
-                        "company": "  dlr   group ",
-                        "location": "Austin, TX",
-                        "url": "https://www.linkedin.com/jobs/view/9002",
-                        "email": "jobs@dlrgroup.com",
-                    },
-                ]
-            }
-        if calls == 2:
-            return {
-                "rows": [
-                    {
-                        "job_id": "dlr-3",
-                        "title": "Creative Strategist",
-                        "company": "DLR Group",
-                        "location": "Remote US",
-                        "url": "https://www.linkedin.com/jobs/view/9003",
-                    }
-                ]
-            }
-        return {"rows": []}
-
-    collected = lj.collect(call=fake_call)
-    assert len(collected) == 1
-    assert collected[0]["company"] == "DLR Group"
-    assert collected[0]["company_domain"] == "dlrgroup.com"
-    assert collected[0]["project_url"] == "https://dlrgroup.com"
-    assert "https://www.linkedin.com/jobs/view/9002" in collected[0]["links"]
-    assert "https://www.linkedin.com/jobs/view/9003" in collected[0]["links"]
-
-    # 2. DB ingestion deduplicates ASCII, Cyrillic, and MCP vacancy_assisted by real company,
-    #    while preserving separate anonymous freelance gigs (company="kwork")!
-    monkeypatch.setenv("DISABLE_BOT_ALERTS", "1")
-    with contextlib.closing(sqlite3.connect(str(tmp_path / "crm.db"))) as conn:
-        conn.row_factory = sqlite3.Row
-        _setup_crm_db(conn)
-        res1 = repl.ingest_v2_routed_leads(
-            conn,
-            [
-                {
-                    "name": "Linqia",
-                    "company": "Linqia",
-                    "segment": "vacancy_assisted",
-                    "language": "en",
-                    "source": "linkedin_jobs",
-                    "manual_action_url": "https://www.linkedin.com/jobs/view/7001",
-                    "manual_draft_text": "Hey Linqia team",
-                },
-                {
-                    "name": "Linqia",
-                    "company": "  linqia  ",
-                    "segment": "vacancy_assisted",
-                    "language": "en",
-                    "source": "linkedin_jobs",
-                    "manual_action_url": "https://www.linkedin.com/jobs/view/7002",
-                    "email": "talent@linqia.com",
-                    "company_domain": "linqia.com",
-                    "manual_draft_text": "Second card",
-                },
-                {
-                    "name": "HR",
-                    "company": "ООО Ромашка",
-                    "segment": "vacancy_assisted",
-                    "language": "ru",
-                    "source": "hh_ru",
-                    "manual_action_url": "https://hh.ru/vacancy/101",
-                    "manual_draft_text": "Привет",
-                },
-                {
-                    "name": "HR 2",
-                    "company": "ооо  ромашка",
-                    "segment": "vacancy_assisted",
-                    "language": "ru",
-                    "source": "hh_ru",
-                    "manual_action_url": "https://hh.ru/vacancy/102",
-                    "email": "hr@romashka.ru",
-                    "manual_draft_text": "Привет 2",
-                },
-                {
-                    "name": "Нужен монтажёр",
-                    "company": "kwork",
-                    "segment": "vacancy_assisted",
-                    "language": "ru",
-                    "source": "kwork",
-                    "manual_action_url": "https://kwork.ru/projects/111",
-                    "manual_draft_text": "Кворк 1",
-                },
-                {
-                    "name": "Нужен UGC креатор",
-                    "company": "kwork",
-                    "segment": "vacancy_assisted",
-                    "language": "ru",
-                    "source": "kwork",
-                    "manual_action_url": "https://kwork.ru/projects/222",
-                    "manual_draft_text": "Кворк 2",
-                },
-            ],
-            auto_push=False,
-        )
-        # 1 Linqia + 1 ООО Ромашка + 2 separate Kwork gigs = 4
-        assert res1["vacancy_assisted_ingested"] == 4
-        rows = conn.execute("SELECT id, company, email, company_domain, manual_action_url FROM leads ORDER BY id").fetchall()
-        assert len(rows) == 4
-        assert rows[0]["email"] == "talent@linqia.com"
-        assert rows[0]["company_domain"] == "linqia.com"
-        assert rows[1]["email"] == "hr@romashka.ru"
-
-        # 3. MCP ingest_discovered_leads also deduplicates vacancy_assisted by real company
-        #    without overwriting original manual_action_url / manual_draft_text or downgrading direct 'vacancy'
-        mcp_res = call_mcp_tool_handler(
-            conn,
-            "ingest_discovered_leads",
-            {
-                "leads": [
-                    {
-                        "name": "Linqia Growth",
-                        "company": "LINQIA",
-                        "segment": "vacancy_assisted",
-                        "language": "en",
-                        "source": "linkedin_jobs",
-                        "manual_action_url": "https://www.linkedin.com/jobs/view/7009",
-                        "manual_draft_text": "MCP dup",
-                    }
-                ]
-            },
-        )
-        assert mcp_res["created_leads"] == 0
-        assert conn.execute("SELECT COUNT(*) FROM leads").fetchone()[0] == 4
-        linqia_row = conn.execute(
-            "SELECT segment, manual_action_url, manual_draft_text FROM leads WHERE company = 'Linqia'"
-        ).fetchone()
-        assert linqia_row["segment"] == "vacancy_assisted"
-        assert linqia_row["manual_action_url"] == "https://www.linkedin.com/jobs/view/7001"
-        assert linqia_row["manual_draft_text"] == "Hey Linqia team"
-
-        # Existing direct 'vacancy' lead MUST NOT be downgraded to 'vacancy_assisted' by MCP duplicate
-        conn.execute(
-            """
-            INSERT INTO leads (name, company, username, segment, status, lead_source, created_at, updated_at)
-            VALUES ('Direct HR', 'DirectBrand', 'direct_hr_tg', 'vacancy', 'new', 'hh_ru', '2026-12-04T00:00:00', '2026-12-04T00:00:00')
-            """
-        )
-        conn.commit()
-        mcp_vac_res = call_mcp_tool_handler(
-            conn,
-            "ingest_discovered_leads",
-            {
-                "leads": [
-                    {
-                        "name": "DirectBrand Jobs",
-                        "company": "directbrand",
-                        "segment": "vacancy_assisted",
-                        "language": "en",
-                        "source": "linkedin_jobs",
-                        "manual_action_url": "https://www.linkedin.com/jobs/view/8001",
-                        "manual_draft_text": "Should not downgrade",
-                    }
-                ]
-            },
-        )
-        assert mcp_vac_res["created_leads"] == 0
-        direct_row = conn.execute("SELECT segment FROM leads WHERE company = 'DirectBrand'").fetchone()
-        assert direct_row["segment"] == "vacancy"

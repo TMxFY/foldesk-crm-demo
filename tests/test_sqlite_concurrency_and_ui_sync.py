@@ -17,7 +17,8 @@ from app.folders import list_folders
 from app.leads import create_lead
 from app.main import create_app, start_account_watch, stop_inbox_watches, sync_live_tg_read_receipts_once
 from app.outreach import create_campaign, is_within_outreach_schedule, list_campaigns
-from app.telegram_gateway import FakeGateway, listening_event
+from app.telegram_gateway import listening_event
+from tests.fake_gateway import FakeGateway
 
 
 def _seed_crm_state(conn, *, acc_phone: str = "+79991112233", sess: str = "sessions/test_acc"):

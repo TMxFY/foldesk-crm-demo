@@ -1,9 +1,4 @@
 from datetime import datetime, timedelta, timezone
-import os
-from pathlib import Path
-import socket
-import subprocess
-import sys
 
 from fastapi.testclient import TestClient
 
@@ -11,34 +6,6 @@ from app.db import connect, init_db
 from app.events import EVENT_TYPES, get_today_focus, list_lead_events, record_lead_event
 from app.inbox import apply_incoming
 from app.main import create_app
-
-ROOT = Path(__file__).resolve().parent.parent
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _resolve_playwright_runner() -> tuple[list[str], str]:
-    candidates = [ROOT / "e2e" / "node_modules"]
-    try:
-        common = subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"],
-            text=True,
-        ).strip()
-        if common:
-            candidates.append((ROOT / common).resolve().parent / "e2e" / "node_modules")
-    except Exception:
-        pass
-    existing = [p for p in candidates if p.is_dir()]
-    node_path = os.pathsep.join(str(p) for p in existing)
-    for nm in existing:
-        pw_bin = nm / ".bin" / "playwright"
-        if pw_bin.is_file():
-            return [str(pw_bin), "test"], node_path
-    return ["npx", "playwright", "test"], node_path
 
 
 def _iso(dt: datetime) -> str:
@@ -384,50 +351,70 @@ def test_focus_today_endpoint_filters_and_edge_cases(tmp_path):
     assert titles[-1] == "Событие #120"
 
 
-def test_demo_seed_focus_and_playwright_e2e(tmp_path):
-    client, _conn = _make_client(tmp_path)
+def test_focus_today_and_lead_card_events_api(tmp_path):
+    client, conn = _make_client(tmp_path)
+    now_dt = datetime.now(timezone.utc)
+    now_iso = _iso(now_dt)
+    stale_iso = _iso(now_dt - timedelta(days=5))
 
-    r_seed = client.post("/api/demo/seed")
-    assert r_seed.status_code == 200
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (
+                phone, session_path, status, health, provider,
+                telegram_user_id, telegram_username, telegram_name,
+                daily_limit, sent_today, created_at, updated_at
+            ) VALUES ('+79991110022', 'data/sessions/demo_b6.session', 'connected', 'active', 'telegram', 8101, 'b6_sender', 'B6 Sender', 30, 0, ?, ?)
+            """,
+            (now_iso, now_iso),
+        ).lastrowid
+    )
+    lead_id = int(
+        conn.execute(
+            """
+            INSERT INTO leads (
+                account_id, telegram_user_id, username, name, company, niche,
+                status, amount, segment, language, provider, created_at, updated_at
+            ) VALUES (?, 8201, 'b6_founder', 'Nina Focus', 'LumenSkin', 'D2C Skincare', 'talking', 3100, 'whale', 'en', 'telegram', ?, ?)
+            """,
+            (acc_id, stale_iso, stale_iso),
+        ).lastrowid
+    )
+    conn.execute(
+        """
+        INSERT INTO dialogs (
+            account_id, lead_id, peer_type, peer_id, username, title, provider,
+            is_group, unread_count, last_message_at, last_message_preview,
+            last_from_peer, created_at, updated_at
+        ) VALUES (?, ?, 'user', 8201, 'b6_founder', 'Nina Focus', 'telegram', 0, 1, ?, 'Sent examples?', 1, ?, ?)
+        """,
+        (acc_id, lead_id, stale_iso, stale_iso, stale_iso),
+    )
+    conn.execute(
+        """
+        INSERT INTO reminders (lead_id, due_at, text, done_at, created_at)
+        VALUES (?, ?, 'Follow up on Reels pricing', NULL, ?)
+        """,
+        (lead_id, _iso(now_dt - timedelta(hours=1)), now_iso),
+    )
+    record_lead_event(conn, lead_id, "created", "Лид создан", {"source": "meta_ads"}, created_at=stale_iso)
+    record_lead_event(conn, lead_id, "note_added", "Запросила 3 кейса", {}, created_at=now_iso)
+    conn.commit()
 
-    r_focus = client.get("/api/focus/today")
+    r_focus = client.get("/api/focus/today", params={"now": now_iso, "stale_days": 3})
     assert r_focus.status_code == 200
     focus = r_focus.json()
-    assert len(focus["waiting_reply"]) >= 3
-    assert len(focus["due_reminders"]) >= 2
-    assert len(focus["stale_leads"]) >= 2
+    assert len(focus["waiting_reply"]) == 1
+    assert len(focus["due_reminders"]) == 1
+    assert len(focus["stale_leads"]) == 1
 
     r_leads = client.get("/api/leads")
     assert r_leads.status_code == 200
     leads = r_leads.json()
-    assert len(leads) >= 8
+    assert len(leads) == 1
 
-    card_resp = client.get(f"/api/leads/{leads[0]['id']}/card")
+    card_resp = client.get(f"/api/leads/{lead_id}/card")
     assert card_resp.status_code == 200
     card = card_resp.json()
     assert isinstance(card.get("events"), list)
     assert len(card["events"]) >= 2
-
-    html_resp = client.get("/")
-    assert html_resp.status_code == 200
-    html = html_resp.text
-    assert 'id="side-card"' in html
-    assert 'id="lead-card"' in html
-    assert 'id="board"' in html
-    assert 'data-sheet-link="leads"' in html
-
-    pw_cmd, node_path = _resolve_playwright_runner()
-    env = dict(os.environ)
-    env["E2E_PORT"] = str(_free_port())
-    env.setdefault("E2E_PYTHON", sys.executable)
-    if node_path:
-        env["NODE_PATH"] = f"{node_path}{os.pathsep}{env['NODE_PATH']}" if env.get("NODE_PATH") else node_path
-    proc = subprocess.run(
-        [*pw_cmd, "f27-v4-block6-timeline-focus.spec.ts"],
-        cwd=str(ROOT / "e2e"),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert proc.returncode == 0, f"Playwright failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

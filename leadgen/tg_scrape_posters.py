@@ -31,18 +31,12 @@ try:
     from outreach_copy import dm_allowed
     from supply_side import is_platform_or_social_url, is_supply_side
     from tg_enrich_leads import is_spam_shill
-    from tg_to_gsheet import first_touch_for
+    from lead_helpers import first_touch_for
 except ImportError:
-    try:
-        from leadgen.outreach_copy import dm_allowed
-        from leadgen.supply_side import is_platform_or_social_url, is_supply_side
-        from leadgen.tg_enrich_leads import is_spam_shill
-        from leadgen.tg_to_gsheet import first_touch_for
-    except ImportError:
-        from scripts.outreach_copy import dm_allowed
-        from scripts.supply_side import is_platform_or_social_url, is_supply_side
-        from scripts.tg_enrich_leads import is_spam_shill
-        from scripts.tg_to_gsheet import first_touch_for
+    from leadgen.outreach_copy import dm_allowed
+    from leadgen.supply_side import is_platform_or_social_url, is_supply_side
+    from leadgen.tg_enrich_leads import is_spam_shill
+    from leadgen.lead_helpers import first_touch_for
 
 _DEFAULT_STATE_DIR = os.environ.get("LEADGEN_STATE_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "data", "leadgen_state"

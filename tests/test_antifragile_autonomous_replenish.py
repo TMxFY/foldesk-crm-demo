@@ -360,8 +360,8 @@ def test_defect3_autonomous_low_water_mark_replenish_quarantine_subtraction_and_
                     "roles": ["Founder"],
                     "company": f"CloudApp{idx}",
                     "website": f"https://cloudapp{idx}.io",
-                    "category": "SaaS / AI app",
-                    "their_angle": f"B2B subscription analytics platform #{idx}",
+                    "category": "Consumer App",
+                    "their_angle": f"Consumer habit & wellness mobile app #{idx}",
                 }
                 for idx in (1, 2, 3)
             ]
@@ -411,7 +411,7 @@ def test_defect3_autonomous_low_water_mark_replenish_quarantine_subtraction_and_
 
     res_with_tg = run_autonomous_replenish(conn, runner=runner_with_tg)
     assert res_with_tg["ok"] is True
-    assert res_with_tg["ingested_total"] >= 4
+    assert res_with_tg["ingested_total"] >= 3
     assert get_campaign(conn, camp_b2b["id"])["daily_limit"] == 140
 
     # Check tg_scrape_posters.py got ONLY non-quarantined groups (solofounders, shopifyeasy)
@@ -422,15 +422,6 @@ def test_defect3_autonomous_low_water_mark_replenish_quarantine_subtraction_and_
     assert groups_set == {"solofounders", "shopifyeasy"}
     assert "solofounderschat" not in groups_set
     assert "id1613398776" not in groups_set
-
-    # Check job_monitor.py received isolated TG_JOBS_SESSION and quarantined itconnectbelgrade removed
-    jm_calls = [(c, kw) for c, kw in calls_with_tg if any("job_monitor.py" in p for p in c)]
-    assert len(jm_calls) == 1
-    jm_env = jm_calls[0][1].get("env") or {}
-    assert Path(jm_env["TG_JOBS_SESSION"]).resolve() == isolated_session.resolve()
-    eff_cfg = json.loads(Path(jm_env["LEADGEN_CONFIG_PATH"]).read_text(encoding="utf-8"))
-    assert "itconnectbelgrade" not in eff_cfg["vacancies"]["extra_chats"]
-    assert "ai_jobs_clean" in eff_cfg["vacancies"]["extra_chats"]
 
     # Check Rule 5 preview ran cleanly and cloud_persistence_dirty_at was updated
     assert res_with_tg["rule5_previews"]["Whales EN — TG"]["ok"] is True

@@ -224,7 +224,7 @@ def test_enroll_from_crm_leads_propagates_niche_into_audience_placeholder(tmp_pa
         account_id=acc_id,
         username="saas_founder",
         name="Alex",
-        niche="B2B SaaS",
+        niche="Mobile Productivity App",
     )
     l_ecom = create_lead(
         conn,
@@ -236,9 +236,18 @@ def test_enroll_from_crm_leads_propagates_niche_into_audience_placeholder(tmp_pa
     app = create_app(conn=conn, gateway=None)
 
     with TestClient(app) as client:
-        # Check UI exposes {audience} variable chip
-        html = client.get("/").text
-        assert 'data-insert-var="{audience}"' in html
+        # Check React UI serves cleanly and exposes {audience} token in OutreachModalsV7
+        assert client.get("/").status_code == 200
+        from pathlib import Path
+
+        modal_src = (
+            Path(__file__).resolve().parents[1]
+            / "frontend"
+            / "src"
+            / "components"
+            / "OutreachModalsV7.tsx"
+        ).read_text(encoding="utf-8")
+        assert "{audience}" in modal_src
 
         camp_resp = client.post(
             "/api/campaigns",
@@ -301,7 +310,7 @@ def test_csv_column_mapping_and_mcp_ingest_preserve_explicit_audience_override(t
         imp = client.post(
             f"/api/campaigns/{cid}/csv",
             json={
-                "csv_text": "handle,brand,who_buys\n@mapped_lead,SaaS Tool,listeners\n",
+                "csv_text": "handle,brand,who_buys\n@mapped_lead,GlowSound App,listeners\n",
                 "column_mapping": {"username": "handle", "company": "brand", "audience": "who_buys"},
             },
         )
@@ -317,8 +326,8 @@ def test_csv_column_mapping_and_mcp_ingest_preserve_explicit_audience_override(t
                 "leads": [
                     {
                         "username": "mcp_lead",
-                        "company": "SaaS Cloud",
-                        "category": "SaaS",
+                        "company": "PlaySphere App",
+                        "category": "Consumer App",
                         "audience": "players",
                     }
                 ],

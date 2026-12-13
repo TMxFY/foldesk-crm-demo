@@ -29,7 +29,6 @@ from app.outreach import (
     update_campaign,
 )
 from leadgen.crm_mcp_push import push_leads_via_mcp
-from leadgen.job_reply import build_default_followups, build_vacancy_mcp_lead
 from leadgen.outreach_copy import (
     REVSHARE_OFFER_TEXT,
     SOFTUGC_PITCH_TEXT,
@@ -42,9 +41,7 @@ STREAM_C_CORE_APP_FILES = (
     "app/main.py",
     "app/db.py",
     "app/cloud_persistence.py",
-    "app/airtable_sync.py",
     "app/crm_auth.py",
-    "app/whatsapp_gateway.py",
     "app/mcp_server.py",
 )
 
@@ -330,7 +327,7 @@ def test_prod_shape_replay_all_three_archetypes_under_production_runtime_flags(
     init_db(conn)
     now = utc_now()
 
-    # Mix dead-but-connected accounts (21, 28) with healthy TG (31) and healthy WhatsApp (32)
+    # Mix dead-but-connected accounts (21, 28) with healthy TG (31)
     conn.executemany(
         """
         INSERT INTO accounts (
@@ -343,22 +340,20 @@ def test_prod_shape_replay_all_three_archetypes_under_production_runtime_flags(
             (21, "+998901000021", "data/sessions/dead21.session", "unauthorized", "telegram", 1021, "dead_21", "Dead 21", now, now),
             (28, "+998901000028", "data/sessions/dead28.session", "banned", "telegram", 1028, "dead_28", "Dead 28", now, now),
             (31, "+998901000031", "data/sessions/live31.session", "active", "telegram", 1031, "vlad_live", "Vlad SoftUGC", now, now),
-            (32, "+491510000032", "data/sessions/wa32.session", "active", "whatsapp", 491510000032, "wa_live", "WA Live", now, now),
-            (36, "+998901000036", "data/sessions/vac36.session", "active", "telegram", 1036, "vac_dedicated", "Dedicated Vac", now, now),
         ],
     )
     conn.commit()
 
-    # Archetype 1: B2B SoftUGC (canonical 3-step sequence)
+    # Archetype 1: Consumer SoftUGC (canonical 3-step sequence)
     b2b_step1 = first_touch(
-        "PulseNote AI",
-        "AI meeting copilot for B2B SaaS teams",
-        category="SaaS",
-        site="https://pulsenote.ai",
+        "GlowSkin Care",
+        "D2C skincare e-commerce brand scaling TikTok UGC",
+        category="Skincare",
+        site="https://glowskin.shop",
     )
     b2b_camp = create_campaign(
         conn,
-        name="SoftUGC — Auto Leadgen B2B",
+        name="SoftUGC — Auto Leadgen",
         account_ids=[21, 28, 31],
         status="running",
         steps=[
@@ -373,97 +368,20 @@ def test_prod_shape_replay_all_three_archetypes_under_production_runtime_flags(
         INSERT INTO campaign_recipients (
             campaign_id, telegram_user_id, username, name, company, category, their_angle,
             step1_text, current_step, status, created_at, updated_at
-        ) VALUES (?, 880001, 'pulsenote_ceo', 'Alex Founder', 'PulseNote AI', 'SaaS',
-                  'AI meeting copilot for B2B SaaS teams', ?, 0, 'pending', ?, ?)
+        ) VALUES (?, 880001, 'glowskin_ceo', 'Alex Founder', 'GlowSkin Care', 'Skincare',
+                  'D2C skincare e-commerce brand scaling TikTok UGC', ?, 0, 'pending', ?, ?)
         """,
         (b2b_cid, b2b_step1, now, now),
     )
     conn.commit()
 
-    # Archetype 2: TG Вакансии via canonical MCP push
-    vacancy = {
-        "role": "AI-креатор Reels/Shorts",
-        "why": "Производство вертикальных AI UGC роликов под ключ",
-        "pay": "от 80 000 руб./мес.",
-        "contact": "@vacancy_hr_lead",
-        "layer": "AI-контент",
-        "mode": "отдать своим",
-        "src": "AI Вакансии",
-        "url": "https://t.me/ai_jobs_channel/404",
-    }
-    f1, f2 = build_default_followups(vacancy)
-    vac_step1 = (
-        "Добрый день! По вакансии AI-креатора Reels/Shorts.\n\n"
-        "Собираем AI UGC ролики под ключ (SoftUGC, 183.5 млн просмотров за 90 дней). "
-        "Какой объём роликов в месяц планируете?"
-    )
-    vac_mcp_item = build_vacancy_mcp_lead(
-        vacancy,
-        {"text": vac_step1, "followup_1": f1, "followup_2": f2},
-        touch_mode="direct",
-    )
-    assert vac_mcp_item is not None
-    vac_push = push_leads_via_mcp(
-        [vac_mcp_item],
-        enroll_in_campaign=True,
-        campaign_name="TG Вакансии",
-        conn=conn,
-    )
-    assert vac_push["ok"] is True
-    vac_cid = int(vac_push["campaign_id"])
-    # Dedicated vacancy account #36 (isolated from B2B account #31; dead #21/#28 still skipped)
-    update_campaign(conn, vac_cid, status="running", account_id=36, account_ids=[36])
-
-    # Archetype 3: WhatsApp 14-digit international number (+86 138 0013 8000 1 -> 14 digits)
-    wa_camp = create_campaign(
-        conn,
-        name="WhatsApp Intl B2B",
-        account_id=32,
-        account_ids=[32],
-        status="running",
-        steps=[
-            {
-                "step_order": 1,
-                "delay_hours": 0,
-                "template_text": "Hey {name}, we run SoftUGC for international e-com brands. Open to 3 demo reels?",
-            },
-            {
-                "step_order": 2,
-                "delay_hours": 24,
-                "template_text": "Following up on the 3 SoftUGC demo reels for {company} — want me to send them over?",
-            },
-        ],
-    )
-    wa_cid = int(wa_camp["id"])
-    wa_lead_id = int(
-        conn.execute(
-            """
-            INSERT INTO leads (
-                account_id, telegram_user_id, phone, name, company, provider, status, created_at, updated_at
-            ) VALUES (32, 86138001380001, '+86 (138) 0013-8000-1', 'Chen Wei', 'ShenzhenTech', 'whatsapp', 'new', ?, ?)
-            """,
-            (now, now),
-        ).lastrowid
-    )
-    conn.execute(
-        """
-        INSERT INTO campaign_recipients (
-            campaign_id, lead_id, phone, telegram_user_id, name, company, current_step, status, created_at, updated_at
-        ) VALUES (?, ?, '+86 (138) 0013-8000-1', 86138001380001, 'Chen Wei', 'ShenzhenTech', 0, 'pending', ?, ?)
-        """,
-        (wa_cid, wa_lead_id, now, now),
-    )
-    conn.commit()
-
     tg_sent: list[tuple[str, object, str]] = []
-    wa_sent: list[tuple[str, object, str]] = []
 
     class _ProdReplayTgGateway:
         async def search_dialogs(self, session_path: str, query: str, limit: int = 1):
             assert "dead" not in str(session_path), f"Dead session touched in search_dialogs: {session_path}"
             uname = str(query).lstrip("@")
-            uid = 880001 if uname == "pulsenote_ceo" else 880002
-            return [{"telegram_user_id": uid, "username": uname}]
+            return [{"telegram_user_id": 880001, "username": uname}]
 
         async def session_health(self, session_path: str):
             assert "dead" not in str(session_path)
@@ -478,79 +396,36 @@ def test_prod_shape_replay_all_three_archetypes_under_production_runtime_flags(
         async def close_all(self):
             return None
 
-    class _ProdReplayWaGateway:
-        async def send_message(self, session_path: str, peer_target, text: str, reply_to=None, image_path=None):
-            assert "creatoros" not in text.lower(), f"Sacred Rule 1 violated in outgoing WA text: {text}"
-            wa_sent.append((str(session_path), peer_target, text))
-            return {"telegram_message_id": 9700 + len(wa_sent), "sent_at": now}
-
     tg_gw = _ProdReplayTgGateway()
-    wa_gw = _ProdReplayWaGateway()
     app = create_app(conn=conn, gateway=tg_gw)
-    app.state.wa_gateway = wa_gw
 
     try:
         with TestClient(app) as client:
             pre_health = client.get("/api/health?deep=1").json()
-            assert pre_health["running_campaigns"] == 3
-            assert pre_health["pending_step1_total"] == 3
+            assert pre_health["running_campaigns"] == 1
+            assert pre_health["pending_step1_total"] == 1
 
             tick_out = asyncio.run(
                 run_autopilot_tick(
                     conn,
                     gateway=tg_gw,
-                    wa_gateway=wa_gw,
                     force=True,
                     jitter_range=None,
                     max_send_per_campaign=1,
                 )
             )
-            assert tick_out["sent"] == 3
+            assert tick_out["sent"] == 1
 
             post_health = client.get("/api/health?deep=1").json()
-            assert post_health["running_campaigns"] == 3
+            assert post_health["running_campaigns"] == 1
             assert post_health["pending_step1_total"] == 0
 
-        # Verify all 3 archetypes dispatched cleanly through live healthy isolated accounts
-        assert len(tg_sent) == 2
-        assert {s[0] for s in tg_sent} == {
-            "data/sessions/live31.session",
-            "data/sessions/vac36.session",
-        }
+        # Verify TG SoftUGC archetype dispatched cleanly through healthy live31 session
+        assert len(tg_sent) == 1
+        assert {s[0] for s in tg_sent} == {"data/sessions/live31.session"}
         b2b_texts = [s[2] for s in tg_sent if "PulseNote" in s[2] or SOFTUGC_PITCH_TEXT in s[2]]
         assert len(b2b_texts) == 1
         assert b2b_texts[0].endswith(REVSHARE_OFFER_TEXT)
-        vac_texts = [s[2] for s in tg_sent if "AI-креатора Reels/Shorts" in s[2]]
-        assert vac_texts == [vac_step1]
-
-        assert len(wa_sent) == 1
-        assert wa_sent[0][0] == "data/sessions/wa32.session"
-        assert str(wa_sent[0][1]) == "86138001380001"
-        assert "SoftUGC" in wa_sent[0][2]
-
-        # Incoming reply on 14-digit WhatsApp number resolves full 14-digit peer_id and stops outreach
-        opened_wa = open_dialog_by_lead(conn, wa_lead_id, 32)
-        inc_wa = apply_incoming(
-            conn,
-            32,
-            {
-                "telegram_user_id": 86138001380001,
-                "telegram_message_id": 9801,
-                "name": "Chen Wei",
-                "phone": "+86138001380001",
-                "provider": "whatsapp",
-                "text": "Sure, send over the 3 demo reels!",
-                "direction": "in",
-            },
-        )
-        assert int(inc_wa["lead_id"]) == wa_lead_id
-        assert int(inc_wa["telegram_user_id"]) == 86138001380001
-        stopped = stop_outreach_on_reply(conn, account_id=32, phone="+86138001380001", notify=False)
-        assert stopped >= 0
-        wa_rec_status = conn.execute(
-            "SELECT status FROM campaign_recipients WHERE campaign_id = ?", (wa_cid,)
-        ).fetchone()["status"]
-        assert wa_rec_status == "replied"
     finally:
         conn.close()
 

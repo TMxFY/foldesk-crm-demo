@@ -11,7 +11,7 @@ from app.digest import EMPTY_TEXT, send_morning_digest
 from app.leads import create_lead
 from app.main import create_app
 from app.reminders import complete_reminder, create_reminder
-from app.telegram_gateway import FakeGateway
+from tests.fake_gateway import FakeGateway
 import urllib.error
 import urllib.request
 
