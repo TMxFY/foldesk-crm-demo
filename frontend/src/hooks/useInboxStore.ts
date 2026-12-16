@@ -682,7 +682,9 @@ export function useInboxStore() {
     let active = true;
     const bootNow = window.__CRM_BRIDGE__?.getBootData?.();
     const pending: Array<Promise<unknown>> = [];
-    if (!bootNow?.accounts?.length) {
+    if (bootNow?.accounts?.length) {
+      setAccounts(bootNow.accounts);
+    } else {
       pending.push(
         fetchAccountsApi()
           .then((rows) => {
@@ -691,7 +693,9 @@ export function useInboxStore() {
           .catch(() => {}),
       );
     }
-    if (!bootNow?.stages?.length) {
+    if (bootNow?.stages?.length) {
+      setStages(bootNow.stages);
+    } else {
       pending.push(
         fetchStagesApi()
           .then((rows) => {
