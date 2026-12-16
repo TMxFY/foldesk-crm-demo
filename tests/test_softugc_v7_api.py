@@ -1345,3 +1345,55 @@ def test_login_html_uses_dynamic_asset_version_cache_buster(v7_client):
     assert "20261124waveb" not in html
     assert "20261122acc2" not in html
     assert f'/static/app.css?v={expected_v}' in html
+
+
+def test_multipart_document_upload_preserves_docx_cyrillic_filename_and_rfc2231(v7_client):
+    from app.main import _parse_multipart_payload
+
+    client, _, gw, media_dir = v7_client
+    docx_bytes = b"PK\x03\x04fake-docx-payload"
+    r_doc = client.post(
+        "/api/dialogs/201/media/upload",
+        files={
+            "file": (
+                "Презентация SoftUGC.docx",
+                docx_bytes,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        data={"media_type": "document", "caption": "КП по формату"},
+    )
+    assert r_doc.status_code == 200, r_doc.text
+    doc_msg = r_doc.json()
+    assert doc_msg["media_type"] == "document"
+    assert doc_msg["media_url"].endswith(".docx")
+    assert doc_msg["media_filename"] == "Презентация SoftUGC.docx"
+    assert (media_dir / Path(doc_msg["media_url"]).name).read_bytes() == docx_bytes
+    assert gw.sent[-1]["filename"] == "Презентация SoftUGC.docx"
+
+    # Direct fallback parser handles both raw UTF-8 and RFC 2231 filename*
+    boundary = "----TestBoundary77"
+    body_utf8 = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="media_type"\r\n\r\ndocument\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="Презентация SoftUGC.docx"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n"
+        "DOCX\r\n"
+        f"--{boundary}--\r\n"
+    ).encode("utf-8")
+    fields_u, files_u = _parse_multipart_payload(f"multipart/form-data; boundary={boundary}", body_utf8)
+    assert fields_u["media_type"] == "document"
+    assert files_u["file"][0] == "Презентация SoftUGC.docx"
+    assert files_u["file"][2] == b"DOCX"
+
+    body_2231 = (
+        f"--{boundary}\r\n"
+        "Content-Disposition: form-data; name=\"file\"; filename*=UTF-8''%D0%9F%D1%80%D0%B5%D0%B7%D0%B5%D0%BD%D1%82%D0%B0%D1%86%D0%B8%D1%8F%20SoftUGC.docx\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n"
+        "DOCX2231\r\n"
+        f"--{boundary}--\r\n"
+    ).encode("utf-8")
+    _fields_r, files_r = _parse_multipart_payload(f"multipart/form-data; boundary={boundary}", body_2231)
+    assert files_r["file"][0] == "Презентация SoftUGC.docx"
+    assert files_r["file"][2] == b"DOCX2231"

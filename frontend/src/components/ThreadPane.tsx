@@ -1122,51 +1122,63 @@ export function ThreadPane({
     mediaType: string,
     durationSec?: number,
   ): Promise<boolean> => {
-    if (!selectedDialog?.id) return false;
-    if (onSendMediaMultipart) {
-      const fd = new FormData();
-      fd.append("file", fileOrBlob, filename);
-      fd.append("media_type", mediaType);
-      fd.append("filename", filename);
-      fd.append("mime_type", mimeType);
-      if (composerText.trim()) fd.append("caption", composerText.trim());
-      if (durationSec != null) fd.append("duration", String(durationSec));
-      if (replyToMessage) {
-        const rid = replyToMessage.telegram_message_id || replyToMessage.id;
-        if (rid) fd.append("reply_to_msg_id", String(rid));
+    if (!selectedDialog?.id || sending) return false;
+    setSending(true);
+    flashToast(`Отправляем ${filename}...`);
+    try {
+      if (onSendMediaMultipart) {
+        const fd = new FormData();
+        fd.append("file", fileOrBlob, filename);
+        fd.append("media_type", mediaType);
+        fd.append("filename", filename);
+        fd.append("mime_type", mimeType);
+        if (composerText.trim()) fd.append("caption", composerText.trim());
+        if (durationSec != null) fd.append("duration", String(durationSec));
+        if (replyToMessage) {
+          const rid = replyToMessage.telegram_message_id || replyToMessage.id;
+          if (rid) fd.append("reply_to_msg_id", String(rid));
+        }
+        const ok = await onSendMediaMultipart(fd, {
+          media_type: mediaType,
+          filename,
+          duration: durationSec,
+        });
+        if (ok) setComposerText("");
+        return ok;
       }
-      const ok = await onSendMediaMultipart(fd, {
+
+      const b64 = await fileToBase64(fileOrBlob);
+      const ok = await onSendMedia({
         media_type: mediaType,
         filename,
-        duration: durationSec,
+        mime_type: mimeType,
+        data_base64: b64,
+        caption: composerText.trim(),
+        ...(durationSec != null ? { duration: durationSec } : {}),
       });
       if (ok) setComposerText("");
       return ok;
+    } finally {
+      setSending(false);
     }
-
-    const b64 = await fileToBase64(fileOrBlob);
-    const ok = await onSendMedia({
-      media_type: mediaType,
-      filename,
-      mime_type: mimeType,
-      data_base64: b64,
-      caption: composerText.trim(),
-      ...(durationSec != null ? { duration: durationSec } : {}),
-    });
-    if (ok) setComposerText("");
-    return ok;
   };
 
   const uploadFile = async (file: File) => {
     if (!file) return;
     const mime = file.type || "application/octet-stream";
-    const mediaType = mime.startsWith("image/")
-      ? "photo"
-      : mime.startsWith("audio/")
-        ? "voice"
-        : mime.startsWith("video/")
-          ? "video"
-          : "document";
+    const ext = (file.name || "").split(".").pop()?.toLowerCase() || "";
+    const isGenericOrEmptyMime = !file.type || file.type === "application/octet-stream";
+    const mediaType =
+      mime === "image/svg+xml" || ext === "svg"
+        ? "document"
+        : mime.startsWith("image/")
+          ? "photo"
+          : mime.startsWith("audio/")
+            ? "voice"
+            : mime.startsWith("video/") ||
+                (isGenericOrEmptyMime && ["mp4", "mov", "m4v", "webm", "mkv", "avi"].includes(ext))
+              ? "video"
+              : "document";
     await uploadBlobOrFile(file, file.name || "attachment", mime, mediaType);
   };
 
@@ -2881,6 +2893,7 @@ export function ThreadPane({
                           className="comp-btn"
                           title="Прикрепить файл или переключить режим заметки"
                           aria-label="Прикрепить"
+                          disabled={sending || sendingSnooze}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             setMacroMenuOpen(false);
@@ -3572,7 +3585,14 @@ export function ThreadPane({
         }}
         onSendBlob={async (blob, mimeType, durationSec) => {
           const ext = mimeType.includes("mp4") ? "mp4" : "webm";
-          await uploadBlobOrFile(blob, `video-note-${Date.now()}.${ext}`, mimeType, "video_note", durationSec);
+          const ok = await uploadBlobOrFile(
+            blob,
+            `video-note-${Date.now()}.${ext}`,
+            mimeType,
+            "video_note",
+            durationSec,
+          );
+          if (!ok) return;
           setVnoteRecOpen(false);
           onSendTyping?.("cancel");
           flashToast("Видеокружок отправлен");

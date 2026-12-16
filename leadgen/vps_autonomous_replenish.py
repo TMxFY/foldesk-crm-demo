@@ -3553,7 +3553,39 @@ def _insert_direct_segment_lead(
             raw_s1 = str(row.get("step1_text") or row.get("first_touch") or "").strip()
             raw_s2 = str(row.get("step2_text") or row.get("followup_1") or "").strip()
             raw_s3 = str(row.get("step3_text") or row.get("followup_2") or "").strip()
-            if eff_camp_lang in ("ru", "en", "ar"):
+            if eff_copy_prof in ("softugc_v3", "softugc_v3_ru"):
+                from leadgen.softugc_v3_copy import (
+                    _is_ru_intl_lead,
+                    has_v3_legacy_or_tag_violation,
+                    validate_v3_step1,
+                )
+
+                v3_lang = "ru" if eff_copy_prof == "softugc_v3_ru" else "en"
+                allow_t1 = (v3_lang == "en") or _is_ru_intl_lead(dict(row))
+                step1 = (
+                    raw_s1
+                    if (raw_s1 and validate_v3_step1(raw_s1, lang=v3_lang, allow_tier1=allow_t1)[0])
+                    else seq.step1_text
+                )
+                step2 = (
+                    raw_s2
+                    if (
+                        raw_s2
+                        and not has_v3_legacy_or_tag_violation(raw_s2, step_order=2)[0]
+                        and check_copy_language(raw_s2, v3_lang)[0]
+                    )
+                    else seq.step2_text
+                )
+                step3 = (
+                    raw_s3
+                    if (
+                        raw_s3
+                        and not has_v3_legacy_or_tag_violation(raw_s3, step_order=3)[0]
+                        and check_copy_language(raw_s3, v3_lang)[0]
+                    )
+                    else seq.step3_text
+                )
+            elif eff_camp_lang in ("ru", "en", "ar"):
                 step1 = raw_s1 if (raw_s1 and check_copy_language(raw_s1, eff_camp_lang)[0]) else seq.step1_text
                 step2 = raw_s2 if (raw_s2 and check_copy_language(raw_s2, eff_camp_lang)[0]) else seq.step2_text
                 step3 = raw_s3 if (raw_s3 and check_copy_language(raw_s3, eff_camp_lang)[0]) else seq.step3_text

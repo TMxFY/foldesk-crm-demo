@@ -4891,12 +4891,17 @@ async def send_dialog_media(
         else:
             clean_mtype = "document"
 
-    safe_orig_name = Path(filename or "file").name
+    safe_orig_name = Path(str(filename or "file").replace("\\", "/")).name or "file"
     ext = Path(safe_orig_name).suffix.lower()
+    if clean_mime.lower() == "image/svg+xml" or ext == ".svg":
+        clean_mtype = "document"
     allowed_exts = {
-        ".jpg", ".jpeg", ".png", ".webp", ".gif",
-        ".ogg", ".mp3", ".wav", ".mp4", ".webm", ".mov",
-        ".pdf", ".txt", ".csv", ".zip", ".bin",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".svg",
+        ".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac",
+        ".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi",
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rtf",
+        ".odt", ".ods", ".odp", ".txt", ".csv", ".json", ".xml", ".md",
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".bin",
     }
     if not ext or ext not in allowed_exts:
         if clean_mtype == "voice":
@@ -5011,15 +5016,17 @@ async def send_dialog_media(
             "reply_to": reply_to,
             "duration": clean_duration,
         }
-        if clean_schedule is not None:
-            try:
-                sig_params = inspect.signature(gateway.send_media_message).parameters
-                if "schedule_date" in sig_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                ):
-                    media_kwargs["schedule_date"] = clean_schedule
-            except Exception as exc:
-                logger.debug("send_media_message signature inspect skipped: %s", exc)
+        try:
+            sig_params = inspect.signature(gateway.send_media_message).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            )
+            if clean_schedule is not None and ("schedule_date" in sig_params or has_var_kw):
+                media_kwargs["schedule_date"] = clean_schedule
+            if safe_orig_name and ("filename" in sig_params or has_var_kw):
+                media_kwargs["filename"] = safe_orig_name
+        except Exception as exc:
+            logger.debug("send_media_message signature inspect skipped: %s", exc)
         try:
             sent = await gateway.send_media_message(
                 account["session_path"],
@@ -5034,13 +5041,25 @@ async def send_dialog_media(
                 and peer_target != f"@{uname}"
                 and "could not find the input entity" in str(exc).casefold()
             ):
-                sent = await gateway.send_media_message(
-                    account["session_path"],
-                    f"@{uname}",
-                    str(dest_path),
-                    **media_kwargs,
-                )
+                try:
+                    sent = await gateway.send_media_message(
+                        account["session_path"],
+                        f"@{uname}",
+                        str(dest_path),
+                        **media_kwargs,
+                    )
+                except Exception:
+                    dest_path.unlink(missing_ok=True)
+                    raise
             else:
+                logger.warning(
+                    "send_dialog_media failed dialog=%s file=%s mtype=%s: %s",
+                    dialog_id,
+                    safe_orig_name,
+                    clean_mtype,
+                    exc,
+                )
+                dest_path.unlink(missing_ok=True)
                 raise
 
     if not isinstance(sent, dict) or sent.get("telegram_message_id") is None:

@@ -2182,9 +2182,29 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
     )
     skip_v2_revshare = bool(
         primary_v2_meta["copy_profile"]
-        in ("whale_mass", "whale_mass_ru", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
+        in (
+            "whale_mass",
+            "whale_mass_ru",
+            "gcc_mena_ar",
+            "gcc_mena_en",
+            "vacancy_ru",
+            "vacancy_en",
+            "ru_expert",
+            "softugc_v3",
+            "softugc_v3_ru",
+        )
         or str((camp_dict or {}).get("copy_profile") or "")
-        in ("whale_mass", "whale_mass_ru", "gcc_mena_ar", "gcc_mena_en", "vacancy_ru", "vacancy_en", "ru_expert")
+        in (
+            "whale_mass",
+            "whale_mass_ru",
+            "gcc_mena_ar",
+            "gcc_mena_en",
+            "vacancy_ru",
+            "vacancy_en",
+            "ru_expert",
+            "softugc_v3",
+            "softugc_v3_ru",
+        )
     )
     if not is_primary_vacancy:
         raw_leads = _auto_enrich_b2b_items_with_sonnet(
@@ -3125,44 +3145,91 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                     showcase_url=showcase_url,
                 )
                 raw_s1_str = str(raw_s1 or "").strip()
-                whale_legacy_offer_re = re.compile(r"\b(?:rev[\s\-]?share|cpa|creatoros)\b", re.I)
-                whale_revshare_leak = (
-                    resolved_profile in ("whale_mass", "whale_mass_ru")
-                    and bool(raw_s1_str)
-                    and bool(whale_legacy_offer_re.search(raw_s1_str))
-                )
-                if raw_s1 is not None and raw_s1_str and not whale_revshare_leak:
-                    step1_text, error_reason = _clean_step1_text(raw_s1, company, is_b2b=False)
-                    if not error_reason and step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en", "ar"):
-                        lang_ok, lang_reason = check_copy_language(step1_text, expected_copy_lang)  # type: ignore[arg-type]
-                        if not lang_ok:
-                            error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"
-                else:
-                    step1_text = seq.step1_text
-                    error_reason = None
-                    if step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en", "ar"):
-                        lang_ok, lang_reason = check_copy_language(step1_text, expected_copy_lang)  # type: ignore[arg-type]
-                        if not lang_ok:
-                            error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"
+                if resolved_profile in ("softugc_v3", "softugc_v3_ru") and not is_qa_camp:
+                    from leadgen.softugc_v3_copy import (
+                        _is_ru_intl_lead,
+                        has_v3_legacy_or_tag_violation,
+                        sanitize_v3_copy_text,
+                        validate_v3_step1,
+                    )
 
-                cand_s2 = sanitize_copy_text(str(raw_step2 or "")).strip()
-                if (
-                    cand_s2
-                    and not is_qa_camp
-                    and expected_copy_lang in ("ru", "en", "ar")
-                    and not check_copy_language(cand_s2, expected_copy_lang)[0]
-                ):
-                    cand_s2 = ""
-                step2_text = cand_s2 or (seq.step2_text or None)
-                cand_s3 = sanitize_copy_text(str(raw_step3 or "")).strip() if raw_step3 is not None else ""
-                if (
-                    cand_s3
-                    and not is_qa_camp
-                    and expected_copy_lang in ("ru", "en", "ar")
-                    and not check_copy_language(cand_s3, expected_copy_lang)[0]
-                ):
-                    cand_s3 = ""
-                step3_text = cand_s3 or (seq.step3_text or None)
+                    v3_lang = "ru" if resolved_profile == "softugc_v3_ru" else "en"
+                    v3_lead_ctx = {
+                        "name": display_name,
+                        "company": company,
+                        "website": website,
+                        "url": url_val,
+                        "category": category,
+                        "niche": category,
+                        "their_angle": their_angle,
+                        "our_angle": our_angle,
+                        "note": raw_note,
+                    }
+                    allow_t1 = (v3_lang == "en") or _is_ru_intl_lead(v3_lead_ctx)
+                    v3_s1_ok = bool(raw_s1_str) and validate_v3_step1(
+                        raw_s1_str, lang=v3_lang, allow_tier1=allow_t1
+                    )[0]
+                    if v3_s1_ok:
+                        step1_text = sanitize_v3_copy_text(raw_s1_str).strip() or seq.step1_text
+                    else:
+                        step1_text = seq.step1_text
+                    error_reason = None
+
+                    cand_s2 = sanitize_copy_text(str(raw_step2 or "")).strip()
+                    if (
+                        not cand_s2
+                        or has_v3_legacy_or_tag_violation(cand_s2, step_order=2)[0]
+                        or not check_copy_language(cand_s2, v3_lang)[0]
+                    ):
+                        cand_s2 = ""
+                    step2_text = cand_s2 or (seq.step2_text or None)
+                    cand_s3 = sanitize_copy_text(str(raw_step3 or "")).strip() if raw_step3 is not None else ""
+                    if (
+                        not cand_s3
+                        or has_v3_legacy_or_tag_violation(cand_s3, step_order=3)[0]
+                        or not check_copy_language(cand_s3, v3_lang)[0]
+                    ):
+                        cand_s3 = ""
+                    step3_text = cand_s3 or (seq.step3_text or None)
+                else:
+                    whale_legacy_offer_re = re.compile(r"\b(?:rev[\s\-]?share|cpa|creatoros)\b", re.I)
+                    whale_revshare_leak = (
+                        resolved_profile in ("whale_mass", "whale_mass_ru")
+                        and bool(raw_s1_str)
+                        and bool(whale_legacy_offer_re.search(raw_s1_str))
+                    )
+                    if raw_s1 is not None and raw_s1_str and not whale_revshare_leak:
+                        step1_text, error_reason = _clean_step1_text(raw_s1, company, is_b2b=False)
+                        if not error_reason and step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en", "ar"):
+                            lang_ok, lang_reason = check_copy_language(step1_text, expected_copy_lang)  # type: ignore[arg-type]
+                            if not lang_ok:
+                                error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"
+                    else:
+                        step1_text = seq.step1_text
+                        error_reason = None
+                        if step1_text and not is_qa_camp and expected_copy_lang in ("ru", "en", "ar"):
+                            lang_ok, lang_reason = check_copy_language(step1_text, expected_copy_lang)  # type: ignore[arg-type]
+                            if not lang_ok:
+                                error_reason = f"language_mismatch_{expected_copy_lang}: {lang_reason}"
+
+                    cand_s2 = sanitize_copy_text(str(raw_step2 or "")).strip()
+                    if (
+                        cand_s2
+                        and not is_qa_camp
+                        and expected_copy_lang in ("ru", "en", "ar")
+                        and not check_copy_language(cand_s2, expected_copy_lang)[0]
+                    ):
+                        cand_s2 = ""
+                    step2_text = cand_s2 or (seq.step2_text or None)
+                    cand_s3 = sanitize_copy_text(str(raw_step3 or "")).strip() if raw_step3 is not None else ""
+                    if (
+                        cand_s3
+                        and not is_qa_camp
+                        and expected_copy_lang in ("ru", "en", "ar")
+                        and not check_copy_language(cand_s3, expected_copy_lang)[0]
+                    ):
+                        cand_s3 = ""
+                    step3_text = cand_s3 or (seq.step3_text or None)
                 if not explicit_audience and seq.audience:
                     explicit_audience = seq.audience
 

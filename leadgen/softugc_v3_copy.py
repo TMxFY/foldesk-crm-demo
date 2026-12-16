@@ -126,6 +126,38 @@ _NEUTRAL_TECH_TOKENS_RE = re.compile(
     r"App\s+Store|Google\s+Play|CPM|CTR|KPI|ROI|B2B|D2C|SaaS|App|Web3|TG|USD|XPLabs|Animus|Kurilo|Cars)\b",
     re.I,
 )
+_HANDLE_OR_EMAIL_RE = re.compile(
+    r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?<![A-Za-z0-9_])@[A-Za-zА-Яа-яЁё0-9_]{2,})",
+    re.I,
+)
+_CONTACT_OR_BOT_LEAK_RE = re.compile(
+    r"(?:(?<![А-Яа-яЁёA-Za-z])почта\s*(?::|\s+\S+@\S+)|(?<![A-Za-z])e-?mail\s*(?::|\s+\S+@\S+)|\bactive\s+meta\s+video\s+ads\b|(?<![A-Za-z0-9_./])/(?:start|menu|help|support|buy|subscribe|catalog|price|faq|bot|pay|app)\b)",
+    re.I,
+)
+_LEGACY_V2_PITCH_RE = re.compile(
+    r"(?:183[.,]5\s*(?:M|млн)|\b1[03]\s*(?:to|[-–])\s*40\s*x\b|в\s+1[03]\s*[-–]\s*40\s*раз|\b1[\s,]?500\+?\s*(?:reels|ролик|публикац)|\bstandard\s+clippers\b|\b500K\s*[-–]\s*2M\s+reach\b|\bdoing\s+me\s+dirty\b|\b50\s*%\s*\+\s*US\b|\brev[- ]?share\b)",
+    re.I,
+)
+_LEGACY_3_DEMO_RE = re.compile(r"\b3\s+(?:quick\s+|custom\s+|free\s+)?demo\s+reels\b", re.I)
+_DOSSIER_URL_STRIP_RE = re.compile(r"(?:https?://\S+|www\.\S+|t\.me/\S+|telegram\.me/\S+)", re.I)
+_DOSSIER_EMAIL_STRIP_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.I)
+_DOSSIER_HANDLE_STRIP_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-zА-Яа-яЁё0-9_]+", re.I)
+_DOSSIER_CONTACT_LABEL_RE = re.compile(
+    r"(?:почта|e-?mail|контакт[ы]?|связь|сотрудничество|пиши(?:те)?|вопросы?|admin|bot\s+linki|sayt|savollar|yangiliklar)\s*:?",
+    re.I,
+)
+_DOSSIER_BOT_CMD_RE = re.compile(r"(?<![A-Za-z0-9_./])/[a-zA-Z][a-zA-Z0-9_]{1,24}\b")
+_DOSSIER_META_ADS_PREFIX_RE = re.compile(r"\bactive\s+meta\s+video\s+ads\b(?:\s*\([^)]*\))?\s*:?", re.I)
+_DOSSIER_EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]", flags=re.UNICODE)
+_DOSSIER_JUNK_PHRASE_RE = re.compile(
+    r"(?:"
+    r"\b(?:ceo|founder|co-founder|cto|cmo|coo|cfo|head\s+of|vp\s+of|director|manager|owner|admin)\b|"
+    r"\b(?:have\s+an\s+issue|send\s+us\s+a\s+message|dm\s+(?:me|us|for)|message\s+(?:me|us)|contact\s+(?:us|me))\b|"
+    r"сразу\s+пишите|управление\s+подпиской|по\s+команде|в\s+боте|в\s+лс|по\s+вопросам|связь\s+в|сотрудничеств|"
+    r"почта|e-?mail|active\s+meta\s+video\s+ads"
+    r")",
+    re.I,
+)
 _DASH_REPL_RE = re.compile(r"\s*(?:—|--+)\s*|\s+–\s+")
 
 # Strict RU informal "ты" patterns with Cyrillic word boundaries (zero false positives on substrings)
@@ -385,6 +417,86 @@ def _resolve_branch_for_lang(
     return "C"
 
 
+def _sanitize_dossier_hint(raw: str) -> str:
+    """Strip URLs, emails, @handles, bot commands, contact labels, and raw Meta-ad prefixes from dossier hints."""
+    s = fix_utf8_mojibake(str(raw or ""))
+    s = _DOSSIER_URL_STRIP_RE.sub(" ", s)
+    s = _DOSSIER_EMAIL_STRIP_RE.sub(" ", s)
+    s = _DOSSIER_HANDLE_STRIP_RE.sub(" ", s)
+    s = _DOSSIER_BOT_CMD_RE.sub(" ", s)
+    s = _DOSSIER_CONTACT_LABEL_RE.sub(" ", s)
+    s = _DOSSIER_META_ADS_PREFIX_RE.sub(" ", s)
+    s = _DOSSIER_EMOJI_RE.sub(" ", s)
+    s = re.sub(r"[·|•]+", " ", s)
+    s = re.sub(r"\s*[,;:]\s*(?:[,;:]\s*)+", ", ", s)
+    return re.sub(r"\s+", " ", s).strip(" ,;:-•·|")
+
+
+def _clean_v3_detail_snippet(raw: str, *, lang: Literal["ru", "en"], brand: str) -> str:
+    """Return a clean word-bounded product detail for v3 fallback copy, or empty string if noisy."""
+    raw_s = fix_utf8_mojibake(str(raw or "")).strip()
+    if not raw_s:
+        return ""
+    seg = raw_s.split("|", 1)[0].strip()
+    if not seg or _DOSSIER_JUNK_PHRASE_RE.search(seg):
+        return ""
+    s = _sanitize_dossier_hint(seg)
+    if not s or len(s) < 8:
+        return ""
+    if "@" in s or "/" in s or "http" in s.lower():
+        return ""
+    brand_low = str(brand or "").strip().casefold()
+    if brand_low and (s.casefold() == brand_low or s.casefold() in brand_low):
+        return ""
+    if lang == "ru":
+        if not validate_ru_formal_vy(s)[0]:
+            return ""
+        cyr = len(_CYRILLIC_RE.findall(s))
+        lat = len(_LATIN_RE.findall(s))
+        if cyr < 6 or lat > cyr:
+            return ""
+    else:
+        if _CYRILLIC_RE.search(s) or len(_LATIN_RE.findall(s)) < 6:
+            return ""
+    if len(s) > 58:
+        cut = s[:58]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        s = cut.strip(" ,;:-.")
+    s = s.rstrip(" ,;:-.")
+    s = re.sub(
+        r"\s+(?:и|в|с|к|по|на|для|от|из|о|об|который|которая|которые|чтобы|and|or|to|for|with|of|in|at|who|which|that|the|a|an|your|our|their)$",
+        "",
+        s,
+        flags=re.I,
+    ).strip(" ,;:-.")
+    if len(s) < 8:
+        return ""
+    return s
+
+
+def has_v3_legacy_or_tag_violation(text: str, *, step_order: int = 1) -> tuple[bool, str]:
+    """Detect legacy v2 copy, legacy brand, @tags, emails, URLs, or bot commands in SoftUGC v3 text."""
+    s = str(text or "").strip()
+    if not s:
+        return False, ""
+    if _LEGACY_BRAND_RE.search(s):
+        return True, "forbidden legacy brand"
+    if _LEGACY_V2_PITCH_RE.search(s):
+        return True, "legacy v2 outreach copy"
+    if _HANDLE_OR_EMAIL_RE.search(s):
+        return True, "forbidden @handle or email in outreach copy"
+    if _CONTACT_OR_BOT_LEAK_RE.search(s):
+        return True, "forbidden contact label, bot command, or raw meta-ads prefix"
+    if _URL_IN_COPY_RE.search(s):
+        return True, "URLs/links are forbidden in cold v3 copy"
+    if step_order == 1 and _STEP1_FREE_DEMO_RE.search(s):
+        return True, "3 free/demo reels offer is banned in SoftUGC v3"
+    if _LEGACY_3_DEMO_RE.search(s):
+        return True, "legacy 3 demo reels offer is banned in SoftUGC v3"
+    return False, ""
+
+
 def _clean_brand_for_copy(lead: Mapping[str, Any], dossier: Mapping[str, Any] | None = None) -> str:
     d = dossier or (lead.get("dossier") if isinstance(lead.get("dossier"), Mapping) else {}) or {}
     site = d.get("site") if isinstance(d.get("site"), Mapping) else {}
@@ -395,7 +507,7 @@ def _clean_brand_for_copy(lead: Mapping[str, Any], dossier: Mapping[str, Any] | 
     for raw in (lead.get("company"), app_store.get("app_name")):
         cand = fix_utf8_mojibake(str(raw or "")).strip()
         cand_low = cand.lower()
-        if not cand or cand.startswith("@") or "://" in cand or cand_low.startswith("www.") or len(cand) > 48:
+        if not cand or "@" in cand or "://" in cand or cand_low.startswith("www.") or len(cand) > 48:
             continue
         if _GENERIC_COMPANY_NAMES_RE.match(cand):
             continue
@@ -447,33 +559,35 @@ def _extract_dossier_summary_for_prompt(
     is_dead_rescued = str(lead.get("live_site_status") or "") == "dead_rescued"
     hero_offer = ""
     if not is_dead_rescued:
-        hero_offer = fix_utf8_mojibake(
+        hero_offer = _sanitize_dossier_hint(
             str(
                 site.get("hero_offer")
                 or lead.get("live_site_title")
                 or lead.get("live_site_description")
                 or ""
             )
-        ).strip()[:160]
+        )[:160]
 
-    ad_angles = [fix_utf8_mojibake(str(a)).strip() for a in (meta.get("ad_angles") or []) if str(a).strip()][:2]
-    bio_hint = fix_utf8_mojibake(str(lead.get("live_tg_bio") or lead.get("bio") or "")).strip()
-    bio_hint = re.sub(r"https?://\S+", "", bio_hint).strip()[:180]
-    angle_hint = fix_utf8_mojibake(str(lead.get("their_angle") or lead.get("product_desc") or "")).strip()
-    angle_hint = re.sub(r"https?://\S+", "", angle_hint).strip()[:180]
+    ad_angles = [
+        cleaned_a
+        for cleaned_a in (_sanitize_dossier_hint(str(a)) for a in (meta.get("ad_angles") or []))
+        if cleaned_a
+    ][:2]
+    bio_hint = _sanitize_dossier_hint(str(lead.get("live_tg_bio") or lead.get("bio") or ""))[:180]
+    angle_hint = _sanitize_dossier_hint(str(lead.get("their_angle") or lead.get("product_desc") or ""))[:180]
     personal_channel = fix_utf8_mojibake(str(lead.get("personal_channel") or "")).strip()[:220]
     sample = fix_utf8_mojibake(str(lead.get("sample") or "")).strip()[:220]
     group_ref = fix_utf8_mojibake(str(lead.get("group") or lead.get("group_username") or "")).strip()[:120]
-    company_raw = fix_utf8_mojibake(str(lead.get("company") or brand or "")).strip()[:80]
+    company_raw = _sanitize_dossier_hint(str(lead.get("company") or brand or ""))[:80] or brand
     live_title = (
         ""
         if is_dead_rescued
-        else fix_utf8_mojibake(str(lead.get("live_site_title") or site.get("title") or "")).strip()[:160]
+        else _sanitize_dossier_hint(str(lead.get("live_site_title") or site.get("title") or ""))[:160]
     )
     live_desc = (
         ""
         if is_dead_rescued
-        else fix_utf8_mojibake(str(lead.get("live_site_description") or site.get("meta_description") or "")).strip()[:200]
+        else _sanitize_dossier_hint(str(lead.get("live_site_description") or site.get("meta_description") or ""))[:200]
     )
 
     payload_ctx: dict[str, Any] = {
@@ -647,6 +761,7 @@ def build_v3_step1_messages(
         "ending cleanly with a low-friction question mark '?'.\n"
         "- STRICTLY FORBIDDEN (ANY VIOLATION REJECTS OUTPUT):\n"
         "  * ZERO URLs or links (no https://, no www., no t.me/)\n"
+        "  * ZERO @handles, @mentions, Telegram tags, email addresses, bot /commands, or contact headers (never copy @username or email/Почта from bio/note)\n"
         "  * ZERO em-dashes (—) or double-hyphens (--) or braces ({{ / }})\n"
         "  * ZERO mention of 'refund', 'money-back', 'рефанд', 'возврат' (save guarantee for Step 3)\n"
         "  * ZERO mention of '3 demo reels', '3 free videos', '3 примера', 'бесплатных ролика'\n"
@@ -682,6 +797,12 @@ def validate_v3_step1(
         return False, "unrendered template braces"
     if _URL_IN_COPY_RE.search(s):
         return False, "URLs/links are forbidden in Step 1"
+    if _HANDLE_OR_EMAIL_RE.search(s):
+        return False, "forbidden @handle or email in Step 1"
+    if _CONTACT_OR_BOT_LEAK_RE.search(s):
+        return False, "forbidden contact label, bot command, or raw meta-ads prefix in Step 1"
+    if _LEGACY_V2_PITCH_RE.search(s):
+        return False, "legacy v2 outreach copy (183.5M / 13-40x / 1500+ reels / clippers)"
     if _STEP1_REFUND_RE.search(s):
         return False, "refund wording belongs in Step 3, not Step 1"
     if _STEP1_FREE_DEMO_RE.search(s):
@@ -748,7 +869,10 @@ def build_v3_fallback_step1(
         clean = sanitize_v3_copy_text(txt)
         if len(clean) <= 560:
             return clean
-        return clean[:555].rstrip(" ,;:-") + "?"
+        cut = clean[:555]
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        return cut.rstrip(" ,;:-.") + "?"
 
     if lang == "ru":
         greet = f"Привет, {first_name}!" if first_name else "Привет!"
@@ -788,22 +912,28 @@ def build_v3_fallback_step1(
             )
             return _fit_560(body)
 
-        detail = hero or ctx["angle_hint"] or ""
-        if detail and len(detail) > 68:
-            detail = detail[:65].rstrip(" ,;:-")
+        detail = _clean_v3_detail_snippet(hero or ctx["angle_hint"] or "", lang="ru", brand=brand)
         if brand and detail:
             anchor = f"Посмотрели {brand} ({detail})."
         elif brand:
             anchor = f"Посмотрели проект {brand}."
         else:
             anchor = "Изучили ваш продукт и текущее продвижение."
-        body = (
+        body = _fit_560(
             f"{greet} {anchor} "
             f"Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M {tier_label} "
             "без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
             "Готовы протестировать это как дополнительный канал привлечения?"
         )
-        return _fit_560(body)
+        if detail and not validate_v3_step1(body, lang="ru", allow_tier1=is_ru_intl)[0]:
+            safe_anchor = f"Посмотрели проект {brand}." if brand else "Изучили ваш продукт и текущее продвижение."
+            body = _fit_560(
+                f"{greet} {safe_anchor} "
+                f"Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M {tier_label} "
+                "без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+                "Готовы протестировать это как дополнительный канал привлечения?"
+            )
+        return body
 
     # EN
     greet = f"Hey {first_name}," if first_name else "Hey,"
@@ -842,22 +972,28 @@ def build_v3_fallback_step1(
         )
         return _fit_560(body)
 
-    detail = hero or ctx["angle_hint"] or ""
-    if detail and len(detail) > 68:
-        detail = detail[:65].rstrip(" ,;:-")
+    detail = _clean_v3_detail_snippet(hero or ctx["angle_hint"] or "", lang="en", brand=brand)
     if brand and detail:
         anchor = f"looked at {brand} ({detail})."
     elif brand:
         anchor = f"checked out what you're building at {brand}."
     else:
         anchor = "checked out your product funnel."
-    body = (
+    body = _fit_560(
         f"{greet} {anchor} "
         "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your funnel across our "
         "owned TikTok, Reels and Shorts network without shoots or clippers: you pay for views, not videos. "
         "Would you be open to testing this as an extra acquisition layer?"
     )
-    return _fit_560(body)
+    if detail and not validate_v3_step1(body, lang="en")[0]:
+        safe_anchor = f"checked out what you're building at {brand}." if brand else "checked out your product funnel."
+        body = _fit_560(
+            f"{greet} {safe_anchor} "
+            "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your funnel across our "
+            "owned TikTok, Reels and Shorts network without shoots or clippers: you pay for views, not videos. "
+            "Would you be open to testing this as an extra acquisition layer?"
+        )
+    return body
 
 
 def build_v3_step2(

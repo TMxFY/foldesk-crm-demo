@@ -670,6 +670,7 @@ class FakeGateway(TelegramGateway):
         reply_to=None,
         duration: int | None = None,
         schedule_date=None,
+        filename: str | None = None,
     ) -> dict:
         clean_path = str(file_path or "").strip()
         if not clean_path:
@@ -692,6 +693,7 @@ class FakeGateway(TelegramGateway):
             "media_type": media_type,
             "media_duration": duration,
             "file_path": clean_path,
+            "filename": filename,
             "sent_at": sent_at,
             "direction": "out",
             "reply_to_telegram_message_id": int(reply_to) if reply_to else None,
@@ -704,6 +706,7 @@ class FakeGateway(TelegramGateway):
                 "media_type": media_type,
                 "media_duration": duration,
                 "file_path": clean_path,
+                "filename": filename,
                 "reply_to": reply_to,
                 "session_path": session_path,
                 "schedule_date": schedule_label,

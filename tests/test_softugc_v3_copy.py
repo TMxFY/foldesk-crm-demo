@@ -304,3 +304,240 @@ def test_ru_agency_detection_and_rf_pixel_suppression() -> None:
     assert "ретаргет" not in seq_rf["step1_text"].lower()
     assert "tier-1" not in seq_rf["step1_text"].lower()
     assert validate_v3_step1(seq_rf["step1_text"], lang="ru", allow_tier1=False) == (True, "")
+
+
+def test_v3_fallback_and_validator_block_all_prod_tags_and_legacy_v2() -> None:
+    from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+
+    # 1. All 6 real prod bio/tag/truncation leaks must produce clean, validated Step 1 without tags/emails/commands/roles/ty
+    prod_tag_cases = [
+        ("ru", {"name": "Андрей Apergrex", "company": "Apergrex", "note": "Почта support@apergrex.ru, @kontentzavodai, https://apergrex.ru"}, False),
+        ("en", {"name": "Star Ninja Admin", "company": "Star Ninja", "their_angle": "Have an issue? Send us a message. @StarNinjaBot | Buy Stars, Pre"}, True),
+        ("ru", {"name": "Тимофей", "company": "MOZG AI", "their_angle": "Influencer & Affiliate Manager @MOZG AI"}, False),
+        ("ru", {"name": "Dady", "company": "Personal Tarot readings", "their_angle": "Сразу пишите вопрос. Управление подпиской по команде /menu в боте"}, False),
+        ("ru", {"name": "Сергей", "company": "Fitmagazzine", "their_angle": "Проведу тебя за руку к идеальному телу: ТОПовое спортивное питание"}, False),
+        ("en", {"name": "Sam", "company": "Roomvu", "their_angle": "Active Meta video ads (Learn more): 📸 For Real Estate Agents who"}, True),
+    ]
+    for lang, lead_row, allow_t1 in prod_tag_cases:
+        msg = build_v3_fallback_step1(lead_row, lang=lang)  # type: ignore[arg-type]
+        assert "@" not in msg, f"Found @ in {lead_row['company']}: {msg}"
+        assert "почта" not in msg.lower(), f"Found Почта in {lead_row['company']}: {msg}"
+        assert "/menu" not in msg.lower(), f"Found /menu in {lead_row['company']}: {msg}"
+        assert "active meta video ads" not in msg.lower(), f"Found raw Meta Ads prefix: {msg}"
+        assert "тебя" not in msg.lower(), f"Found informal 'тебя' in {lead_row['company']}: {msg}"
+        assert not msg.endswith("Pre)."), f"Mid-word truncation survived: {msg}"
+        ok, reason = validate_v3_step1(msg, lang=lang, allow_tier1=allow_t1)  # type: ignore[arg-type]
+        assert ok is True, f"Fallback failed validation for {lead_row['company']}: {reason} -> {msg}"
+        bad, bad_reason = has_v3_legacy_or_tag_violation(msg, step_order=1)
+        assert bad is False, f"Unexpected violation {bad_reason} on {msg}"
+
+    # 2. Legacy v2 SlaydTop copy, Step 2 500K-2M, Step 3 doing me dirty, @handles & emails must be rejected
+    slaydtop_v2 = (
+        "Hey, Saw SlaydTop. You're probably hitting the same wall most study-material apps hit. "
+        "We run SoftUGC. 183.5M views in 90 days, no shoots, and traffic costs 13 to 40x less than standard clippers. "
+        "Our owned account network ships 1 500+ reels/mo, 13-40x cheaper than standard clippers. Want to see 3 demo reels for SlaydTop?"
+    )
+    assert validate_v3_step1(slaydtop_v2, lang="en")[0] is False
+    assert has_v3_legacy_or_tag_violation(slaydtop_v2, step_order=1)[0] is True
+    assert has_v3_legacy_or_tag_violation("Hey, regarding last message, we could bring you 500K-2M reach to your targeted audience.", step_order=2)[0] is True
+    assert has_v3_legacy_or_tag_violation("You’re doing me dirty mate... :(((", step_order=3)[0] is True
+    assert has_v3_legacy_or_tag_violation("Привет, Андрей! Посмотрели Apergrex (@kontentzavodai).", step_order=1)[0] is True
+    assert has_v3_legacy_or_tag_violation("Привет, Андрей! Посмотрели Apergrex (support@apergrex.ru).", step_order=1)[0] is True
+    assert validate_v3_step1("Привет, Андрей! Посмотрели Apergrex (@kontentzavodai). Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M просмотров в месяц. Готовы протестировать это как дополнительный канал привлечения?", lang="ru", allow_tier1=False)[0] is False
+    assert validate_v3_step1("Hey, looked at Acme. At SoftUGC we deliver 2M+ guaranteed Tier-1 views/mo, reach support@acme.io. Would you be open to testing this as an extra acquisition layer?", lang="en")[0] is False
+
+    # Clean v3 Step 2 & Step 3 must pass
+    assert has_v3_legacy_or_tag_violation(build_v3_step2("en", brand="SlaydTop"), step_order=2) == (False, "")
+    assert has_v3_legacy_or_tag_violation(build_v3_step3("en", brand="SlaydTop"), step_order=3) == (False, "")
+    assert has_v3_legacy_or_tag_violation(build_v3_step2("ru", brand="Apergrex"), step_order=2) == (False, "")
+    assert has_v3_legacy_or_tag_violation(build_v3_step3("ru", brand="Apergrex"), step_order=3) == (False, "")
+
+
+def test_mcp_ingest_and_outreach_render_self_heal_v3_campaigns(tmp_path: Path) -> None:
+    import pytest
+    from app.mcp_server import call_mcp_tool_handler
+    from app.outreach import create_campaign, import_campaign_csv, preview_outreach_batch
+
+    conn = connect(tmp_path / "v3_ingest_guard.db")
+    init_db(conn)
+    try:
+        camp_en = create_campaign(
+            conn,
+            name="SoftUGC — Реанимация EN (TG)",
+            daily_limit=80,
+            status="running",
+            steps=[
+                {"step_order": 1, "delay_hours": 0, "template_text": "{first_touch}"},
+                {"step_order": 2, "delay_hours": 72, "template_text": "{followup_1}"},
+                {"step_order": 3, "delay_hours": 96, "template_text": "{followup_2}"},
+            ],
+            leadgen_enabled=True,
+            segment="b2b",
+            language="en",
+            copy_profile="softugc_v3",
+        )
+        camp_ru = create_campaign(
+            conn,
+            name="Whales RU — TG",
+            daily_limit=40,
+            status="running",
+            steps=[
+                {"step_order": 1, "delay_hours": 0, "template_text": "{first_touch}"},
+                {"step_order": 2, "delay_hours": 72, "template_text": "{followup_1}"},
+                {"step_order": 3, "delay_hours": 96, "template_text": "{followup_2}"},
+            ],
+            leadgen_enabled=True,
+            segment="b2b",
+            language="ru",
+            copy_profile="softugc_v3_ru",
+        )
+
+        res_en = call_mcp_tool_handler(
+            conn,
+            "ingest_discovered_leads",
+            {
+                "campaign_id": int(camp_en["id"]),
+                "enroll_in_campaign": True,
+                "leads": [
+                    {
+                        "username": "mellow_founder_test",
+                        "name": "Mike",
+                        "company": "Mellow",
+                        "website": "https://mellow.io",
+                        "their_angle": "AI assistant for product teams",
+                        "step1_text": "Hey, Saw Mellow. 183.5M views in 90 days, 13 to 40x less than standard clippers. Our owned account network ships 1 500+ reels/mo. Want to see 3 demo reels for Mellow?",
+                        "step2_text": "Hey, regarding last message, we could bring you 500K-2M reach to your targeted audience.",
+                        "step3_text": "You’re doing me dirty mate... :(((",
+                    }
+                ],
+            },
+        )
+        assert res_en["enrolled_in_campaign"] == 1
+        rec_en = conn.execute(
+            "SELECT step1_text, step2_text, step3_text FROM campaign_recipients WHERE username = 'mellow_founder_test'"
+        ).fetchone()
+        assert rec_en is not None
+        assert "183.5M" not in rec_en["step1_text"]
+        assert "3 demo reels" not in rec_en["step1_text"].lower()
+        assert "500K-2M" not in rec_en["step2_text"]
+        assert "XPLabs" in rec_en["step2_text"]
+        assert "doing me dirty" not in rec_en["step3_text"].lower()
+        assert "$1,500" in rec_en["step3_text"]
+
+        res_ru = call_mcp_tool_handler(
+            conn,
+            "ingest_discovered_leads",
+            {
+                "campaign_id": int(camp_ru["id"]),
+                "enroll_in_campaign": True,
+                "leads": [
+                    {
+                        "username": "apergrex_test",
+                        "name": "Андрей",
+                        "company": "Apergrex",
+                        "website": "https://apergrex.ru",
+                        "note": "Почта support@apergrex.ru, @kontentzavodai, https://apergrex.ru",
+                        "step1_text": "Привет, Андрей! Посмотрели Apergrex (Почта support@apergrex.ru, @kontentzavodai,). Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M просмотров в месяц. Готовы протестировать это как дополнительный канал привлечения?",
+                    }
+                ],
+            },
+        )
+        assert res_ru["enrolled_in_campaign"] == 1
+        rec_ru = conn.execute(
+            "SELECT step1_text, step2_text, step3_text FROM campaign_recipients WHERE username = 'apergrex_test'"
+        ).fetchone()
+        assert rec_ru is not None
+        assert "@" not in rec_ru["step1_text"]
+        assert "почта" not in rec_ru["step1_text"].lower()
+        assert validate_v3_step1(rec_ru["step1_text"], lang="ru", allow_tier1=False) == (True, "")
+
+        # import_campaign_csv also guards softugc_v3 against legacy v2
+        csv_payload = (
+            "username,name,company,website,step1_text,step2_text,step3_text\n"
+            '"slaydtop_import_test","Ali","SlaydTop","https://slaydtop.uz",'
+            '"Hey, Saw SlaydTop. 183.5M views in 90 days. Want to see 3 demo reels for SlaydTop?",'
+            '"500K-2M reach","You’re doing me dirty mate... :((("\n'
+        )
+        imp = import_campaign_csv(conn, int(camp_en["id"]), csv_payload)
+        assert imp["imported"] == 1
+        rec_imp = conn.execute(
+            "SELECT step1_text, step2_text, step3_text FROM campaign_recipients WHERE username = 'slaydtop_import_test'"
+        ).fetchone()
+        assert "183.5M" not in rec_imp["step1_text"]
+        assert "XPLabs" in rec_imp["step2_text"]
+        assert "doing me dirty" not in rec_imp["step3_text"].lower()
+
+        # _render_step_text last-line self-heal even if a dirty row already exists in DB
+        dirty_rec = {
+            "id": 999,
+            "name": "Mike",
+            "company": "Mellow",
+            "step1_text": "Hey, Saw Mellow. 183.5M views in 90 days. Want to see 3 demo reels for Mellow?",
+            "step2_text": "Hey, regarding last message, we could bring you 500K-2M reach to your targeted audience.",
+            "step3_text": "You’re doing me dirty mate... :(((",
+        }
+        meta = {"segment": "b2b", "language": "en", "copy_profile": "softugc_v3", "provider": "telegram"}
+        healed_s1 = _render_step_text({"template_text": "{first_touch}", "_campaign_meta": meta}, 0, dirty_rec, campaign_name="SoftUGC — Реанимация EN (TG)")
+        healed_s2 = _render_step_text({"template_text": "{followup_1}", "_campaign_meta": meta}, 1, dirty_rec, campaign_name="SoftUGC — Реанимация EN (TG)")
+        healed_s3 = _render_step_text({"template_text": "{followup_2}", "_campaign_meta": meta}, 2, dirty_rec, campaign_name="SoftUGC — Реанимация EN (TG)")
+        assert "183.5M" not in healed_s1 and "3 demo reels" not in healed_s1.lower()
+        assert "XPLabs" in healed_s2
+        assert "$1,500" in healed_s3 and "doing me dirty" not in healed_s3.lower()
+
+        # preview_outreach_batch Rule 5 catches raw legacy v2 row in DB
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                campaign_id, telegram_user_id, username, name, company,
+                step1_text, current_step, status, created_at, updated_at
+            ) VALUES (?, 888999, 'dirty_db_row', 'Mike', 'Mellow',
+                      'Hey, Saw Mellow. 183.5M views in 90 days. Want to see 3 demo reels for Mellow?',
+                      0, 'pending', '2026-12-16T10:00:00', '2026-12-16T10:00:00')
+            """,
+            (int(camp_en["id"]),),
+        )
+        conn.commit()
+        prev = preview_outreach_batch(conn, int(camp_en["id"]), strict=False)
+        assert any(v.get("code") == "legacy_v2_or_tag_leak_in_v3" for v in prev["violations"])
+        with pytest.raises(ValueError):
+            preview_outreach_batch(conn, int(camp_en["id"]), strict=True)
+
+        # Clean step0 row and verify preview_outreach_batch catches dirty step2/step3 on in_progress row
+        conn.execute("DELETE FROM campaign_recipients WHERE username = 'dirty_db_row'")
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                campaign_id, telegram_user_id, username, name, company,
+                step1_text, step2_text, step3_text,
+                current_step, status, last_sent_at, created_at, updated_at
+            ) VALUES (?, 889000, 'mellow_inprog', 'Mike', 'Mellow',
+                      'Hey, checked out what you are building at Mellow. Would you be open to testing this as an extra acquisition layer?',
+                      'Hey, regarding last message, we could bring you 500K-2M reach to your targeted audience.',
+                      'You’re doing me dirty mate... :(((',
+                      1, 'in_progress', '2026-12-16T09:00:00', '2026-12-16T08:00:00', '2026-12-16T09:00:00')
+            """,
+            (int(camp_en["id"]),),
+        )
+        conn.commit()
+        prev_fu = preview_outreach_batch(conn, int(camp_en["id"]), strict=False)
+        assert any(
+            v.get("code") == "legacy_v2_or_tag_leak_in_v3" and "Step 2" in str(v.get("message") or "")
+            for v in prev_fu["violations"]
+        )
+        assert any(
+            v.get("code") == "legacy_v2_or_tag_leak_in_v3" and "Step 3" in str(v.get("message") or "")
+            for v in prev_fu["violations"]
+        )
+
+        # Validate legitimate cold email mention is NOT false-positived, while 183,5 млн and /catalog ARE caught
+        from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+
+        legit_email_prose = (
+            "Hey Alex, looked at Acme. At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo so you can "
+            "replace cold email with organic short-form video. Would you be open to testing this as an extra acquisition layer?"
+        )
+        assert validate_v3_step1(legit_email_prose, lang="en") == (True, "")
+        assert has_v3_legacy_or_tag_violation("Запускаем 183,5 млн просмотров", step_order=1)[0] is True
+        assert has_v3_legacy_or_tag_violation("Откройте /catalog в боте", step_order=1)[0] is True
+    finally:
+        conn.close()

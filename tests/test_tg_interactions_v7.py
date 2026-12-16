@@ -502,3 +502,92 @@ def test_video_macro_snooze_auto_cancel_enrich_and_vlad_queues(tmp_path):
         "videos_silent_24h",
         now=ref_now,
     ) is False
+
+
+def test_telethon_gateway_send_media_message_uses_scaled_media_timeout_and_metadata(tmp_path, monkeypatch):
+    gw = TelethonGateway()
+    gw._rpc_timeout = 25.0
+    gw._media_upload_timeout = 180.0
+
+    small_file = tmp_path / "small.pdf"
+    small_file.write_bytes(b"%PDF-1.4 small")
+    assert gw._media_upload_timeout_for(str(small_file)) >= 180.0
+
+    big_file = tmp_path / "big.mp4"
+    with open(big_file, "wb") as fh:
+        fh.truncate(18 * 1024 * 1024)
+    big_timeout = gw._media_upload_timeout_for(str(big_file))
+    assert big_timeout >= 240.0
+    assert big_timeout != gw._rpc_timeout
+
+    wait_timeouts: list[float | None] = []
+    orig_wait_for = asyncio.wait_for
+
+    async def _spy_wait_for(aw, timeout=None):
+        wait_timeouts.append(timeout)
+        return await orig_wait_for(aw, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", _spy_wait_for)
+
+    send_calls: list[tuple[tuple, dict]] = []
+
+    class _FullClient:
+        async def upload_file(self, *args, **kwargs):
+            return None
+
+        async def send_file(self, target, path, **kwargs):
+            send_calls.append(((target, path), dict(kwargs)))
+            return SimpleNamespace(id=701, message=kwargs.get("caption") or "", date=datetime.now(timezone.utc))
+
+    class _MinimalClient:
+        async def send_file(self, target, path, caption=None, voice_note=False, video_note=False):
+            send_calls.append(((target, path), {"caption": caption, "voice_note": voice_note, "video_note": video_note}))
+            return SimpleNamespace(id=702, message=caption or "", date=datetime.now(timezone.utc))
+
+    current_client = [_FullClient()]
+
+    async def _fake_open(session_path: str):
+        return current_client[0], False
+
+    gw._open = _fake_open  # type: ignore[method-assign]
+
+    async def _run():
+        res_vid = await gw.send_media_message(
+            "s.session",
+            5001,
+            str(big_file),
+            media_type="video",
+            caption="Обзор",
+            filename="Обзор SoftUGC.mp4",
+        )
+        assert res_vid["telegram_message_id"] == 701
+        assert wait_timeouts[-1] == pytest.approx(big_timeout)
+        vid_kw = send_calls[-1][1]
+        assert vid_kw["supports_streaming"] is True
+        assert isinstance(vid_kw["attributes"][0], DocumentAttributeFilename)
+        assert vid_kw["attributes"][0].file_name == "Обзор SoftUGC.mp4"
+
+        res_doc = await gw.send_media_message(
+            "s.session",
+            5001,
+            str(small_file),
+            media_type="document",
+            filename="КП SoftUGC.docx",
+        )
+        assert res_doc["telegram_message_id"] == 701
+        doc_kw = send_calls[-1][1]
+        assert doc_kw["force_document"] is True
+        assert doc_kw["attributes"][0].file_name == "КП SoftUGC.docx"
+
+        # Minimal mock client without **kwargs must still succeed
+        current_client[0] = _MinimalClient()
+        res_min = await gw.send_media_message(
+            "s.session",
+            5001,
+            str(small_file),
+            media_type="document",
+            filename="minimal.pdf",
+        )
+        assert res_min["telegram_message_id"] == 702
+
+    asyncio.run(_run())

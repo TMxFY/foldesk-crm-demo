@@ -1622,6 +1622,131 @@ def audit_wave_c_hygiene(
     }
 
 
+def _audit_v3_copy_integrity(conn: sqlite3.Connection) -> dict:
+    """Ensure unsent steps in running/paused SoftUGC v3 campaigns never hold legacy v2 copy or @tag/email leaks."""
+    from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+
+    cols = _table_columns(conn, "campaigns")
+    if "copy_profile" not in cols:
+        return {"ok": True, "violation_count": 0, "violations": []}
+    rows = conn.execute(
+        """
+        SELECT cr.id, cr.campaign_id, c.name AS campaign_name, c.copy_profile,
+               cr.company, cr.username, cr.status, cr.current_step,
+               cr.step1_text, cr.step2_text, cr.step3_text
+        FROM campaign_recipients cr
+        JOIN campaigns c ON c.id = cr.campaign_id
+        WHERE lower(COALESCE(c.status, '')) IN ('running', 'paused')
+          AND lower(COALESCE(c.copy_profile, '')) IN ('softugc_v3', 'softugc_v3_ru')
+          AND lower(COALESCE(cr.status, '')) IN ('pending', 'in_progress')
+        """
+    ).fetchall()
+    violations: list[dict] = []
+    for row in rows:
+        c_name = str(row["campaign_name"] or "")
+        if "[qa" in c_name.lower() or "qa тест" in c_name.lower() or "тест своих" in c_name.lower():
+            continue
+        cur_step = int(row["current_step"] or 0)
+        checks: list[tuple[int, object]] = []
+        if cur_step == 0:
+            checks.append((1, row["step1_text"]))
+        if cur_step <= 1:
+            checks.append((2, row["step2_text"]))
+        if cur_step <= 2:
+            checks.append((3, row["step3_text"]))
+        for step_order, txt in checks:
+            bad, reason = has_v3_legacy_or_tag_violation(str(txt or ""), step_order=step_order)
+            if bad:
+                violations.append(
+                    {
+                        "recipient_id": int(row["id"]),
+                        "campaign_id": int(row["campaign_id"]),
+                        "step_order": step_order,
+                        "company": str(row["company"] or ""),
+                        "username": str(row["username"] or ""),
+                        "reason": reason,
+                    }
+                )
+    return {
+        "ok": len(violations) == 0,
+        "violation_count": len(violations),
+        "violations": violations[:50],
+    }
+
+
+def _heal_v3_copy_integrity(conn: sqlite3.Connection) -> int:
+    """Replace dirty unsent steps in SoftUGC v3 campaigns with clean v3 copy, preserving already-sent steps."""
+    from leadgen.outreach_copy import build_outreach_sequence
+    from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+
+    cols = _table_columns(conn, "campaigns")
+    if "copy_profile" not in cols:
+        return 0
+    rows = conn.execute(
+        """
+        SELECT cr.id, cr.campaign_id, c.name AS campaign_name, c.copy_profile, c.segment, c.language,
+               cr.name, cr.company, cr.website, cr.category, cr.their_angle, cr.our_angle, cr.note,
+               cr.status, cr.current_step, cr.step1_text, cr.step2_text, cr.step3_text
+        FROM campaign_recipients cr
+        JOIN campaigns c ON c.id = cr.campaign_id
+        WHERE lower(COALESCE(c.status, '')) IN ('running', 'paused')
+          AND lower(COALESCE(c.copy_profile, '')) IN ('softugc_v3', 'softugc_v3_ru')
+          AND lower(COALESCE(cr.status, '')) IN ('pending', 'in_progress')
+        """
+    ).fetchall()
+    healed = 0
+    for row in rows:
+        c_name = str(row["campaign_name"] or "")
+        if "[qa" in c_name.lower() or "qa тест" in c_name.lower() or "тест своих" in c_name.lower():
+            continue
+        prof = str(row["copy_profile"] or "").strip().lower()
+        v3_lang = "ru" if prof == "softugc_v3_ru" else "en"
+        cur_step = int(row["current_step"] or 0)
+        s1 = str(row["step1_text"] or "")
+        s2 = str(row["step2_text"] or "")
+        s3 = str(row["step3_text"] or "")
+        bad1 = cur_step == 0 and has_v3_legacy_or_tag_violation(s1, step_order=1)[0]
+        bad2 = cur_step <= 1 and has_v3_legacy_or_tag_violation(s2, step_order=2)[0]
+        bad3 = cur_step <= 2 and has_v3_legacy_or_tag_violation(s3, step_order=3)[0]
+        if not (bad1 or bad2 or bad3):
+            continue
+        seq = build_outreach_sequence(
+            {
+                "name": row["name"] or "",
+                "company": row["company"] or "",
+                "website": row["website"] or "",
+                "category": row["category"] or "",
+                "their_angle": row["their_angle"] or "",
+                "our_angle": row["our_angle"] or "",
+                "note": row["note"] or "",
+            },
+            copy_profile=prof,
+            segment=str(row["segment"] or "b2b"),
+            language=v3_lang,
+        )
+        updates: list[str] = []
+        params: list[object] = []
+        if bad1:
+            updates.append("step1_text = ?")
+            params.append(seq.step1_text)
+        if bad2:
+            updates.append("step2_text = ?")
+            params.append(seq.step2_text)
+        if bad3:
+            updates.append("step3_text = ?")
+            params.append(seq.step3_text)
+        if updates:
+            params.append(int(row["id"]))
+            conn.execute(
+                f"UPDATE campaign_recipients SET {', '.join(updates)} WHERE id = ?",
+                tuple(params),
+            )
+            healed += 1
+    if healed:
+        conn.commit()
+    return healed
+
+
 def _collect_v2_audit_reports(conn: sqlite3.Connection) -> tuple[dict, dict]:
     return (
         _audit_ru_language_campaigns(conn),
@@ -1656,6 +1781,7 @@ def _audit_local_db(
             healed_drift = repair_dialog_last_from_peer_drift(conn)
             healed_sessions = reconcile_disk_sessions_with_db(conn)
             healed_links = _heal_lead_dialog_links(conn)
+            healed_v3 = _heal_v3_copy_integrity(conn)
             print(
                 "proactive_audit: healed "
                 + json.dumps(
@@ -1665,6 +1791,7 @@ def _audit_local_db(
                         "dialog_drift": healed_drift,
                         "session_parity": healed_sessions,
                         "lead_dialog_links": healed_links,
+                        "v3_copy_integrity": healed_v3,
                     },
                     ensure_ascii=False,
                 )
@@ -1683,6 +1810,7 @@ def _audit_local_db(
             proxy_report = _audit_proxy_modes(conn, strict_static_proxy=strict_static_proxy)
             ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
             wave_c_report = audit_wave_c_hygiene(conn)
+            v3_copy_report = _audit_v3_copy_integrity(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
                     conn, enforce_vps_checks=True
@@ -1708,6 +1836,7 @@ def _audit_local_db(
             proxy_report = _audit_proxy_modes(conn, strict_static_proxy=strict_static_proxy)
             ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
             wave_c_report = audit_wave_c_hygiene(conn)
+            v3_copy_report = _audit_v3_copy_integrity(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
                     conn, enforce_vps_checks=True
@@ -1730,6 +1859,7 @@ def _audit_local_db(
             and bool(ru_lang_report.get("ok"))
             and bool(ledger_report.get("ok"))
             and bool(wave_c_report.get("ok"))
+            and bool(v3_copy_report.get("ok"))
         )
         if readiness_report is not None and not bool(readiness_report.get("ok")):
             overall_ok = False
@@ -1756,6 +1886,8 @@ def _audit_local_db(
     combined["enrichment_ledger_bounds"] = ledger_report
     combined["wave_c_hygiene_ok"] = bool(wave_c_report.get("ok"))
     combined["wave_c_hygiene"] = wave_c_report
+    combined["v3_copy_integrity_ok"] = bool(v3_copy_report.get("ok"))
+    combined["v3_copy_integrity"] = v3_copy_report
     if readiness_report is not None:
         combined["leadgen_ready"] = bool(readiness_report.get("ok"))
         combined["leadgen_readiness"] = readiness_report
@@ -1822,6 +1954,10 @@ def _audit_local_db(
                 f"channel_or_bot_recipients={wave_c_report.get('channel_or_bot_recipient_count', 0)}, "
                 f"cis_accounts_on_en_gcc={wave_c_report.get('cis_account_on_en_gcc_count', 0)}, "
                 f"hot_sla_breaches={wave_c_report.get('hot_sla_breach_count', 0)})"
+            )
+        if not v3_copy_report.get("ok"):
+            reasons.append(
+                f"v3_copy_integrity(violations={v3_copy_report.get('violation_count', 0)})"
             )
         if readiness_report is not None and not readiness_report.get("ok"):
             missing = readiness_report.get("missing_components") or []
@@ -2683,6 +2819,78 @@ def _run_self_test() -> int:
                 if rc_wc_clean != 0:
                     print(
                         f"SELFTEST FAILED: Wave C clean v2 DB failed audit: rc={rc_wc_clean} err={err_wc_clean!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                # (n) SoftUGC v3 copy integrity negative cases:
+                #     (n1) legacy v2 step2/step3 in running softugc_v3 campaign (like Mellow id=3323) -> exit 1
+                v3_en_camp_id = int(
+                    v2_conn.execute(
+                        """
+                        INSERT INTO campaigns (
+                            name, daily_limit, status, segment, language, copy_profile,
+                            exclude_from_airtable, created_at, updated_at
+                        ) VALUES ('SoftUGC v3 EN SelfTest', 40, 'running', 'b2b', 'en', 'softugc_v3', 0, ?, ?)
+                        """,
+                        (now, now),
+                    ).lastrowid
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, telegram_user_id, username, name, company,
+                        step1_text, step2_text, step3_text,
+                        current_step, status, created_at, updated_at
+                    ) VALUES (?, 9330, 'mellow_selftest', 'Mellow Founder', 'Mellow',
+                              'Hey, checked out what you are building at Mellow. Would you be open to testing this as an extra acquisition layer?',
+                              'Hey, regarding last message, we could bring you 500K-2M reach to your targeted audience.',
+                              'You’re doing me dirty mate... :(((',
+                              1, 'in_progress', ?, ?)
+                    """,
+                    (v3_en_camp_id, now, now),
+                )
+                v2_conn.commit()
+                rc_v3_mellow, err_v3_mellow = _run_v2_db_audit()
+                if rc_v3_mellow != 1 or "v3_copy_integrity" not in err_v3_mellow:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed legacy v2 step2/step3 in softugc_v3: rc={rc_v3_mellow} err={err_v3_mellow!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                #     (n2) @tag / email leak in step1_text of pending row -> exit 1
+                v2_conn.execute(
+                    """
+                    UPDATE campaign_recipients
+                    SET current_step = 0, status = 'pending',
+                        step1_text = 'Привет, Андрей! Посмотрели Apergrex (Почта support@apergrex.ru, @kontentzavodai,).',
+                        step2_text = 'Bumping this with quick proof for Mellow. Shall I send a screenshot of a live client dashboard showing Tier-1 reach?',
+                        step3_text = 'Closing the loop here for Mellow. One-time Test tier: 500K guaranteed Tier-1 views over 30 days for $1,500.'
+                    WHERE campaign_id = ? AND username = 'mellow_selftest'
+                    """,
+                    (v3_en_camp_id,),
+                )
+                v2_conn.commit()
+                rc_v3_tag, err_v3_tag = _run_v2_db_audit()
+                if rc_v3_tag != 1 or "v3_copy_integrity" not in err_v3_tag:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed @tag/email leak in softugc_v3: rc={rc_v3_tag} err={err_v3_tag!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                healed_n = _heal_v3_copy_integrity(v2_conn)
+                if healed_n < 1:
+                    print(
+                        f"SELFTEST FAILED: _heal_v3_copy_integrity healed {healed_n} rows (expected >=1)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                rc_v3_clean, err_v3_clean = _run_v2_db_audit()
+                if rc_v3_clean != 0:
+                    print(
+                        f"SELFTEST FAILED: clean v3 DB failed audit: rc={rc_v3_clean} err={err_v3_clean!r}",
                         file=sys.stderr,
                     )
                     return 1

@@ -825,9 +825,13 @@ const {{ chromium }} = require('playwright');
 
   // Send a formatted message with bold + code + spoiler
   await page.locator('#reply-text').fill('Привет! Вот **спецпредложение** и `ПРОМО2026` и ||бонус||');
-  await page.locator('#reply-submit-btn').click();
+  await Promise.all([
+    page.waitForResponse((r) => r.url().includes('/messages') && r.request().method() === 'POST' && r.status() === 200),
+    page.locator('#reply-submit-btn').click(),
+  ]);
   await page.locator('#messages li.out strong', {{ hasText: 'спецпредложение' }}).waitFor();
   await page.locator('#messages li.out code', {{ hasText: 'ПРОМО2026' }}).waitFor();
+  await page.waitForTimeout(150);
 
   // Edit the outgoing message via .msg-edit-btn (revealed on hover)
   const lastOutMsg = page.locator('#messages li.out').last();
