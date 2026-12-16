@@ -538,6 +538,7 @@ export interface CrmBridge {
   openClientProfile?: (leadId: number | null, dialogId: number | null) => void;
   showToast?: (msg: string, kind?: "ok" | "error") => void;
   setWorkspaceDialogsTotal?: (n: number) => void;
+  setWorkspaceLeads?: (items: LeadItem[]) => void;
   setLiveStatus?: (ok: boolean) => void;
   onLeadUpdated?: (updatedLead: LeadItem) => void;
   switchSheet?: (sheetName: string) => void;

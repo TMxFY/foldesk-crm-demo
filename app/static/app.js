@@ -842,6 +842,10 @@ function syncSheetVisibility(opts = {}) {
     } else {
       leads.removeAttribute("data-popup-only");
     }
+    if (showLeadsTable && !state.leadsLoaded && typeof loadLeads === "function") {
+      state.leadsLoaded = true;
+      loadLeads("").catch(() => {});
+    }
   }
   if (manualQueuesSec) {
     const showManualQueue = showLeads && isManualQueueSub;
@@ -5541,18 +5545,8 @@ function updateWorkspaceStats(opts = {}) {
   }
 }
 
-function renderBoard() {
-  if (state.draggedLeadId) return;
-  const { status: stage, folderId, channel, followup } = pipelineFilters();
-  const quickSearchEl = document.querySelector("#pipeline-quick-search");
-  const quickQuery = quickSearchEl ? String(quickSearchEl.value || "").trim().toLowerCase() : "";
-  const board = document.querySelector("#board");
-  if (!window.__PIPELINE_V7_ACTIVE__ && board) {
-    board.replaceChildren();
-    board.style.setProperty("--stage-cols", String(Math.max(1, STATUSES.length)));
-  }
-
-  const allLeads = state.leads || [];
+function hydrateBoardSummaryFromLeads(leadsList = state.leads) {
+  const allLeads = Array.isArray(leadsList) ? leadsList : (state.leads || []);
   let waitingCount = 0;
   let positiveCount = 0;
   let talkingCount = 0;
@@ -5601,6 +5595,20 @@ function renderBoard() {
   hydrateLeadsTopKpis(state.analytics, state.accounts);
   syncQuickWaitingCount(waitingCount);
   if (typeof syncVladQueueCountsFromLeads === "function") syncVladQueueCountsFromLeads();
+}
+
+function renderBoard() {
+  if (state.draggedLeadId) return;
+  const { status: stage, folderId, channel, followup } = pipelineFilters();
+  const quickSearchEl = document.querySelector("#pipeline-quick-search");
+  const quickQuery = quickSearchEl ? String(quickSearchEl.value || "").trim().toLowerCase() : "";
+  const board = document.querySelector("#board");
+  if (!window.__PIPELINE_V7_ACTIVE__ && board) {
+    board.replaceChildren();
+    board.style.setProperty("--stage-cols", String(Math.max(1, STATUSES.length)));
+  }
+
+  hydrateBoardSummaryFromLeads(state.leads);
   if (window.__PIPELINE_V7_ACTIVE__) {
     window.dispatchEvent(new CustomEvent("softugc:leads-updated"));
   }
@@ -5859,6 +5867,7 @@ function renderLeadTable() {
 }
 
 async function loadLeads(query = "", keepId = null, silent = false) {
+  state.leadsLoaded = true;
   state.leadQuery = query || "";
   if (!silent) {
     setView("#leads-view", "loading");
@@ -9075,11 +9084,12 @@ if (quickWaitingOurAnswerBtn) {
   });
 }
 
-async function loadAnalyticsSummary(periodOverride) {
+async function loadAnalyticsSummary(periodOverride, opts = {}) {
   try {
     const period = periodOverride || state.analyticsPeriod || "30d";
     state.analyticsPeriod = period;
-    const summary = await api(`/api/analytics/summary?period=${encodeURIComponent(period)}`);
+    const freshParam = opts && opts.fresh ? "&fresh=1" : "";
+    const summary = await api(`/api/analytics/summary?period=${encodeURIComponent(period)}${freshParam}`);
     if (summary && typeof summary === "object") {
       state.analytics = summary;
       renderAnalytics(summary);
@@ -9095,7 +9105,7 @@ if (analyticsRefreshBtn) {
   analyticsRefreshBtn.addEventListener("click", async () => {
     analyticsRefreshBtn.disabled = true;
     try {
-      await loadAnalyticsSummary();
+      await loadAnalyticsSummary(undefined, { fresh: true });
       toast("Аналитика обновлена", "ok");
     } finally {
       analyticsRefreshBtn.disabled = false;
@@ -9536,6 +9546,13 @@ function registerCrmBridge() {
         updateWorkspaceStats({ refreshAnalytics: false });
       }
     },
+    setWorkspaceLeads(items) {
+      if (!state.leadQuery && Array.isArray(items)) {
+        state.leads = items;
+        hydrateBoardSummaryFromLeads(items);
+        updateWorkspaceStats({ refreshAnalytics: false });
+      }
+    },
     setLiveStatus(ok) {
       setInboxLive(Boolean(ok));
     },
@@ -9620,13 +9637,29 @@ async function boot() {
     await loadPipelineStages();
     if (mySeq !== bootSeq) return;
 
-    const analyticsPromise = loadAnalyticsSummary().then((summary) => {
-      if (mySeq === bootSeq) hydrateLeadsTopKpis(summary, state.accounts);
-      return summary;
-    });
+    const hasPipelineV7 = Boolean(
+      window.__PIPELINE_V7_ACTIVE__ || document.querySelector("#pipeline-v7-host"),
+    );
+    const hasAnalyticsV7 = Boolean(
+      window.__ANALYTICS_V7_ACTIVE__ || document.querySelector("#analytics-v7-host"),
+    );
+    const needLegacyLeads =
+      !hasPipelineV7 ||
+      state.viewMode !== "sheet" ||
+      (state.activeSheet === "leads" && state.leadsSubView === "table");
+    const needAnalyticsBoot = !hasAnalyticsV7 || state.activeSheet === "analytics";
 
-    setView("#board-view", "loading");
-    setView("#leads-view", "loading");
+    const analyticsPromise = needAnalyticsBoot
+      ? loadAnalyticsSummary().then((summary) => {
+          if (mySeq === bootSeq) hydrateLeadsTopKpis(summary, state.accounts);
+          return summary;
+        })
+      : Promise.resolve(null);
+
+    if (needLegacyLeads) {
+      setView("#board-view", "loading");
+      setView("#leads-view", "loading");
+    }
     setView("#accounts-view", "loading");
     if (!isInboxV2Active()) {
       setView("#inbox-view", "empty");
@@ -9636,14 +9669,16 @@ async function boot() {
     setView("#card-view", "empty");
     let initialLeadsFailed = false;
     await Promise.all([
-      loadLeads("").catch((error) => {
-        if (mySeq !== bootSeq) return;
-        initialLeadsFailed = true;
-        failRegion("#leads-view", "#leads-error", error);
-        const boardErr1 = document.querySelector("#board-error");
-        if (boardErr1) boardErr1.textContent = error.message;
-        setView("#board-view", "error");
-      }),
+      needLegacyLeads
+        ? loadLeads("").catch((error) => {
+            if (mySeq !== bootSeq) return;
+            initialLeadsFailed = true;
+            failRegion("#leads-view", "#leads-error", error);
+            const boardErr1 = document.querySelector("#board-error");
+            if (boardErr1) boardErr1.textContent = error.message;
+            setView("#board-view", "error");
+          })
+        : Promise.resolve(),
       loadOperator().catch((error) => {
         if (mySeq !== bootSeq) return;
         showOperator(error.message || "Нет BOT_TOKEN", "alert");
@@ -9661,26 +9696,16 @@ async function boot() {
     if (mySeq !== bootSeq) return;
     hydrateLeadsTopKpis(state.analytics, state.accounts);
 
-    await Promise.all([
-      loadInbox({ fromBoot: true }).catch((error) => {
+    if (!isInboxV2Active()) {
+      await loadInbox({ fromBoot: true }).catch((error) => {
         if (mySeq !== bootSeq) return;
         closeInboxLive();
         state.inbox = "error";
         const node = document.querySelector("#inbox-error");
         if (node) node.textContent = error.message;
-        if (!isInboxV2Active()) setView("#inbox-view", "error");
-      }),
-      loadViews().catch((error) => {
-        if (mySeq !== bootSeq) return;
-        toast(error.message, "error");
-      }),
-      loadReminders().catch((error) => {
-        if (mySeq !== bootSeq) return;
-        failRegion("#digest-view", "#digest-error", error);
-      }),
-      loadCampaigns().catch(() => { /* рассылки могут загрузиться позже */ }),
-      loadSnippets(),
-    ]);
+        setView("#inbox-view", "error");
+      });
+    }
     if (mySeq !== bootSeq) return;
     if (state.activeSheet === "outreach" || state.viewMode !== "sheet") {
       if (!state.outreachScheduleLoaded) {
@@ -9699,25 +9724,34 @@ async function boot() {
     }
     await analyticsPromise;
     if (mySeq !== bootSeq) return;
-    if (initialLeadsFailed) {
-      try {
-        await loadLeads("");
-      } catch (error) {
-        if (mySeq !== bootSeq) return;
-        failRegion("#leads-view", "#leads-error", error);
-        const boardErr2 = document.querySelector("#board-error");
-        if (boardErr2) boardErr2.textContent = error.message;
-        setView("#board-view", "error");
+    if (needLegacyLeads) {
+      if (initialLeadsFailed) {
+        try {
+          await loadLeads("");
+        } catch (error) {
+          if (mySeq !== bootSeq) return;
+          failRegion("#leads-view", "#leads-error", error);
+          const boardErr2 = document.querySelector("#board-error");
+          if (boardErr2) boardErr2.textContent = error.message;
+          setView("#board-view", "error");
+        }
+      } else {
+        renderLeadTable();
+        renderBoard();
       }
-    } else {
-      renderLeadTable();
-      renderBoard();
     }
     if (mySeq !== bootSeq) return;
     updateWorkspaceStats({ refreshAnalytics: false });
-    loadAirtableStatus().catch(() => {});
-    loadMcpInfo().catch(() => {});
-    loadCrmAuthStatus().catch(() => {});
+    window.setTimeout(() => {
+      if (mySeq !== bootSeq) return;
+      loadViews().catch(() => {});
+      loadReminders().catch(() => {});
+      loadCampaigns().catch(() => {});
+      loadSnippets().catch(() => {});
+      loadAirtableStatus().catch(() => {});
+      loadMcpInfo().catch(() => {});
+      loadCrmAuthStatus().catch(() => {});
+    }, 700);
     if (window.location.hash === "#login" || window.location.hash === "#auth") {
       const authModal = document.querySelector("#crm-auth-modal");
       if (authModal) authModal.hidden = false;

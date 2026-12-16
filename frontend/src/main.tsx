@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "@astryxdesign/core/astryx.css";
 import "@astryxdesign/theme-neutral/theme.css";
@@ -8,6 +8,78 @@ import { InboxApp } from "./components/InboxApp";
 import { PipelineV7 } from "./components/PipelineV7";
 import { OutreachV7 } from "./components/OutreachV7";
 import { AnalyticsV7 } from "./components/AnalyticsV7";
+
+function isSheetHostVisible(hostEl: HTMLElement, extraSelectors?: string[]): boolean {
+  const ws = document.getElementById("workspace-main");
+  if (ws && ws.dataset.viewMode && ws.dataset.viewMode !== "sheet") {
+    return true;
+  }
+  if (hostEl.hidden || hostEl.closest("[hidden]") != null) {
+    return false;
+  }
+  if (extraSelectors?.length) {
+    for (const sel of extraSelectors) {
+      const el = document.querySelector(sel) as HTMLElement | null;
+      if (el && (el.hidden || el.closest("[hidden]") != null)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function LazySheetGate({
+  hostEl,
+  extraSelectors,
+  children,
+}: {
+  hostEl: HTMLElement;
+  extraSelectors?: string[];
+  children: ReactNode;
+}) {
+  const [activated, setActivated] = useState(() =>
+    isSheetHostVisible(hostEl, extraSelectors),
+  );
+
+  useEffect(() => {
+    if (activated) return;
+    const check = () => {
+      if (isSheetHostVisible(hostEl, extraSelectors)) {
+        setActivated(true);
+      }
+    };
+    check();
+    const obs = new MutationObserver(check);
+    const targets = new Set<HTMLElement>([hostEl]);
+    const ws = document.getElementById("workspace-main");
+    if (ws) targets.add(ws);
+    let p: HTMLElement | null = hostEl.parentElement;
+    while (p && p !== document.body) {
+      targets.add(p);
+      p = p.parentElement;
+    }
+    if (extraSelectors?.length) {
+      for (const sel of extraSelectors) {
+        const el = document.querySelector(sel) as HTMLElement | null;
+        if (el) targets.add(el);
+      }
+    }
+    for (const t of targets) {
+      obs.observe(t, {
+        attributes: true,
+        attributeFilter: ["hidden", "data-view-mode", "data-active-sheet"],
+      });
+    }
+    window.addEventListener("hashchange", check);
+    return () => {
+      obs.disconnect();
+      window.removeEventListener("hashchange", check);
+    };
+  }, [activated, extraSelectors, hostEl]);
+
+  if (!activated) return null;
+  return <>{children}</>;
+}
 
 function mountInboxV2() {
   const host =
@@ -66,7 +138,9 @@ function mountCalendarV7() {
 
   createRoot(mountPoint).render(
     <StrictMode>
-      <CalendarApp />
+      <LazySheetGate hostEl={host}>
+        <CalendarApp />
+      </LazySheetGate>
     </StrictMode>,
   );
 }
@@ -98,7 +172,9 @@ function mountPipelineV7() {
 
   createRoot(mountPoint).render(
     <StrictMode>
-      <PipelineV7 />
+      <LazySheetGate hostEl={host} extraSelectors={["#s07"]}>
+        <PipelineV7 />
+      </LazySheetGate>
     </StrictMode>,
   );
 }
@@ -127,7 +203,9 @@ function mountOutreachV7() {
 
   createRoot(mountPoint).render(
     <StrictMode>
-      <OutreachV7 />
+      <LazySheetGate hostEl={host} extraSelectors={["#outreach", "#outreach-campaigns-pane"]}>
+        <OutreachV7 />
+      </LazySheetGate>
     </StrictMode>,
   );
 }
@@ -157,7 +235,9 @@ function mountAnalyticsV7() {
 
   createRoot(mountPoint).render(
     <StrictMode>
-      <AnalyticsV7 />
+      <LazySheetGate hostEl={host} extraSelectors={["#analytics"]}>
+        <AnalyticsV7 />
+      </LazySheetGate>
     </StrictMode>,
   );
 }

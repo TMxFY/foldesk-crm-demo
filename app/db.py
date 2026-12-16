@@ -343,6 +343,9 @@ class ThreadSafeConnection(sqlite3.Connection):
         self._lock = threading.RLock()
         self._explicit_tx_depth: int = 0
         self._has_uncommitted_write: bool = False
+        self._table_cols_cache: dict[str, frozenset[str]] = {}
+        self._db_file_path: str | None = None
+        self._is_readonly_conn: bool = False
 
     @property
     def in_transaction(self):
@@ -464,6 +467,28 @@ class ThreadSafeConnection(sqlite3.Connection):
             return iter(list(super().iterdump(*args, **kwargs)))
 
 
+_RO_THREAD_LOCAL = threading.local()
+_RO_MAX_CONNS_PER_THREAD = 4
+_SCHEMA_EPOCH = 0
+
+
+def _apply_sqlite_perf_pragmas(conn: sqlite3.Connection, *, readonly: bool = False) -> None:
+    for sql in (
+        "PRAGMA cache_size = -65536",
+        "PRAGMA mmap_size = 268435456",
+        "PRAGMA temp_store = MEMORY",
+    ):
+        try:
+            conn.execute(sql)
+        except sqlite3.OperationalError:
+            pass
+    if readonly:
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except sqlite3.OperationalError:
+            pass
+
+
 def connect(db_path=None) -> sqlite3.Connection:
     raw = str(db_path or "").strip()
     is_memory = raw == ":memory:" or "mode=memory" in raw
@@ -480,18 +505,111 @@ def connect(db_path=None) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout = 30000")
     if not is_memory:
         try:
+            conn._db_file_path = str(Path(target).resolve())
+        except OSError:
+            conn._db_file_path = str(target)
+        try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
         except sqlite3.OperationalError:
             pass
+        _apply_sqlite_perf_pragmas(conn, readonly=False)
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
+def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
+    resolved = Path(db_path).resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(
+        uri,
+        uri=True,
+        check_same_thread=False,
+        timeout=10.0,
+        factory=ThreadSafeConnection,
+    )
+    conn.row_factory = sqlite3.Row
+    conn._db_file_path = str(resolved)
+    conn._is_readonly_conn = True
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+    except sqlite3.OperationalError:
+        pass
+    _apply_sqlite_perf_pragmas(conn, readonly=True)
+    return conn
+
+
+def get_thread_readonly_conn(db_path: str | Path) -> sqlite3.Connection:
+    resolved = Path(db_path).resolve()
+    key = str(resolved)
+    st = os.stat(resolved)
+    inode_sig = (st.st_dev, st.st_ino)
+    cache: dict[str, tuple[tuple[int, int], sqlite3.Connection]] | None = getattr(
+        _RO_THREAD_LOCAL, "conns", None
+    )
+    if cache is None:
+        cache = {}
+        _RO_THREAD_LOCAL.conns = cache
+    entry = cache.get(key)
+    if entry is not None:
+        prev_sig, existing = entry
+        if prev_sig == inode_sig:
+            try:
+                existing.execute("SELECT 1")
+                cache[key] = cache.pop(key)
+                return existing
+            except sqlite3.Error:
+                pass
+        try:
+            existing.close()
+        except Exception:
+            pass
+        cache.pop(key, None)
+    while len(cache) >= _RO_MAX_CONNS_PER_THREAD:
+        oldest_key = next(iter(cache))
+        _, oldest_conn = cache.pop(oldest_key)
+        try:
+            oldest_conn.close()
+        except Exception:
+            pass
+    conn = connect_readonly(resolved)
+    cache[key] = (inode_sig, conn)
+    return conn
+
+
+def get_table_columns(conn: sqlite3.Connection, table: str) -> frozenset[str]:
+    epoch = _SCHEMA_EPOCH
+    cache = getattr(conn, "_table_cols_cache", None)
+    if isinstance(cache, dict):
+        cached = cache.get(table)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 2
+            and cached[0] == epoch
+            and isinstance(cached[1], frozenset)
+        ):
+            return cached[1]
+    cols = frozenset(row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall())
+    if cols and isinstance(cache, dict):
+        cache[table] = (epoch, cols)
+    return cols
+
+
 def _ensure_column(conn: sqlite3.Connection, table: str, name: str, ddl: str) -> None:
-    have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    global _SCHEMA_EPOCH
+    have = get_table_columns(conn, table)
     if name not in have:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+        _SCHEMA_EPOCH += 1
+        cache = getattr(conn, "_table_cols_cache", None)
+        if isinstance(cache, dict):
+            cache.pop(table, None)
+        for attr in ("_ai_inbox_cols_ready", "_v7_schema_ready"):
+            if hasattr(conn, attr):
+                try:
+                    setattr(conn, attr, False)
+                except Exception:
+                    pass
 
 
 _add_column_if_missing = _ensure_column
@@ -2806,13 +2924,26 @@ PERSONAL_HYGIENE_ERRORS = frozenset(
 SNIPER_ICP_STOP_PREFIX = "Остановлено Sniper ICP-фильтром"
 
 
+_TG_SCHEME_PREFIX_RE = re.compile(r"^https?://", re.IGNORECASE)
+_TG_DOMAIN_PREFIX_RE = re.compile(r"^(?:www\.)?(?:t\.me|telegram\.me)/", re.IGNORECASE)
+
+
 def clean_tg_username(raw: str | None) -> str:
-    val = str(raw or "").strip()
+    if not raw:
+        return ""
+    val = str(raw).strip()
     if not val:
         return ""
-    val = re.sub(r"^https?://", "", val, flags=re.IGNORECASE).strip()
-    val = re.sub(r"^(?:www\.)?(?:t\.me|telegram\.me)/", "", val, flags=re.IGNORECASE).strip()
-    val = val.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0]
+    if "/" not in val and "?" not in val and "#" not in val and ":" not in val:
+        return val.lstrip("@")
+    val = _TG_SCHEME_PREFIX_RE.sub("", val).strip()
+    val = _TG_DOMAIN_PREFIX_RE.sub("", val).strip()
+    if "?" in val:
+        val = val.split("?", 1)[0]
+    if "#" in val:
+        val = val.split("#", 1)[0]
+    if "/" in val:
+        val = val.split("/", 1)[0]
     return val.strip().lstrip("@")
 
 

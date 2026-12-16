@@ -282,6 +282,9 @@ _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 def _is_readonly_sqlite(conn: sqlite3.Connection | None) -> bool:
     if conn is None:
         return True
+    ro_cached = getattr(conn, "_is_readonly_conn", None)
+    if ro_cached is True:
+        return True
     try:
         row = conn.execute("PRAGMA query_only").fetchone()
         if row and int(row[0] or 0):
@@ -442,7 +445,16 @@ def _normalize_date_str(raw: Any) -> str | None:
 
 def ensure_ai_inbox_columns(conn: sqlite3.Connection | None) -> None:
     """Safely add Wave C AI Inbox columns to dialogs/leads/messages, skipping cleanly on read-only DBs."""
+    if conn is None:
+        return
+    if getattr(conn, "_ai_inbox_cols_ready", False):
+        return
     if _is_readonly_sqlite(conn):
+        if getattr(conn, "_is_readonly_conn", False):
+            try:
+                conn._ai_inbox_cols_ready = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
         return
     assert conn is not None
     was_in_tx = bool(getattr(conn, "in_transaction", False))
@@ -486,6 +498,15 @@ def ensure_ai_inbox_columns(conn: sqlite3.Connection | None) -> None:
 
         if added and not was_in_tx and conn.in_transaction:
             conn.commit()
+        if (
+            _table_exists(conn, "dialogs")
+            and _table_exists(conn, "leads")
+            and _table_exists(conn, "messages")
+        ):
+            try:
+                conn._ai_inbox_cols_ready = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
     except sqlite3.OperationalError as exc:
         if "readonly" in str(exc).lower():
             return

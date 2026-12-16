@@ -64,6 +64,8 @@ def _parse_iso_dt(value: Any) -> datetime | None:
 
 
 def _is_readonly_sqlite(conn: sqlite3.Connection) -> bool:
+    if getattr(conn, "_is_readonly_conn", False):
+        return True
     try:
         row = conn.execute("PRAGMA query_only").fetchone()
         if row and int(row[0] or 0):
@@ -74,7 +76,14 @@ def _is_readonly_sqlite(conn: sqlite3.Connection) -> bool:
 
 
 def _ensure_v7_schema(conn: sqlite3.Connection) -> None:
+    if getattr(conn, "_v7_schema_ready", False):
+        return
     if _is_readonly_sqlite(conn):
+        if getattr(conn, "_is_readonly_conn", False):
+            try:
+                conn._v7_schema_ready = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
         return
     was_in_tx = bool(getattr(conn, "in_transaction", False))
     try:
@@ -173,6 +182,10 @@ def _ensure_v7_schema(conn: sqlite3.Connection) -> None:
                 )
         if not was_in_tx and conn.in_transaction:
             conn.commit()
+        try:
+            conn._v7_schema_ready = True  # type: ignore[attr-defined]
+        except Exception:
+            pass
     except sqlite3.OperationalError as exc:
         if "readonly" in str(exc).lower():
             return

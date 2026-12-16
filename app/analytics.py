@@ -216,18 +216,32 @@ def _resolve_lead_monthly(lead: dict) -> int:
         return max(0, parsed) if parsed is not None else 0
 
 
-def _compute_funnel_analytics(conn: sqlite3.Connection) -> dict:
+def _compute_funnel_analytics(conn: sqlite3.Connection, *, ctx: dict | None = None) -> dict:
     stage_catalog = _load_stage_catalog(conn)
     prop_amounts = _load_lead_amounts_from_properties(conn)
-    lead_rows = [as_dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY id").fetchall()]
+    lead_rows = (
+        ctx["lead_rows"]
+        if isinstance(ctx, dict) and isinstance(ctx.get("lead_rows"), list)
+        else [as_dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY id").fetchall()]
+    )
 
     stage_counts: dict[str, int] = {k: 0 for k, _ in stage_catalog}
     stage_amounts: dict[str, int] = {k: 0 for k, _ in stage_catalog}
     stage_monthly: dict[str, int] = {k: 0 for k, _ in stage_catalog}
     stage_labels: dict[str, str] = {k: lbl for k, lbl in stage_catalog}
 
+    norm_status_cache: dict[str, str] = {}
     for lead in lead_rows:
-        st = normalize_status(lead.get("status"), conn) or "new"
+        st = lead.get("_norm_status")
+        if not st:
+            raw_s = str(lead.get("status") or "").strip()
+            if not raw_s:
+                st = "new"
+            elif raw_s in norm_status_cache:
+                st = norm_status_cache[raw_s]
+            else:
+                st = normalize_status(raw_s, conn) or "new"
+                norm_status_cache[raw_s] = st
         if st not in stage_counts:
             stage_counts[st] = 0
             stage_amounts[st] = 0
@@ -533,6 +547,8 @@ def _account_display_handle(acc_row: dict | None, aid: int | None = None) -> str
 
 
 def _sync_running_and_all_campaign_replies(conn: sqlite3.Connection) -> None:
+    if getattr(conn, "_is_readonly_conn", False):
+        return
     try:
         camp_rows = [
             as_dict(r)
@@ -575,6 +591,7 @@ def _load_ssot_crm_context(conn: sqlite3.Connection) -> dict:
         accounts_by_id[aid] = {
             **ar,
             "status": st,
+            "raw_health": ar.get("health"),
             "health": health,
             "is_dropped": is_dropped,
             "handle": _account_display_handle(ar, aid),
@@ -585,9 +602,17 @@ def _load_ssot_crm_context(conn: sqlite3.Connection) -> dict:
     leads_by_peer: dict[int, dict] = {}
     leads_by_user: dict[str, dict] = {}
     leads_by_phone: dict[str, dict] = {}
+    norm_status_cache: dict[str, str] = {}
     for lr in lead_rows:
         lid = int(lr["id"])
-        norm_st = normalize_status(lr.get("status"), conn) or "new"
+        raw_s = str(lr.get("status") or "").strip()
+        if not raw_s:
+            norm_st = "new"
+        elif raw_s in norm_status_cache:
+            norm_st = norm_status_cache[raw_s]
+        else:
+            norm_st = normalize_status(raw_s, conn) or "new"
+            norm_status_cache[raw_s] = norm_st
         closed = is_closed_lead_status(norm_st, lr.get("airtable_status"))
         enriched = {**lr, "_norm_status": norm_st, "_is_closed": closed}
         leads_by_id[lid] = enriched
@@ -618,7 +643,8 @@ def _load_ssot_crm_context(conn: sqlite3.Connection) -> dict:
         for r in conn.execute(
             """
             SELECT cr.*, c.status AS campaign_status, c.name AS campaign_name,
-                   c.leadgen_sources_json AS campaign_sources_json
+                   c.leadgen_sources_json AS campaign_sources_json,
+                   c.account_id AS campaign_account_id
             FROM campaign_recipients cr
             LEFT JOIN campaigns c ON c.id = cr.campaign_id
             ORDER BY cr.id
@@ -880,6 +906,7 @@ def _load_ssot_crm_context(conn: sqlite3.Connection) -> dict:
 
     return {
         "accounts_by_id": accounts_by_id,
+        "lead_rows": lead_rows,
         "leads_by_id": leads_by_id,
         "leads_by_peer": leads_by_peer,
         "leads_by_user": leads_by_user,
@@ -1251,10 +1278,11 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
     if ctx is None:
         ctx = _load_ssot_crm_context(conn)
     today = utc_today()
-    acc_rows = [
-        as_dict(r)
-        for r in conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    ]
+    acc_rows = (
+        list(ctx["accounts_by_id"].values())
+        if isinstance(ctx, dict) and isinstance(ctx.get("accounts_by_id"), dict)
+        else [as_dict(r) for r in conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()]
+    )
 
     by_health: dict[str, int] = {k: 0 for k in HEALTH_KEYS}
     by_health["unknown"] = 0
@@ -1263,6 +1291,29 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
     for w in ctx["live_waiting_dialogs"]:
         if w.get("account_id") is not None:
             waiting_cnt_by_acc[int(w["account_id"])] = waiting_cnt_by_acc.get(int(w["account_id"]), 0) + 1
+
+    dialogs_by_acc: dict[int, list[dict]] = {}
+    msg_summary_map = ctx.get("msg_in_summary_by_dlg", {})
+    for d in ctx.get("dialogs_by_id", {}).values():
+        d_aid = d.get("account_id")
+        if d_aid is None:
+            continue
+        did = int(d["id"])
+        has_in = 1 if int((msg_summary_map.get(did) or {}).get("in_count") or 0) > 0 else 0
+        dialogs_by_acc.setdefault(int(d_aid), []).append({**d, "has_inbound": has_in})
+
+    recs_by_eff_acc: dict[int, list[dict]] = {}
+    for cr in ctx.get("rec_rows", []):
+        if cr.get("campaign_name") is None:
+            continue
+        eff_aid = (
+            cr.get("assigned_account_id")
+            if cr.get("assigned_account_id") is not None
+            else cr.get("campaign_account_id")
+        )
+        if eff_aid is None:
+            continue
+        recs_by_eff_acc.setdefault(int(eff_aid), []).append(cr)
 
     account_items = []
     dropped_accounts = []
@@ -1280,7 +1331,7 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
     for row in acc_rows:
         aid = int(row["id"])
         status = str(row.get("status") or "error")
-        raw_health = row.get("health")
+        raw_health = row.get("raw_health") if "raw_health" in row else row.get("health")
         health = str(raw_health).strip() if raw_health else None
         eff_health = health or ("active" if status == "connected" else "offline")
         if health in by_health:
@@ -1299,21 +1350,7 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
         is_dropped = not (status == "connected" and eff_health == "active")
 
         # Dialogs & replies for this account
-        dlg_rows = [
-            as_dict(d)
-            for d in conn.execute(
-                """
-                SELECT d.id, d.peer_id, d.username, d.phone, d.lead_id, d.last_from_peer,
-                       EXISTS(
-                           SELECT 1 FROM messages m
-                           WHERE m.dialog_id = d.id AND m.direction = 'in'
-                       ) AS has_inbound
-                FROM dialogs d
-                WHERE d.account_id = ?
-                """,
-                (aid,),
-            ).fetchall()
-        ]
+        dlg_rows = dialogs_by_acc.get(aid, [])
         dialogs_count = len(dlg_rows)
         replied_dialogs = [
             d
@@ -1324,18 +1361,7 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
         replied_dialogs_count = len(replied_dialogs)
 
         # Campaign recipients assigned to this account (or via campaign.account_id)
-        camp_recs = [
-            as_dict(cr)
-            for cr in conn.execute(
-                """
-                SELECT cr.id, cr.status, cr.telegram_user_id, cr.username, cr.phone, cr.lead_id
-                FROM campaign_recipients cr
-                JOIN campaigns c ON c.id = cr.campaign_id
-                WHERE COALESCE(cr.assigned_account_id, c.account_id) = ?
-                """,
-                (aid,),
-            ).fetchall()
-        ]
+        camp_recs = recs_by_eff_acc.get(aid, [])
         camp_sent_count = sum(
             1
             for cr in camp_recs
@@ -1538,7 +1564,11 @@ def _compute_charts_analytics(
     prop_amounts = _load_lead_amounts_from_properties(conn)
     stage_catalog = _load_stage_catalog(conn)
 
-    lead_rows = [as_dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY id").fetchall()]
+    lead_rows = (
+        ctx["lead_rows"]
+        if isinstance(ctx, dict) and isinstance(ctx.get("lead_rows"), list)
+        else [as_dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY id").fetchall()]
+    )
     eligible_ids = sorted(ctx["eligible_crm_dialog_ids"])
     msg_rows = []
     for start in range(0, len(eligible_ids), 400):
@@ -2719,9 +2749,10 @@ def get_analytics_summary(conn: sqlite3.Connection, period: str = "30d") -> dict
     if clean_period not in VALID_PERIODS:
         clean_period = "30d"
 
-    _sync_running_and_all_campaign_replies(conn)
+    if not getattr(conn, "_is_readonly_conn", False):
+        _sync_running_and_all_campaign_replies(conn)
     ctx = _load_ssot_crm_context(conn)
-    funnel = _compute_funnel_analytics(conn)
+    funnel = _compute_funnel_analytics(conn, ctx=ctx)
     outreach = _compute_outreach_analytics(conn, ctx=ctx)
     accounts = _compute_accounts_analytics(conn, ctx=ctx)
     charts = _compute_charts_analytics(

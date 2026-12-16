@@ -21,6 +21,7 @@ import {
   fetchSnippetsApi,
   fetchStagesApi,
   forwardDialogMessage,
+  invalidateDialogMessagesCache,
   markDialogReadApi,
   markDialogUnreadApi,
   markNotificationsRead,
@@ -502,6 +503,19 @@ function clearDialogUnreadInMap(
   return next;
 }
 
+function checkInboxHostVisible(): boolean {
+  if (typeof document === "undefined") return true;
+  const inboxHostEl = document.getElementById("inbox-v2-host");
+  const wsMainEl = document.getElementById("workspace-main");
+  if (!inboxHostEl) return false;
+  if (wsMainEl?.dataset.viewMode && wsMainEl.dataset.viewMode !== "sheet") {
+    return true;
+  }
+  const hashSheet = (window.location.hash || "").replace(/^#/, "");
+  const activeSheet = wsMainEl?.dataset.activeSheet || hashSheet || "leads";
+  return !inboxHostEl.hidden && (activeSheet === "inbox" || activeSheet === "s04");
+}
+
 export function useInboxStore() {
   const boot = window.__CRM_BRIDGE__?.getBootData?.();
 
@@ -602,7 +616,11 @@ export function useInboxStore() {
 
   const inboxFetchTokenRef = useRef(0);
   const inboxLoadingRef = useRef(false);
+  const inflightInboxLoadRef = useRef<{ token: number; promise: Promise<DialogItem[]> } | null>(null);
+  const lastInboxFetchAtRef = useRef(0);
   const dialogLoadTokenRef = useRef(0);
+  const [isInboxActive, setIsInboxActive] = useState<boolean>(checkInboxHostVisible);
+  const bootMetadataLoadedRef = useRef(false);
   const pendingReadIdsRef = useRef<Set<number>>(new Set());
   const sseRef = useRef<EventSource | null>(null);
   const loadInboxListRef = useRef<
@@ -628,7 +646,34 @@ export function useInboxStore() {
     [connectedAccounts],
   );
 
-  // Initial metadata hydration if __CRM_BRIDGE__ didn't have boot data yet
+  useEffect(() => {
+    if (isInboxActive) return;
+    const check = () => {
+      if (checkInboxHostVisible()) {
+        setIsInboxActive(true);
+      }
+    };
+    check();
+    const obs = new MutationObserver(check);
+    const inboxHostEl = document.getElementById("inbox-v2-host");
+    const wsMainEl = document.getElementById("workspace-main");
+    if (inboxHostEl) {
+      obs.observe(inboxHostEl, { attributes: true, attributeFilter: ["hidden"] });
+    }
+    if (wsMainEl) {
+      obs.observe(wsMainEl, {
+        attributes: true,
+        attributeFilter: ["data-view-mode", "data-active-sheet"],
+      });
+    }
+    window.addEventListener("hashchange", check);
+    return () => {
+      obs.disconnect();
+      window.removeEventListener("hashchange", check);
+    };
+  }, [isInboxActive]);
+
+  // Initial metadata hydration deferred until Inbox sheet is active; skip redundant 4.9 MB /api/leads dump
   useEffect(() => {
     let active = true;
     const bootNow = window.__CRM_BRIDGE__?.getBootData?.();
@@ -639,13 +684,6 @@ export function useInboxStore() {
         })
         .catch(() => {});
     }
-    if (!bootNow?.leads?.length) {
-      fetchLeadsApi()
-        .then((rows) => {
-          if (active && rows.length) setLeads(rows);
-        })
-        .catch(() => {});
-    }
     if (!bootNow?.stages?.length) {
       fetchStagesApi()
         .then((rows) => {
@@ -653,41 +691,22 @@ export function useInboxStore() {
         })
         .catch(() => {});
     }
+    if (!isInboxActive || bootMetadataLoadedRef.current) {
+      return () => {
+        active = false;
+      };
+    }
+    bootMetadataLoadedRef.current = true;
     fetchSnippetsApi()
       .then((rows) => {
         if (active) setSnippets(rows);
       })
       .catch(() => {});
-    let foldersObs: MutationObserver | null = null;
-    let foldersLoaded = false;
-    const loadFoldersWhenVisible = () => {
-      if (foldersLoaded || !active) return;
-      foldersLoaded = true;
-      fetchFoldersApi()
-        .then((rows) => {
-          if (active) setFolders(rows);
-        })
-        .catch(() => {});
-    };
-    const inboxHostEl = document.getElementById("inbox-v2-host");
-    const wsMainEl = document.getElementById("workspace-main");
-    const hashSheet = (window.location.hash || "").replace(/^#/, "");
-    const activeSheet = wsMainEl?.dataset.activeSheet || hashSheet || "leads";
-    const isInboxVisibleNow =
-      inboxHostEl != null &&
-      !inboxHostEl.hidden &&
-      (wsMainEl?.dataset.viewMode !== "sheet" || activeSheet === "inbox" || activeSheet === "s04");
-    if (isInboxVisibleNow) {
-      loadFoldersWhenVisible();
-    } else if (inboxHostEl) {
-      foldersObs = new MutationObserver(() => {
-        if (!inboxHostEl.hidden) {
-          loadFoldersWhenVisible();
-          foldersObs?.disconnect();
-        }
-      });
-      foldersObs.observe(inboxHostEl, { attributes: true, attributeFilter: ["hidden"] });
-    }
+    fetchFoldersApi()
+      .then((rows) => {
+        if (active) setFolders(rows);
+      })
+      .catch(() => {});
     fetchNotifications(false)
       .then((rows) => {
         if (active) setNotifications(rows);
@@ -695,9 +714,8 @@ export function useInboxStore() {
       .catch(() => {});
     return () => {
       active = false;
-      foldersObs?.disconnect();
     };
-  }, []);
+  }, [isInboxActive]);
 
   const upsertDialogsBatch = useCallback((rows: DialogItem[], replaceList = false) => {
     const sorted = sortDialogsWithPinned(rows);
@@ -789,86 +807,94 @@ export function useInboxStore() {
             ? String(effSession)
             : String(connected[0]?.id || "0");
 
-      try {
-        const res = await fetchInbox({
-          accountId: targetAccountId,
-          groupByLead: effMode === "unified",
-          chips: effChips,
-          q: effQuery,
-          queue: effQueue,
-          folderId: effFolderId,
-        });
-        if (token !== inboxFetchTokenRef.current) return [];
+      const runFetch = (async (): Promise<DialogItem[]> => {
+        try {
+          const res = await fetchInbox({
+            accountId: targetAccountId,
+            groupByLead: effMode === "unified",
+            chips: effChips,
+            q: effQuery,
+            queue: effQueue,
+            folderId: effFolderId,
+          });
+          if (token !== inboxFetchTokenRef.current) return [];
 
-        let sorted = sortDialogsWithPinned(res.dialogs || []);
-        const latestCur = stateRef.current;
-        if (effMode === "unified" && effSession === "all" && latestCur.selectedDialogId != null) {
-          const activeId = Number(latestCur.selectedDialogId);
-          const activeStored = latestCur.dialogsById[activeId];
-          if (activeStored && !sorted.some((r) => Number(r.id) === activeId)) {
-            const grpIdx = sorted.findIndex((r) =>
-              r.peer_dialogs?.some((p) => Number(p.dialog_id) === activeId),
-            );
-            if (grpIdx >= 0) {
-              const grp = sorted[grpIdx];
-              sorted = sorted.map((r, idx) =>
-                idx === grpIdx
-                  ? {
-                      ...grp,
-                      id: activeId,
-                      account_id: activeStored.account_id,
-                      peer_dialogs: grp.peer_dialogs,
-                    }
-                  : r,
+          let sorted = sortDialogsWithPinned(res.dialogs || []);
+          const latestCur = stateRef.current;
+          if (effMode === "unified" && effSession === "all" && latestCur.selectedDialogId != null) {
+            const activeId = Number(latestCur.selectedDialogId);
+            const activeStored = latestCur.dialogsById[activeId];
+            if (activeStored && !sorted.some((r) => Number(r.id) === activeId)) {
+              const grpIdx = sorted.findIndex((r) =>
+                r.peer_dialogs?.some((p) => Number(p.dialog_id) === activeId),
               );
+              if (grpIdx >= 0) {
+                const grp = sorted[grpIdx];
+                sorted = sorted.map((r, idx) =>
+                  idx === grpIdx
+                    ? {
+                        ...grp,
+                        id: activeId,
+                        account_id: activeStored.account_id,
+                        peer_dialogs: grp.peer_dialogs,
+                      }
+                    : r,
+                );
+              }
             }
           }
-        }
 
-        upsertDialogsBatch(sorted, true);
-        setServerQueryApplied(Boolean(effQuery.trim() && (res.q_applied || res.search_applied)));
+          upsertDialogsBatch(sorted, true);
+          setServerQueryApplied(Boolean(effQuery.trim() && (res.q_applied || res.search_applied)));
 
-        const isUnfilteredAll =
-          effSession === "all" &&
-          effChips.length === 0 &&
-          !effQuery.trim() &&
-          effQueue === "all" &&
-          effFolderId == null;
-        if (isUnfilteredAll) {
-          setAllDialogsPool(sorted);
-        }
+          const isUnfilteredAll =
+            effSession === "all" &&
+            effChips.length === 0 &&
+            !effQuery.trim() &&
+            effQueue === "all" &&
+            effFolderId == null;
+          if (isUnfilteredAll) {
+            setAllDialogsPool(sorted);
+          }
 
-        const totalResolved = res.workspace_total_dialogs ?? res.total_dialogs ?? null;
-        if (totalResolved != null) {
-          const n = Number(totalResolved);
-          setWorkspaceTotalDialogs(n);
-          syncWorkspaceTotal(n);
-        } else if (isUnfilteredAll) {
-          setWorkspaceTotalDialogs(sorted.length);
-          syncWorkspaceTotal(sorted.length);
-        }
+          const totalResolved = res.workspace_total_dialogs ?? res.total_dialogs ?? null;
+          if (totalResolved != null) {
+            const n = Number(totalResolved);
+            setWorkspaceTotalDialogs(n);
+            syncWorkspaceTotal(n);
+          } else if (isUnfilteredAll) {
+            setWorkspaceTotalDialogs(sorted.length);
+            syncWorkspaceTotal(sorted.length);
+          }
 
-        const poolForCounts = isUnfilteredAll ? sorted : allDialogsPool.length ? allDialogsPool : sorted;
-        setCounts(resolveCountsFromResponse(res, effSession, connected.length, poolForCounts, cur.leads));
-        setInboxViewState(
-          sorted.length
-            ? "filled"
-            : effQuery.trim() || effChips.length || effQueue !== "all" || effFolderId != null
-              ? "none"
-              : "empty",
-        );
-        return sorted;
-      } catch (err) {
-        if (token !== inboxFetchTokenRef.current) return [];
-        const msg = err instanceof Error ? err.message : "Ошибка загрузки диалогов";
-        setInboxError(msg);
-        setInboxViewState("error");
-        return [];
-      } finally {
-        if (token === inboxFetchTokenRef.current) {
-          inboxLoadingRef.current = false;
+          const poolForCounts = isUnfilteredAll ? sorted : allDialogsPool.length ? allDialogsPool : sorted;
+          setCounts(resolveCountsFromResponse(res, effSession, connected.length, poolForCounts, cur.leads));
+          setInboxViewState(
+            sorted.length
+              ? "filled"
+              : effQuery.trim() || effChips.length || effQueue !== "all" || effFolderId != null
+                ? "none"
+                : "empty",
+          );
+          lastInboxFetchAtRef.current = Date.now();
+          return sorted;
+        } catch (err) {
+          if (token !== inboxFetchTokenRef.current) return [];
+          const msg = err instanceof Error ? err.message : "Ошибка загрузки диалогов";
+          setInboxError(msg);
+          setInboxViewState("error");
+          return [];
+        } finally {
+          if (inflightInboxLoadRef.current?.token === token) {
+            inflightInboxLoadRef.current = null;
+          }
+          if (token === inboxFetchTokenRef.current) {
+            inboxLoadingRef.current = false;
+          }
         }
-      }
+      })();
+      inflightInboxLoadRef.current = { token, promise: runFetch };
+      return runFetch;
     },
     [allDialogsPool, upsertDialogsBatch],
   );
@@ -881,11 +907,15 @@ export function useInboxStore() {
   );
   const prevConnectedKeyRef = useRef<string>("__init__");
   useEffect(() => {
+    if (!isInboxActive) return;
     if (connectedIdsKey !== prevConnectedKeyRef.current) {
+      const wasInit = prevConnectedKeyRef.current === "__init__";
       prevConnectedKeyRef.current = connectedIdsKey;
-      loadInboxList({ silent: true });
+      if (!(wasInit && inboxLoadingRef.current)) {
+        loadInboxList({ silent: true });
+      }
     }
-  }, [connectedIdsKey, loadInboxList]);
+  }, [connectedIdsKey, isInboxActive, loadInboxList]);
 
   const selectedDialog = selectedDialogId != null ? dialogsById[selectedDialogId] || null : null;
   const selectedLead = useMemo(
@@ -1108,9 +1138,9 @@ export function useInboxStore() {
     return () => window.clearInterval(timer);
   }, [selectedDialogId]);
 
-  // Persistent SSE connection (/api/inbox/events?account_id=0&crm_only=1)
+  // Persistent SSE connection (/api/inbox/events?account_id=0&crm_only=1) opened only once Inbox is active
   useEffect(() => {
-    if (!connectedAccounts.length) {
+    if (!isInboxActive || !connectedAccounts.length) {
       if (sseRef.current) {
         sseRef.current.close();
         sseRef.current = null;
@@ -1211,7 +1241,8 @@ export function useInboxStore() {
               return next;
             });
           }
-          if (hasUnknown && !inboxLoadingRef.current && !cur.activeChips.length) {
+          const recentlyFetched = Date.now() - lastInboxFetchAtRef.current < 5000;
+          if (hasUnknown && (!recentlyFetched || !patchedOrder.length) && !inboxLoadingRef.current && !cur.activeChips.length) {
             loadInboxListRef.current?.({ silent: true });
           }
         }
@@ -1241,6 +1272,10 @@ export function useInboxStore() {
           cur.inboxMode === "unified"
             ? findUnifiedPrimaryId(cur.dialogsById, cur.dialogOrder, incoming)
             : null;
+        invalidateDialogMessagesCache(dlgId);
+        if (primaryId != null && primaryId !== dlgId) {
+          invalidateDialogMessagesCache(primaryId);
+        }
 
         if (cur.inboxMode === "unified") {
           if (primaryId != null && cur.dialogsById[primaryId]) {
@@ -1257,8 +1292,28 @@ export function useInboxStore() {
                 ),
               };
             });
-          } else if (!inboxLoadingRef.current) {
-            loadInboxListRef.current?.({ silent: true });
+          } else if (cur.activeChips.length || cur.activeQueue !== "all" || cur.activeFolderId != null) {
+            if (!inboxLoadingRef.current) {
+              loadInboxListRef.current?.({ silent: true });
+            }
+          } else {
+            const deltaRow: DialogItem = {
+              ...incoming,
+              id: dlgId,
+              primary_dialog_id: incoming.primary_dialog_id ?? dlgId,
+              unread_count: pendingReadIdsRef.current.has(dlgId) ? 0 : Number(incoming.unread_count ?? 0),
+            };
+            setDialogsById((prev) => ({ ...prev, [dlgId]: deltaRow }));
+            setDialogOrder((prevOrder) => {
+              if (prevOrder.includes(dlgId)) return prevOrder;
+              const combined = [
+                deltaRow,
+                ...(prevOrder
+                  .map((id) => stateRef.current.dialogsById[id])
+                  .filter(Boolean) as DialogItem[]),
+              ];
+              return sortDialogsWithPinned(combined).map((d) => Number(d.id));
+            });
           }
         } else {
           setDialogsById((prev) => {
@@ -1342,7 +1397,7 @@ export function useInboxStore() {
       src.close();
       if (sseRef.current === src) sseRef.current = null;
     };
-  }, [connectedAccounts.length, upsertDialogsBatch]);
+  }, [connectedAccounts.length, isInboxActive, upsertDialogsBatch]);
 
   // Visible dialogs computed cleanly with pinned chats, queues, folders, chips & search
   const visibleDialogs = useMemo(() => {
@@ -2515,10 +2570,13 @@ export function useInboxStore() {
       const dlg = selectedDialog;
       if (!dlg || !targetStatus) return;
       const existingLead = matchLeadForDialog(dlg, leads);
+      const targetLeadId =
+        existingLead?.id ??
+        (dlg.lead_id != null && Number(dlg.lead_id) > 0 ? Number(dlg.lead_id) : null);
       try {
         let updated: LeadItem;
-        if (existingLead?.id) {
-          updated = await patchLeadApi(existingLead.id, { status: targetStatus });
+        if (targetLeadId != null) {
+          updated = await patchLeadApi(targetLeadId, { status: targetStatus });
         } else {
           const accId = dlg.account_id || connectedAccounts[0]?.id || null;
           updated = await createLeadApi({
@@ -2721,20 +2779,56 @@ export function useInboxStore() {
   useEffect(() => {
     window.__INBOX_V2_BRIDGE__ = {
       selectDialogById: async (dialogId: number) => {
-        const existing = stateRef.current.dialogsById[dialogId];
+        const findTarget = (list?: DialogItem[]): DialogItem | null => {
+          const map = stateRef.current.dialogsById;
+          if (map[dialogId]) return map[dialogId];
+          for (const row of Object.values(map)) {
+            if (row.peer_dialogs?.some((p) => Number(p.dialog_id) === dialogId)) {
+              return row;
+            }
+          }
+          if (Array.isArray(list)) {
+            const direct = list.find(
+              (r) =>
+                Number(r.id) === dialogId ||
+                r.peer_dialogs?.some((p) => Number(p.dialog_id) === dialogId),
+            );
+            if (direct) return direct;
+          }
+          return null;
+        };
+        setIsInboxActive(true);
+        const existing = findTarget();
         if (existing) {
           await selectDialog(existing, { markRead: true });
           return;
         }
-        await loadInboxList({ silent: false });
-        const found = stateRef.current.dialogsById[dialogId];
+        if (inflightInboxLoadRef.current) {
+          const inflightList = await inflightInboxLoadRef.current.promise.catch(
+            () => [] as DialogItem[],
+          );
+          const afterInflight = findTarget(inflightList);
+          if (afterInflight) {
+            await selectDialog(afterInflight, { markRead: true });
+            return;
+          }
+        }
+        const loaded = await loadInboxList({ silent: false });
+        const found = findTarget(loaded);
         if (found) await selectDialog(found, { markRead: true });
       },
       openLeadDialog: async (leadOrId: number | LeadItem) => {
-        const lead =
+        let lead =
           typeof leadOrId === "number"
             ? stateRef.current.leads.find((l) => Number(l.id) === Number(leadOrId))
             : leadOrId;
+        if (!lead && typeof leadOrId === "number") {
+          const fetchedLeads = await fetchLeadsApi().catch(() => [] as LeadItem[]);
+          if (Array.isArray(fetchedLeads) && fetchedLeads.length) {
+            setLeads(fetchedLeads);
+            lead = fetchedLeads.find((l) => Number(l.id) === Number(leadOrId));
+          }
+        }
         if (!lead) return;
         const cleanUser = String(lead.username || "").replace(/^@+/, "").toLowerCase();
         const allVals = Object.values(stateRef.current.dialogsById);
