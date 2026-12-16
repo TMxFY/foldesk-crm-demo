@@ -2872,25 +2872,34 @@ def _pick_comment_channels_batch(
     excluded: set[str],
     batch_size: int = 10,
     include_repo_seed: bool = False,
+    configured_channels: Sequence[str] | None = None,
 ) -> list[str]:
-    state_file = state_dir / "discovered_comment_channels.txt"
-    repo_file = ROOT / "leadgen" / "discovered_comment_channels.txt"
-    src_file = state_file if state_file.is_file() else (repo_file if include_repo_seed and repo_file.is_file() else None)
-    if src_file is None:
-        return []
-    raw_tokens: list[str] = []
-    try:
-        for raw_ln in src_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            clean_ln = raw_ln.split("#", 1)[0].strip()
-            if clean_ln:
-                raw_tokens.append(clean_ln)
-    except OSError:
-        return []
-    candidates = [
-        ch
-        for ch in _clean_chat_list(raw_tokens)
-        if ch.lower() not in excluded
-    ]
+    candidates: list[str] = []
+    if configured_channels:
+        candidates = [
+            ch
+            for ch in _clean_chat_list(list(configured_channels))
+            if ch.lower() not in excluded
+        ]
+    if not candidates:
+        state_file = state_dir / "discovered_comment_channels.txt"
+        repo_file = ROOT / "leadgen" / "discovered_comment_channels.txt"
+        src_file = state_file if state_file.is_file() else (repo_file if include_repo_seed and repo_file.is_file() else None)
+        if src_file is None:
+            return []
+        raw_tokens: list[str] = []
+        try:
+            for raw_ln in src_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                clean_ln = raw_ln.split("#", 1)[0].strip()
+                if clean_ln:
+                    raw_tokens.append(clean_ln)
+        except OSError:
+            return []
+        candidates = [
+            ch
+            for ch in _clean_chat_list(raw_tokens)
+            if ch.lower() not in excluded
+        ]
     if not candidates:
         return []
     cursor_path = state_dir / "comment_chats_cursor.json"
@@ -2968,6 +2977,38 @@ def _rotate_tg_groups_window(
     )
     tmp_cur.replace(cursor_path)
     return selected
+
+
+def _pick_healthy_ro_session(
+    ro_sessions: Sequence[Path],
+    state_dir: Path,
+    *,
+    preferred_idx: int = 0,
+) -> Path | None:
+    """Return the first RO session not in ResolveUsernameRequest FloodWait, starting at preferred_idx."""
+    if not ro_sessions:
+        return None
+    flood_map: dict[str, Any] = {}
+    cache_path = state_dir / "entity_cache.json"
+    if cache_path.is_file():
+        try:
+            cache_obj = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cache_obj, dict) and isinstance(cache_obj.get("_resolve_flood_until"), dict):
+                flood_map = cache_obj["_resolve_flood_until"]
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.debug("Ignoring unreadable entity_cache %s: %s", cache_path, exc)
+    now_ts = time.time()
+    n = len(ro_sessions)
+    start = preferred_idx % n
+    for offset in range(n):
+        sess = ro_sessions[(start + offset) % n]
+        try:
+            flood_until = float(flood_map.get(sess.stem, 0) or 0)
+        except (TypeError, ValueError):
+            flood_until = 0.0
+        if flood_until <= now_ts:
+            return sess
+    return ro_sessions[start]
 
 
 def _retry_pending_tg_verify_queue(
@@ -5214,11 +5255,15 @@ def _run_autonomous_replenish_locked(
                             max_limit=600,
                         )
                         effective_source_limits["tg_groups"] = tg_msg_limit
+                        posters_sess = (
+                            _pick_healthy_ro_session(ro_sessions, state_dir, preferred_idx=(wave_idx - 1))
+                            or primary_ro_session
+                        )
                         scrape_cmd = [
                             py_bin,
                             str(ROOT / "leadgen" / "tg_scrape_posters.py"),
                             "--session",
-                            str(primary_ro_session),
+                            str(posters_sess),
                             "--groups",
                             ",".join(effective_groups),
                             "--mode",
@@ -5227,6 +5272,10 @@ def _run_autonomous_replenish_locked(
                             str(tg_msg_limit),
                             "--delay",
                             "0.8",
+                            "--max-new-resolves",
+                            "10",
+                            "--resolve-delay",
+                            "2.0",
                             "--max-runtime-sec",
                             "180",
                             "--output",
@@ -5243,12 +5292,12 @@ def _run_autonomous_replenish_locked(
                             excluded=comment_excluded,
                             batch_size=10,
                             include_repo_seed=is_real_subprocess_runner,
+                            configured_channels=b2b_cfg.get("tg_comment_channels") or None,
                         )
                         if comment_batch:
                             comment_sess = (
-                                ro_sessions[1 % len(ro_sessions)]
-                                if ro_sessions
-                                else primary_ro_session
+                                _pick_healthy_ro_session(ro_sessions, state_dir, preferred_idx=wave_idx)
+                                or primary_ro_session
                             )
                             comment_cmd = [
                                 py_bin,
@@ -5263,6 +5312,10 @@ def _run_autonomous_replenish_locked(
                                 str(min(400, max(50, int(limits_cfg.get("msg_limit") or 400)))),
                                 "--delay",
                                 "0.8",
+                                "--max-new-resolves",
+                                "10",
+                                "--resolve-delay",
+                                "2.0",
                                 "--max-runtime-sec",
                                 "150",
                                 "--output",
