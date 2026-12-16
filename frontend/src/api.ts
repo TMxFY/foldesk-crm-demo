@@ -12,6 +12,7 @@ import type {
   InboxResponsePayload,
   InternalNoteItem,
   LeadItem,
+  LeadsBootResponse,
   MessageItem,
   MessageReaction,
   NotificationItem,
@@ -85,6 +86,15 @@ export function invalidateDialogMessagesCache(dialogId?: number): void {
 
 export function invalidateLeadsCache(): void {
   _getCache.delete("leads:compact");
+  for (const key of Array.from(_getCache.keys())) {
+    if (key.startsWith("leads:boot:")) {
+      _getCache.delete(key);
+    }
+  }
+}
+
+export function invalidateStagesCache(): void {
+  _getCache.delete("stages");
 }
 
 function cachedGet<T>(key: string, fetcher: () => Promise<T>, ttlMs = GET_CACHE_TTL_MS): Promise<T> {
@@ -754,8 +764,57 @@ export async function fetchLeadsApi(): Promise<LeadItem[]> {
   });
 }
 
-export async function fetchStagesApi(): Promise<StageItem[]> {
+export async function fetchLeadsBootApi(perStage = 40): Promise<LeadsBootResponse> {
+  const safePerStage = Math.max(1, Math.min(500, Math.round(Number(perStage) || 40)));
+  return cachedGet(`leads:boot:${safePerStage}`, async () => {
+    const res = await apiFetch<LeadsBootResponse | LeadItem[]>(
+      `/api/leads?compact=1&per_stage=${safePerStage}`,
+    );
+    if (Array.isArray(res)) {
+      return {
+        items: res,
+        total: res.length,
+        truncated: false,
+        per_stage: safePerStage,
+        stage_counts: {},
+        stage_sums: {},
+        totals: {
+          total_leads: res.length,
+          pipeline_value: 0,
+          won_value: 0,
+          lost_value: 0,
+          total_pool_money: 0,
+          active_leads_count: res.length,
+          won_leads_count: 0,
+        },
+        chip_counts: { all: res.length, waiting_videos: 0, videos_silent_24h: 0, calls: 0, whales: 0 },
+      };
+    }
+    return {
+      ...res,
+      items: Array.isArray(res?.items) ? res.items : [],
+    };
+  });
+}
+
+export async function fetchStagesApi(force = false): Promise<StageItem[]> {
+  if (force) {
+    _getCache.delete("stages");
+  }
   return cachedGet("stages", async () => {
+    if (!force) {
+      const pending = window.__CRM_BRIDGE__?.getStagesPromise?.();
+      if (pending) {
+        const bridged = await pending.catch(() => null);
+        if (Array.isArray(bridged) && bridged.length > 0) {
+          return bridged;
+        }
+      }
+      const boot = window.__CRM_BRIDGE__?.getBootData?.();
+      if (boot?.stagesLoaded && Array.isArray(boot.stages) && boot.stages.length > 0) {
+        return boot.stages;
+      }
+    }
     const res = await apiFetch<StageItem[]>("/api/pipeline/stages");
     return Array.isArray(res) ? res : [];
   });

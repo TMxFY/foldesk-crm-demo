@@ -42,6 +42,38 @@ export interface StageItem {
   position?: number;
 }
 
+export interface LeadsBootTotals {
+  total_leads: number;
+  pipeline_value: number;
+  won_value: number;
+  lost_value: number;
+  total_pool_money: number;
+  active_leads_count: number;
+  won_leads_count: number;
+}
+
+export interface LeadsBootChipCounts {
+  all: number;
+  waiting_videos: number;
+  videos_silent_24h: number;
+  calls: number;
+  whales?: number;
+}
+
+export interface LeadsBootMeta {
+  total: number;
+  truncated: boolean;
+  per_stage: number;
+  stage_counts: Record<string, number>;
+  stage_sums: Record<string, number>;
+  totals: LeadsBootTotals;
+  chip_counts: LeadsBootChipCounts;
+}
+
+export interface LeadsBootResponse extends LeadsBootMeta {
+  items: LeadItem[];
+}
+
 export interface LeadProperty {
   id?: number;
   name?: string;
@@ -538,7 +570,7 @@ export interface CrmBridge {
   openClientProfile?: (leadId: number | null, dialogId: number | null) => void;
   showToast?: (msg: string, kind?: "ok" | "error") => void;
   setWorkspaceDialogsTotal?: (n: number) => void;
-  setWorkspaceLeads?: (items: LeadItem[]) => void;
+  setWorkspaceLeads?: (items: LeadItem[], meta?: LeadsBootMeta | null) => void;
   setLiveStatus?: (ok: boolean) => void;
   onLeadUpdated?: (updatedLead: LeadItem) => void;
   switchSheet?: (sheetName: string) => void;
@@ -548,10 +580,13 @@ export interface CrmBridge {
     accountId?: number;
     reauth?: boolean;
   }) => void;
+  getStagesPromise?: () => Promise<StageItem[]> | null;
+  invalidateStages?: () => Promise<StageItem[]> | void;
   getBootData?: () => {
     accounts?: AccountItem[];
     leads?: LeadItem[];
     stages?: StageItem[];
+    stagesLoaded?: boolean;
   };
 }
 

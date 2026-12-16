@@ -25,6 +25,10 @@ ExecStart=/opt/crmtg/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 1808
 Restart=always
 RestartSec=5
 TimeoutStopSec=35
+Nice=-5
+CPUWeight=500
+IOWeight=500
+OOMScoreAdjust=-300
 
 [Install]
 WantedBy=multi-user.target

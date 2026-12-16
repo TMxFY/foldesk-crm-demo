@@ -124,6 +124,7 @@ from app.leads import (
     get_lead,
     lead_card,
     search_leads,
+    search_leads_windowed,
     update_lead,
     upsert_peer_profile,
 )
@@ -2271,6 +2272,109 @@ _COMPACT_LEAD_KEEP_NONE_KEYS = frozenset(
 )
 
 
+def _finalize_lead_rows(
+    rows: list,
+    segment: str,
+    compact: int = 0,
+) -> list[dict]:
+    seg_filter = _parse_segment_filter(segment)
+    is_compact = int(compact or 0) == 1
+    normalized: list[dict] = []
+    for ld in rows:
+        if not isinstance(ld, dict):
+            continue
+        _normalize_lead_v2_fields(ld)
+        ld["is_waiting_our_answer"] = is_waiting_our_answer(
+            ld.get("last_from_peer"),
+            ld.get("status"),
+            ld.get("airtable_status"),
+        )
+        if seg_filter and ld["segment"] not in seg_filter:
+            continue
+        if is_compact:
+            for strip_k in _COMPACT_LEAD_STRIP_KEYS:
+                ld.pop(strip_k, None)
+            note_val = ld.get("note")
+            if isinstance(note_val, str) and len(note_val) > 240:
+                ld["note"] = note_val[:240]
+            for trunc_k, max_len in (
+                ("next_step", 140),
+                ("who_is", 160),
+                ("who_is_summary", 160),
+                ("last_message_preview", 160),
+            ):
+                t_val = ld.get(trunc_k)
+                if isinstance(t_val, str) and len(t_val) > max_len:
+                    ld[trunc_k] = t_val[:max_len]
+            for k_item in list(ld.keys()):
+                if ld[k_item] is None and k_item not in _COMPACT_LEAD_KEEP_NONE_KEYS:
+                    del ld[k_item]
+        normalized.append(ld)
+    return normalized
+
+
+def _summarize_lead_items(items: list[dict], *, per_stage: int, truncated: bool = False) -> dict:
+    stage_counts: dict[str, int] = {}
+    stage_sums: dict[str, int] = {}
+    waiting_videos_total = 0
+    videos_silent_24h_total = 0
+    calls_total = 0
+    whales_total = 0
+    for ld in items:
+        st_key = str(ld.get("status") or "new").strip() or "new"
+        raw_amt = ld.get("amount") if ld.get("amount") is not None else ld.get("monthly_value")
+        try:
+            num_amt = float(raw_amt or 0)
+        except (TypeError, ValueError):
+            num_amt = 0.0
+        amt_val = int(round(num_amt)) if num_amt > 0 else 0
+        stage_counts[st_key] = stage_counts.get(st_key, 0) + 1
+        stage_sums[st_key] = stage_sums.get(st_key, 0) + amt_val
+        vs = ld.get("video_status")
+        if vs == "waiting_videos":
+            waiting_videos_total += 1
+        elif vs == "videos_silent_24h":
+            videos_silent_24h_total += 1
+        if (
+            st_key.lower() == "call_scheduled"
+            or bool(str(ld.get("call_at") or "").strip())
+            or "call" in str(ld.get("airtable_status") or "").lower()
+        ):
+            calls_total += 1
+        if str(ld.get("segment") or "").strip().lower() == "whale" or amt_val >= 5000:
+            whales_total += 1
+    total_leads = len(items)
+    won_value = stage_sums.get("won", 0)
+    lost_value = stage_sums.get("lost", 0)
+    won_leads_count = stage_counts.get("won", 0)
+    lost_leads_count = stage_counts.get("lost", 0)
+    pipeline_value = sum(v for k, v in stage_sums.items() if k not in ("won", "lost"))
+    return {
+        "items": items,
+        "total": total_leads,
+        "truncated": truncated,
+        "per_stage": per_stage,
+        "stage_counts": stage_counts,
+        "stage_sums": stage_sums,
+        "totals": {
+            "total_leads": total_leads,
+            "pipeline_value": pipeline_value,
+            "won_value": won_value,
+            "lost_value": lost_value,
+            "total_pool_money": pipeline_value + won_value,
+            "active_leads_count": total_leads - won_leads_count - lost_leads_count,
+            "won_leads_count": won_leads_count,
+        },
+        "chip_counts": {
+            "all": total_leads,
+            "waiting_videos": waiting_videos_total,
+            "videos_silent_24h": videos_silent_24h_total,
+            "calls": calls_total,
+            "whales": whales_total,
+        },
+    }
+
+
 def _search_leads_enriched(
     conn: sqlite3.Connection,
     q: str,
@@ -2281,42 +2385,48 @@ def _search_leads_enriched(
     compact: int = 0,
 ):
     rows = search_leads(conn, q, status, folder_id, provider=provider)
-    seg_filter = _parse_segment_filter(segment)
     if isinstance(rows, list):
-        is_compact = int(compact or 0) == 1
-        normalized: list[dict] = []
-        for ld in rows:
-            if not isinstance(ld, dict):
-                continue
-            _normalize_lead_v2_fields(ld)
-            ld["is_waiting_our_answer"] = is_waiting_our_answer(
-                ld.get("last_from_peer"),
-                ld.get("status"),
-                ld.get("airtable_status"),
-            )
-            if seg_filter and ld["segment"] not in seg_filter:
-                continue
-            if is_compact:
-                for strip_k in _COMPACT_LEAD_STRIP_KEYS:
-                    ld.pop(strip_k, None)
-                note_val = ld.get("note")
-                if isinstance(note_val, str) and len(note_val) > 240:
-                    ld["note"] = note_val[:240]
-                for trunc_k, max_len in (
-                    ("next_step", 140),
-                    ("who_is", 160),
-                    ("who_is_summary", 160),
-                    ("last_message_preview", 160),
-                ):
-                    t_val = ld.get(trunc_k)
-                    if isinstance(t_val, str) and len(t_val) > max_len:
-                        ld[trunc_k] = t_val[:max_len]
-                for k_item in list(ld.keys()):
-                    if ld[k_item] is None and k_item not in _COMPACT_LEAD_KEEP_NONE_KEYS:
-                        del ld[k_item]
-            normalized.append(ld)
-        return normalized
+        return _finalize_lead_rows(rows, segment, compact=compact)
     return rows
+
+
+def _search_leads_payload(
+    conn: sqlite3.Connection,
+    q: str,
+    status: str | None,
+    folder_id: int | None,
+    provider: str | None,
+    segment: str,
+    compact: int = 0,
+    per_stage: int = 0,
+):
+    eff_per_stage = max(0, min(int(per_stage or 0), 500))
+    if eff_per_stage <= 0:
+        return _search_leads_enriched(
+            conn, q, status, folder_id, provider=provider, segment=segment, compact=compact
+        )
+    clean_q = (q or "").strip()
+    clean_seg = (segment or "").strip()
+    if clean_q or clean_seg:
+        items = _search_leads_enriched(
+            conn, q, status, folder_id, provider=provider, segment=segment, compact=compact
+        )
+        return _summarize_lead_items(
+            items if isinstance(items, list) else [],
+            per_stage=eff_per_stage,
+            truncated=False,
+        )
+    bundle = search_leads_windowed(
+        conn,
+        status=status,
+        folder_id=folder_id,
+        provider=provider,
+        per_stage=eff_per_stage,
+    )
+    bundle["items"] = _finalize_lead_rows(
+        bundle.get("items") or [], "", compact=compact
+    )
+    return bundle
 
 
 def _search_leads_enriched_json_bytes(
@@ -2327,10 +2437,18 @@ def _search_leads_enriched_json_bytes(
     provider: str | None,
     segment: str,
     compact: int = 0,
+    per_stage: int = 0,
 ) -> bytes:
     return _json_bytes(
-        _search_leads_enriched(
-            conn, q, status, folder_id, provider=provider, segment=segment, compact=compact
+        _search_leads_payload(
+            conn,
+            q,
+            status,
+            folder_id,
+            provider=provider,
+            segment=segment,
+            compact=compact,
+            per_stage=per_stage,
         )
     )
 
@@ -2343,6 +2461,7 @@ def _search_leads_enriched_json_bytes_with_watermark(
     provider: str | None,
     segment: str,
     compact: int = 0,
+    per_stage: int = 0,
 ) -> tuple[tuple | None, bytes]:
     wm_before = _leads_logical_watermark(conn)
     raw = _search_leads_enriched_json_bytes(
@@ -2353,6 +2472,7 @@ def _search_leads_enriched_json_bytes_with_watermark(
         provider=provider,
         segment=segment,
         compact=compact,
+        per_stage=per_stage,
     )
     wm_after = _leads_logical_watermark(conn)
     return (wm_before if wm_before == wm_after else None, raw)
@@ -4794,9 +4914,11 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         provider: str = "",
         segment: str = "",
         compact: int = 0,
+        per_stage: int = 0,
     ):
         conn = request.app.state.conn
         is_compact = int(compact or 0) == 1
+        eff_per_stage = max(0, min(int(per_stage or 0), 500))
         db_file = _resolve_db_file_path_fast(conn)
         can_cache = (
             is_compact
@@ -4804,7 +4926,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             and os.path.isfile(str(db_file))
             and not _conn_has_uncommitted_tx(conn)
         )
-        cache_key = (q, status or "", folder_id, provider or "", segment)
+        cache_key = (q, status or "", folder_id, provider or "", segment, eff_per_stage)
         db_seq = 0
         if can_cache:
             leads_cache = getattr(request.app.state, "_leads_compact_cache", None)
@@ -4842,6 +4964,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                             provider or None,
                             segment,
                             compact,
+                            eff_per_stage,
                         )
                         if (
                             wm_built is not None
@@ -4874,6 +4997,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             provider or None,
             segment,
             compact,
+            eff_per_stage,
         )
         return Response(content=raw_bytes, media_type="application/json")
 

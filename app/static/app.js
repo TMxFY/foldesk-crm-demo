@@ -1261,31 +1261,48 @@ function syncStageSelectOptions() {
   }
 }
 
-async function loadPipelineStages() {
-  try {
-    const stages = await api("/api/pipeline/stages");
-    if (Array.isArray(stages) && stages.length) {
-      state.pipelineStages = stages;
-      STATUSES.splice(
-        0,
-        STATUSES.length,
-        ...stages.map((s) => [String(s.key), String(s.label)])
-      );
-      stages.forEach((s) => {
-        if (!BADGE[s.key]) BADGE[s.key] = "b-new";
-      });
-      syncStageSelectOptions();
-      syncInboxV2BootSlice("stages");
-      renderBoard({ syncV7: false });
-      renderLeadTable();
-      if (state.selectedLeadId != null && state.cards[state.selectedLeadId]) {
-        paintCard(state.cards[state.selectedLeadId]);
-      }
-      renderSide();
-    }
-  } catch (_err) {
-    /* fallback to default STATUSES */
+async function loadPipelineStages(force = false) {
+  if (force) {
+    state.pipelineStagesLoaded = false;
+    state.stagesLoadPromise = null;
+  } else if (state.stagesLoadPromise) {
+    return state.stagesLoadPromise;
   }
+  const run = (async () => {
+    try {
+      const stages = await api("/api/pipeline/stages");
+      if (Array.isArray(stages) && stages.length) {
+        state.pipelineStages = stages;
+        state.pipelineStagesLoaded = true;
+        STATUSES.splice(
+          0,
+          STATUSES.length,
+          ...stages.map((s) => [String(s.key), String(s.label)])
+        );
+        stages.forEach((s) => {
+          if (!BADGE[s.key]) BADGE[s.key] = "b-new";
+        });
+        syncStageSelectOptions();
+        syncInboxV2BootSlice("stages");
+        renderBoard({ syncV7: false });
+        renderLeadTable();
+        if (state.selectedLeadId != null && state.cards[state.selectedLeadId]) {
+          paintCard(state.cards[state.selectedLeadId]);
+        }
+        renderSide();
+      }
+      return Array.isArray(state.pipelineStages) ? state.pipelineStages : [];
+    } catch (_err) {
+      /* fallback to default STATUSES */
+      return Array.isArray(state.pipelineStages) ? state.pipelineStages : [];
+    } finally {
+      if (state.stagesLoadPromise === run) {
+        state.stagesLoadPromise = null;
+      }
+    }
+  })();
+  state.stagesLoadPromise = run;
+  return run;
 }
 
 async function promptRenameStage(stageKey, currentLabel) {
@@ -1298,7 +1315,7 @@ async function promptRenameStage(stageKey, currentLabel) {
       method: "PATCH",
       body: { label: cleaned },
     });
-    await loadPipelineStages();
+    await loadPipelineStages(true);
     toast("Стадия переименована", "ok");
   } catch (error) {
     toast(error.message || "Не удалось переименовать стадию", "error");
@@ -1315,7 +1332,7 @@ async function promptCreateStage() {
       method: "POST",
       body: { label: cleaned },
     });
-    await loadPipelineStages();
+    await loadPipelineStages(true);
     toast(`Стадия «${cleaned}» добавлена`, "ok");
   } catch (error) {
     toast(error.message || "Не удалось добавить стадию", "error");
@@ -5505,7 +5522,10 @@ function folderTitleById(folderId) {
 }
 
 function updateWorkspaceStats(opts = {}) {
-  const leadCount = (state.leads || []).length;
+  const bootTotals = !state.leadQuery && state.leadsBootMeta?.totals ? state.leadsBootMeta.totals : null;
+  const leadCount = bootTotals && bootTotals.total_leads != null
+    ? Number(bootTotals.total_leads)
+    : (state.leads || []).length;
   const leadsNode = document.querySelector("#stat-leads");
   if (leadsNode) leadsNode.textContent = String(leadCount);
   const dialogsNode = document.querySelector("#stat-dialogs");
@@ -5545,7 +5565,7 @@ function updateWorkspaceStats(opts = {}) {
   }
 }
 
-function hydrateBoardSummaryFromLeads(leadsList = state.leads) {
+function hydrateBoardSummaryFromLeads(leadsList = state.leads, bootMeta = state.leadsBootMeta) {
   const allLeads = Array.isArray(leadsList) ? leadsList : (state.leads || []);
   let waitingCount = 0;
   let positiveCount = 0;
@@ -5573,7 +5593,16 @@ function hydrateBoardSummaryFromLeads(leadsList = state.leads) {
       pipelineAmt += amt;
     }
   });
-  const totalLeadsCount = allLeads.length;
+  const srvTotals = !state.leadQuery && bootMeta && bootMeta.totals ? bootMeta.totals : null;
+  let totalLeadsCount = allLeads.length;
+  if (srvTotals) {
+    pipelineAmt = Number(srvTotals.pipeline_value || 0);
+    wonAmt = Number(srvTotals.won_value || 0);
+    lostAmt = Number(srvTotals.lost_value || 0);
+    activeLeadsCount = Number(srvTotals.active_leads_count || 0);
+    wonLeadsCount = Number(srvTotals.won_leads_count || 0);
+    totalLeadsCount = Number(srvTotals.total_leads || allLeads.length);
+  }
   const boardPipelineVal = formatMoneyUsd(pipelineAmt);
   const boardWonVal = formatMoneyUsd(wonAmt);
   const boardTotalVal = formatMoneyUsd(pipelineAmt + wonAmt + lostAmt);
@@ -5878,6 +5907,7 @@ async function loadLeads(query = "", keepId = null, silent = false) {
   if (state.leadsSegmentFilter) params.set("segment", state.leadsSegmentFilter);
   const leads = await api(`/api/leads?${params.toString()}`);
   state.leads = leads;
+  state.leadsBootMeta = null;
   leads.forEach((lead) => { state.leadCache[lead.id] = lead; });
   syncInboxV2BootSlice("leads");
   if (typeof updateManualQueueCountBadges === "function") updateManualQueueCountBadges();
@@ -9555,10 +9585,11 @@ function registerCrmBridge() {
         updateWorkspaceStats({ refreshAnalytics: false });
       }
     },
-    setWorkspaceLeads(items) {
+    setWorkspaceLeads(items, meta = null) {
       if (!state.leadQuery && Array.isArray(items)) {
         state.leads = items;
-        hydrateBoardSummaryFromLeads(items);
+        state.leadsBootMeta = meta && meta.truncated ? meta : null;
+        hydrateBoardSummaryFromLeads(items, state.leadsBootMeta);
         updateWorkspaceStats({ refreshAnalytics: false });
       }
     },
@@ -9609,11 +9640,20 @@ function registerCrmBridge() {
     openNotifications() {
       return toggleRailNotificationsPopover();
     },
+    getStagesPromise() {
+      return state.stagesLoadPromise || null;
+    },
+    invalidateStages() {
+      state.pipelineStagesLoaded = false;
+      state.stagesLoadPromise = null;
+      return loadPipelineStages(true);
+    },
     getBootData() {
       return {
         accounts: Array.isArray(state.accounts) ? state.accounts : [],
         leads: Array.isArray(state.leads) ? state.leads : [],
         stages: getStagesForBridge(),
+        stagesLoaded: Boolean(state.pipelineStagesLoaded),
         theme: state.theme || "dark",
         vladQueue: state.activeVladQueue || "all",
       };
@@ -14480,13 +14520,24 @@ function applyVladQueueCounts(counts = {}) {
 }
 
 function syncVladQueueCountsFromLeads() {
+  const srvChips = !state.leadQuery && state.leadsBootMeta?.chip_counts ? state.leadsBootMeta.chip_counts : null;
   const leads = Array.isArray(state.leads) ? state.leads : [];
-  const counts = {
-    all: leads.length,
-    waiting_videos: leads.filter((l) => String(l.video_status || "") === "waiting_videos").length,
-    videos_silent_24h: leads.filter((l) => String(l.video_status || "") === "videos_silent_24h").length,
-    whales: leads.filter((l) => String(l.segment || "").toLowerCase() === "whale" || leadAmount(l) >= 5000).length,
-  };
+  const counts = srvChips
+    ? {
+        all: Number(srvChips.all ?? leads.length),
+        waiting_videos: Number(srvChips.waiting_videos ?? 0),
+        videos_silent_24h: Number(srvChips.videos_silent_24h ?? 0),
+        whales: Number(
+          srvChips.whales ??
+            leads.filter((l) => String(l.segment || "").toLowerCase() === "whale" || leadAmount(l) >= 5000).length,
+        ),
+      }
+    : {
+        all: leads.length,
+        waiting_videos: leads.filter((l) => String(l.video_status || "") === "waiting_videos").length,
+        videos_silent_24h: leads.filter((l) => String(l.video_status || "") === "videos_silent_24h").length,
+        whales: leads.filter((l) => String(l.segment || "").toLowerCase() === "whale" || leadAmount(l) >= 5000).length,
+      };
   applyVladQueueCounts(counts);
 }
 

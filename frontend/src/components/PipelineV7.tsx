@@ -7,11 +7,13 @@ import {
   fetchClientProfile,
   fetchInboxCountsApi,
   fetchLeadsApi,
+  fetchLeadsBootApi,
   fetchStagesApi,
   invalidateLeadsCache,
+  invalidateStagesCache,
   patchLeadApi,
 } from "../api";
-import type { ClientProfileData, LeadItem, StageItem } from "../types";
+import type { ClientProfileData, LeadItem, LeadsBootMeta, StageItem } from "../types";
 import {
   formatAccountUsername,
   formatMoney,
@@ -276,6 +278,7 @@ function normalizeSocialHref(raw: string | null | undefined, kind: "tg" | "ig"):
 
 export function PipelineV7() {
   const [leads, setLeads] = useState<PipeLead[]>([]);
+  const [bootMeta, setBootMeta] = useState<LeadsBootMeta | null>(null);
   const [stages, setStages] = useState<StageItem[]>([]);
   const [inboxMap, setInboxMap] = useState<Record<number, InboxMapEntry>>({});
   const [loading, setLoading] = useState<boolean>(true);
@@ -308,21 +311,78 @@ export function PipelineV7() {
 
   const profileReqSeq = useRef(0);
   const whoIsDirtyRef = useRef<boolean>(false);
+  const fullLoadedRef = useRef<boolean>(false);
+  const fullWantedRef = useRef<boolean>(false);
+  const leadsReqSeqRef = useRef<number>(0);
+  const loadingFullRef = useRef<Promise<void> | null>(null);
 
   const showToast = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
     window.__CRM_BRIDGE__?.showToast?.(msg, kind);
   }, []);
 
-  const loadData = useCallback(async () => {
+  const buildInboxMapFromLeads = useCallback((leadRows: PipeLead[]): Record<number, InboxMapEntry> => {
+    const nextMap: Record<number, InboxMapEntry> = {};
+    for (const lead of leadRows) {
+      const lid = Number(lead?.id);
+      const did = Number(lead?.dialog_id);
+      if (lid > 0 && did > 0 && !nextMap[lid]) {
+        nextMap[lid] = {
+          dialogId: did,
+          avatarUrl: typeof lead.avatar_url === "string" ? lead.avatar_url : undefined,
+          lastMessageIsRead:
+            typeof lead.last_message_is_read === "boolean"
+              ? lead.last_message_is_read
+              : undefined,
+          lastFromPeer:
+            lead.last_from_peer != null && Number.isFinite(Number(lead.last_from_peer))
+              ? Number(lead.last_from_peer)
+              : undefined,
+          accountUsername:
+            typeof (lead.sent_account_username || lead.account_username) === "string"
+              ? lead.sent_account_username || lead.account_username
+              : null,
+          accountName: typeof lead.account_name === "string" ? lead.account_name : null,
+        };
+      }
+    }
+    return nextMap;
+  }, []);
+
+  const applyLeadListState = useCallback(
+    (nextLeads: PipeLead[], meta: LeadsBootMeta | null) => {
+      const isTruncated = Boolean(meta?.truncated);
+      setLeads(nextLeads);
+      setBootMeta(isTruncated ? meta : null);
+      fullLoadedRef.current = !isTruncated;
+      window.__CRM_BRIDGE__?.setWorkspaceLeads?.(nextLeads, isTruncated ? meta : null);
+      setInboxMap(buildInboxMapFromLeads(nextLeads));
+    },
+    [buildInboxMapFromLeads],
+  );
+
+  const loadData = useCallback(async (opts?: { forceStages?: boolean }) => {
+    const mySeq = ++leadsReqSeqRef.current;
     try {
-      const [leadsRes, stagesRes, countsRes] = await Promise.all([
-        fetchLeadsApi(),
-        fetchStagesApi().catch(() => []),
+      const wantFull =
+        fullLoadedRef.current || fullWantedRef.current || Boolean(loadingFullRef.current);
+      const leadsPromise = wantFull
+        ? fetchLeadsApi().then((items) => ({
+            items: Array.isArray(items) ? items : [],
+            meta: null as LeadsBootMeta | null,
+          }))
+        : fetchLeadsBootApi(KANBAN_COL_PAGE_SIZE).then((res) => ({
+            items: Array.isArray(res?.items) ? res.items : [],
+            meta: res as LeadsBootMeta,
+          }));
+      const [leadsBundle, stagesRes, countsRes] = await Promise.all([
+        leadsPromise,
+        fetchStagesApi(Boolean(opts?.forceStages)).catch(() => []),
         fetchInboxCountsApi(),
       ]);
-      const nextLeads = Array.isArray(leadsRes) ? (leadsRes as PipeLead[]) : [];
-      setLeads(nextLeads);
-      window.__CRM_BRIDGE__?.setWorkspaceLeads?.(nextLeads);
+      const nextLeads = leadsBundle.items as PipeLead[];
+      if (mySeq >= leadsReqSeqRef.current) {
+        applyLeadListState(nextLeads, leadsBundle.meta);
+      }
       if (Array.isArray(stagesRes) && stagesRes.length) {
         setStages(stagesRes);
       }
@@ -335,37 +395,49 @@ export function PipelineV7() {
       if (totalDialogs != null && Number.isFinite(totalDialogs)) {
         window.__CRM_BRIDGE__?.setWorkspaceDialogsTotal?.(totalDialogs);
       }
-      const nextMap: Record<number, InboxMapEntry> = {};
-      for (const lead of nextLeads) {
-        const lid = Number(lead?.id);
-        const did = Number(lead?.dialog_id);
-        if (lid > 0 && did > 0 && !nextMap[lid]) {
-          nextMap[lid] = {
-            dialogId: did,
-            avatarUrl: typeof lead.avatar_url === "string" ? lead.avatar_url : undefined,
-            lastMessageIsRead:
-              typeof lead.last_message_is_read === "boolean"
-                ? lead.last_message_is_read
-                : undefined,
-            lastFromPeer:
-              lead.last_from_peer != null && Number.isFinite(Number(lead.last_from_peer))
-                ? Number(lead.last_from_peer)
-                : undefined,
-            accountUsername:
-              typeof (lead.sent_account_username || lead.account_username) === "string"
-                ? lead.sent_account_username || lead.account_username
-                : null,
-            accountName: typeof lead.account_name === "string" ? lead.account_name : null,
-          };
-        }
-      }
-      setInboxMap(nextMap);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Не удалось загрузить воронку", "error");
     } finally {
       setLoading(false);
     }
-  }, [showToast]);
+  }, [applyLeadListState, showToast]);
+
+  const ensureFullLeadsLoaded = useCallback(async () => {
+    fullWantedRef.current = true;
+    if (fullLoadedRef.current) return;
+    if (loadingFullRef.current) {
+      await loadingFullRef.current;
+      return;
+    }
+    const mySeq = ++leadsReqSeqRef.current;
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        const fullRes = await fetchLeadsApi();
+        const nextLeads = Array.isArray(fullRes) ? (fullRes as PipeLead[]) : [];
+        if (mySeq >= leadsReqSeqRef.current) {
+          applyLeadListState(nextLeads, null);
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Не удалось загрузить полный список сделок",
+          "error",
+        );
+      } finally {
+        if (loadingFullRef.current === run) {
+          loadingFullRef.current = null;
+        }
+      }
+    })();
+    loadingFullRef.current = run;
+    await run;
+  }, [applyLeadListState, showToast]);
+
+  useEffect(() => {
+    if (!fullLoadedRef.current && (query.trim() !== "" || filter !== "all" || mode === "table")) {
+      void ensureFullLeadsLoaded();
+    }
+  }, [query, filter, mode, ensureFullLeadsLoaded]);
 
   useEffect(() => {
     void loadData();
@@ -408,7 +480,8 @@ export function PipelineV7() {
     for (const st of stages) {
       if (!st?.key || seen.has(st.key)) continue;
       if (st.key === "on_hold" || st.key === "lost") {
-        const hasCards = leads.some((l) => l.status === st.key);
+        const srvCount = bootMeta?.truncated ? Number(bootMeta.stage_counts?.[st.key] ?? 0) : 0;
+        const hasCards = srvCount > 0 || leads.some((l) => l.status === st.key);
         if (!hasCards) continue;
       }
       const fb = STAGE_META_FALLBACK[st.key];
@@ -420,7 +493,7 @@ export function PipelineV7() {
       seen.add(st.key);
     }
     return result;
-  }, [stages, leads]);
+  }, [stages, leads, bootMeta]);
 
   const allStageOptions = useMemo(() => {
     const out: Array<{ key: string; label: string; color: string }> = [];
@@ -606,6 +679,10 @@ export function PipelineV7() {
             : prev,
         );
         window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
+        if (!window.__CRM_BRIDGE__?.onLeadUpdated && !fullLoadedRef.current) {
+          invalidateLeadsCache();
+          void loadData();
+        }
         if (toastMsg) showToast(toastMsg, "ok");
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Ошибка сохранения сделки", "error");
@@ -624,7 +701,16 @@ export function PipelineV7() {
         method: "POST",
         body: { label },
       });
-      await loadData();
+      invalidateStagesCache();
+      const bridged = window.__CRM_BRIDGE__?.invalidateStages
+        ? await window.__CRM_BRIDGE__.invalidateStages()
+        : null;
+      if (Array.isArray(bridged) && bridged.length > 0) {
+        setStages(bridged);
+        await loadData();
+      } else {
+        await loadData({ forceStages: true });
+      }
       showToast(`Стадия «${label}» добавлена`, "ok");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Не удалось добавить стадию", "error");
@@ -641,7 +727,16 @@ export function PipelineV7() {
           method: "PATCH",
           body: { label },
         });
-        await loadData();
+        invalidateStagesCache();
+        const bridged = window.__CRM_BRIDGE__?.invalidateStages
+          ? await window.__CRM_BRIDGE__.invalidateStages()
+          : null;
+        if (Array.isArray(bridged) && bridged.length > 0) {
+          setStages(bridged);
+          await loadData();
+        } else {
+          await loadData({ forceStages: true });
+        }
         showToast(`Стадия переименована в «${label}»`, "ok");
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Не удалось переименовать стадию", "error");
@@ -667,6 +762,10 @@ export function PipelineV7() {
         });
         setLeads((prev) => [created as PipeLead, ...prev]);
         window.__CRM_BRIDGE__?.onLeadUpdated?.(created);
+        if (!window.__CRM_BRIDGE__?.onLeadUpdated && !fullLoadedRef.current) {
+          invalidateLeadsCache();
+          void loadData();
+        }
         setNewOpen(false);
         setNewName("");
         setNewHandle("");
@@ -680,7 +779,7 @@ export function PipelineV7() {
         setCreating(false);
       }
     },
-    [newName, newHandle, newCompany, newAmount, newNote, showToast],
+    [newName, newHandle, newCompany, newAmount, newNote, loadData, showToast],
   );
 
   const handleOpenChat = useCallback(
@@ -785,6 +884,12 @@ export function PipelineV7() {
     ? resolveLeadAccount(effDrawerLead, inboxMap[Number(effDrawerLead.id)], drawerOutreach, drawerProfile)
     : { handle: "", name: "", title: "" };
 
+  const useServerAgg = Boolean(bootMeta?.truncated && filter === "all" && !query.trim());
+  const headerActiveDeals = useServerAgg ? bootMeta!.totals.active_leads_count : activeDealsCount;
+  const headerTotalLeads = useServerAgg ? bootMeta!.totals.total_leads : leads.length;
+  const headerPoolMoney = useServerAgg ? bootMeta!.totals.total_pool_money : totalPoolMoney;
+  const displayCounts = useServerAgg ? bootMeta!.chip_counts : counts;
+
   return (
     <div className="v7-subview-root">
       {/* 1. HEADER */}
@@ -793,7 +898,7 @@ export function PipelineV7() {
           <div className="subview-title-row">
             <h2 className="subview-title">Воронка сделок SoftUGC</h2>
             <span className="tag-pill" id="leads-summary-pill">
-              {activeDealsCount} активных · {leads.length} всего · {formatMoney(totalPoolMoney)}/мес
+              {headerActiveDeals} активных · {headerTotalLeads} всего · {formatMoney(headerPoolMoney)}/мес
             </span>
           </div>
           <div className="subview-subtitle">
@@ -866,28 +971,28 @@ export function PipelineV7() {
             className={`chip-filter ${filter === "all" ? "active" : ""}`}
             onClick={() => setFilter("all")}
           >
-            Все сделки ({counts.all})
+            Все сделки ({displayCounts.all})
           </button>
           <button
             type="button"
             className={`chip-filter ${filter === "waiting_videos" ? "active" : ""}`}
             onClick={() => setFilter("waiting_videos")}
           >
-            Ждут видосы ({counts.waiting_videos})
+            Ждут видосы ({displayCounts.waiting_videos})
           </button>
           <button
             type="button"
             className={`chip-filter ${filter === "videos_silent_24h" ? "active" : ""}`}
             onClick={() => setFilter("videos_silent_24h")}
           >
-            Тишина &gt;24ч ({counts.videos_silent_24h})
+            Тишина &gt;24ч ({displayCounts.videos_silent_24h})
           </button>
           <button
             type="button"
             className={`chip-filter ${filter === "calls" ? "active" : ""}`}
             onClick={() => setFilter("calls")}
           >
-            С созвоном ({counts.calls})
+            С созвоном ({displayCounts.calls})
           </button>
         </div>
 
@@ -927,7 +1032,12 @@ export function PipelineV7() {
             >
             {columns.map((col) => {
               const items = filteredLeads.filter((l) => (l.status || "new") === col.key);
-              const colSum = items.reduce((s, l) => s + parseLeadAmount(l), 0);
+              const colCountTotal = useServerAgg
+                ? Number(bootMeta!.stage_counts?.[col.key] ?? items.length)
+                : items.length;
+              const colSum = useServerAgg
+                ? Number(bootMeta!.stage_sums?.[col.key] ?? 0)
+                : items.reduce((s, l) => s + parseLeadAmount(l), 0);
               const isDragOver = dragOverStage === col.key;
               return (
                 <div
@@ -969,8 +1079,8 @@ export function PipelineV7() {
                       >
                         {col.label}
                       </h3>
-                      <span className="col-count kanban-col-count" data-col-count={items.length}>
-                        {items.length}
+                      <span className="col-count kanban-col-count" data-col-count={colCountTotal}>
+                        {colCountTotal}
                       </span>
                     </span>
                     <span className="col-sum kanban-col-sum" data-col-sum={colSum}>
@@ -978,13 +1088,13 @@ export function PipelineV7() {
                     </span>
                   </header>
 
-                  {items.length ? (
+                  {colCountTotal > 0 && items.length > 0 ? (
                     (() => {
                       const effectiveLimit = query.trim()
                         ? Math.max(80, colLimits[col.key] ?? KANBAN_COL_PAGE_SIZE)
                         : (colLimits[col.key] ?? KANBAN_COL_PAGE_SIZE);
                       const visibleItems = items.slice(0, effectiveLimit);
-                      const remaining = items.length - visibleItems.length;
+                      const remaining = Math.max(0, colCountTotal - visibleItems.length);
                       return (
                         <>
                           {visibleItems.map((lead) => {
@@ -1080,13 +1190,16 @@ export function PipelineV7() {
                             <button
                               type="button"
                               className="btn ghost sm kanban-load-more"
-                              onClick={() =>
+                              onClick={() => {
+                                if (!fullLoadedRef.current) {
+                                  void ensureFullLeadsLoaded();
+                                }
                                 setColLimits((prev) => ({
                                   ...prev,
                                   [col.key]:
                                     (prev[col.key] ?? KANBAN_COL_PAGE_SIZE) + KANBAN_COL_PAGE_SIZE,
-                                }))
-                              }
+                                }));
+                              }}
                             >
                               Показать ещё {Math.min(KANBAN_COL_PAGE_SIZE, remaining)} (осталось{" "}
                               {remaining})

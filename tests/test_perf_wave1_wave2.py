@@ -1335,6 +1335,179 @@ def test_wave34_single_flight_coalescing_shield_and_error_cleanup(tmp_path, monk
     conn.close()
 
 
+def test_wave4_windowed_leads_exact_aggregates_parity_and_watermark(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from app.db import init_db
+    from app.funnel_analytics import apply_read_outbox_update, ensure_funnel_columns
+    from app.main import create_app
+
+    db_file = tmp_path / "w4.db"
+    conn = connect(db_file)
+    init_db(conn)
+    ensure_funnel_columns(conn)
+    now = "2026-06-10T10:00:00"
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (phone, session_path, status, created_at, updated_at, provider)
+            VALUES ('+79001230444', 'data/sessions/w4.session', 'connected', ?, ?, 'telegram')
+            """,
+            (now, now),
+        ).lastrowid
+    )
+
+    seeded = [
+        ("new", 1000, "none", None, "New A", "2026-06-10T10:01:00"),
+        ("new", 2000, "waiting_videos", None, "New B", "2026-06-10T10:02:00"),
+        ("new", 3000, "videos_silent_24h", None, "New C", "2026-06-10T10:03:00"),
+        ("new", 0, "none", None, "New ZeroAmt", "2026-06-10T10:04:00"),
+        ("talking", 500, "waiting_videos", "Call scheduled", "Talk Call", "2026-06-10T10:05:00"),
+        ("call_scheduled", 1200, "none", None, "Call Stage", "2026-06-10T10:06:00"),
+        ("won", 4500, "none", None, "Won A", "2026-06-10T10:07:00"),
+        ("lost", 900, "none", None, "Lost A", "2026-06-10T10:08:00"),
+    ]
+    lead_ids: list[int] = []
+    for idx, (st, amt, vs, at_st, name, ts) in enumerate(seeded, start=1):
+        lid = int(
+            conn.execute(
+                """
+                INSERT INTO leads (
+                    account_id, telegram_user_id, username, name, status,
+                    amount, video_status, airtable_status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (acc_id, 5000 + idx, f"w4_u{idx}", name, st, amt, vs, at_st, ts, ts),
+            ).lastrowid
+        )
+        lead_ids.append(lid)
+
+    dlg_id = int(
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_type, peer_id, username, title, unread_count,
+                last_message_at, last_from_peer, archived, read_outbox_max_id, lead_id, created_at, updated_at
+            )
+            VALUES (?, 'user', 5004, 'w4_u4', 'New NullAmt', 0, '2026-06-10T10:04:00', 0, 0, 10, ?, ?, ?)
+            """,
+            (acc_id, lead_ids[3], now, now),
+        ).lastrowid
+    )
+    conn.execute("UPDATE leads SET dialog_id = ? WHERE id = ?", (dlg_id, lead_ids[3]))
+    conn.execute(
+        """
+        INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
+        VALUES (?, 15, 'out', 'Hello', '2026-06-10T10:04:00', ?, ?)
+        """,
+        (dlg_id, now, now),
+    )
+    conn.commit()
+
+    app = create_app(conn=conn)
+    with TestClient(app) as client:
+        full_resp = client.get("/api/leads?compact=1")
+        assert full_resp.status_code == 200
+        full_list = full_resp.json()
+        assert isinstance(full_list, list) and len(full_list) == len(seeded)
+        full_by_id = {item["id"]: item for item in full_list}
+
+        win_resp = client.get("/api/leads?compact=1&per_stage=2")
+        assert win_resp.status_code == 200
+        win_data = win_resp.json()
+        assert isinstance(win_data, dict)
+        assert win_data["total"] == 8
+        assert win_data["truncated"] is True
+        assert win_data["per_stage"] == 2
+        assert win_data["stage_counts"] == {
+            "new": 4,
+            "talking": 1,
+            "call_scheduled": 1,
+            "won": 1,
+            "lost": 1,
+        }
+        assert win_data["stage_sums"] == {
+            "new": 6000,
+            "talking": 500,
+            "call_scheduled": 1200,
+            "won": 4500,
+            "lost": 900,
+        }
+        assert win_data["totals"] == {
+            "total_leads": 8,
+            "pipeline_value": 7700,
+            "won_value": 4500,
+            "lost_value": 900,
+            "total_pool_money": 12200,
+            "active_leads_count": 6,
+            "won_leads_count": 1,
+        }
+        assert win_data["chip_counts"] == {
+            "all": 8,
+            "waiting_videos": 2,
+            "videos_silent_24h": 1,
+            "calls": 2,
+            "whales": 0,
+        }
+
+        items = win_data["items"]
+        new_items = [x for x in items if x["status"] == "new"]
+        assert len(new_items) == 2
+        assert {x["id"] for x in new_items} == {lead_ids[2], lead_ids[3]}
+        assert len(items) == 6
+        for item in items:
+            assert item == full_by_id[item["id"]]
+
+        # Noise in dialogs.updated_at alone must NOT break cache or alter output;
+        # mutating read_outbox_max_id must invalidate immediately (0ms staleness).
+        u4_before = next(x for x in items if x["id"] == lead_ids[3])
+        assert u4_before["read_status"] == "unread"
+        assert u4_before["last_message_is_read"] is False
+
+        conn.execute(
+            "UPDATE dialogs SET updated_at = '2026-06-10T12:00:00' WHERE id = ?",
+            (dlg_id,),
+        )
+        conn.commit()
+        cached_resp = client.get("/api/leads?compact=1&per_stage=2")
+        assert cached_resp.status_code == 200
+        assert cached_resp.json()["totals"] == win_data["totals"]
+
+        apply_read_outbox_update(conn, acc_id, 5004, 15)
+        after_read_resp = client.get("/api/leads?compact=1&per_stage=2")
+        assert after_read_resp.status_code == 200
+        u4_after = next(
+            x for x in after_read_resp.json()["items"] if x["id"] == lead_ids[3]
+        )
+        assert u4_after["read_status"] == "read"
+        assert u4_after["last_message_is_read"] is True
+        assert u4_after["read_outbox_max_id"] == 15
+
+        # Mutating lead amount/status updates windowed totals immediately
+        conn.execute(
+            "UPDATE leads SET amount = 2500, status = 'won', updated_at = '2026-06-10T12:05:00' WHERE id = ?",
+            (lead_ids[0],),
+        )
+        conn.commit()
+        after_mut = client.get("/api/leads?compact=1&per_stage=2").json()
+        assert after_mut["stage_counts"]["new"] == 3
+        assert after_mut["stage_counts"]["won"] == 2
+        assert after_mut["totals"]["won_value"] == 7000
+        assert after_mut["totals"]["pipeline_value"] == 6700
+
+        # Non-empty q with per_stage returns complete search match envelope (truncated=False)
+        q_resp = client.get("/api/leads?compact=1&per_stage=2&q=Talk")
+        assert q_resp.status_code == 200
+        q_data = q_resp.json()
+        assert q_data["truncated"] is False
+        assert q_data["total"] == 1
+        assert [x["id"] for x in q_data["items"]] == [lead_ids[4]]
+
+    conn.close()
+
+
+
 
 
 

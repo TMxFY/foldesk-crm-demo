@@ -16,6 +16,10 @@ def test_systemd_unit_is_valid_and_binds_18084():
     assert 'Environment="CRM_REQUIRE_AUTH=1"' in text
     assert "--host 127.0.0.1 --port 18084" in text
     assert "Restart=always" in text
+    assert "Nice=-5" in text
+    assert "CPUWeight=500" in text
+    assert "IOWeight=500" in text
+    assert "OOMScoreAdjust=-300" in text
 
 
 def test_should_enable_live_tg_runtime_prefers_vps_over_render(monkeypatch):
