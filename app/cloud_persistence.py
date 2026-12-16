@@ -410,7 +410,7 @@ def backup_to_cloud(
         try:
             dst_conn = sqlite3.connect(tmp_path, timeout=30.0)
             with locked_raw_connection(src_conn) as raw_src:
-                raw_src.backup(dst_conn)
+                raw_src.backup(dst_conn, pages=100, sleep=0.01)
                 try:
                     rows = src_conn.execute(
                         "SELECT session_path, session_blob FROM accounts WHERE session_path IS NOT NULL"
