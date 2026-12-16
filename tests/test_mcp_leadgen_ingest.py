@@ -55,7 +55,7 @@ def test_mcp_ingest_discovered_leads_creates_leads_campaign_and_deduplicates(db_
             "email": "alice@alphaflow.ai",
             "website": "alphaflow.ai",
             "category": "AI SaaS",
-            "their_angle": "Building workflow copilot for ops teams",
+            "their_angle": "Building AI photo and fitness companion app",
             "our_angle": "Short-form AI UGC videos to scale paid acquisition",
             "hook": "Saw AlphaFlow launch on Product Hunt!",
             "step1_text": "Hey Alice,\n\nSaw AlphaFlow AI on PH — congrats on the launch!",
@@ -111,7 +111,7 @@ def test_mcp_ingest_discovered_leads_creates_leads_campaign_and_deduplicates(db_
     assert r_alpha["company"] == "AlphaFlow AI"
     assert r_alpha["category"] == "AI SaaS"
     assert r_alpha["website"] == "alphaflow.ai"
-    assert r_alpha["their_angle"] == "Building workflow copilot for ops teams"
+    assert r_alpha["their_angle"] == "Building AI photo and fitness companion app"
     assert r_alpha["our_angle"] == "Short-form AI UGC videos to scale paid acquisition"
     assert r_alpha["hook"] == "Saw AlphaFlow launch on Product Hunt!"
     assert "Saw AlphaFlow AI on PH" in r_alpha["step1_text"]
@@ -129,7 +129,7 @@ def test_mcp_ingest_discovered_leads_creates_leads_campaign_and_deduplicates(db_
     assert lead_row["lead_source"] == "Product Hunt"
     assert lead_row["email"] == "alice@alphaflow.ai"
     assert "Top 3 of the day" in (lead_row["note"] or "")
-    assert "Building workflow copilot" in (lead_row["note"] or "")
+    assert "Building AI photo and fitness companion app" in (lead_row["note"] or "")
     assert lead_row["offer_details"] == "Short-form AI UGC videos to scale paid acquisition"
 
     note_before = lead_row["note"]

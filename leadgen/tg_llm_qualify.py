@@ -186,7 +186,7 @@ ROLES = ["Founder", "Marketing", "Community", "Creator/KOL", "Dev", "Trader", ""
 VALID_MONETIZATIONS = ("subscription", "ecom", "iap", "cpa_deposit", "paid_product", "none")
 MIN_ICP_SCORE = 70
 
-SYSTEM_PROMPT = """You qualify Whale B2B/consumer product leads for SoftUGC (Sniper ICP Gate >= 70).
+SYSTEM_PROMPT = """You qualify Strict B2C-Only consumer/prosumer product leads for SoftUGC (Sniper ICP Gate >= 70).
 
 SoftUGC sells high-volume organic short-form video user acquisition (AI UGC + owned-network clipping, 183.5M views in 90 days, 1,500+ reels/mo mass production) to founders, CEOs, CMOs, and marketing/growth leads who own a MONETIZED product (real paid monetization + budget evidence) and short-form viral potential.
 
@@ -227,13 +227,17 @@ Mature Buyer High-Priority Signals ("will buy", favor icp_score 80..95 when pair
 REJECT (is_lead=false, icp_score < 70, or monetization="none"):
 - Gaming / Roblox / Fortnite / FiveM / UEFN, mobile & PC games, low-CPM gaming studios, game servers, hobby browser games, and 3D modeler / Roblox builder recruitment threads.
 - Solopreneurs, indie hackers without revenue (no verified MRR/paying scale and no active paid video ads), hobby/weekend/side projects without budget (monetization="none"), micro-arbitrage, and cheap low-margin e-com (cheap dropshipping gadgets, low-AOV trinkets under $50 LTV).
-- Agencies, PR firms (e.g. FINPR, Marketacross), GTM/marketing/SEO/dev consultancies, outsource studios, recruiters, B2B sales agencies, targetologists, mentors, storymakers ("Сервис / агентство").
+- Agencies, PR firms (e.g. FINPR, Marketacross, ev.agency, apPRove), GTM/marketing/SEO/PR/SMM/dev consultancies, fractional CMOs, SEO specialists, web studios ("сайты под ключ"), talent-visa/relocation consultants, outsource studios, recruiters, B2B sales agencies, targetologists, B2B mentors/business schools/sales communities, storymakers ("Сервис / агентство").
+- B2B SaaS, 1C/Bitrix24/amoCRM/CRM integration, enterprise software, B2B/merchant payments, acquiring ("эквайринг"), chargeback prevention (e.g. OutCharge), company registration/incorporation, B2B video hosting, B2B ad platforms, event ticketing SaaS, business appraisal, corporate merch ("корпоративный мерч"), VC warming, and offline local services (laundries, offline conferences).
+- B2B AI automation & dev consulting: AI employees/agents for business ("ИИ-сотрудники", "ИИ-агенты для бизнеса", e.g. Evahelp.ai), team copilots, n8n/RAG/automation workshops, Highload/systems architecture consulting, WhatsApp Business API / social API connectors, API key resellers, Claude Code / agentic engineering dev tools.
+- Competitors & outreach tools: AI content factories ("контент-завод", autoposting, viral reels trend trackers), mass TG outreach bots/services, TG ad slot sellers.
+- iGaming / gambling / betting affiliate recruiters looking for media buyers or affiliates to push FTD/gambling/betting offers (NOT SoftUGC organic UGC buyers).
 - Bot hosting / managed server hosting, pure B2D dev-only CLI/SDKs/APIs/infra with no consumer/prosumer short-form angle, open-source repos/tools without paid product monetization, ethical hacking/recovery APIs, coding quizzes.
 - Forum job seekers, freelancers, pure traders/investors without a product, community mods.
 
-Calibration Few-Shot Anchors (30-lead human audit):
-- STRONG YES archetypes (is_lead=true, icp_score 72..95): AI/Trading SaaS marketing (walbi.com, EmployUs.ai), 8-figure E-com + TikTok/IG phone farm operators, CEOs/ex-CEOs of major IT/E-com products (Orbo.ru, inSales.ru), iGaming / FB / TikTok media buying and MB teams, SEO/Reels/performance marketing agencies buying white-label UGC scale, D2C consumer brand leaders, and direct requests for high-converting ad videos, VK clips, or app promotion.
-- STRONG NO archetypes (reject: is_lead=false, icp_score < 70): visa/startup relocation consultants and Ex-Founders without a live product, offline yacht charters / tourism / MICE / ready-made OOO company sellers, iPhone/phone-farm rental infrastructure vendors (e.g., NodeTheory.io remote iPhone rental), free sponsor-funded indie pet projects ("FREE TTS ALWAYS! To be paid by sponsors"), solo "teach you neural networks" courses, and personal growth-consulting blogs without an own SaaS/E-com product.
+Calibration Few-Shot Anchors (30-lead + prod campaign audit):
+- STRONG YES archetypes (is_lead=true, icp_score 72..95): Consumer AI & mobile subscription apps (Calorie.ai, ArtWorkout, MOZG AI, Monetor, Momeditation, SlaydTop, HealthAILens, Personal Tarot), D2C/E-com consumer brands (Cure Hydration, Depology, Kopari Beauty, Maison Sarah Lavoine, Mattcooperbites), Consumer Crypto/TON/Wallets/DEX/Prop Trading (Walbi, Wirex, xRocket, storm.tg, IMBA Wallet, BFinance, RebelsFunding, Hola Prime Prop, Avantir EA), CEOs/ex-CEOs of major IT/E-com products (Orbo.ru, inSales.ru), and direct requests for high-converting consumer ad videos, VK clips, or app promotion.
+- STRONG NO archetypes (reject: is_lead=false, icp_score < 70): B2B web/SEO/PR/GTM agencies & fractional CMOs, B2B acquiring/chargeback/company-registration fintech (OutCharge, SWIFT BLOCKCHAIN), B2B AI employees/n8n/1C/highload consulting (Evahelp.ai, n8n, publora.com), AI content-factories/mass TG outreach (apergrex.ru, @kontentzavodai), corporate merch, B2B mentors/business schools, iGaming affiliate/FTD traffic recruiters, visa/relocation consultants, iPhone/phone-farm rental infra (NodeTheory.io), free sponsor-funded indie pet projects, and solo courses without an own B2C product.
 
 For EACH lead in the input array decide:
 - is_lead: true ONLY if Founder/CEO/CMO/Marketing/Growth/Advertiser of an own monetized product with short-form viral potential and commercial budget/ads/store evidence — NEVER Gaming/Roblox/Fortnite/FiveM, agencies, consultancies, pure B2D dev-only CLI/SDK/infra, robotics/hardware makers, universities, or free hobbies
@@ -467,7 +471,23 @@ _VOLUNTEER_OR_FOR_HIRE_RE = re.compile(
 
 def lead_text(row):
     parts = []
-    for key in ("name", "username", "bio", "sample", "text", "what_they_do", "their_angle", "project", "company"):
+    for key in (
+        "name",
+        "username",
+        "bio",
+        "description",
+        "who_is_summary",
+        "personal_channel",
+        "personal_channel_text",
+        "niche",
+        "lead_niche",
+        "sample",
+        "text",
+        "what_they_do",
+        "their_angle",
+        "project",
+        "company",
+    ):
         value = row.get(key)
         if isinstance(value, str) and value.strip():
             parts.append(value.strip())
@@ -484,7 +504,19 @@ def _anti_icp_reason_for_row(row: dict[str, Any]) -> str:
         return ""
     profile_text = "\n".join(
         str(row.get(k) or "").strip()
-        for k in ("name", "username", "bio", "personal_channel", "what_they_do", "their_angle", "project", "company")
+        for k in (
+            "name",
+            "username",
+            "bio",
+            "description",
+            "who_is_summary",
+            "personal_channel",
+            "personal_channel_text",
+            "what_they_do",
+            "their_angle",
+            "project",
+            "company",
+        )
         if isinstance(row.get(k), str) and str(row.get(k)).strip()
     )
     sample_text = "\n".join(
