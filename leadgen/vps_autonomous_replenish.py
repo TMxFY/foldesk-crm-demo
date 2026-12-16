@@ -2094,6 +2094,20 @@ def verify_personal_tg_handles_live(
             continue
         if row.get("telegram_user_id"):
             continue
+        row_src = str(row.get("source") or row.get("lead_source") or "").strip().lower()
+        raw_row_id = row.get("id")
+        if (
+            row_src in {"tg_groups", "tg_comments", "tg_comment_channels"}
+            and isinstance(raw_row_id, int)
+            and not isinstance(raw_row_id, bool)
+            and raw_row_id > 0
+        ):
+            row["telegram_user_id"] = int(raw_row_id)
+            row["tg_handle_verified"] = True
+            row["tg_entity_kind"] = "user"
+            row["tg_handle_is_guessed"] = False
+            stats["verified_users"] += 1
+            continue
         low = raw_h.lower()
         if low not in seen_handles:
             seen_handles.add(low)
@@ -2221,7 +2235,8 @@ def verify_personal_tg_handles_live(
                                 stats["checked"] += 1
                 except Exception as exc:
                     logger.debug("verify_personal_tg_handles_live web_batch_fn failed: %s", exc)
-            for h in pending_handles:
+            pending_count = len(pending_handles)
+            for idx, h in enumerate(pending_handles):
                 if h.lower() in verdicts:
                     continue
                 try:
@@ -2233,9 +2248,24 @@ def verify_personal_tg_handles_live(
                             h,
                             cache_path=tme_cache_path,
                         )
+                        if (
+                            idx < pending_count - 1
+                            and isinstance(info, Mapping)
+                            and info.get("cached") is False
+                        ):
+                            time.sleep(0.75)
                     else:
                         info = None
-                    mapped = _map_web_kind(info)
+                    if (
+                        web_probe_fn is None
+                        and sessions_to_try
+                        and isinstance(info, Mapping)
+                        and str(info.get("kind") or "").strip().lower() == "missing"
+                    ):
+                        # Web probe returned missing (possible t.me rate limit); confirm via RO Telethon pool.
+                        mapped = None
+                    else:
+                        mapped = _map_web_kind(info)
                     if mapped is not None:
                         verdicts[h.lower()] = mapped
                         stats["web_resolved"] += 1

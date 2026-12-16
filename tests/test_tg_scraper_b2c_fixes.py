@@ -218,3 +218,91 @@ def test_pick_comment_channels_batch_prioritizes_configured_channels(tmp_path: P
         configured_channels=["ASO_RU", "excluded_chan", "PRO_ASO", "sellermp"],
     )
     assert batch2 == ["sellermp", "ASO_RU"]
+
+
+def test_verify_personal_tg_handles_live_preserves_telethon_scraped_tg_groups_user() -> None:
+    web_calls: list[str] = []
+
+    def _fail_web_probe(handle: str) -> dict[str, str]:
+        web_calls.append(handle)
+        return {"handle": handle, "kind": "missing"}
+
+    rows = [
+        {
+            "source": "tg_groups",
+            "lead_source": "tg_groups",
+            "id": 280685198,
+            "username": "DmitrySolovyev",
+            "name": "Dmitry Solovyev",
+        }
+    ]
+    out, stats = repl.verify_personal_tg_handles_live(
+        rows,
+        web_probe_fn=_fail_web_probe,
+        use_web_first=True,
+    )
+    assert web_calls == []
+    assert stats["bots_or_invalid_stripped"] == 0
+    assert stats["verified_users"] == 1
+    assert out[0]["username"] == "DmitrySolovyev"
+    assert out[0]["telegram_user_id"] == 280685198
+    assert out[0]["tg_handle_verified"] is True
+
+
+def test_probe_tme_handle_web_missing_uses_short_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from types import SimpleNamespace
+    from leadgen import tg_web_client
+
+    cache_path = tmp_path / "tme_probe_cache.json"
+    calls: list[str] = []
+
+    def fake_http(url: str, *, timeout: float = 0.0, allow_redirects: bool = True):
+        calls.append(url)
+        if url.endswith("/temp_missing"):
+            return SimpleNamespace(
+                status_code=302,
+                text="",
+                headers={"Location": "https://telegram.org/"},
+                is_redirect=True,
+            )
+        return SimpleNamespace(
+            status_code=200,
+            text='<div class="tgme_page_title">Live User</div><div class="tgme_page_extra">@live_user</div>',
+            headers={},
+            is_redirect=False,
+        )
+
+    assert tg_web_client.TME_MISSING_CACHE_TTL_SEC == 300
+    m1 = tg_web_client.probe_tme_handle_web("temp_missing", http_get_fn=fake_http, cache_path=cache_path)
+    assert m1["kind"] == "missing"
+    assert m1["cached"] is False
+    u1 = tg_web_client.probe_tme_handle_web("live_user", http_get_fn=fake_http, cache_path=cache_path)
+    assert u1["kind"] == "user"
+    assert u1["cached"] is False
+
+    # Backdate both cache entries by 310s (> 300s missing TTL, < 7d user TTL)
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    past = time.time() - 310
+    payload["temp_missing"]["ts"] = past
+    payload["live_user"]["ts"] = past
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    m2 = tg_web_client.probe_tme_handle_web("temp_missing", http_get_fn=fake_http, cache_path=cache_path)
+    u2 = tg_web_client.probe_tme_handle_web("live_user", http_get_fn=fake_http, cache_path=cache_path)
+    assert m2["cached"] is False
+    assert u2["cached"] is True
+    assert sum(1 for c in calls if c.endswith("/temp_missing")) == 2
+    assert sum(1 for c in calls if c.endswith("/live_user")) == 1
+
+
+def test_supply_side_rejects_fulfillment_mp_manager_and_myageapp_spam() -> None:
+    from leadgen.supply_side import is_supply_side
+
+    assert is_supply_side("Фулфилмент в Москве для WB/Ozon") is True
+    assert is_supply_side("Менеджер ВБ и Ozon, веду кабинеты") is True
+    assert is_supply_side("Check out https://t.me/MyAgeApp?startapp=123") is True
+    assert is_supply_side("Founder @novelia.app — AI story app") is False
+    assert is_supply_side("SMM | AstrocoreVPN Бот – @astrocorvpn") is False
