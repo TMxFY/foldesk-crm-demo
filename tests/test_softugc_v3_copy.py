@@ -541,3 +541,41 @@ def test_mcp_ingest_and_outreach_render_self_heal_v3_campaigns(tmp_path: Path) -
         assert has_v3_legacy_or_tag_violation("Откройте /catalog в боте", step_order=1)[0] is True
     finally:
         conn.close()
+
+
+def test_v3_brand_sanitization_strips_at_handles_and_emojis_across_all_steps() -> None:
+    from leadgen.outreach_copy import build_outreach_sequence
+    from leadgen.softugc_v3_copy import (
+        build_v3_step2,
+        build_v3_step3,
+        has_v3_legacy_or_tag_violation,
+    )
+
+    seq = build_outreach_sequence(
+        {
+            "company": "Junheeth 🛠️🧑🏻‍💻 @junheeth",
+            "name": "Junheeth",
+            "category": "ai_saas",
+            "language": "en",
+        },
+        copy_profile="softugc_v3",
+        language="en",
+        provider="telegram",
+    )
+    for step_idx, txt in enumerate((seq.step1_text, seq.step2_text, seq.step3_text), start=1):
+        assert "Junheeth" in txt
+        assert "@" not in txt
+        assert "\u200d" not in txt
+        assert has_v3_legacy_or_tag_violation(txt, step_order=step_idx) == (False, "")
+
+    for lang_code in ("en", "ru"):
+        for step_idx, fn in ((2, build_v3_step2), (3, build_v3_step3)):
+            rendered = fn(lang_code, brand="Junheeth 🛠️🧑🏻‍💻 @junheeth")
+            assert "Junheeth" in rendered
+            assert "@" not in rendered
+            assert "\u200d" not in rendered
+            assert has_v3_legacy_or_tag_violation(rendered, step_order=step_idx) == (False, "")
+
+    assert "@" not in build_v3_step2("en", brand="@junheeth")
+    assert "@" not in build_v3_step3("en", brand="support@apergrex.ru")
+

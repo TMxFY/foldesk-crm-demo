@@ -148,7 +148,7 @@ _DOSSIER_CONTACT_LABEL_RE = re.compile(
 )
 _DOSSIER_BOT_CMD_RE = re.compile(r"(?<![A-Za-z0-9_./])/[a-zA-Z][a-zA-Z0-9_]{1,24}\b")
 _DOSSIER_META_ADS_PREFIX_RE = re.compile(r"\bactive\s+meta\s+video\s+ads\b(?:\s*\([^)]*\))?\s*:?", re.I)
-_DOSSIER_EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0f]", flags=re.UNICODE)
+_DOSSIER_EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe0e\ufe0f\u200d]", flags=re.UNICODE)
 _DOSSIER_JUNK_PHRASE_RE = re.compile(
     r"(?:"
     r"\b(?:ceo|founder|co-founder|cto|cmo|coo|cfo|head\s+of|vp\s+of|director|manager|owner|admin)\b|"
@@ -497,6 +497,23 @@ def has_v3_legacy_or_tag_violation(text: str, *, step_order: int = 1) -> tuple[b
     return False, ""
 
 
+def _sanitize_v3_brand(raw: str | None) -> str:
+    """Clean brand/display names so @handles, links, bot commands, and emojis never leak into v3 copy."""
+    raw_s = fix_utf8_mojibake(str(raw or "")).strip()
+    raw_low = raw_s.lower()
+    if not raw_s or raw_s.startswith("@") or "://" in raw_s or raw_low.startswith("www."):
+        return ""
+    cand = _sanitize_dossier_hint(raw_s)
+    cand_low = cand.lower()
+    if not cand or "@" in cand or "://" in cand or cand_low.startswith("www.") or len(cand) > 48:
+        return ""
+    if _GENERIC_COMPANY_NAMES_RE.match(cand):
+        return ""
+    if _URL_IN_COPY_RE.search(cand):
+        return ""
+    return cand
+
+
 def _clean_brand_for_copy(lead: Mapping[str, Any], dossier: Mapping[str, Any] | None = None) -> str:
     d = dossier or (lead.get("dossier") if isinstance(lead.get("dossier"), Mapping) else {}) or {}
     site = d.get("site") if isinstance(d.get("site"), Mapping) else {}
@@ -505,13 +522,12 @@ def _clean_brand_for_copy(lead: Mapping[str, Any], dossier: Mapping[str, Any] | 
     dead_host = re.sub(r"^https?://(?:www\.)?", "", dead_raw).split("/", 1)[0]
 
     for raw in (lead.get("company"), app_store.get("app_name")):
-        cand = fix_utf8_mojibake(str(raw or "")).strip()
+        raw_s = fix_utf8_mojibake(str(raw or "")).strip()
+        if not raw_s or raw_s.startswith("@"):
+            continue
+        cand = _sanitize_v3_brand(raw_s)
         cand_low = cand.lower()
-        if not cand or "@" in cand or "://" in cand or cand_low.startswith("www.") or len(cand) > 48:
-            continue
-        if _GENERIC_COMPANY_NAMES_RE.match(cand):
-            continue
-        if _URL_IN_COPY_RE.search(cand):
+        if not cand:
             continue
         if dead_host and (cand_low == dead_host or dead_host in cand_low):
             continue
@@ -1003,7 +1019,7 @@ def build_v3_step2(
     buyer_type: str = "buyer",
 ) -> str:
     """SoftUGC v3 Step 2 (+72h): address skepticism + real cases + live dashboard."""
-    clean_brand = str(brand or "").strip()
+    clean_brand = _sanitize_v3_brand(brand)
     is_agency = str(buyer_type or "").strip().lower() == "agency"
     if lang == "ru":
         target = f"для {clean_brand}" if clean_brand else ("под ваши клиентские проекты" if is_agency else "для вашего проекта")
@@ -1033,7 +1049,7 @@ def build_v3_step3(
 ) -> str:
     """SoftUGC v3 Step 3 (+96h after Step 2): proportional refund guarantee + 500K/30d/$1,500 Test tier."""
     del buyer_type
-    clean_brand = str(brand or "").strip()
+    clean_brand = _sanitize_v3_brand(brand)
     if lang == "ru":
         target = f"для {clean_brand}" if clean_brand else "для вашего проекта"
         return sanitize_v3_copy_text(
