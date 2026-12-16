@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 import app.crm_auth as app_crm_auth
 import app.db as app_db
+import app.inbox as app_inbox
 from app.analytics import get_analytics_summary, get_leadgen_daily_analytics
 from app.inbox import _inbox_cache_sig
 from app.db import (
@@ -650,3 +651,99 @@ def test_login_page_ux_and_safe_next_redirect(tmp_path: Path, monkeypatch) -> No
             r_non_root.headers["location"]
             == "/login?next=/workspace-view%3Fperiod%3D7d%26stay%3D1"
         )
+
+
+def test_wave31_avatar_ro_fastpath_and_async_focus_today(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import app.main as app_main
+
+    monkeypatch.setattr(app_inbox, "INBOX_MEDIA_DIR", tmp_path / "inbox_media")
+    avatars_dir = app_inbox.INBOX_MEDIA_DIR / "avatars"
+    avatars_dir.mkdir(parents=True, exist_ok=True)
+
+    db_file = tmp_path / "wave31_perf.db"
+    conn = connect(db_file)
+    init_db(conn)
+    now = utc_now()
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (
+                phone, session_path, status, telegram_user_id, telegram_username, telegram_name,
+                created_at, updated_at, health, provider
+            ) VALUES (?, ?, 'connected', 931, 'w31_acc', 'W31 Acc', ?, ?, 'active', 'telegram')
+            """,
+            ("+79001110031", "data/sessions/w31_acc.session", now, now),
+        ).lastrowid
+    )
+    lid = int(
+        conn.execute(
+            """
+            INSERT INTO leads (
+                account_id, telegram_user_id, username, name, company, status, created_at, updated_at
+            ) VALUES (?, 9601, 'w31_user', 'W31 Lead', 'W31Corp', 'talking', ?, ?)
+            """,
+            (acc_id, now, now),
+        ).lastrowid
+    )
+    did_jpg = int(
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_id, username, title, peer_type, lead_id, unread_count,
+                last_message_at, last_message_preview, last_from_peer, created_at, updated_at
+            ) VALUES (?, 9601, 'w31_user', 'W31 Lead', 'user', ?, 1, ?, 'Ping', 1, ?, ?)
+            """,
+            (acc_id, lid, now, now, now),
+        ).lastrowid
+    )
+    did_miss = int(
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_id, username, title, peer_type, lead_id, unread_count,
+                last_message_at, last_message_preview, last_from_peer, created_at, updated_at
+            ) VALUES (?, 9602, 'w31_miss', 'Miss Lead', 'user', NULL, 0, ?, 'Hi', 0, ?, ?)
+            """,
+            (acc_id, now, now, now),
+        ).lastrowid
+    )
+    conn.commit()
+
+    jpg_bytes = b"\xff\xd8\xff\xe0" + b"W31JPG" * 24
+    (avatars_dir / f"dialog_{did_jpg}.jpg").write_bytes(jpg_bytes)
+    (avatars_dir / f"dialog_{did_miss}.none").write_text("1", encoding="utf-8")
+    # Orphan jpg for nonexistent dialog must still 404
+    (avatars_dir / "dialog_999999.jpg").write_bytes(jpg_bytes)
+
+    async def _fail_fallback(*_args, **_kwargs):
+        raise AssertionError("RO avatar fast-path should have handled cached disk hit without fallback")
+
+    monkeypatch.setattr(app_main, "get_dialog_avatar_with_cache", _fail_fallback)
+
+    app = create_app(conn=conn, gateway=None)
+    with TestClient(app) as client:
+        r_jpg = client.get(f"/api/dialogs/{did_jpg}/avatar")
+        assert r_jpg.status_code == 200
+        assert r_jpg.content == jpg_bytes
+        assert r_jpg.headers.get("content-type", "").startswith("image/jpeg")
+        assert "max-age=3600" in (r_jpg.headers.get("cache-control") or "")
+
+        r_miss = client.get(f"/api/dialogs/{did_miss}/avatar")
+        assert r_miss.status_code == 200
+        assert r_miss.headers.get("content-type", "").startswith("image/svg+xml")
+        assert "max-age=300" in (r_miss.headers.get("cache-control") or "")
+
+        r_orphan = client.get("/api/dialogs/999999/avatar")
+        assert r_orphan.status_code == 404
+
+        r_focus = client.get("/api/focus/today")
+        assert r_focus.status_code == 200
+        focus_data = r_focus.json()
+        assert isinstance(focus_data.get("waiting_reply"), list)
+        assert len(focus_data["waiting_reply"]) == 1
+        assert focus_data["waiting_reply"][0]["dialog_id"] == did_jpg
+        assert isinstance(focus_data.get("counts"), dict)
+        assert focus_data["counts"]["waiting_reply"] == 1
+

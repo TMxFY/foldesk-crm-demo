@@ -70,8 +70,27 @@ function getDomThemeMode(): "dark" | "light" {
   return document.documentElement.dataset.theme === "light" ? "light" : "dark";
 }
 
+function isInboxContainerVisible(hostEl: HTMLElement): boolean {
+  if (typeof document === "undefined") return true;
+  const ws = document.getElementById("workspace-main");
+  if (ws && ws.dataset.viewMode && ws.dataset.viewMode !== "sheet") {
+    return true;
+  }
+  if (hostEl.hidden || hostEl.closest("[hidden]") != null) {
+    return false;
+  }
+  const activeSheet = ws?.dataset.activeSheet;
+  if (activeSheet && activeSheet !== "inbox" && activeSheet !== "s04") {
+    return false;
+  }
+  return true;
+}
+
 export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
   const store = useInboxStore() as ExtStoreShape;
+  const [inboxActivated, setInboxActivated] = useState<boolean>(() =>
+    isInboxContainerVisible(hostEl),
+  );
 
   const [themeMode, setThemeMode] = useState<"dark" | "light">(getDomThemeMode);
   const [clientPanelOpen, setClientPanelOpen] = useState<boolean>(true);
@@ -108,6 +127,39 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
     },
     [store],
   );
+
+  // Defer secondary Inbox metadata fetches (/api/media-snippets, fallback /api/notifications) until Inbox is visible
+  useEffect(() => {
+    if (inboxActivated) return;
+    const check = () => {
+      if (isInboxContainerVisible(hostEl)) {
+        setInboxActivated(true);
+      }
+    };
+    check();
+    const obs = new MutationObserver(check);
+    const targets = new Set<HTMLElement>([hostEl]);
+    const ws = document.getElementById("workspace-main");
+    if (ws) targets.add(ws);
+    let parent: HTMLElement | null = hostEl.parentElement;
+    while (parent && parent !== document.body) {
+      targets.add(parent);
+      parent = parent.parentElement;
+    }
+    for (const target of targets) {
+      obs.observe(target, {
+        attributes: true,
+        attributeFilter: ["hidden", "data-view-mode", "data-active-sheet"],
+      });
+    }
+    window.addEventListener("hashchange", check);
+    window.addEventListener("softugc:sheet-changed", check);
+    return () => {
+      obs.disconnect();
+      window.removeEventListener("hashchange", check);
+      window.removeEventListener("softugc:sheet-changed", check);
+    };
+  }, [hostEl, inboxActivated]);
 
   // Sync theme mode with <html data-theme> and softugc:theme-change event
   useEffect(() => {
@@ -177,9 +229,9 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
     };
   }, [store.internalNotes, store.selectedDialog?.id]);
 
-  // Load media snippets / macros fallback
+  // Load media snippets / macros fallback once Inbox is visible
   useEffect(() => {
-    if (Array.isArray(store.mediaSnippets)) return;
+    if (!inboxActivated || Array.isArray(store.mediaSnippets)) return;
     let cancelled = false;
     apiFetch<SnippetItem[]>("/api/media-snippets")
       .then((rows) => {
@@ -191,22 +243,23 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
     return () => {
       cancelled = true;
     };
-  }, [store.mediaSnippets]);
+  }, [inboxActivated, store.mediaSnippets]);
 
-  // Load notifications feed fallback
+  // Load notifications feed fallback once Inbox is visible
   const loadNotifications = useCallback(async () => {
-    if (Array.isArray(store.notifications)) return;
+    if (!inboxActivated || Array.isArray(store.notifications)) return;
     try {
       const rows = await apiFetch<NotificationFeedItem[]>("/api/notifications");
       if (Array.isArray(rows)) setLocalNotifications(rows);
     } catch {
       /* notifications endpoint optional before Wave B backend merge */
     }
-  }, [store.notifications]);
+  }, [inboxActivated, store.notifications]);
 
   useEffect(() => {
+    if (!inboxActivated) return;
     loadNotifications();
-  }, [loadNotifications]);
+  }, [inboxActivated, loadNotifications]);
 
   const notifications = store.notifications ?? localNotifications;
   const internalNotes = store.internalNotes ?? localInternalNotes;

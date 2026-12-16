@@ -5,6 +5,7 @@ import {
   apiFetch,
   createLeadApi,
   fetchClientProfile,
+  fetchInboxCountsApi,
   fetchLeadsApi,
   fetchStagesApi,
   invalidateLeadsCache,
@@ -29,6 +30,7 @@ type PipeLead = LeadItem & {
   last_message_is_read?: boolean | null;
   read_at?: string | null;
   read_outbox_max_id?: number;
+  last_from_peer?: number | null;
   created_at?: string | null;
   updated_at?: string | null;
 };
@@ -313,35 +315,10 @@ export function PipelineV7() {
 
   const loadData = useCallback(async () => {
     try {
-      const [leadsRes, stagesRes, inboxRes] = await Promise.all([
+      const [leadsRes, stagesRes, countsRes] = await Promise.all([
         fetchLeadsApi(),
         fetchStagesApi().catch(() => []),
-        apiFetch<
-          | Array<{
-              id?: number;
-              lead_id?: number | null;
-              avatar_url?: string | null;
-              last_message_is_read?: boolean | null;
-              last_from_peer?: number | null;
-              account_username?: string | null;
-              account_name?: string | null;
-            }>
-          | {
-              workspace_total_dialogs?: number | null;
-              total_dialogs?: number | null;
-              dialogs?: Array<{
-                id?: number;
-                lead_id?: number | null;
-                avatar_url?: string | null;
-                last_message_is_read?: boolean | null;
-                last_from_peer?: number | null;
-                account_username?: string | null;
-                account_name?: string | null;
-              }>;
-            }
-        >(
-          "/api/inbox?limit=200&crm_only=1&compact=1&with_counts=1",
-        ).catch(() => null),
+        fetchInboxCountsApi(),
       ]);
       const nextLeads = Array.isArray(leadsRes) ? (leadsRes as PipeLead[]) : [];
       setLeads(nextLeads);
@@ -349,37 +326,36 @@ export function PipelineV7() {
       if (Array.isArray(stagesRes) && stagesRes.length) {
         setStages(stagesRes);
       }
-      const nextMap: Record<number, InboxMapEntry> = {};
-      const dialogs = Array.isArray(inboxRes)
-        ? inboxRes
-        : Array.isArray(inboxRes?.dialogs)
-          ? inboxRes.dialogs
-          : [];
       const totalDialogs =
-        !Array.isArray(inboxRes) && inboxRes?.workspace_total_dialogs != null
-          ? Number(inboxRes.workspace_total_dialogs)
-          : !Array.isArray(inboxRes) && inboxRes?.total_dialogs != null
-            ? Number(inboxRes.total_dialogs)
-            : dialogs.length;
-      if (inboxRes != null && Number.isFinite(totalDialogs)) {
+        countsRes?.workspace_total_dialogs != null
+          ? Number(countsRes.workspace_total_dialogs)
+          : countsRes?.total_dialogs != null
+            ? Number(countsRes.total_dialogs)
+            : null;
+      if (totalDialogs != null && Number.isFinite(totalDialogs)) {
         window.__CRM_BRIDGE__?.setWorkspaceDialogsTotal?.(totalDialogs);
       }
-      for (const dlg of dialogs) {
-        const lid = Number(dlg?.lead_id);
-        const did = Number(dlg?.id);
+      const nextMap: Record<number, InboxMapEntry> = {};
+      for (const lead of nextLeads) {
+        const lid = Number(lead?.id);
+        const did = Number(lead?.dialog_id);
         if (lid > 0 && did > 0 && !nextMap[lid]) {
           nextMap[lid] = {
             dialogId: did,
-            avatarUrl: typeof dlg?.avatar_url === "string" ? dlg.avatar_url : undefined,
+            avatarUrl: typeof lead.avatar_url === "string" ? lead.avatar_url : undefined,
             lastMessageIsRead:
-              typeof dlg?.last_message_is_read === "boolean" ? dlg.last_message_is_read : undefined,
+              typeof lead.last_message_is_read === "boolean"
+                ? lead.last_message_is_read
+                : undefined,
             lastFromPeer:
-              dlg?.last_from_peer != null && Number.isFinite(Number(dlg.last_from_peer))
-                ? Number(dlg.last_from_peer)
+              lead.last_from_peer != null && Number.isFinite(Number(lead.last_from_peer))
+                ? Number(lead.last_from_peer)
                 : undefined,
             accountUsername:
-              typeof dlg?.account_username === "string" ? dlg.account_username : null,
-            accountName: typeof dlg?.account_name === "string" ? dlg.account_name : null,
+              typeof (lead.sent_account_username || lead.account_username) === "string"
+                ? lead.sent_account_username || lead.account_username
+                : null,
+            accountName: typeof lead.account_name === "string" ? lead.account_name : null,
           };
         }
       }
