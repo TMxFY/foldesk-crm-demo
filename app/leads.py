@@ -57,36 +57,74 @@ def _dialogs_has_read_outbox_col(conn) -> bool:
         return False
 
 
+def _recipients_has_read_at_col(conn) -> bool:
+    try:
+        cols = {
+            str(r["name"] if hasattr(r, "keys") else r[1])
+            for r in conn.execute("PRAGMA table_info(campaign_recipients)").fetchall()
+        }
+        return "read_at" in cols
+    except Exception:
+        return False
+
+
 def _build_enrich_cache(conn) -> dict:
     rec_by_lid: dict[int, dict] = {}
     rec_by_tg: dict[int, dict] = {}
     rec_by_uname: dict[str, dict] = {}
     rec_by_phone: dict[str, dict] = {}
 
+    step_delay_by_key: dict[tuple[int, int], int | None] = {}
+    for sr in conn.execute(
+        "SELECT campaign_id, step_order, delay_hours FROM campaign_steps"
+    ).fetchall():
+        step_delay_by_key[(int(sr[0]), int(sr[1]))] = sr[2]
+
+    read_at_sql = "cr.read_at" if _recipients_has_read_at_col(conn) else "NULL AS read_at"
     rec_rows = conn.execute(
-        """
-        SELECT cr.*,
-               (
-                   SELECT cs.delay_hours
-                   FROM campaign_steps cs
-                   WHERE cs.campaign_id = cr.campaign_id
-                     AND cs.step_order = cr.current_step + 1
-                   LIMIT 1
-               ) AS next_delay_hours
+        f"""
+        SELECT cr.id, cr.campaign_id, cr.lead_id, cr.telegram_user_id,
+               cr.username, cr.phone, cr.status, cr.current_step,
+               cr.last_sent_at, {read_at_sql}, cr.sent_account_id, cr.assigned_account_id
         FROM campaign_recipients cr
         ORDER BY cr.updated_at DESC, cr.id DESC
         """
     ).fetchall()
     for r in rec_rows:
-        rd = as_dict(r)
-        if rd.get("lead_id") is not None:
-            rec_by_lid.setdefault(int(rd["lead_id"]), rd)
-        if rd.get("telegram_user_id") is not None:
-            rec_by_tg.setdefault(int(rd["telegram_user_id"]), rd)
-        uname = _clean_username_lookup(rd.get("username"))
+        cid = r[1]
+        lead_id = r[2]
+        tg_uid = r[3]
+        uname_raw = r[4]
+        phone_raw = r[5]
+        cur_step = r[7]
+        next_delay = (
+            step_delay_by_key.get((int(cid), int(cur_step or 0) + 1))
+            if cid is not None
+            else None
+        )
+        rd = {
+            "id": r[0],
+            "campaign_id": cid,
+            "lead_id": lead_id,
+            "telegram_user_id": tg_uid,
+            "username": uname_raw,
+            "phone": phone_raw,
+            "status": r[6],
+            "current_step": cur_step,
+            "last_sent_at": r[8],
+            "read_at": r[9],
+            "sent_account_id": r[10],
+            "assigned_account_id": r[11],
+            "next_delay_hours": next_delay,
+        }
+        if lead_id is not None:
+            rec_by_lid.setdefault(int(lead_id), rd)
+        if tg_uid is not None:
+            rec_by_tg.setdefault(int(tg_uid), rd)
+        uname = _clean_username_lookup(uname_raw)
         if uname:
             rec_by_uname.setdefault(uname, rd)
-        ph = (rd.get("phone") or "").strip()
+        ph = (phone_raw or "").strip()
         if ph:
             rec_by_phone.setdefault(ph, rd)
 
@@ -112,16 +150,32 @@ def _build_enrich_cache(conn) -> dict:
         """
     ).fetchall()
     for r in dlg_rows:
-        dd = as_dict(r)
-        dlg_by_id[int(dd["id"])] = dd
-        if dd.get("lead_id") is not None:
-            dlg_by_lid.setdefault(int(dd["lead_id"]), dd)
-        if dd.get("peer_id") is not None:
-            dlg_by_tg.setdefault(int(dd["peer_id"]), dd)
-        uname = _clean_username_lookup(dd.get("username"))
+        did = int(r[0])
+        d_lead_id = r[2]
+        d_peer_id = r[3]
+        d_uname_raw = r[4]
+        d_phone_raw = r[5]
+        dd = {
+            "id": did,
+            "account_id": r[1],
+            "lead_id": d_lead_id,
+            "peer_id": d_peer_id,
+            "username": d_uname_raw,
+            "phone": d_phone_raw,
+            "last_message_at": r[6],
+            "last_message_preview": r[7],
+            "last_from_peer": r[8],
+            "read_outbox_max_id": r[9],
+        }
+        dlg_by_id[did] = dd
+        if d_lead_id is not None:
+            dlg_by_lid.setdefault(int(d_lead_id), dd)
+        if d_peer_id is not None:
+            dlg_by_tg.setdefault(int(d_peer_id), dd)
+        uname = _clean_username_lookup(d_uname_raw)
         if uname:
             dlg_by_uname.setdefault(uname, dd)
-        ph = (dd.get("phone") or "").strip()
+        ph = (d_phone_raw or "").strip()
         if ph:
             dlg_by_phone.setdefault(ph, dd)
 
@@ -136,19 +190,24 @@ def _build_enrich_cache(conn) -> dict:
         GROUP BY dialog_id
         """
     ).fetchall():
-        did = mr["dialog_id"]
+        did = mr[0]
         if did is None:
             continue
         msg_stats_by_dlg[int(did)] = (
-            int(mr["max_out_tg_id"] or 0),
-            int(mr["out_count"] or 0),
-            int(mr["in_count"] or 0),
+            int(mr[1] or 0),
+            int(mr[2] or 0),
+            int(mr[3] or 0),
         )
 
     acc_by_id: dict[int, dict] = {}
     for r in conn.execute("SELECT id, phone, telegram_name, telegram_username FROM accounts").fetchall():
-        ad = as_dict(r)
-        acc_by_id[int(ad["id"])] = ad
+        aid = int(r[0])
+        acc_by_id[aid] = {
+            "id": aid,
+            "phone": r[1],
+            "telegram_name": r[2],
+            "telegram_username": r[3],
+        }
 
     return {
         "rec_by_lid": rec_by_lid,
