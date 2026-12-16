@@ -277,7 +277,9 @@ _BUYER = re.compile(
     re.I,
 )
 _SUPPLY = re.compile(
-    r"\bportfolio\b|no\s+followers\s+needed",
+    r"(?<!investment\s)(?<!crypto\s)(?<!stock\s)(?<!trading\s)\bportfolio\b"
+    r"(?!\s+(?:app|apps|tracker|trackers|analytics|management|manager|monitoring|tool|tools|dashboard))"
+    r"|no\s+followers\s+needed",
     re.I,
 )
 
@@ -621,6 +623,10 @@ _ROW_TEXT_KEYS = (
     "title",
     "excerpt",
     "description",
+    "who_is_summary",
+    "personal_channel",
+    "personal_channel_text",
+    "lead_niche",
     "note",
     "ad_title",
     "ad_text",
@@ -711,21 +717,133 @@ _B2B_OR_AGENCY_STRICT_RE = re.compile(
     r"\b(?:erp|itsm|siem|soc\s*2)\b|"
     r"\b(?:b2b\s+crm|sales\s+engagement|cold\s+email\s+(?:platform|tool|software)|outbound\s+(?:agency|tool|platform|automation))\b|"
     r"\blead\s+gen(?:eration)?\s+(?:agency|tool|platform|service|company)\b|"
-    r"\b(?:marketing|smm|seo|pr|growth|creative|digital|recruiting|staffing|talent|performance|ugc)\s+agency\b|"
+    r"\b(?:marketing|smm|seo|pr|growth|creative|digital|recruiting|staffing|talent|performance|ugc|gtm|branding|full[- ]?cycle)\s+agenc(?:y|ies)\b|"
     r"\bconsulting\s+(?:firm|company|agency|practice|services?)\b|"
     r"\bsoftware\s+(?:house|consultancy|outsourcing|agency)\b|"
     r"\b(?:payroll|procurement|accounting|invoicing)\s+(?:software|platform|saas)\b|"
     r"\bfreelancer\b|\bfor\s+hire\b|"
+    # Marketing / SEO / PR / GTM / Fractional CMO / Web studios / Relocation
+    r"\b(?:fractional|внештатн\w*|приходящ\w*)\s+cmo\b|\bcmo\s+consult\w*\b|"
+    r"\b(?:seo|smm|gtm|pr)\s+(?:consultant|specialist|expert)s?\b|"
+    r"(?:частн\w+\s+)?seo[- ]?специалист\w*|seo[- ]?консультант\w*|маркетинг[- ]?консультант\w*|консультант\w*\s+по\s+маркетингу|"
+    r"стратегическ\w+\s+(?:и\s+продуктов\w+\s+)?маркетинг\w*|развиваю\s+бренды\s+и\s+маркетингов\w*\s+команд\w*|"
+    r"\bweb\s+(?:studio|dev(?:elopment)?\s+studio)\b|веб[- ]?студи\w*|сайты?\s+под\s+ключ|создани\w+\s+сайтов(?:\s+под\s+ключ)?|"
+    r"лендинг\w*\s+под\s+ключ|виза\s+талантов|\btalent\s+visa\b|\bstartup\s+visa\b|"
+    r"\brelocation\s+(?:agency|consultant|consultancy|services?)\b|"
+    # Competitors / AI content factories / Mass TG outreach / Trend trackers / Ad slots
+    r"контент[- ]?завод\w*|\bcontent\s+factory\b|"
+    r"\bавтопостинг\w*\b|\bauto[- ]?posting\s+(?:tool|service|bot|platform|saas)\b|"
+    r"\b\d+\s+вирусн\w+\s+ролик\w+\s+из\s+одного\b|"
+    r"\brepurpose\s+videos?\s+into\s+(?:\d+\s+)?(?:viral\s+)?(?:clips|reels|shorts)\b|"
+    r"\b(?:viral\s+)?(?:reels|tiktok|shorts)\s+trend\s+tracker\b|"
+    r"массов\w*\s+(?:тг|tg|telegram)[- ]?аутрич\w*|\bmass\s+(?:tg|telegram|cold)\s+(?:outreach|dm)\b|"
+    r"инвайтинг\w*\s+в\s+(?:тг|tg|telegram)|рассылк\w+\s+в\s+(?:тг|tg|telegram)\s+под\s+ключ|"
+    r"@salesgeeks_bot|продаж\w+\s+реклам\w+\s+в\s+(?:тг|tg|telegram|каналах)|"
+    # B2B Automation / AI employees / 1C / CRM / Highload / Dev consulting / API resellers
+    r"ии[- ]?сотрудник\w*|ai[- ]?сотрудник\w*|ии[- ]?агент\w*\s+для\s+бизнеса|ai[- ]?ассистент\w*\s+для\s+бизнеса|"
+    r"\bai\s+(?:support\s+)?agents?\s+for\s+(?:business|businesses|support|customer\s+support|teams|sales|enterprise)\b|"
+    r"\bb2b\s+support\s+ai\b|\bteam(?:mate)?\s+copilot\b|"
+    r"(?:воркшоп|курс|обучение)\s+по\s+(?:ии|ai)[- ]?автоматизаци\w*|"
+    r"\bai\s+automation\s+(?:society|community|agency|course|workshop)\b|"
+    r"\bn8n\b|\blow[- ]?code\s+automation\b|\bmake\.com\s+automation\b|"
+    r"(?<![a-z0-9а-яё$])1[cс](?:[- ]?(?:битрикс|бухгалтер\w*|предприяти\w*|интеграц\w*|crm|erp))?(?![a-z0-9а-яё])|"
+    r"\b(?:amocrm|bitrix24|битрикс24|hubspot|salesforce)\s+(?:интеграц\w*|внедрен\w*|настройк\w*|consult\w*|agenc\w*|crm)\b|"
+    r"внедрени\w+\s+(?:crm|rag)|настройк\w+\s+crm|\bcrm\s+(?:for\s+(?:b2b|sales|teams)|implementation|integration)\b|"
+    r"\bhighload\s+(?:systems?\s+)?architect\b|\b(?:systems?|software)\s+architect\b|"
+    r"\b(?:devops|dev)\s+consult\w*\b|\b(?:it|ит)[- ]?аутсорс\w*\b|\boutsource\s+(?:dev|development|studio|team|it)\b|"
+    r"\bwhatsapp\s+business\s+(?:api|platform)\b|api[- ]?коннектор\w*\s+для\s+(?:ai|ии)[- ]?агент\w*|"
+    r"\bsocial\s+api\s+connector\b|\bapi\s+key\s+resell\w*\b|"
+    r"\b(?:claude\s+code|agentic\s+engineering)\b|\brag\s+(?:pipeline|for\s+business|for\s+enterprise)\b|"
+    # B2B SaaS / Merchant tools / B2B Payments / Acquiring / Chargeback / Company incorporation
+    r"\bchargeback\s+(?:prevention|protection|management|recovery)\b|"
+    r"\b(?:merchant|high[- ]?risk)\s+acquiring\b|эквайринг\w*|"
+    r"\bcompany\s+(?:registration|incorporation|formation)\b|"
+    r"регистраци\w+\s+(?:компани\w*|юр[\.\s]*лиц\w*|ооо|бизнеса)|открыти\w+\s+(?:компани\w*|юр[\.\s]*лиц\w*|ооо|счетов\s+для\s+бизнеса)|"
+    r"\bb2b\s+(?:international\s+)?payments?\b|международн\w+\s+платеж\w*\s+для\s+бизнеса|при[её]м\s+платежей\s+для\s+бизнеса|"
+    r"\bpayment\s+(?:gateway|processing)\s+for\s+(?:merchants|businesses|b2b)\b|"
+    r"\bvideo\s+hosting\s+(?:and\s+)?streaming\s+platform\b|\bvideo\s+hosting\s+for\s+business\b|"
+    r"\bad\s+platform\s+for\s+(?:ai\s+)?apps\b|\bfor\s+(?:e-?commerce|b2b|marketing|sales|growth|ops|engineering|support)\s+teams\b|"
+    r"\bevent\s+ticketing\s+(?:saas|platform|software)\b|независим\w+\s+оценк\w*\s+(?:бизнеса|активов|недвижимости)|"
+    # Corporate merch / B2B mentors / Business schools / VC warming / Local offline
+    r"корпоративн\w+\s+(?:мерч\w*|подарк\w*|сувенир\w*)|\bcorporate\s+(?:merch|merchandise|swag|gifting)\b|"
+    r"(?:наставник|ментор|трекер)\s+(?:для\s+)?(?:предпринимател\w*|бизнес\w*|фаундер\w*|управленц\w*|топ[- ]?менеджер\w*|ceo)|"
+    r"курс\w*\s+для\s+(?:управленц\w*|руководител\w*|предпринимател\w*|топ[- ]?менеджер\w*)|"
+    r"\bbusiness\s+(?:mentor|mentoring|school)\b|бизнес[- ]?(?:наставник\w*|ментор\w*|трекер\w*|школ\w*)|"
+    r"\b(?:gtm|sales)\s+community\b|\bwarming\s+vc\b|\bvc\s+fundraising\s+(?:consult\w*|advisor\w*|agency)\b|"
+    r"прачечн\w*|химчистк\w*|\blaundry\s+(?:service|delivery)\b|\bmusic\s+conference\b|концертно[- ]?фестивальн\w*|шоу[- ]?продюсер\w*|"
+    # iGaming / Gambling / Betting affiliate recruiters (not SoftUGC UGC buyers)
+    r"\b(?:igaming|gambling|betting|casino)\s+(?:affiliate|affiliates|media\s+buy\w*|traffic|offers?)\b|"
+    r"\b(?:affiliate|affiliates|media\s+buyers?)\b[\s\S]{0,60}\b(?:gambling|betting|igaming|casino|ftd)\b|"
+    r"\b(?:gambling|betting|igaming|casino|ftd)\b[\s\S]{0,60}\b(?:affiliate|affiliates|media\s+buyers?|cpa\s+offers?)\b|"
+    r"(?:ищем|нужны|требуются)\s+(?:медиабайер\w*|арбитражник\w*|аффилиат\w*)|"
+    r"(?:трафик|ль[её]м|оффер\w*)\s+(?:на|под)\s+(?:гемблинг\w*|беттинг\w*|казино|ftd)|"
+    # Existing RU B2B & agencies
     r"б2б|b2b[- ]сервис|аутсорс\w*|разработка\s+на\s+заказ|рекрутинг\w*\s+агентств\w*|"
-    r"маркетинг\w*\s+агентств\w*|smm[- ]?агентств\w*|seo[- ]?агентств\w*"
+    r"маркетинг\w*\s+агентств\w*|smm[- ]?агентств\w*|seo[- ]?агентств\w*|"
+    r"(?:pr|gtm|реклам\w*|креативн\w*|брендинг\w*|digital)[- ]?агентств\w*"
     r")",
     re.I,
 )
 
 _B2B_CATEGORY_RE = re.compile(
-    r"\b(?:b2b|enterprise|dev\s*tools?|devops|ofm|onlyfans|agency|consulting|recruiting|staffing|infra(?:structure)?)\b",
+    r"\b(?:b2b|enterprise|dev\s*tools?|devops|ofm|onlyfans|agency|consulting|recruiting|staffing|infra(?:structure)?|"
+    r"acquiring|chargeback|merch|igaming\s+affiliate)\b|"
+    r"(?:агентств\w*|консалтинг\w*|аутсорс\w*|б2б|эквайринг\w*|корпоративн\w*|бизнес[- ]автоматизац\w*)",
     re.I,
 )
+
+_B2B_AND_COMPETITOR_LEAK_DOMAINS = frozenset(
+    {
+        "reels-boss.io",
+        "trndwtch.com",
+        "ev.agency",
+        "soltyk.ru",
+        "ur66.ru",
+        "softwarelead.pro",
+        "luishaberlin.com",
+        "meraveli.com",
+        "astreya.io",
+        "melioralab.io",
+        "proaibot.ru",
+        "petr-targonskiy.com",
+        "norma-assistant.ru",
+        "evahelp.ai",
+        "aiautomationsociety.ai",
+        "publora.com",
+        "apikey.im",
+        "unicore.one",
+        "neocenka.ru",
+        "mnogo-reels.ru",
+        "kinescope.com",
+        "kontezza.com",
+        "pooblika.ru",
+        "tocheno.ru",
+        "my-mentor.ru",
+        "skillslab.center",
+        "ikigai-community.com",
+        "lotti.es",
+    }
+)
+
+
+def _extract_b2b_leak_domain(record_or_text: str | Mapping[str, Any] | None, blob: str) -> str:
+    hosts: set[str] = set()
+    if isinstance(record_or_text, Mapping):
+        for key in ("project_url", "website", "site", "url", "source_url", "domain", "email", "work_email"):
+            raw = str(record_or_text.get(key) or "").strip()
+            if raw:
+                host = _norm_host_token(raw)
+                if host:
+                    hosts.add(host)
+    for host in hosts:
+        for dom in _B2B_AND_COMPETITOR_LEAK_DOMAINS:
+            if host == dom or host.endswith("." + dom):
+                return dom
+    blob_low = blob.casefold()
+    for dom in _B2B_AND_COMPETITOR_LEAK_DOMAINS:
+        if re.search(rf"(?<![a-z0-9\-]){re.escape(dom)}(?![a-z0-9\-])", blob_low):
+            return dom
+    return ""
 
 
 def b2b_or_ofm_reject_reason(
@@ -756,15 +874,26 @@ def b2b_or_ofm_reject_reason(
     om = _OFM_STRICT_RE.search(blob)
     if om:
         return f"ofm_reject:{om.group(0)}"
-    if cat_or_niche:
-        if is_rejected_buyer_category(cat_or_niche):
-            return f"b2b_category:{cat_or_niche}"
-        cm = _B2B_CATEGORY_RE.search(cat_or_niche)
+    cat_fields = [cat_or_niche]
+    if isinstance(record_or_text, Mapping):
+        for extra_k in ("category", "niche", "lead_niche"):
+            val = str(record_or_text.get(extra_k) or "").strip()
+            if val and val not in cat_fields:
+                cat_fields.append(val)
+    for field_val in cat_fields:
+        if not field_val:
+            continue
+        if is_rejected_buyer_category(field_val):
+            return f"b2b_category:{field_val}"
+        cm = _B2B_CATEGORY_RE.search(field_val)
         if cm:
             return f"b2b_category:{cm.group(0)}"
     bm = _B2B_OR_AGENCY_STRICT_RE.search(blob)
     if bm:
         return f"b2b_reject:{bm.group(0)}"
+    leak_dom = _extract_b2b_leak_domain(record_or_text, blob)
+    if leak_dom:
+        return f"b2b_domain:{leak_dom}"
     return ""
 
 
@@ -1110,6 +1239,12 @@ _NON_ICP_AGENCY_COMPANIES = frozenset(
         "bcg",
         "starter story",
         "setters",
+        "ev.agency",
+        "crossoveragency",
+        "reels-boss",
+        "trndwtch",
+        "outcharge",
+        "evahelp",
     }
 )
 _NON_ICP_AGENCY_DOMAINS = frozenset(
@@ -1129,6 +1264,14 @@ _NON_ICP_AGENCY_DOMAINS = frozenset(
         "mckinsey.com",
         "setters.media",
         "starterstory.com",
+        "ev.agency",
+        "soltyk.ru",
+        "ur66.ru",
+        "softwarelead.pro",
+        "luishaberlin.com",
+        "meraveli.com",
+        "astreya.io",
+        "melioralab.io",
     }
 )
 _NON_ICP_AGENCY_COMPANY_RE = re.compile(
@@ -1244,6 +1387,8 @@ _NON_ICP_COMPETITOR_DOMAINS = frozenset(
         "billo.app",
         "insense.pro",
         "argil.ai",
+        "reels-boss.io",
+        "trndwtch.com",
     }
 )
 
