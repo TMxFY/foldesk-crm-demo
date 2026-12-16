@@ -62,6 +62,7 @@ from app.db import (
     connect,
     create_pipeline_stage,
     ensure_enrichment_ledger_table,
+    get_table_columns,
     get_thread_readonly_conn,
     init_db,
     is_waiting_our_answer,
@@ -2133,12 +2134,24 @@ def _run_on_ro_db(db_file: str, func, *args, **kwargs):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _conn_has_uncommitted_tx(conn_obj) -> bool:
+    """Lock-free check whether ThreadSafeConnection has uncommitted writes/tx."""
+    if conn_obj is None:
+        return False
+    if isinstance(conn_obj, ThreadSafeConnection):
+        return bool(
+            getattr(conn_obj, "_has_uncommitted_write", False)
+            or int(getattr(conn_obj, "_explicit_tx_depth", 0) or 0) > 0
+        )
+    return bool(getattr(conn_obj, "in_transaction", False))
+
+
 async def _call_ro_async(conn_obj, func, *args, **kwargs):
     db_file = _resolve_db_file_path_fast(conn_obj)
     if (
         db_file
         and os.path.isfile(db_file)
-        and not getattr(conn_obj, "in_transaction", False)
+        and not _conn_has_uncommitted_tx(conn_obj)
     ):
         try:
             return await asyncio.to_thread(_run_on_ro_db, db_file, func, *args, **kwargs)
@@ -2169,17 +2182,35 @@ def _json_bytes(payload: Any) -> bytes:
     )
 
 
+def _dialogs_has_read_outbox_col(ro_conn: sqlite3.Connection) -> bool:
+    if "read_outbox_max_id" in get_table_columns(ro_conn, "dialogs"):
+        return True
+    cache = getattr(ro_conn, "_table_cols_cache", None)
+    if isinstance(cache, dict):
+        cache.pop("dialogs", None)
+    return "read_outbox_max_id" in get_table_columns(ro_conn, "dialogs")
+
+
 def _leads_logical_watermark(ro_conn: sqlite3.Connection) -> tuple:
+    read_outbox_sql = (
+        "(SELECT COALESCE(SUM(COALESCE(read_outbox_max_id, 0)), 0) FROM dialogs)"
+        if _dialogs_has_read_outbox_col(ro_conn)
+        else "0"
+    )
     row = ro_conn.execute(
-        """
+        f"""
         SELECT
             (SELECT COUNT(*) FROM leads),
             (SELECT COALESCE(MAX(id), 0) FROM leads),
             (SELECT COALESCE(MAX(updated_at), '') FROM leads),
             (SELECT COUNT(*) FROM dialogs),
             (SELECT COALESCE(MAX(id), 0) FROM dialogs),
-            (SELECT COALESCE(MAX(updated_at), '') FROM dialogs),
             (SELECT COALESCE(SUM(unread_count), 0) FROM dialogs),
+            (SELECT COALESCE(MAX(last_message_at), '') FROM dialogs),
+            (SELECT COUNT(*) FROM dialogs WHERE lead_id IS NOT NULL),
+            (SELECT COUNT(*) FROM dialogs WHERE COALESCE(archived, 0) = 0),
+            (SELECT COALESCE(SUM(COALESCE(last_from_peer, 0)), 0) FROM dialogs),
+            {read_outbox_sql},
             (SELECT COUNT(*) FROM campaign_recipients),
             (SELECT COALESCE(MAX(updated_at), '') FROM campaign_recipients),
             (SELECT COUNT(*) FROM messages),
@@ -4771,7 +4802,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             is_compact
             and bool(db_file)
             and os.path.isfile(str(db_file))
-            and not getattr(conn, "in_transaction", False)
+            and not _conn_has_uncommitted_tx(conn)
         )
         cache_key = (q, status or "", folder_id, provider or "", segment)
         db_seq = 0
@@ -4791,36 +4822,48 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         cur_wm == c_wm
                         and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
                     ):
-                        leads_cache[cache_key] = (
-                            time.monotonic(),
-                            db_seq,
-                            c_wm,
-                            c_bytes,
-                        )
                         return Response(content=c_bytes, media_type="application/json")
-            wm_built, raw_bytes = await _call_ro_async(
-                conn,
-                _search_leads_enriched_json_bytes_with_watermark,
-                q,
-                status or None,
-                folder_id,
-                provider or None,
-                segment,
-                compact,
-            )
-            if (
-                wm_built is not None
-                and not getattr(conn, "in_transaction", False)
-                and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
-            ):
-                if len(leads_cache) >= 16:
-                    leads_cache.clear()
-                leads_cache[cache_key] = (
-                    time.monotonic(),
-                    db_seq,
-                    wm_built,
-                    raw_bytes,
-                )
+            inflight = getattr(request.app.state, "_leads_inflight", None)
+            if not isinstance(inflight, dict):
+                inflight = {}
+                request.app.state._leads_inflight = inflight
+            flight_key = (cache_key, db_seq)
+            cur_loop = asyncio.get_running_loop()
+            task = inflight.get(flight_key)
+            if task is None or task.done() or task.get_loop() is not cur_loop:
+                async def _build_leads_cached():
+                    try:
+                        wm_built, raw_b = await _call_ro_async(
+                            conn,
+                            _search_leads_enriched_json_bytes_with_watermark,
+                            q,
+                            status or None,
+                            folder_id,
+                            provider or None,
+                            segment,
+                            compact,
+                        )
+                        if (
+                            wm_built is not None
+                            and not _conn_has_uncommitted_tx(conn)
+                            and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
+                        ):
+                            if len(leads_cache) >= 16:
+                                leads_cache.clear()
+                            leads_cache[cache_key] = (
+                                time.monotonic(),
+                                db_seq,
+                                wm_built,
+                                raw_b,
+                            )
+                        return raw_b
+                    finally:
+                        if inflight.get(flight_key) is asyncio.current_task():
+                            inflight.pop(flight_key, None)
+
+                task = asyncio.create_task(_build_leads_cached())
+                inflight[flight_key] = task
+            raw_bytes = await asyncio.shield(task)
             return Response(content=raw_bytes, media_type="application/json")
         raw_bytes = await _call_ro_async(
             conn,
@@ -5565,7 +5608,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         can_cache = (
             bool(db_file)
             and os.path.isfile(str(db_file))
-            and not getattr(conn, "in_transaction", False)
+            and not _conn_has_uncommitted_tx(conn)
         )
         cache_key = (account_id, q or "", provider or "", status or "", bool(crm_only))
         if can_cache:
@@ -5584,35 +5627,47 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         cur_wm == c_wm
                         and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
                     ):
-                        cnt_cache[cache_key] = (
-                            time.monotonic(),
-                            db_seq,
-                            c_wm,
-                            c_bytes,
-                        )
                         return Response(content=c_bytes, media_type="application/json")
-            wm_built, raw_bytes = await _call_ro_async(
-                conn,
-                _fetch_inbox_counts_bundle_json_bytes_with_watermark,
-                account_id,
-                q,
-                provider,
-                status,
-                bool(crm_only),
-            )
-            if (
-                wm_built is not None
-                and not getattr(conn, "in_transaction", False)
-                and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
-            ):
-                if len(cnt_cache) >= 32:
-                    cnt_cache.clear()
-                cnt_cache[cache_key] = (
-                    time.monotonic(),
-                    db_seq,
-                    wm_built,
-                    raw_bytes,
-                )
+            inflight = getattr(request.app.state, "_inbox_counts_inflight", None)
+            if not isinstance(inflight, dict):
+                inflight = {}
+                request.app.state._inbox_counts_inflight = inflight
+            flight_key = (cache_key, db_seq)
+            cur_loop = asyncio.get_running_loop()
+            task = inflight.get(flight_key)
+            if task is None or task.done() or task.get_loop() is not cur_loop:
+                async def _build_inbox_counts_cached():
+                    try:
+                        wm_built, raw_b = await _call_ro_async(
+                            conn,
+                            _fetch_inbox_counts_bundle_json_bytes_with_watermark,
+                            account_id,
+                            q,
+                            provider,
+                            status,
+                            bool(crm_only),
+                        )
+                        if (
+                            wm_built is not None
+                            and not _conn_has_uncommitted_tx(conn)
+                            and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
+                        ):
+                            if len(cnt_cache) >= 32:
+                                cnt_cache.clear()
+                            cnt_cache[cache_key] = (
+                                time.monotonic(),
+                                db_seq,
+                                wm_built,
+                                raw_b,
+                            )
+                        return raw_b
+                    finally:
+                        if inflight.get(flight_key) is asyncio.current_task():
+                            inflight.pop(flight_key, None)
+
+                task = asyncio.create_task(_build_inbox_counts_cached())
+                inflight[flight_key] = task
+            raw_bytes = await asyncio.shield(task)
             return Response(content=raw_bytes, media_type="application/json")
         return await _call_ro_async(
             conn,
@@ -6642,7 +6697,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     @app.get("/api/dialogs/{dialog_id}/avatar")
     async def dialog_avatar_get(dialog_id: int, request: Request):
         conn = request.app.state.conn
-        if not getattr(conn, "in_transaction", False):
+        if not _conn_has_uncommitted_tx(conn):
             cached = await _call_ro_async(conn, _try_read_cached_avatar_ro, dialog_id)
             if cached is not None:
                 data, mime, cache_control = cached
@@ -7389,7 +7444,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             request.app.state._analytics_summary_cache = cache
         analytics_seq = int(getattr(request.app.state, "_analytics_write_seq", 0))
         now_mono = time.monotonic()
-        if int(fresh or 0) != 1 and not getattr(conn, "in_transaction", False):
+        if int(fresh or 0) != 1 and not _conn_has_uncommitted_tx(conn):
             entry = cache.get(clean_period)
             if entry is not None:
                 cached_at, cached_seq, cached_bytes = entry
@@ -7436,7 +7491,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             period=clean_period,
         )
         if (
-            not getattr(conn, "in_transaction", False)
+            not _conn_has_uncommitted_tx(conn)
             and int(getattr(request.app.state, "_analytics_write_seq", 0)) == analytics_seq
         ):
             cache[clean_period] = (time.monotonic(), analytics_seq, payload_bytes)
@@ -7446,7 +7501,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     async def analytics_leadgen_daily(request: Request, period: str = "30d", fresh: int = 0):
         clean_period = str(period or "30d").strip() or "30d"
         conn = request.app.state.conn
-        can_cache = not getattr(conn, "in_transaction", False)
+        can_cache = not _conn_has_uncommitted_tx(conn)
         lg_cache = getattr(request.app.state, "_leadgen_daily_cache", None)
         if not isinstance(lg_cache, dict):
             lg_cache = {}
@@ -7465,7 +7520,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
         if (
             can_cache
-            and not getattr(conn, "in_transaction", False)
+            and not _conn_has_uncommitted_tx(conn)
             and int(getattr(request.app.state, "_analytics_write_seq", 0)) == analytics_seq
         ):
             lg_cache[clean_period] = (time.monotonic(), analytics_seq, raw_bytes)
