@@ -761,6 +761,22 @@ export async function fetchStagesApi(): Promise<StageItem[]> {
   });
 }
 
+export async function fetchInboxCountsApi(): Promise<{
+  workspace_total_dialogs?: number | null;
+  total_dialogs?: number | null;
+} | null> {
+  return cachedGet("inbox:counts:crm_only", async () => {
+    try {
+      return await apiFetch<{
+        workspace_total_dialogs?: number | null;
+        total_dialogs?: number | null;
+      }>("/api/inbox/counts?account_id=0&crm_only=1");
+    } catch {
+      return null;
+    }
+  });
+}
+
 export async function fetchAiReplyDraft(
   dialogId: number,
   mode: AiDraftMode,

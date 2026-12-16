@@ -1276,7 +1276,7 @@ async function loadPipelineStages() {
       });
       syncStageSelectOptions();
       syncInboxV2BootSlice("stages");
-      renderBoard();
+      renderBoard({ syncV7: false });
       renderLeadTable();
       if (state.selectedLeadId != null && state.cards[state.selectedLeadId]) {
         paintCard(state.cards[state.selectedLeadId]);
@@ -3417,7 +3417,7 @@ async function loadCampaigns() {
       }
     }
     renderCampaigns();
-    renderBoard();
+    renderBoard({ syncV7: false });
     renderLeadTable();
     if (state.selectedLeadId != null && state.cards[state.selectedLeadId]) {
       paintCard(state.cards[state.selectedLeadId]);
@@ -5597,7 +5597,7 @@ function hydrateBoardSummaryFromLeads(leadsList = state.leads) {
   if (typeof syncVladQueueCountsFromLeads === "function") syncVladQueueCountsFromLeads();
 }
 
-function renderBoard() {
+function renderBoard(opts = {}) {
   if (state.draggedLeadId) return;
   const { status: stage, folderId, channel, followup } = pipelineFilters();
   const quickSearchEl = document.querySelector("#pipeline-quick-search");
@@ -5609,7 +5609,7 @@ function renderBoard() {
   }
 
   hydrateBoardSummaryFromLeads(state.leads);
-  if (window.__PIPELINE_V7_ACTIVE__) {
+  if (window.__PIPELINE_V7_ACTIVE__ && opts.syncV7 !== false) {
     window.dispatchEvent(new CustomEvent("softugc:leads-updated"));
   }
   updateFilterNote();
@@ -5891,7 +5891,8 @@ async function loadLeads(query = "", keepId = null, silent = false) {
   renderBoard();
   renderCard();
   renderSide({ syncSelectedLead: keepId == null && state.selectedLeadId == null });
-  if (!isBootInFlight()) loadFocusToday().catch(() => {});
+  const focusVisible = state.activeSheet === "calendar" || state.viewMode !== "sheet";
+  if (!isBootInFlight() && focusVisible) loadFocusToday().catch(() => {});
   const leadMode = leads.length ? "filled" : (state.leadQuery ? "none" : "empty");
   setView("#leads-view", leadMode);
   setView("#board-view", leads.length ? "filled" : "empty");
@@ -6025,9 +6026,10 @@ async function loadReminders() {
   }
   renderReminders();
   renderLeadTable();
-  renderBoard();
+  renderBoard({ syncV7: false });
   renderCard();
-  if (!isBootInFlight()) loadFocusToday().catch(() => {});
+  const focusVisible = state.activeSheet === "calendar" || state.viewMode !== "sheet";
+  if (!isBootInFlight() && focusVisible) loadFocusToday().catch(() => {});
 }
 
 function renderFocusToday(data) {

@@ -2385,6 +2385,70 @@ def _get_leadgen_daily_json_bytes(conn: sqlite3.Connection, *, period: str) -> b
     return _json_bytes(get_leadgen_daily_analytics(conn, period=period))
 
 
+def _get_today_focus_json_bytes(
+    conn: sqlite3.Connection,
+    *,
+    now: str | None = None,
+    stale_days: int = 3,
+) -> bytes:
+    from app.events import get_today_focus
+
+    return _json_bytes(get_today_focus(conn, now=now, stale_days=stale_days))
+
+
+def _try_read_cached_avatar_ro(
+    ro_conn: sqlite3.Connection,
+    dialog_id: int,
+) -> tuple[bytes, str, str] | None:
+    row = ro_conn.execute(
+        """
+        SELECT d.title, d.username, d.provider,
+               a.provider AS account_provider,
+               l.name AS lead_name, l.company AS lead_company
+        FROM dialogs d
+        LEFT JOIN accounts a ON a.id = d.account_id
+        LEFT JOIN leads l ON l.id = d.lead_id
+        WHERE d.id = ?
+        LIMIT 1
+        """,
+        (int(dialog_id),),
+    ).fetchone()
+    if row is None:
+        raise LookupError("dialog")
+
+    avatars_dir = _inbox_mod.INBOX_MEDIA_DIR / "avatars"
+    cached_jpg = avatars_dir / f"dialog_{int(dialog_id)}.jpg"
+    try:
+        if cached_jpg.is_file() and cached_jpg.stat().st_size > 64:
+            cached_bytes = cached_jpg.read_bytes()
+            if len(cached_bytes) > 64:
+                return (
+                    cached_bytes,
+                    _inbox_mod._sniff_avatar_mime(cached_bytes) or "image/jpeg",
+                    "private, max-age=3600",
+                )
+    except OSError:
+        pass
+
+    miss_marker = avatars_dir / f"dialog_{int(dialog_id)}.none"
+    if _inbox_mod._is_fresh_miss_marker(miss_marker):
+        data = as_dict(row)
+        provider = (
+            str(data.get("provider") or data.get("account_provider") or "telegram")
+            .strip()
+            .lower()
+        )
+        svg_bytes = _inbox_mod._build_dialog_avatar_svg(
+            dialog_id=int(dialog_id),
+            title=str(data.get("title") or data.get("lead_name") or ""),
+            username=str(data.get("username") or ""),
+            company=str(data.get("lead_company") or ""),
+            provider=provider,
+        )
+        return (svg_bytes, "image/svg+xml", "private, max-age=300")
+    return None
+
+
 def _fetch_inbox_counts_bundle(
     conn: sqlite3.Connection,
     account_id: int | None,
@@ -5202,19 +5266,18 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
 
     @app.get("/api/focus/today")
-    def focus_today(
+    async def focus_today(
         request: Request,
         stale_days: int = 3,
         now: str | None = None,
     ):
-        from app.events import get_today_focus
-
-        return _call(
-            get_today_focus,
+        raw_bytes = await _call_ro_async(
             request.app.state.conn,
+            _get_today_focus_json_bytes,
             now=now,
             stale_days=stale_days,
         )
+        return Response(content=raw_bytes, media_type="application/json")
 
     @app.post("/api/digest/send")
     def digest_send(request: Request):
@@ -6415,6 +6478,15 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     @app.get("/api/dialogs/{dialog_id}/avatar")
     async def dialog_avatar_get(dialog_id: int, request: Request):
         conn = request.app.state.conn
+        if not getattr(conn, "in_transaction", False):
+            cached = await _call_ro_async(conn, _try_read_cached_avatar_ro, dialog_id)
+            if cached is not None:
+                data, mime, cache_control = cached
+                return Response(
+                    content=data,
+                    media_type=mime,
+                    headers={"Cache-Control": cache_control},
+                )
         try:
             gateway = _resolve_dialog_gateway(dialog_id, request)
         except Exception:
