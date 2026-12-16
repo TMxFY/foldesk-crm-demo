@@ -9,6 +9,7 @@ from app.db import (
     clean_tg_username,
     clean_tg_username_lookup,
     create_pipeline_stage,
+    get_table_columns,
     is_newer_dialog_snapshot_unbacked,
     list_pipeline_stages,
     normalize_status,
@@ -68,7 +69,7 @@ def _recipients_has_read_at_col(conn) -> bool:
         return False
 
 
-def _build_enrich_cache(conn) -> dict:
+def _collect_enrich_maps(conn) -> dict:
     rec_by_lid: dict[int, dict] = {}
     rec_by_tg: dict[int, dict] = {}
     rec_by_uname: dict[str, dict] = {}
@@ -179,26 +180,6 @@ def _build_enrich_cache(conn) -> dict:
         if ph:
             dlg_by_phone.setdefault(ph, dd)
 
-    msg_stats_by_dlg: dict[int, tuple[int, int, int]] = {}
-    for mr in conn.execute(
-        """
-        SELECT dialog_id,
-               MAX(CASE WHEN direction = 'out' THEN COALESCE(telegram_message_id, 0) ELSE 0 END) AS max_out_tg_id,
-               SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS out_count,
-               SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS in_count
-        FROM messages
-        GROUP BY dialog_id
-        """
-    ).fetchall():
-        did = mr[0]
-        if did is None:
-            continue
-        msg_stats_by_dlg[int(did)] = (
-            int(mr[1] or 0),
-            int(mr[2] or 0),
-            int(mr[3] or 0),
-        )
-
     acc_by_id: dict[int, dict] = {}
     for r in conn.execute("SELECT id, phone, telegram_name, telegram_username FROM accounts").fetchall():
         aid = int(r[0])
@@ -219,9 +200,79 @@ def _build_enrich_cache(conn) -> dict:
         "dlg_by_tg": dlg_by_tg,
         "dlg_by_uname": dlg_by_uname,
         "dlg_by_phone": dlg_by_phone,
-        "msg_stats_by_dlg": msg_stats_by_dlg,
+        "msg_stats_by_dlg": {},
         "acc_by_id": acc_by_id,
     }
+
+
+def _populate_msg_stats(
+    conn, dialog_ids_filter: set[int] | None = None
+) -> dict[int, tuple[int, int, int]]:
+    msg_stats_by_dlg: dict[int, tuple[int, int, int]] = {}
+    base_select = """
+        SELECT dialog_id,
+               MAX(CASE WHEN direction = 'out' THEN COALESCE(telegram_message_id, 0) ELSE 0 END) AS max_out_tg_id,
+               SUM(CASE WHEN direction = 'out' THEN 1 ELSE 0 END) AS out_count,
+               SUM(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS in_count
+        FROM messages
+    """
+    if dialog_ids_filter is None:
+        rows = conn.execute(f"{base_select} GROUP BY dialog_id").fetchall()
+        for mr in rows:
+            did = mr[0]
+            if did is not None:
+                msg_stats_by_dlg[int(did)] = (
+                    int(mr[1] or 0),
+                    int(mr[2] or 0),
+                    int(mr[3] or 0),
+                )
+        return msg_stats_by_dlg
+
+    clean_ids = sorted({int(d) for d in dialog_ids_filter if d is not None})
+    for start in range(0, len(clean_ids), 400):
+        chunk = clean_ids[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"{base_select} WHERE dialog_id IN ({ph}) GROUP BY dialog_id",
+            chunk,
+        ).fetchall()
+        for mr in rows:
+            did = mr[0]
+            if did is not None:
+                msg_stats_by_dlg[int(did)] = (
+                    int(mr[1] or 0),
+                    int(mr[2] or 0),
+                    int(mr[3] or 0),
+                )
+    return msg_stats_by_dlg
+
+
+def _resolve_cached_dialog(data_row, cache: dict) -> dict | None:
+    dlg = None
+    dialog_id = data_row["dialog_id"]
+    lid = data_row["id"]
+    tg_id = data_row["telegram_user_id"]
+    username = data_row["username"]
+    phone = data_row["phone"]
+    if dialog_id is not None:
+        dlg = cache["dlg_by_id"].get(int(dialog_id))
+    if dlg is None and lid is not None:
+        dlg = cache["dlg_by_lid"].get(int(lid))
+    if dlg is None and tg_id is not None:
+        dlg = cache["dlg_by_tg"].get(int(tg_id))
+    if dlg is None and username:
+        dlg = cache["dlg_by_uname"].get(_clean_username_lookup(username))
+    if dlg is None and phone:
+        dlg = cache["dlg_by_phone"].get(str(phone).strip())
+    return dlg
+
+
+def _build_enrich_cache(
+    conn, *, dialog_ids_filter: set[int] | None = None
+) -> dict:
+    maps = _collect_enrich_maps(conn)
+    maps["msg_stats_by_dlg"] = _populate_msg_stats(conn, dialog_ids_filter)
+    return maps
 
 
 def _enrich_lead(conn, data: dict | None, cache: dict | None = None) -> dict | None:
@@ -980,13 +1031,12 @@ def update_lead(conn, lead_id: int, **fields) -> dict:
     return out
 
 
-def search_leads(
+def _normalize_lead_filters(
     conn,
-    q: str = "",
     status: str | None = None,
     folder_id: int | None = None,
     provider: str | None = None,
-) -> list:
+) -> tuple[str | None, int | None, str | None, str, list]:
     if status is not None and str(status).strip() != "":
         norm_st = normalize_status(status, conn)
         if norm_st not in valid_statuses(conn):
@@ -1004,9 +1054,8 @@ def search_leads(
             raise ValueError("Некорректная папка") from None
     else:
         folder_id = None
-    sql = "SELECT * FROM leads"
-    params = []
     clauses = []
+    params = []
     if status:
         clauses.append("status = ?")
         params.append(status)
@@ -1016,9 +1065,21 @@ def search_leads(
     if clean_provider is not None:
         clauses.append("COALESCE(provider, 'telegram') = ?")
         params.append(clean_provider)
-    if clauses:
-        sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY updated_at DESC, id DESC"
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return status, folder_id, clean_provider, where_sql, params
+
+
+def search_leads(
+    conn,
+    q: str = "",
+    status: str | None = None,
+    folder_id: int | None = None,
+    provider: str | None = None,
+) -> list:
+    _, _, _, where_sql, params = _normalize_lead_filters(
+        conn, status=status, folder_id=folder_id, provider=provider
+    )
+    sql = f"SELECT * FROM leads{where_sql} ORDER BY updated_at DESC, id DESC"
     raw_rows = conn.execute(sql, params).fetchall()
     enrich_cache = _build_enrich_cache(conn) if raw_rows else None
     rows = [_public(row, conn, cache=enrich_cache) for row in raw_rows]
@@ -1059,6 +1120,170 @@ def search_leads(
         return False
 
     return [lead for lead in rows if matches(lead)]
+
+
+def search_leads_windowed(
+    conn,
+    *,
+    status: str | None = None,
+    folder_id: int | None = None,
+    provider: str | None = None,
+    per_stage: int = 40,
+) -> dict:
+    eff_per_stage = max(1, min(int(per_stage or 40), 500))
+    _, _, _, where_sql, params = _normalize_lead_filters(
+        conn, status=status, folder_id=folder_id, provider=provider
+    )
+    lead_cols = get_table_columns(conn, "leads")
+    st_expr = "COALESCE(NULLIF(TRIM(status), ''), 'new')"
+    amt_expr = (
+        "CASE WHEN COALESCE(amount, 0) > 0 THEN ROUND(amount) ELSE 0 END"
+        if "amount" in lead_cols
+        else "0"
+    )
+    waiting_videos_sql = (
+        "COALESCE(SUM(CASE WHEN video_status = 'waiting_videos' THEN 1 ELSE 0 END), 0)"
+        if "video_status" in lead_cols
+        else "0"
+    )
+    silent_24h_sql = (
+        "COALESCE(SUM(CASE WHEN video_status = 'videos_silent_24h' THEN 1 ELSE 0 END), 0)"
+        if "video_status" in lead_cols
+        else "0"
+    )
+    call_at_part = (
+        " OR TRIM(COALESCE(call_at, '')) != ''"
+        if "call_at" in lead_cols
+        else ""
+    )
+    airtable_call_part = (
+        " OR LOWER(COALESCE(airtable_status, '')) LIKE '%call%'"
+        if "airtable_status" in lead_cols
+        else ""
+    )
+    calls_sql = (
+        f"COALESCE(SUM(CASE WHEN LOWER({st_expr}) = 'call_scheduled'{call_at_part}{airtable_call_part} THEN 1 ELSE 0 END), 0)"
+    )
+    whale_seg_part = (
+        "LOWER(TRIM(COALESCE(segment, ''))) = 'whale'"
+        if "segment" in lead_cols
+        else "0"
+    )
+    whale_amt_part = "COALESCE(amount, 0) >= 5000" if "amount" in lead_cols else "0"
+    whales_sql = (
+        f"COALESCE(SUM(CASE WHEN ({whale_seg_part} OR {whale_amt_part}) THEN 1 ELSE 0 END), 0)"
+    )
+
+    agg_rows = conn.execute(
+        f"""
+        SELECT
+            {st_expr} AS st,
+            COUNT(*) AS cnt,
+            COALESCE(SUM({amt_expr}), 0) AS amt_sum,
+            {waiting_videos_sql} AS wv_cnt,
+            {silent_24h_sql} AS s24_cnt,
+            {calls_sql} AS call_cnt,
+            {whales_sql} AS whales_cnt
+        FROM leads{where_sql}
+        GROUP BY {st_expr}
+        """,
+        params,
+    ).fetchall()
+
+    stage_counts: dict[str, int] = {}
+    stage_sums: dict[str, int] = {}
+    waiting_videos_total = 0
+    videos_silent_24h_total = 0
+    calls_total = 0
+    whales_total = 0
+    for ar in agg_rows:
+        st_key = str(ar[0] or "new")
+        cnt_val = int(ar[1] or 0)
+        sum_val = int(round(float(ar[2] or 0)))
+        stage_counts[st_key] = stage_counts.get(st_key, 0) + cnt_val
+        stage_sums[st_key] = stage_sums.get(st_key, 0) + sum_val
+        waiting_videos_total += int(ar[3] or 0)
+        videos_silent_24h_total += int(ar[4] or 0)
+        calls_total += int(ar[5] or 0)
+        whales_total += int(ar[6] or 0)
+
+    total_leads = sum(stage_counts.values())
+    won_value = stage_sums.get("won", 0)
+    lost_value = stage_sums.get("lost", 0)
+    won_leads_count = stage_counts.get("won", 0)
+    lost_leads_count = stage_counts.get("lost", 0)
+    active_leads_count = total_leads - won_leads_count - lost_leads_count
+    pipeline_value = sum(
+        v for k, v in stage_sums.items() if k not in ("won", "lost")
+    )
+
+    win_id_rows = conn.execute(
+        f"""
+        SELECT id FROM (
+            SELECT id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY {st_expr}
+                       ORDER BY updated_at DESC, id DESC
+                   ) AS _rn
+            FROM leads{where_sql}
+        )
+        WHERE _rn <= ?
+        """,
+        [*params, eff_per_stage],
+    ).fetchall()
+    win_ids = [int(r[0]) for r in win_id_rows]
+
+    raw_rows: list = []
+    for start in range(0, len(win_ids), 450):
+        chunk = win_ids[start : start + 450]
+        ph = ",".join("?" for _ in chunk)
+        raw_rows.extend(
+            conn.execute(
+                f"SELECT * FROM leads WHERE id IN ({ph})",
+                chunk,
+            ).fetchall()
+        )
+    if len(raw_rows) > 1:
+        raw_rows.sort(
+            key=lambda r: (str(r["updated_at"] or ""), int(r["id"])),
+            reverse=True,
+        )
+
+    rows: list = []
+    if raw_rows:
+        maps = _collect_enrich_maps(conn)
+        matched_dids: set[int] = set()
+        for r in raw_rows:
+            dlg = _resolve_cached_dialog(r, maps)
+            if dlg is not None and dlg.get("id") is not None:
+                matched_dids.add(int(dlg["id"]))
+        maps["msg_stats_by_dlg"] = _populate_msg_stats(conn, matched_dids)
+        rows = [_public(row, conn, cache=maps) for row in raw_rows]
+
+    return {
+        "items": rows,
+        "total": total_leads,
+        "truncated": total_leads > len(rows),
+        "per_stage": eff_per_stage,
+        "stage_counts": stage_counts,
+        "stage_sums": stage_sums,
+        "totals": {
+            "total_leads": total_leads,
+            "pipeline_value": pipeline_value,
+            "won_value": won_value,
+            "lost_value": lost_value,
+            "total_pool_money": pipeline_value + won_value,
+            "active_leads_count": active_leads_count,
+            "won_leads_count": won_leads_count,
+        },
+        "chip_counts": {
+            "all": total_leads,
+            "waiting_videos": waiting_videos_total,
+            "videos_silent_24h": videos_silent_24h_total,
+            "calls": calls_total,
+            "whales": whales_total,
+        },
+    }
 
 
 def add_lead_from_dialog(
