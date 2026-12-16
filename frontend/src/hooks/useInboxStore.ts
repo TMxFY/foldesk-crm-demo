@@ -2900,8 +2900,12 @@ export function useInboxStore() {
       refresh: async (opts?: { accountId?: string | number }) => {
         const nextSess = opts?.accountId != null ? String(opts.accountId) : undefined;
         if (nextSess != null) setSessionFilter(nextSess);
+        const listPromise =
+          nextSess == null && inflightInboxLoadRef.current
+            ? inflightInboxLoadRef.current.promise
+            : loadInboxList({ silent: true, ...(nextSess != null ? { session: nextSess } : {}) });
         await Promise.all([
-          loadInboxList({ silent: true, ...(nextSess != null ? { session: nextSess } : {}) }),
+          listPromise,
           fetchSnippetsApi().then(setSnippets).catch(() => {}),
         ]);
       },

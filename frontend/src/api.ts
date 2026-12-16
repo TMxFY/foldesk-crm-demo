@@ -54,7 +54,8 @@ async function parseApiResponse<T>(resp: Response): Promise<T> {
   return parsed as T;
 }
 
-const GET_CACHE_TTL_MS = 8000;
+const GET_CACHE_TTL_MS = 60000;
+const INBOX_DEDUP_TTL_MS = 2000;
 const MSG_PREFETCH_TTL_MS = 15000;
 const _getCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
 const _msgPrefetchCache = new Map<number, { expiresAt: number; promise: Promise<MessageItem[]> }>();
@@ -80,6 +81,10 @@ export function invalidateDialogMessagesCache(dialogId?: number): void {
   if (Number.isFinite(id) && id > 0) {
     _msgPrefetchCache.delete(id);
   }
+}
+
+export function invalidateLeadsCache(): void {
+  _getCache.delete("leads:compact");
 }
 
 function cachedGet<T>(key: string, fetcher: () => Promise<T>, ttlMs = GET_CACHE_TTL_MS): Promise<T> {
@@ -165,8 +170,15 @@ export async function fetchInbox(params: {
   if (params.queue && params.queue !== "all") qs.set("queue", params.queue);
   if (params.folderId != null) qs.set("folder_id", String(params.folderId));
 
-  const res = await apiFetch<InboxResponsePayload | DialogItem[]>(`/api/inbox?${qs.toString()}`);
-  return normalizeInboxResponse(res);
+  const qsStr = qs.toString();
+  return cachedGet(
+    `inbox:${qsStr}`,
+    async () => {
+      const res = await apiFetch<InboxResponsePayload | DialogItem[]>(`/api/inbox?${qsStr}`);
+      return normalizeInboxResponse(res);
+    },
+    INBOX_DEDUP_TTL_MS,
+  );
 }
 
 export async function searchTelegramInbox(accountId: string, q: string): Promise<DialogItem[]> {
@@ -316,6 +328,7 @@ export async function sendDialogMediaMultipart(
   dialogId: number,
   formData: FormData,
 ): Promise<MessageItem> {
+  invalidateGetCaches(`/api/dialogs/${dialogId}/media`);
   const tryPost = async (url: string): Promise<Response> =>
     fetch(url, {
       method: "POST",

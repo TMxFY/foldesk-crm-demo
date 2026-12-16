@@ -237,14 +237,17 @@ export function AnalyticsV7() {
   }, [refreshLiveBudget]);
 
   useEffect(() => {
-    const onRefresh = () => {
+    const onForceRefresh = () => {
       void loadData(period, true);
     };
-    window.addEventListener("softugc:analytics-updated", onRefresh);
-    window.addEventListener("softugc:leads-updated", onRefresh);
+    const onPassiveLeadsRefresh = () => {
+      void loadData(period, false);
+    };
+    window.addEventListener("softugc:analytics-updated", onForceRefresh);
+    window.addEventListener("softugc:leads-updated", onPassiveLeadsRefresh);
     return () => {
-      window.removeEventListener("softugc:analytics-updated", onRefresh);
-      window.removeEventListener("softugc:leads-updated", onRefresh);
+      window.removeEventListener("softugc:analytics-updated", onForceRefresh);
+      window.removeEventListener("softugc:leads-updated", onPassiveLeadsRefresh);
     };
   }, [loadData, period]);
 

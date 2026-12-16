@@ -49,17 +49,27 @@
         </div>
       </div>
 
+      <p class="auth-login-hint">
+        Закрытый рабочий контур SoftUGC CRM. Для доступа к лидам, диалогам и аналитике войдите под рабочей учёткой — сессия сохраняется на 30 дней.
+      </p>
+
       <div id="pane-login" class="auth-tab-pane stack">
         <form id="login-page-form" class="crm-auth-form stack">
           <label class="auth-field-label" for="login-username">Логин
             <input id="login-username" class="auth-input" name="username" type="text" autocomplete="username" placeholder="Введите логин" value="" required autofocus>
           </label>
           <label class="auth-field-label" for="login-password">Пароль
-            <input id="login-password" class="auth-input" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль" value="" required>
+            <span class="auth-password-wrap">
+              <input id="login-password" class="auth-input" name="password" type="password" autocomplete="current-password" placeholder="Введите пароль" value="" required>
+              <button type="button" id="login-password-toggle" class="auth-password-toggle" aria-label="Показать пароль" aria-pressed="false" title="Показать пароль">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </span>
           </label>
 
           <div class="row auth-submit-row">
             <button type="submit" id="login-submit-btn" class="btn primary auth-submit-btn">Войти</button>
+            <a id="login-open-crm-link" href="/" class="btn primary auth-submit-btn" hidden>Открыть CRM →</a>
             <button type="button" id="login-logout-btn" class="btn ghost sm" hidden>Выйти</button>
           </div>
         </form>
@@ -118,6 +128,46 @@
         return data;
       }
 
+      function resolveSafeNextUrl() {
+        const hashPart = window.location.hash && !window.location.hash.startsWith("#login") ? window.location.hash : "";
+        try {
+          const qs = new URLSearchParams(window.location.search);
+          const raw = (qs.get("next") || "").trim();
+          if (
+            raw &&
+            raw.startsWith("/") &&
+            !raw.startsWith("//") &&
+            !raw.startsWith("/\\") &&
+            !/[\u0000-\u001f\u007f]/.test(raw)
+          ) {
+            const parsed = new URL(raw, window.location.origin);
+            if (
+              parsed.origin === window.location.origin &&
+              parsed.pathname.startsWith("/") &&
+              !parsed.pathname.startsWith("//") &&
+              !parsed.pathname.startsWith("/login")
+            ) {
+              return parsed.pathname + parsed.search + (parsed.hash || hashPart);
+            }
+          }
+        } catch (_err) {
+          /* fallback to root */
+        }
+        return "/" + hashPart;
+      }
+
+      const pwdInput = document.querySelector("#login-password");
+      const pwdToggleBtn = document.querySelector("#login-password-toggle");
+      if (pwdInput && pwdToggleBtn) {
+        pwdToggleBtn.addEventListener("click", () => {
+          const show = pwdInput.type === "password";
+          pwdInput.type = show ? "text" : "password";
+          pwdToggleBtn.setAttribute("aria-pressed", show ? "true" : "false");
+          pwdToggleBtn.setAttribute("aria-label", show ? "Скрыть пароль" : "Показать пароль");
+          pwdToggleBtn.setAttribute("title", show ? "Скрыть пароль" : "Показать пароль");
+        });
+      }
+
       async function tryTelegramWebAppAutoLogin() {
         const initData = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData;
         if (!initData) return false;
@@ -132,7 +182,7 @@
             } catch (_err) {
               /* ignore */
             }
-            window.location.href = "/";
+            window.location.replace(resolveSafeNextUrl());
             return true;
           }
         } catch (err) {
@@ -143,7 +193,11 @@
 
       async function doLogin(username, password) {
         const btn = document.querySelector("#login-submit-btn");
-        if (btn) btn.disabled = true;
+        const origText = btn ? btn.textContent : "Войти";
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Входим...";
+        }
         try {
           const res = await apiCall("/api/auth/login", "POST", { username, password });
           if (res && res.user) {
@@ -154,11 +208,13 @@
             }
           }
           showMsg("Вход выполнен: " + (res.user?.display_name || username || "CRM") + ". Переход...", false);
-          window.location.href = "/";
+          window.location.replace(resolveSafeNextUrl());
         } catch (err) {
           showMsg(err.message || "Ошибка входа", true);
-        } finally {
-          if (btn) btn.disabled = false;
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = origText;
+          }
         }
       }
 
@@ -177,6 +233,7 @@
       }
 
       const logoutBtn = document.querySelector("#login-logout-btn");
+      const openCrmLink = document.querySelector("#login-open-crm-link");
       if (logoutBtn) {
         logoutBtn.addEventListener("click", async () => {
           await apiCall("/api/auth/logout", "POST").catch(() => {});
@@ -186,6 +243,7 @@
           } catch (_err) {
             /* ignore */
           }
+          if (openCrmLink) openCrmLink.hidden = true;
           showMsg("Вы вышли из аккаунта", false);
           await loadAuthMe();
         });
@@ -197,16 +255,27 @@
         try {
           const data = await apiCall("/api/auth/me", "GET");
           const badge = document.querySelector("#auth-current-badge");
-          if (badge) {
-            if (data.authenticated && data.user) {
+          const nextUrl = resolveSafeNextUrl();
+          if (data.authenticated && data.user) {
+            const stayParam = new URLSearchParams(window.location.search).has("stay");
+            if (!stayParam) {
+              window.location.replace(nextUrl);
+              return;
+            }
+            if (badge) {
               badge.hidden = false;
               badge.textContent = "Активен: " + (data.user.display_name || data.user.username);
               badge.className = "badge b-ok";
-              if (logoutBtn) logoutBtn.hidden = false;
-            } else {
-              badge.hidden = true;
-              if (logoutBtn) logoutBtn.hidden = true;
             }
+            if (openCrmLink) {
+              openCrmLink.href = nextUrl;
+              openCrmLink.hidden = false;
+            }
+            if (logoutBtn) logoutBtn.hidden = false;
+          } else {
+            if (badge) badge.hidden = true;
+            if (openCrmLink) openCrmLink.hidden = true;
+            if (logoutBtn) logoutBtn.hidden = true;
           }
         } catch (_err) {
           /* ignore */

@@ -7,8 +7,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+import app.crm_auth as app_crm_auth
 import app.db as app_db
-from app.analytics import get_analytics_summary
+from app.analytics import get_analytics_summary, get_leadgen_daily_analytics
 from app.inbox import _inbox_cache_sig
 from app.db import (
     _ensure_column,
@@ -450,3 +451,202 @@ def test_analytics_unread_bumps_write_seq_and_inbox_sig_skips_uncommitted(tmp_pa
 
         r_sum2 = client.get("/api/analytics/summary", params={"period": "30d"})
         assert r_sum2.status_code == 200
+
+
+def test_auth_token_ram_cache_hit_and_logout_invalidation(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
+    monkeypatch.setenv("MCP_API_KEY", "test-mcp-wave3")
+    monkeypatch.setenv("CRM_ADMIN_PASSWORD", "Wave3StrongPass#1")
+    monkeypatch.setenv("CRM_VLAD_PASSWORD", "Wave3VladPass#1")
+    monkeypatch.setenv("CRM_OPERATOR_PASSWORD", "Wave3OpPass#1")
+    app_crm_auth.invalidate_auth_token_cache()
+
+    conn = connect(tmp_path / "auth_cache.db")
+    init_db(conn)
+    app = create_app(conn=conn, gateway=None)
+    with TestClient(app, follow_redirects=False) as client:
+        r_login = client.post(
+            "/api/auth/login",
+            json={"username": "tim", "password": "Wave3StrongPass#1"},
+        )
+        assert r_login.status_code == 200
+        tok = r_login.json()["token"]
+
+        # First authenticated call warms RAM cache from SQLite
+        r_acc1 = client.get("/api/accounts")
+        assert r_acc1.status_code == 200
+        db_key = app_crm_auth._resolve_auth_db_key(conn)
+        assert db_key is not None
+        assert (db_key, tok) in app_crm_auth._TOKEN_USER_CACHE
+
+        # Second authenticated call hits RAM cache cleanly
+        r_acc2 = client.get("/api/accounts")
+        assert r_acc2.status_code == 200
+
+        # Logout must invalidate RAM cache & block subsequent calls immediately
+        r_logout = client.post("/api/auth/logout")
+        assert r_logout.status_code == 200
+        assert (db_key, tok) not in app_crm_auth._TOKEN_USER_CACHE
+
+        r_after = client.get("/api/accounts", headers={"Authorization": f"Bearer {tok}"})
+        assert r_after.status_code == 401
+
+        # Mixed Bearer + Cookie priority: uncached higher-priority Bearer (vlad) must NOT fall back to cached Cookie (tim)
+        r_tim2 = client.post(
+            "/api/auth/login",
+            json={"username": "tim", "password": "Wave3StrongPass#1"},
+        )
+        assert r_tim2.status_code == 200
+        tim_tok = r_tim2.json()["token"]
+        assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {tim_tok}"}).status_code == 200
+
+        with app_crm_auth.locked_conn(conn):
+            conn.execute("SELECT 1").fetchone()
+        r_vlad = client.post(
+            "/api/auth/login",
+            json={"username": "vlad", "password": "Wave3VladPass#1"},
+        )
+        assert r_vlad.status_code == 200
+        vlad_tok = r_vlad.json()["token"]
+        app_crm_auth.invalidate_auth_token_cache(token=vlad_tok)
+
+        r_mixed = client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {vlad_tok}"},
+            cookies={"foldesk_auth": tim_tok},
+        )
+        assert r_mixed.status_code == 200
+        assert r_mixed.json()["user"]["username"] == "vlad"
+
+
+def test_wave3_compact_leads_leadgen_daily_ro_and_inbox_limit(tmp_path: Path) -> None:
+    db_file = tmp_path / "wave3_perf.db"
+    conn = connect(db_file)
+    init_db(conn)
+    now = utc_now()
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (
+                phone, session_path, status, telegram_user_id, telegram_username, telegram_name,
+                created_at, updated_at, health, provider
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 'telegram')
+            """,
+            ("+79001110021", "data/sessions/w3_acc.session", "connected", 921, "w3_acc", "W3 Acc", now, now),
+        ).lastrowid
+    )
+    for i in range(4):
+        lid = int(
+            conn.execute(
+                """
+                INSERT INTO leads (
+                    account_id, telegram_user_id, username, name, company, status,
+                    note, offer_details, secondary_contact_json, description, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    acc_id,
+                    9500 + i,
+                    f"w3_user_{i}",
+                    f"W3 Lead {i}",
+                    "W3Corp",
+                    "X" * 300,
+                    "Heavy offer details payload",
+                    '[{"name":"Alt"}]',
+                    "Long description for drawer only",
+                    now,
+                    now,
+                ),
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_id, username, title, peer_type, lead_id, unread_count,
+                last_message_at, last_message_preview, last_from_peer, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'user', ?, 1, ?, 'Hi there', 1, ?, ?)
+            """,
+            (acc_id, 9500 + i, f"w3_user_{i}", f"W3 Lead {i}", lid, now, now, now),
+        )
+    conn.commit()
+
+    # Verify get_leadgen_daily_analytics works cleanly on RO connection without write failure
+    ro_conn = get_thread_readonly_conn(db_file)
+    daily_ro = get_leadgen_daily_analytics(ro_conn, period="30d")
+    assert daily_ro["total_leads_crm"] == 4
+
+    app = create_app(conn=conn, gateway=None)
+    with TestClient(app) as client:
+        # 1. /api/leads?compact=1 strips heavy keys, truncates note, and invalidates cache on POST
+        r_leads1 = client.get("/api/leads", params={"compact": 1})
+        assert r_leads1.status_code == 200
+        leads1 = r_leads1.json()
+        assert len(leads1) == 4
+        assert len(leads1[0]["note"]) == 240
+        for heavy_k in ("offer_details", "secondary_contact_json", "description"):
+            assert heavy_k not in leads1[0]
+        assert len(app.state._leads_compact_cache) >= 1
+
+        # 2. /api/analytics/leadgen-daily warms cache, then POST /api/leads invalidates both caches
+        r_lg1 = client.get("/api/analytics/leadgen-daily", params={"period": "30d"})
+        assert r_lg1.status_code == 200
+        assert r_lg1.json()["total_leads_crm"] == 4
+
+        r_create = client.post(
+            "/api/leads",
+            json={"name": "W3 Added", "username": "w3_added_user", "status": "talking"},
+        )
+        assert r_create.status_code in (200, 201)
+
+        r_leads2 = client.get("/api/leads", params={"compact": 1})
+        assert r_leads2.status_code == 200
+        assert len(r_leads2.json()) == 5
+
+        r_lg2 = client.get("/api/analytics/leadgen-daily", params={"period": "30d"})
+        assert r_lg2.status_code == 200
+        assert r_lg2.json()["total_leads_crm"] == 5
+
+        # 3. /api/inbox?limit=2&with_counts=1&compact=1 caps returned rows while preserving total count
+        # 3b. /api/inbox?limit=2 WITHOUT with_counts also caps returned rows
+        r_inb_list = client.get("/api/inbox", params={"crm_only": 1, "limit": 2})
+        assert r_inb_list.status_code == 200
+        assert len(r_inb_list.json()) == 2
+
+        r_inb = client.get(
+            "/api/inbox", params={"crm_only": 1, "with_counts": 1, "compact": 1, "limit": 2}
+        )
+        assert r_inb.status_code == 200
+        inb_data = r_inb.json()
+        assert len(inb_data["dialogs"]) == 2
+        assert inb_data["workspace_total_dialogs"] == 4
+        assert "items" not in inb_data
+
+
+def test_login_page_ux_and_safe_next_redirect(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
+    monkeypatch.setenv("MCP_API_KEY", "test-mcp-login-ux")
+    monkeypatch.setenv("CRM_ADMIN_PASSWORD", "Wave3StrongPass#1")
+    monkeypatch.setenv("CRM_VLAD_PASSWORD", "Wave3VladPass#1")
+    monkeypatch.setenv("CRM_OPERATOR_PASSWORD", "Wave3OpPass#1")
+
+    conn = connect(tmp_path / "login_ux.db")
+    init_db(conn)
+    app = create_app(conn=conn, gateway=None)
+    with TestClient(app, follow_redirects=False) as client:
+        r_login = client.get("/login")
+        assert r_login.status_code == 200
+        html = r_login.text
+        assert "auth-login-hint" in html
+        assert "login-password-toggle" in html
+        assert "Wave3StrongPass#1" not in html
+        assert "resolveSafeNextUrl" in html
+        assert "new URL(raw, window.location.origin)" in html
+        assert "![\\u0000-\\u001f\\u007f]" not in html  # escaped regex form checked below
+        assert "[\\u0000-\\u001f\\u007f].test(raw)" in html or "[\\u0000-\\u001f\\u007f]/" in html
+
+        r_non_root = client.get("/workspace-view?period=7d&stay=1")
+        assert r_non_root.status_code == 302
+        assert (
+            r_non_root.headers["location"]
+            == "/login?next=/workspace-view%3Fperiod%3D7d%26stay%3D1"
+        )

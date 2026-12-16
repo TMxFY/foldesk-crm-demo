@@ -3125,6 +3125,8 @@ def ensure_enrichment_ledger_table(conn: sqlite3.Connection) -> None:
             ).fetchone()
             if has_idx is not None:
                 return
+        if getattr(conn, "_is_readonly_conn", False):
+            return
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS enrichment_ledger (
