@@ -43,6 +43,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 TME_CACHE_TTL_SEC = 7 * 86400
+TME_MISSING_CACHE_TTL_SEC = 300
 COST_TIKHUB_BATCH_CHANNEL_INFO_USD = 0.008
 COST_TIKHUB_CHANNEL_POSTS_USD = 0.001
 COST_CRAWL4AI_CHANNEL_POSTS_USD = 0.0009
@@ -159,7 +160,9 @@ def _write_cache_entry(path: Path, key: str, payload: dict[str, Any], now_ts: fl
                 ts_val = float(ev.get("ts") or ev.get("cached_at") or ev.get("fetched_at") or 0.0)
             except (TypeError, ValueError):
                 ts_val = 0.0
-            if now_ts - ts_val < TME_CACHE_TTL_SEC:
+            ek_kind = str(ev.get("kind") or "unknown").strip().lower()
+            ek_ttl = TME_MISSING_CACHE_TTL_SEC if ek_kind == "missing" else TME_CACHE_TTL_SEC
+            if now_ts - ts_val < ek_ttl:
                 fresh_entries[ek] = ev
         fresh_entries[key.lower()] = {
             "handle": str(payload.get("handle") or key),
@@ -373,7 +376,9 @@ def probe_tme_handle_web(
                 ts_val = float(entry.get("ts") or entry.get("cached_at") or entry.get("fetched_at") or 0.0)
             except (TypeError, ValueError):
                 ts_val = 0.0
-            if now_ts - ts_val < TME_CACHE_TTL_SEC:
+            entry_kind = str(entry.get("kind") or "unknown").strip().lower()
+            ttl_sec = TME_MISSING_CACHE_TTL_SEC if entry_kind == "missing" else TME_CACHE_TTL_SEC
+            if now_ts - ts_val < ttl_sec:
                 return _make_probe_result(
                     str(entry.get("handle") or clean),
                     str(entry.get("kind") or "unknown"),
@@ -394,7 +399,7 @@ def probe_tme_handle_web(
     if status in (404, 410):
         result = _make_probe_result(clean, "missing")
     elif is_redir:
-        kind = "missing" if ("telegram.org" in loc.lower() or 300 <= status < 400) else "unknown"
+        kind = "missing" if "telegram.org" in loc.lower() else "unknown"
         result = _make_probe_result(clean, kind)
     elif status == 0 or status >= 400 or not html_text.strip():
         result = _make_probe_result(clean, "unknown")

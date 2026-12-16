@@ -1254,6 +1254,11 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             "lead_source": "tg_groups",
             "group": group,
             "id": sid,
+            **(
+                {"telegram_user_id": int(sid)}
+                if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0
+                else {}
+            ),
             "username": username,
             "name": name,
             "bio": bio,
