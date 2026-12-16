@@ -2682,11 +2682,39 @@ def _build_recipient_dialogs_index(conn) -> dict:
         ph = str(d.get("phone") or "").strip()
         if ph:
             by_phone.setdefault(ph, []).append(d)
+
+    msgs_by_dlg: dict[int, list[dict]] = {}
+    in_msgs_by_dlg: dict[int, list[dict]] = {}
+    try:
+        for mrow in conn.execute(
+            "SELECT id, dialog_id, direction, sent_at FROM messages ORDER BY id DESC"
+        ).fetchall():
+            did_m = safe_int(mrow["dialog_id"])
+            if did_m is None:
+                continue
+            bucket_all = msgs_by_dlg.setdefault(did_m, [])
+            m_entry = {
+                "id": int(mrow["id"] or 0),
+                "direction": str(mrow["direction"] or ""),
+                "sent_at": mrow["sent_at"],
+            }
+            if len(bucket_all) < 200:
+                bucket_all.append(m_entry)
+            if m_entry["direction"] == "in":
+                bucket_in = in_msgs_by_dlg.setdefault(did_m, [])
+                if len(bucket_in) < 200:
+                    bucket_in.append(m_entry)
+    except Exception:
+        msgs_by_dlg = {}
+        in_msgs_by_dlg = {}
+
     return {
         "by_peer_id": by_peer_id,
         "by_lead_id": by_lead_id,
         "by_uname": by_uname,
         "by_phone": by_phone,
+        "msgs_by_dlg": msgs_by_dlg,
+        "in_msgs_by_dlg": in_msgs_by_dlg,
     }
 
 
@@ -2790,7 +2818,9 @@ def _norm_ts(value: Any) -> str:
     return raw[:19].replace(" ", "T")
 
 
-def _dialog_has_client_reply(conn, dialog: dict, rec: dict) -> bool:
+def _dialog_has_client_reply(
+    conn, dialog: dict, rec: dict, *, dialogs_index: dict | None = None
+) -> bool:
     if not isinstance(dialog, dict) or not isinstance(rec, dict):
         return False
     current_step = safe_int(rec.get("current_step"), 0) or 0
@@ -2800,14 +2830,15 @@ def _dialog_has_client_reply(conn, dialog: dict, rec: dict) -> bool:
     ref_ts = _norm_ts(last_sent_at or rec.get("created_at"))
     dlg_id = safe_int(dialog.get("id"))
 
-    in_rows = (
-        conn.execute(
+    if dlg_id is None:
+        in_rows = []
+    elif isinstance(dialogs_index, dict) and isinstance(dialogs_index.get("in_msgs_by_dlg"), dict):
+        in_rows = dialogs_index["in_msgs_by_dlg"].get(dlg_id, [])
+    else:
+        in_rows = conn.execute(
             "SELECT sent_at FROM messages WHERE dialog_id = ? AND direction = 'in' ORDER BY id DESC LIMIT 200",
             (dlg_id,),
         ).fetchall()
-        if dlg_id is not None
-        else []
-    )
     if (safe_int(dialog.get("last_from_peer"), 0) or 0) == 1:
         dlg_last_at = _norm_ts(dialog.get("last_message_at"))
         if ref_ts and dlg_last_at:
@@ -2828,8 +2859,10 @@ def _dialog_has_client_reply(conn, dialog: dict, rec: dict) -> bool:
     return False
 
 
-def _dialog_is_unread_awaiting_reply(conn, dialog: dict, rec: dict) -> bool:
-    if not _dialog_has_client_reply(conn, dialog, rec):
+def _dialog_is_unread_awaiting_reply(
+    conn, dialog: dict, rec: dict, *, dialogs_index: dict | None = None
+) -> bool:
+    if not _dialog_has_client_reply(conn, dialog, rec, dialogs_index=dialogs_index):
         return False
     if int(dialog.get("last_from_peer") or 0) != 1:
         return False
@@ -2843,10 +2876,13 @@ def _dialog_is_unread_awaiting_reply(conn, dialog: dict, rec: dict) -> bool:
     except (TypeError, ValueError):
         return True
     dlg_last_at = _norm_ts(dialog.get("last_message_at"))
-    msg_rows = conn.execute(
-        "SELECT id, direction, sent_at FROM messages WHERE dialog_id = ? ORDER BY id DESC LIMIT 200",
-        (dlg_id,),
-    ).fetchall()
+    if isinstance(dialogs_index, dict) and isinstance(dialogs_index.get("msgs_by_dlg"), dict):
+        msg_rows = dialogs_index["msgs_by_dlg"].get(dlg_id, [])
+    else:
+        msg_rows = conn.execute(
+            "SELECT id, direction, sent_at FROM messages WHERE dialog_id = ? ORDER BY id DESC LIMIT 200",
+            (dlg_id,),
+        ).fetchall()
     if not msg_rows:
         return True
 
@@ -3127,6 +3163,8 @@ def _sync_campaign_replies(
     *,
     dialogs_index: dict | None = None,
 ) -> int:
+    if getattr(conn, "_is_readonly_conn", False):
+        return 0
     rows = conn.execute(
         f"""
         SELECT * FROM campaign_recipients
@@ -3159,7 +3197,9 @@ def _sync_campaign_replies(
         ):
             continue
         dialogs = _find_recipient_dialogs(conn, rec, account_id=account_id, dialogs_index=idx)
-        replied_dialogs = [d for d in dialogs if _dialog_has_client_reply(conn, d, rec)]
+        replied_dialogs = [
+            d for d in dialogs if _dialog_has_client_reply(conn, d, rec, dialogs_index=idx)
+        ]
         if not replied_dialogs:
             # Also check across any account if reply landed on a sibling session
             dialogs_any = _find_recipient_dialogs(
@@ -3169,9 +3209,17 @@ def _sync_campaign_replies(
                 ignore_assigned_account=True,
                 dialogs_index=idx,
             )
-            replied_dialogs = [d for d in dialogs_any if _dialog_has_client_reply(conn, d, rec)]
+            replied_dialogs = [
+                d
+                for d in dialogs_any
+                if _dialog_has_client_reply(conn, d, rec, dialogs_index=idx)
+            ]
         if replied_dialogs:
-            unread_dialogs = [d for d in replied_dialogs if _dialog_is_unread_awaiting_reply(conn, d, rec)]
+            unread_dialogs = [
+                d
+                for d in replied_dialogs
+                if _dialog_is_unread_awaiting_reply(conn, d, rec, dialogs_index=idx)
+            ]
             matched_dlg = unread_dialogs[0] if unread_dialogs else replied_dialogs[0]
             if _stop_outreach_from_dialog_sync(
                 conn,
@@ -3901,7 +3949,124 @@ def _classify_outreach_send_error(exc: Exception) -> tuple[str, str]:
     return ("recipient_error", "active")
 
 
-def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> dict:
+def _build_campaign_dialog_lookup(conn) -> dict:
+    dlg_cols = _table_columns_set(conn, "dialogs")
+    read_outbox_select = (
+        "COALESCE(d.read_outbox_max_id, 0) AS read_outbox_max_id"
+        if "read_outbox_max_id" in dlg_cols
+        else "0 AS read_outbox_max_id"
+    )
+    max_out_tg_by_dlg: dict[int, int] = {}
+    last_out_text_by_dlg: dict[int, str] = {}
+    for mrow in conn.execute(
+        """
+        SELECT dialog_id, text, COALESCE(telegram_message_id, 0) AS tg_mid
+        FROM messages
+        WHERE direction = 'out'
+        ORDER BY sent_at DESC, id DESC
+        """
+    ).fetchall():
+        did = mrow["dialog_id"]
+        if did is None:
+            continue
+        did_int = int(did)
+        tg_mid = int(mrow["tg_mid"] or 0)
+        if tg_mid > max_out_tg_by_dlg.get(did_int, 0):
+            max_out_tg_by_dlg[did_int] = tg_mid
+        if did_int not in last_out_text_by_dlg and mrow["text"]:
+            last_out_text_by_dlg[did_int] = str(mrow["text"])
+
+    out_by_lead_id: dict[int, str] = {}
+    out_by_peer_id: dict[int, str] = {}
+    out_by_uname: dict[str, str] = {}
+    out_by_phone: dict[str, str] = {}
+    read_by_lead_id: dict[int, bool] = {}
+    read_by_peer_id: dict[int, bool] = {}
+    read_by_uname: dict[str, bool] = {}
+    read_by_phone: dict[str, bool] = {}
+    dlg_acc_by_lead_id: dict[int, int] = {}
+    dlg_acc_by_peer_id: dict[int, int] = {}
+    dlg_acc_by_uname: dict[str, int] = {}
+    dlg_acc_by_phone: dict[str, int] = {}
+    for drow in conn.execute(
+        f"""
+        SELECT d.id, d.account_id, d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
+               COALESCE(d.last_from_peer, 0) AS last_from_peer,
+               {read_outbox_select}
+        FROM dialogs d
+        WHERE d.peer_type = 'user'
+        ORDER BY d.last_message_at DESC, d.id DESC
+        """
+    ).fetchall():
+        d_id = safe_int(drow["id"])
+        d_acc_id = safe_int(drow["account_id"])
+        d_lid = safe_int(drow["lead_id"])
+        d_pid = safe_int(drow["peer_id"])
+        d_uname_raw = str(drow["uname"]).strip().lower() if drow["uname"] else ""
+        d_uname = d_uname_raw.lstrip("@")
+        d_phone = str(drow["phone"]).strip() if drow["phone"] else ""
+
+        if d_acc_id is not None:
+            if d_lid is not None:
+                dlg_acc_by_lead_id.setdefault(d_lid, d_acc_id)
+            if d_pid is not None:
+                dlg_acc_by_peer_id.setdefault(d_pid, d_acc_id)
+            if d_uname:
+                dlg_acc_by_uname.setdefault(d_uname, d_acc_id)
+            if d_phone:
+                dlg_acc_by_phone.setdefault(d_phone, d_acc_id)
+
+        outbox_max = int(drow["read_outbox_max_id"] or 0)
+        max_out_tg = max_out_tg_by_dlg.get(d_id, 0) if d_id is not None else 0
+        dlg_is_read = bool(
+            int(drow["last_from_peer"] or 0) == 1
+            or (outbox_max > 0 and max_out_tg > 0 and max_out_tg <= outbox_max)
+        )
+        if d_lid is not None:
+            read_by_lead_id.setdefault(d_lid, dlg_is_read)
+        if d_pid is not None:
+            read_by_peer_id.setdefault(d_pid, dlg_is_read)
+        if d_uname:
+            read_by_uname.setdefault(d_uname, dlg_is_read)
+        if d_phone:
+            read_by_phone.setdefault(d_phone, dlg_is_read)
+
+        txt = last_out_text_by_dlg.get(d_id) if d_id is not None else None
+        if not txt:
+            continue
+        if d_lid is not None:
+            out_by_lead_id.setdefault(d_lid, txt)
+        if d_pid is not None:
+            out_by_peer_id.setdefault(d_pid, txt)
+        if d_uname_raw:
+            out_by_uname.setdefault(d_uname_raw, txt)
+        if d_phone:
+            out_by_phone.setdefault(d_phone, txt)
+
+    return {
+        "out_by_lead_id": out_by_lead_id,
+        "out_by_peer_id": out_by_peer_id,
+        "out_by_uname": out_by_uname,
+        "out_by_phone": out_by_phone,
+        "read_by_lead_id": read_by_lead_id,
+        "read_by_peer_id": read_by_peer_id,
+        "read_by_uname": read_by_uname,
+        "read_by_phone": read_by_phone,
+        "dlg_acc_by_lead_id": dlg_acc_by_lead_id,
+        "dlg_acc_by_peer_id": dlg_acc_by_peer_id,
+        "dlg_acc_by_uname": dlg_acc_by_uname,
+        "dlg_acc_by_phone": dlg_acc_by_phone,
+    }
+
+
+def get_campaign(
+    conn,
+    campaign_id: int,
+    *,
+    include_recipients: bool = True,
+    _shared_dialog_lookup: dict | None = None,
+    _skip_reply_sync: bool = False,
+) -> dict:
     row = conn.execute("SELECT * FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
     if row is None:
         raise LookupError("campaign")
@@ -3909,7 +4074,7 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
     if not camp:
         raise LookupError("campaign")
     account_ids = _parse_account_ids(camp.get("account_id"), camp.get("account_ids_json"))
-    if include_recipients:
+    if include_recipients and not _skip_reply_sync:
         _sync_campaign_replies(conn, campaign_id, account_ids[0] if len(account_ids) == 1 else None)
 
     accounts_list = []
@@ -4027,96 +4192,19 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
         ).fetchall()
         now_iso = utc_now()
 
-        dlg_cols = _table_columns_set(conn, "dialogs")
-        read_outbox_select = (
-            "COALESCE(d.read_outbox_max_id, 0) AS read_outbox_max_id"
-            if "read_outbox_max_id" in dlg_cols
-            else "0 AS read_outbox_max_id"
-        )
-        max_out_tg_by_dlg: dict[int, int] = {}
-        for mrow in conn.execute(
-            """
-            SELECT dialog_id, MAX(COALESCE(telegram_message_id, 0)) AS max_out_tg_id
-            FROM messages
-            WHERE direction = 'out'
-            GROUP BY dialog_id
-            """
-        ).fetchall():
-            if mrow["dialog_id"] is not None:
-                max_out_tg_by_dlg[int(mrow["dialog_id"])] = int(mrow["max_out_tg_id"] or 0)
-
-        out_by_lead_id: dict[int, str] = {}
-        out_by_peer_id: dict[int, str] = {}
-        out_by_uname: dict[str, str] = {}
-        out_by_phone: dict[str, str] = {}
-        read_by_lead_id: dict[int, bool] = {}
-        read_by_peer_id: dict[int, bool] = {}
-        read_by_uname: dict[str, bool] = {}
-        read_by_phone: dict[str, bool] = {}
-        dlg_acc_by_lead_id: dict[int, int] = {}
-        dlg_acc_by_peer_id: dict[int, int] = {}
-        dlg_acc_by_uname: dict[str, int] = {}
-        dlg_acc_by_phone: dict[str, int] = {}
-        for drow in conn.execute(
-            f"""
-            SELECT d.id, d.account_id, d.lead_id, d.peer_id, lower(d.username) AS uname, d.phone,
-                   COALESCE(d.last_from_peer, 0) AS last_from_peer,
-                   {read_outbox_select},
-                   (
-                       SELECT m.text FROM messages m
-                       WHERE m.dialog_id = d.id AND m.direction = 'out'
-                       ORDER BY m.sent_at DESC, m.id DESC
-                       LIMIT 1
-                   ) AS last_out_text
-            FROM dialogs d
-            WHERE d.peer_type = 'user'
-            ORDER BY d.last_message_at DESC, d.id DESC
-            """
-        ).fetchall():
-            d_id = safe_int(drow["id"])
-            d_acc_id = safe_int(drow["account_id"])
-            d_lid = safe_int(drow["lead_id"])
-            d_pid = safe_int(drow["peer_id"])
-            d_uname_raw = str(drow["uname"]).strip().lower() if drow["uname"] else ""
-            d_uname = d_uname_raw.lstrip("@")
-            d_phone = str(drow["phone"]).strip() if drow["phone"] else ""
-
-            if d_acc_id is not None:
-                if d_lid is not None:
-                    dlg_acc_by_lead_id.setdefault(d_lid, d_acc_id)
-                if d_pid is not None:
-                    dlg_acc_by_peer_id.setdefault(d_pid, d_acc_id)
-                if d_uname:
-                    dlg_acc_by_uname.setdefault(d_uname, d_acc_id)
-                if d_phone:
-                    dlg_acc_by_phone.setdefault(d_phone, d_acc_id)
-
-            outbox_max = int(drow["read_outbox_max_id"] or 0)
-            max_out_tg = max_out_tg_by_dlg.get(d_id, 0) if d_id is not None else 0
-            dlg_is_read = bool(
-                int(drow["last_from_peer"] or 0) == 1
-                or (outbox_max > 0 and max_out_tg > 0 and max_out_tg <= outbox_max)
-            )
-            if d_lid is not None:
-                read_by_lead_id.setdefault(d_lid, dlg_is_read)
-            if d_pid is not None:
-                read_by_peer_id.setdefault(d_pid, dlg_is_read)
-            if d_uname:
-                read_by_uname.setdefault(d_uname, dlg_is_read)
-            if d_phone:
-                read_by_phone.setdefault(d_phone, dlg_is_read)
-
-            txt = drow["last_out_text"]
-            if not txt:
-                continue
-            if d_lid is not None:
-                out_by_lead_id.setdefault(d_lid, txt)
-            if d_pid is not None:
-                out_by_peer_id.setdefault(d_pid, txt)
-            if d_uname_raw:
-                out_by_uname.setdefault(d_uname_raw, txt)
-            if d_phone:
-                out_by_phone.setdefault(d_phone, txt)
+        dlg_lookup = _shared_dialog_lookup if _shared_dialog_lookup is not None else _build_campaign_dialog_lookup(conn)
+        out_by_lead_id = dlg_lookup["out_by_lead_id"]
+        out_by_peer_id = dlg_lookup["out_by_peer_id"]
+        out_by_uname = dlg_lookup["out_by_uname"]
+        out_by_phone = dlg_lookup["out_by_phone"]
+        read_by_lead_id = dlg_lookup["read_by_lead_id"]
+        read_by_peer_id = dlg_lookup["read_by_peer_id"]
+        read_by_uname = dlg_lookup["read_by_uname"]
+        read_by_phone = dlg_lookup["read_by_phone"]
+        dlg_acc_by_lead_id = dlg_lookup["dlg_acc_by_lead_id"]
+        dlg_acc_by_peer_id = dlg_lookup["dlg_acc_by_peer_id"]
+        dlg_acc_by_uname = dlg_lookup["dlg_acc_by_uname"]
+        dlg_acc_by_phone = dlg_lookup["dlg_acc_by_phone"]
 
         for r in rec_rows:
             rd = as_dict(r)
@@ -4283,8 +4371,43 @@ def get_campaign(conn, campaign_id: int, *, include_recipients: bool = True) -> 
 
 
 def list_campaigns(conn, *, include_recipients: bool = True) -> list:
-    rows = conn.execute("SELECT id FROM campaigns ORDER BY id DESC").fetchall()
+    rows = conn.execute("SELECT id, account_id, account_ids_json FROM campaigns ORDER BY id DESC").fetchall()
     out = []
+    if include_recipients and rows:
+        if not getattr(conn, "_is_readonly_conn", False):
+            try:
+                dialogs_idx = _build_recipient_dialogs_index(conn)
+                for row in rows:
+                    cid = safe_int(row["id"]) if row is not None else None
+                    if cid is None:
+                        continue
+                    acc_ids = _parse_account_ids(row["account_id"], row["account_ids_json"])
+                    _sync_campaign_replies(
+                        conn,
+                        cid,
+                        acc_ids[0] if len(acc_ids) == 1 else None,
+                        dialogs_index=dialogs_idx,
+                    )
+            except Exception:
+                pass
+        shared_lookup = _build_campaign_dialog_lookup(conn)
+        for row in rows:
+            cid = safe_int(row["id"]) if row is not None else None
+            if cid is None:
+                continue
+            try:
+                out.append(
+                    get_campaign(
+                        conn,
+                        cid,
+                        include_recipients=True,
+                        _shared_dialog_lookup=shared_lookup,
+                        _skip_reply_sync=True,
+                    )
+                )
+            except LookupError:
+                continue
+        return out
     for row in rows:
         cid = safe_int(row["id"]) if row is not None else None
         if cid is None:

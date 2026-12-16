@@ -62,6 +62,7 @@ from app.db import (
     connect,
     create_pipeline_stage,
     ensure_enrichment_ledger_table,
+    get_thread_readonly_conn,
     init_db,
     is_waiting_our_answer,
     list_enrichment_spend_summary,
@@ -967,6 +968,7 @@ def _enrich_and_filter_inbox_result(
     limit: int | None = None,
     queue: str | None = None,
     folder_id: int | None = None,
+    compact: int = 0,
 ):
     dialogs = (
         list(result.get("dialogs") or result.get("items") or [])
@@ -1088,7 +1090,10 @@ def _enrich_and_filter_inbox_result(
 
     if isinstance(result, dict):
         result["dialogs"] = dialogs
-        result["items"] = dialogs
+        if int(compact or 0) == 1:
+            result.pop("items", None)
+        else:
+            result["items"] = dialogs
         result["queue_counts"] = queue_counts
         if segment_filter or not isinstance(result.get("counts"), dict):
             result["counts"] = {
@@ -2093,6 +2098,184 @@ def _call(func, *args, **kwargs):
         raise HTTPException(status_code=404, detail="Не найдено") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _resolve_db_file_path_fast(conn_obj) -> str | None:
+    if conn_obj is None:
+        return None
+    cached = getattr(conn_obj, "_db_file_path", None)
+    if cached:
+        return str(cached)
+    try:
+        with locked_conn(conn_obj):
+            rows = conn_obj.execute("PRAGMA database_list").fetchall()
+        for r in rows:
+            name = r[1] if not isinstance(r, dict) else r.get("name")
+            file_p = r[2] if not isinstance(r, dict) else r.get("file")
+            if name == "main" and file_p and str(file_p) != ":memory:":
+                try:
+                    setattr(conn_obj, "_db_file_path", str(file_p))
+                except Exception:
+                    pass
+                return str(file_p)
+    except Exception:
+        return None
+    return None
+
+
+def _run_on_ro_db(db_file: str, func, *args, **kwargs):
+    ro_conn = get_thread_readonly_conn(db_file)
+    try:
+        return func(ro_conn, *args, **kwargs)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Не найдено") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _call_ro_async(conn_obj, func, *args, **kwargs):
+    db_file = _resolve_db_file_path_fast(conn_obj)
+    if db_file and os.path.isfile(db_file):
+        try:
+            return await asyncio.to_thread(_run_on_ro_db, db_file, func, *args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower():
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _call(func, conn_obj, *args, **kwargs)
+
+
+_COMPACT_LEAD_STRIP_KEYS = ("extra_json", "raw_json", "dossier_json", "manual_draft_text")
+
+
+def _search_leads_enriched(
+    conn: sqlite3.Connection,
+    q: str,
+    status: str | None,
+    folder_id: int | None,
+    provider: str | None,
+    segment: str,
+    compact: int = 0,
+):
+    rows = search_leads(conn, q, status, folder_id, provider=provider)
+    seg_filter = _parse_segment_filter(segment)
+    if isinstance(rows, list):
+        is_compact = int(compact or 0) == 1
+        normalized: list[dict] = []
+        for ld in rows:
+            if not isinstance(ld, dict):
+                continue
+            _normalize_lead_v2_fields(ld)
+            ld["is_waiting_our_answer"] = is_waiting_our_answer(
+                ld.get("last_from_peer"),
+                ld.get("status"),
+                ld.get("airtable_status"),
+            )
+            if seg_filter and ld["segment"] not in seg_filter:
+                continue
+            if is_compact:
+                for strip_k in _COMPACT_LEAD_STRIP_KEYS:
+                    ld.pop(strip_k, None)
+                note_val = ld.get("note")
+                if isinstance(note_val, str) and len(note_val) > 240:
+                    ld["note"] = note_val[:240]
+            normalized.append(ld)
+        return normalized
+    return rows
+
+
+def _fetch_inbox_and_enrich(
+    conn: sqlite3.Connection,
+    *,
+    unified: bool,
+    account_id: int | None,
+    q: str,
+    chip: str | None,
+    provider: str | None,
+    status: str | None,
+    with_counts: bool,
+    crm_only: bool,
+    fetch_limit: int | None,
+    seg_filter: set[str],
+    out_limit: int | None = None,
+    queue: str | None = None,
+    folder_id: int | None = None,
+    compact: int = 0,
+):
+    if unified:
+        res = list_unified_inbox(
+            conn,
+            account_id,
+            q,
+            chip,
+            provider,
+            status,
+            with_counts,
+            crm_only=bool(crm_only),
+            limit=fetch_limit,
+        )
+    else:
+        res = list_inbox(
+            conn,
+            account_id,
+            q,
+            chip,
+            provider,
+            status,
+            with_counts,
+            crm_only=bool(crm_only),
+            limit=fetch_limit,
+        )
+    return _enrich_and_filter_inbox_result(
+        conn,
+        res,
+        seg_filter,
+        limit=out_limit,
+        queue=queue,
+        folder_id=folder_id,
+        compact=compact,
+    )
+
+
+def _fetch_inbox_counts_bundle(
+    conn: sqlite3.Connection,
+    account_id: int | None,
+    q: str,
+    provider: str | None,
+    status: str | None,
+    crm_only: bool,
+) -> dict:
+    counts = get_inbox_counts(
+        conn,
+        account_id,
+        q,
+        provider,
+        status,
+        crm_only=bool(crm_only),
+    )
+    workspace_total = get_workspace_total_dialogs(conn, crm_only=bool(crm_only))
+    return {
+        "counts": counts,
+        "workspace_total_dialogs": workspace_total,
+        "total_dialogs": workspace_total,
+        **counts,
+    }
+
+
+def _fetch_campaigns_payload(conn: sqlite3.Connection, *, include_recipients: bool = True) -> list:
+    camps = list_campaigns(conn, include_recipients=include_recipients)
+    if isinstance(camps, list):
+        for c in camps:
+            if isinstance(c, dict):
+                c["custom_step_templates"] = _parse_campaign_templates_json(
+                    c.get("custom_step_templates_json")
+                )
+    return camps
+
+
+def _check_account_exists_ro(conn: sqlite3.Connection, account_id: int) -> None:
+    row = conn.execute("SELECT id FROM accounts WHERE id = ?", (int(account_id),)).fetchone()
+    if row is None:
+        raise LookupError("account")
 
 
 async def _call_async(func, *args, **kwargs):
@@ -3353,6 +3536,9 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     app.state._batch_scrape_tasks = set()
     app.state._batch_scrape_runner = None
     app.state._db_write_seq = 0
+    app.state._analytics_write_seq = 0
+    app.state._analytics_refresh_inflight = set()
+    app.state._analytics_bg_tasks = set()
     app.state._needs_initial_session_backup = needs_initial_session_backup
     if needs_initial_session_backup:
         from app.cloud_persistence import schedule_cloud_backup
@@ -3362,19 +3548,34 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     @app.middleware("http")
     async def _cloud_persistence_middleware(request: Request, call_next):
         response = await call_next(request)
+        req_path = request.url.path
         if (
             request.method in ("POST", "PATCH", "PUT", "DELETE")
             and response.status_code < 400
-            and not request.url.path.startswith("/api/test")
-            and not request.url.path.startswith("/api/auth/")
-            and not request.url.path.endswith(("/presence", "/typing"))
+            and not req_path.startswith("/api/test")
+            and not req_path.startswith("/api/auth/")
+            and not req_path.endswith(("/presence", "/typing"))
         ):
             request.app.state._db_write_seq = (
                 int(getattr(request.app.state, "_db_write_seq", 0)) + 1
             )
+            if not req_path.endswith(("/notes", "/read")) and not req_path.startswith(
+                "/api/snippets"
+            ):
+                request.app.state._analytics_write_seq = (
+                    int(getattr(request.app.state, "_analytics_write_seq", 0)) + 1
+                )
             from app.cloud_persistence import schedule_cloud_backup
 
             schedule_cloud_backup(request.app)
+        elif (
+            request.method in ("GET", "HEAD")
+            and response.status_code == 200
+            and req_path.startswith("/static/")
+            and request.query_params.get("v")
+            and "cache-control" not in response.headers
+        ):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
     from app.security import (
@@ -3577,8 +3778,17 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
     @app.get("/design/tokens.css")
-    def design_tokens():
-        return FileResponse(ROOT / "replica" / "design" / "tokens.css", media_type="text/css")
+    def design_tokens(request: Request):
+        cache_ctrl = (
+            "public, max-age=31536000, immutable"
+            if request.query_params.get("v")
+            else "public, max-age=3600"
+        )
+        return FileResponse(
+            ROOT / "replica" / "design" / "tokens.css",
+            media_type="text/css",
+            headers={"Cache-Control": cache_ctrl},
+        )
 
     @app.get("/sw-inbox.js")
     def inbox_service_worker():
@@ -4248,32 +4458,18 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         folder_id: int | None = None,
         provider: str = "",
         segment: str = "",
+        compact: int = 0,
     ):
-        rows = _call(
-            search_leads,
+        return await _call_ro_async(
             request.app.state.conn,
+            _search_leads_enriched,
             q,
             status or None,
             folder_id,
-            provider=provider or None,
+            provider or None,
+            segment,
+            compact,
         )
-        seg_filter = _parse_segment_filter(segment)
-        if isinstance(rows, list):
-            normalized: list[dict] = []
-            for ld in rows:
-                if not isinstance(ld, dict):
-                    continue
-                _normalize_lead_v2_fields(ld)
-                ld["is_waiting_our_answer"] = is_waiting_our_answer(
-                    ld.get("last_from_peer"),
-                    ld.get("status"),
-                    ld.get("airtable_status"),
-                )
-                if seg_filter and ld["segment"] not in seg_filter:
-                    continue
-                normalized.append(ld)
-            return normalized
-        return rows
 
     @app.get("/api/queues/manual-social")
     def queues_manual_social_get(
@@ -4909,50 +5105,37 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         segment: str = "",
         queue: str | None = None,
         folder_id: int | None = None,
+        compact: int = 0,
     ):
         if account_id is None or account_id == 0:
-            with locked_conn(request.app.state.conn):
-                rows = request.app.state.conn.execute(
+            rows = await _call_ro_async(
+                request.app.state.conn,
+                lambda c: c.execute(
                     "SELECT id FROM accounts WHERE status = 'connected'"
-                ).fetchall()
+                ).fetchall(),
+            )
             for r in rows:
                 await ensure_private_inbox(request.app, int(r["id"]))
         else:
             await ensure_private_inbox(request.app, account_id)
         seg_filter = _parse_segment_filter(segment)
         fetch_limit = 2000 if (seg_filter or queue or folder_id is not None) else None
-        if group_by_lead:
-            res = _call(
-                list_unified_inbox,
-                request.app.state.conn,
-                account_id,
-                q,
-                chip,
-                provider,
-                status,
-                with_counts,
-                crm_only=bool(crm_only),
-                limit=fetch_limit,
-            )
-        else:
-            res = _call(
-                list_inbox,
-                request.app.state.conn,
-                account_id,
-                q,
-                chip,
-                provider,
-                status,
-                with_counts,
-                crm_only=bool(crm_only),
-                limit=fetch_limit,
-            )
-        return _enrich_and_filter_inbox_result(
+        return await _call_ro_async(
             request.app.state.conn,
-            res,
-            seg_filter,
+            _fetch_inbox_and_enrich,
+            unified=bool(group_by_lead),
+            account_id=account_id,
+            q=q,
+            chip=chip,
+            provider=provider,
+            status=status,
+            with_counts=bool(with_counts),
+            crm_only=bool(crm_only),
+            fetch_limit=fetch_limit,
+            seg_filter=seg_filter,
             queue=queue,
             folder_id=folder_id,
+            compact=compact,
         )
 
     @app.get("/api/inbox/unified")
@@ -4968,37 +5151,38 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         segment: str = "",
         queue: str | None = None,
         folder_id: int | None = None,
+        compact: int = 0,
     ):
         if account_id is None or account_id == 0:
-            with locked_conn(request.app.state.conn):
-                rows = request.app.state.conn.execute(
+            rows = await _call_ro_async(
+                request.app.state.conn,
+                lambda c: c.execute(
                     "SELECT id FROM accounts WHERE status = 'connected'"
-                ).fetchall()
+                ).fetchall(),
+            )
             for r in rows:
                 await ensure_private_inbox(request.app, int(r["id"]))
         else:
             await ensure_private_inbox(request.app, account_id)
         seg_filter = _parse_segment_filter(segment)
         fetch_limit = 2000 if (seg_filter or queue or folder_id is not None) else limit
-        res = _call(
-            list_unified_inbox,
+        return await _call_ro_async(
             request.app.state.conn,
-            account_id,
-            q,
-            chip,
-            provider,
-            status,
-            True,
+            _fetch_inbox_and_enrich,
+            unified=True,
+            account_id=account_id,
+            q=q,
+            chip=chip,
+            provider=provider,
+            status=status,
+            with_counts=True,
             crm_only=bool(crm_only),
-            limit=fetch_limit,
-        )
-        return _enrich_and_filter_inbox_result(
-            request.app.state.conn,
-            res,
-            seg_filter,
-            limit=limit,
+            fetch_limit=fetch_limit,
+            seg_filter=seg_filter,
+            out_limit=limit,
             queue=queue,
             folder_id=folder_id,
+            compact=compact,
         )
 
     @app.get("/api/inbox/counts")
@@ -5010,26 +5194,15 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         status: str | None = None,
         crm_only: bool = False,
     ):
-        counts = _call(
-            get_inbox_counts,
+        return await _call_ro_async(
             request.app.state.conn,
+            _fetch_inbox_counts_bundle,
             account_id,
             q,
             provider,
             status,
-            crm_only=bool(crm_only),
+            bool(crm_only),
         )
-        workspace_total = _call(
-            get_workspace_total_dialogs,
-            request.app.state.conn,
-            crm_only=bool(crm_only),
-        )
-        return {
-            "counts": counts,
-            "workspace_total_dialogs": workspace_total,
-            "total_dialogs": workspace_total,
-            **counts,
-        }
 
     @app.post("/api/inbox/dialogs/{dialog_id}/unread")
     @app.post("/api/dialogs/{dialog_id}/unread")
@@ -5154,28 +5327,35 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     @app.get("/api/inbox/events")
     async def inbox_events(request: Request, account_id: int = 0, crm_only: bool = False):
         conn = request.app.state.conn
-        try:
-            with locked_conn(conn):
-                list_inbox(conn, account_id, "", crm_only=bool(crm_only))
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail="Не найдено") from exc
-        if account_id == 0:
-            with locked_conn(conn):
-                rows = conn.execute(
+        if account_id != 0:
+            await _call_ro_async(conn, _check_account_exists_ro, account_id)
+            await ensure_private_inbox(request.app, account_id)
+        else:
+            rows = await _call_ro_async(
+                conn,
+                lambda c: c.execute(
                     "SELECT id FROM accounts WHERE status = 'connected'"
-                ).fetchall()
+                ).fetchall(),
+            )
             for r in rows:
                 await ensure_private_inbox(request.app, int(r["id"]))
-        else:
-            await ensure_private_inbox(request.app, account_id)
 
         async def gen():
             hub = request.app.state.inbox_hub
             queue = hub.subscribe(account_id)
             try:
                 yield _sse("live", {"ok": _watch_alive(request.app, account_id)})
-                with locked_conn(conn):
-                    snap = list_inbox(conn, account_id, "", crm_only=bool(crm_only))
+                snap = await _call_ro_async(
+                    conn,
+                    list_inbox,
+                    account_id,
+                    "",
+                    None,
+                    None,
+                    None,
+                    False,
+                    crm_only=bool(crm_only),
+                )
                 yield _sse("snapshot", snap)
                 yield _sse(
                     "meta",
@@ -5201,8 +5381,9 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         )
                         continue
                     if crm_only and isinstance(dialog, dict):
-                        with locked_conn(conn):
-                            allowed = _filter_crm_only_rows(conn, [dialog])
+                        allowed = await _call_ro_async(
+                            conn, _filter_crm_only_rows, [dialog]
+                        )
                         if not allowed:
                             continue
                     yield _sse("dialog", dialog)
@@ -5606,18 +5787,24 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         conn = request.app.state.conn
         cap = max(1, min(int(limit or 50), 200))
         if before_id is not None or (q and str(q).strip()):
-            return _call(list_messages, conn, dialog_id, cap, before_id=before_id, q=q)
-        with locked_conn(conn):
-            demo_row = conn.execute(
-                """
-                SELECT d.peer_type, d.is_group, a.status, a.session_path, a.provider, a.id AS account_id
-                FROM dialogs d
-                JOIN accounts a ON a.id = d.account_id
-                WHERE d.id = ?
-                """,
-                (dialog_id,),
-            ).fetchone()
-            tg_id, tg_hash = _resolve_tg_creds(conn)
+            return await _call_ro_async(
+                conn, list_messages, dialog_id, cap, before_id=before_id, q=q
+            )
+        demo_row, (tg_id, tg_hash) = await _call_ro_async(
+            conn,
+            lambda c: (
+                c.execute(
+                    """
+                    SELECT d.peer_type, d.is_group, a.status, a.session_path, a.provider, a.id AS account_id
+                    FROM dialogs d
+                    JOIN accounts a ON a.id = d.account_id
+                    WHERE d.id = ?
+                    """,
+                    (dialog_id,),
+                ).fetchone(),
+                _resolve_tg_creds(c),
+            ),
+        )
         has_tg_creds = bool(tg_id and tg_hash)
         is_demo_or_offline = bool(
             demo_row
@@ -5634,9 +5821,9 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             and not int(demo_row["is_group"] or 0)
         )
         if is_demo_or_offline:
-            return _call(list_messages, conn, dialog_id, cap)
+            return await _call_ro_async(conn, list_messages, dialog_id, cap)
         if int(fast or 0) == 1:
-            cached = _call(list_messages, conn, dialog_id, cap)
+            cached = await _call_ro_async(conn, list_messages, dialog_id, cap)
             if cached:
                 refresh_at = getattr(request.app.state, "_thread_bg_refresh_at", None)
                 if refresh_at is None:
@@ -6587,19 +6774,12 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         return _call(preview_campaign_csv, body.csv_text)
 
     @app.get("/api/campaigns")
-    def campaigns_list(request: Request, include_recipients: bool = True):
-        camps = _call(
-            list_campaigns,
+    async def campaigns_list(request: Request, include_recipients: bool = True):
+        return await _call_ro_async(
             request.app.state.conn,
+            _fetch_campaigns_payload,
             include_recipients=include_recipients,
         )
-        if isinstance(camps, list):
-            for c in camps:
-                if isinstance(c, dict):
-                    c["custom_step_templates"] = _parse_campaign_templates_json(
-                        c.get("custom_step_templates_json")
-                    )
-        return camps
 
     @app.get("/api/campaigns/sample-csv")
     def campaigns_sample_csv():
@@ -6771,24 +6951,65 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
 
     @app.get("/api/analytics/summary")
-    def analytics_summary(request: Request, period: str = "30d", fresh: int = 0):
+    async def analytics_summary(request: Request, period: str = "30d", fresh: int = 0):
+        clean_period = str(period or "30d").strip() or "30d"
         cache = getattr(request.app.state, "_analytics_summary_cache", None)
         if not isinstance(cache, dict):
             cache = {}
             request.app.state._analytics_summary_cache = cache
-        db_write_seq = int(getattr(request.app.state, "_db_write_seq", 0))
-        cache_key = (str(period or "30d"), db_write_seq)
+        analytics_seq = int(getattr(request.app.state, "_analytics_write_seq", 0))
         now_mono = time.monotonic()
         if int(fresh or 0) != 1:
-            entry = cache.get(cache_key)
+            entry = cache.get(clean_period)
             if entry is not None:
-                cached_at, cached_payload = entry
-                if (now_mono - float(cached_at)) < 20.0:
-                    return cached_payload
-        payload = _call(get_analytics_summary, request.app.state.conn, period=period)
-        for k in [key for key in cache if key[1] != db_write_seq]:
-            cache.pop(k, None)
-        cache[cache_key] = (now_mono, payload)
+                cached_at, cached_seq, cached_payload = entry
+                if cached_seq == analytics_seq:
+                    age = now_mono - float(cached_at)
+                    if age < 45.0:
+                        return cached_payload
+                    if age < 180.0:
+                        inflight = getattr(request.app.state, "_analytics_refresh_inflight", None)
+                        bg_tasks = getattr(request.app.state, "_analytics_bg_tasks", None)
+                        if (
+                            isinstance(inflight, set)
+                            and isinstance(bg_tasks, set)
+                            and clean_period not in inflight
+                        ):
+                            inflight.add(clean_period)
+
+                            async def _bg_refresh_analytics(
+                                p_key: str = clean_period, target_seq: int = analytics_seq
+                            ):
+                                try:
+                                    refreshed = await asyncio.to_thread(
+                                        _call,
+                                        get_analytics_summary,
+                                        request.app.state.conn,
+                                        period=p_key,
+                                    )
+                                    if (
+                                        int(getattr(request.app.state, "_analytics_write_seq", 0))
+                                        == target_seq
+                                    ):
+                                        cache[p_key] = (time.monotonic(), target_seq, refreshed)
+                                except Exception:
+                                    pass
+                                finally:
+                                    inflight.discard(p_key)
+
+                            bg_task = asyncio.create_task(_bg_refresh_analytics())
+                            bg_tasks.add(bg_task)
+                            bg_task.add_done_callback(bg_tasks.discard)
+                        return cached_payload
+        db_file = _resolve_db_file_path_fast(request.app.state.conn)
+        if db_file and os.path.isfile(db_file):
+            payload = await asyncio.to_thread(
+                _call, get_analytics_summary, request.app.state.conn, period=clean_period
+            )
+        else:
+            payload = _call(get_analytics_summary, request.app.state.conn, period=clean_period)
+        if int(getattr(request.app.state, "_analytics_write_seq", 0)) == analytics_seq:
+            cache[clean_period] = (time.monotonic(), analytics_seq, payload)
         return payload
 
     @app.get("/api/analytics/leadgen-daily")

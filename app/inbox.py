@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import struct
 import subprocess
+import threading
 import time
 from urllib.parse import unquote, urlparse
 import wave
@@ -36,6 +37,7 @@ from app.db import (
     as_dict,
     clean_tg_username,
     clean_tg_username_lookup,
+    get_table_columns,
     is_newer_dialog_snapshot_unbacked,
     is_recipient_contacted_outreach,
     is_vacancy_campaign_meta,
@@ -2730,6 +2732,40 @@ _INBOX_SELECT_SQL = """
 """
 
 
+_NON_DIGIT_RE = re.compile(r"\D")
+_INBOX_ROWS_CACHE_LOCK = threading.Lock()
+_INBOX_ROWS_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
+_INBOX_ROWS_CACHE_TTL = 3.0
+
+_AVATAR_SCAN_LOCK = threading.Lock()
+_AVATAR_SCAN_CACHE: dict[str, tuple[float, int, frozenset[int], frozenset[int]]] = {}
+_AVATAR_SCAN_TTL_SECONDS = 15.0
+
+
+def _invalidate_avatar_cache_sets() -> None:
+    key = str(INBOX_MEDIA_DIR)
+    with _AVATAR_SCAN_LOCK:
+        _AVATAR_SCAN_CACHE.pop(key, None)
+
+
+def _inbox_cache_sig(conn) -> tuple[str, tuple[int, int, int, int]] | None:
+    if getattr(conn, "in_transaction", False):
+        return None
+    db_p = getattr(conn, "_db_file_path", None)
+    if not db_p:
+        return None
+    try:
+        st_db = os.stat(db_p)
+        try:
+            st_wal = os.stat(f"{db_p}-wal")
+            wal_sig = (st_wal.st_mtime_ns, st_wal.st_size)
+        except OSError:
+            wal_sig = (0, 0)
+        return (str(db_p), (st_db.st_mtime_ns, st_db.st_size, wal_sig[0], wal_sig[1]))
+    except OSError:
+        return None
+
+
 def _resolve_missing_lead_status_by_phone(conn, dialogs: list[dict]) -> None:
     need_resolve = [
         d for d in dialogs
@@ -2750,7 +2786,7 @@ def _resolve_missing_lead_status_by_phone(conn, dialogs: list[dict]) -> None:
         uname = clean_tg_username_lookup(ld.get("username"))
         if uname:
             by_uname.setdefault(uname, []).append(ld)
-        digits = re.sub(r"\D", "", str(ld.get("phone") or ""))
+        digits = _NON_DIGIT_RE.sub("", str(ld.get("phone") or ""))
         if len(digits) >= 7:
             by_digits.setdefault(digits, []).append(ld)
             if len(digits) > 10:
@@ -2762,7 +2798,7 @@ def _resolve_missing_lead_status_by_phone(conn, dialogs: list[dict]) -> None:
         if uname and uname in by_uname:
             candidates = by_uname[uname]
         if not candidates and d.get("phone"):
-            digits = re.sub(r"\D", "", str(d.get("phone") or ""))
+            digits = _NON_DIGIT_RE.sub("", str(d.get("phone") or ""))
             if len(digits) >= 7:
                 candidates = by_digits.get(digits) or (by_digits.get(digits[-10:]) if len(digits) > 10 else None)
         if not candidates:
@@ -2819,7 +2855,7 @@ def _filter_crm_only_rows(conn, rows: list[dict]) -> list[dict]:
             if u:
                 recs_by_uname.setdefault(u, []).append(rec_meta)
         if rr["phone"]:
-            p_dig = re.sub(r"\D", "", str(rr["phone"]))
+            p_dig = _NON_DIGIT_RE.sub("", str(rr["phone"]))
             if len(p_dig) >= 7:
                 recs_by_phone.setdefault(p_dig, []).append(rec_meta)
 
@@ -2830,15 +2866,18 @@ def _filter_crm_only_rows(conn, rows: list[dict]) -> list[dict]:
         chunk_dids = dialog_ids[start : start + 400]
         ph_dids = ",".join("?" for _ in chunk_dids)
         for mrow in conn.execute(
-            f"SELECT DISTINCT dialog_id FROM messages WHERE dialog_id IN ({ph_dids})",
+            f"""
+            SELECT dialog_id, MAX(CASE WHEN direction = 'in' THEN 1 ELSE 0 END) AS has_in
+            FROM messages
+            WHERE dialog_id IN ({ph_dids})
+            GROUP BY dialog_id
+            """,
             chunk_dids,
         ).fetchall():
-            any_msg_dialog_ids.add(int(mrow["dialog_id"]))
-        for mrow in conn.execute(
-            f"SELECT DISTINCT dialog_id FROM messages WHERE dialog_id IN ({ph_dids}) AND direction = 'in'",
-            chunk_dids,
-        ).fetchall():
-            in_msg_dialog_ids.add(int(mrow["dialog_id"]))
+            did_m = int(mrow["dialog_id"])
+            any_msg_dialog_ids.add(did_m)
+            if int(mrow["has_in"] or 0) == 1:
+                in_msg_dialog_ids.add(did_m)
 
     active_deal_statuses = {
         "talking",
@@ -2849,6 +2888,7 @@ def _filter_crm_only_rows(conn, rows: list[dict]) -> list[dict]:
         "signed",
     }
     inelig_ctx = build_ineligible_peer_context(conn)
+    norm_status_cache: dict[str, str] = {}
     filtered = []
     for row in rows:
         if int(row.get("is_group") or 0) != 0:
@@ -2859,7 +2899,7 @@ def _filter_crm_only_rows(conn, rows: list[dict]) -> list[dict]:
         row_acc_id = int(row["account_id"]) if row.get("account_id") is not None else None
         tg_id = row.get("telegram_user_id")
         uname = clean_tg_username_lookup(row.get("username"))
-        p_dig = re.sub(r"\D", "", str(row.get("phone") or ""))
+        p_dig = _NON_DIGIT_RE.sub("", str(row.get("phone") or ""))
 
         inelig, _ = is_ineligible_reply_notify_peer(
             conn,
@@ -2894,10 +2934,16 @@ def _filter_crm_only_rows(conn, rows: list[dict]) -> list[dict]:
         vac_recs = [rc for rc in matched_recs if rc["is_vacancy"]]
 
         raw_lstatus = str(row.get("lead_status") or "").strip().lower()
-        try:
-            norm_lstatus = normalize_status(raw_lstatus, conn).strip().lower() if raw_lstatus else ""
-        except ValueError:
-            norm_lstatus = raw_lstatus
+        if not raw_lstatus:
+            norm_lstatus = ""
+        elif raw_lstatus in norm_status_cache:
+            norm_lstatus = norm_status_cache[raw_lstatus]
+        else:
+            try:
+                norm_lstatus = normalize_status(raw_lstatus, conn).strip().lower()
+            except ValueError:
+                norm_lstatus = raw_lstatus
+            norm_status_cache[raw_lstatus] = norm_lstatus
 
         if vac_recs and not reg_recs and norm_lstatus != "won":
             continue
@@ -3060,7 +3106,7 @@ def _attach_ai_inbox_signals(conn, dialogs: list[dict], *, now_utc=None) -> None
     hot_in_dlg_ids: set[int] = set()
     if ghost_check_ids:
         try:
-            msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            msg_cols = get_table_columns(conn, "messages")
             has_tr = "transcript_text" in msg_cols
             tr_sel = ", transcript_text" if has_tr else ", NULL AS transcript_text"
             for start in range(0, len(ghost_check_ids), 400):
@@ -3152,20 +3198,46 @@ def _query_inbox_rows(
         where_clauses.append("lower(COALESCE(d.provider, a.provider, 'telegram')) = ?")
         params.append(clean_provider)
 
-    sql = (
-        f"{_INBOX_SELECT_SQL} "
-        f"WHERE {' AND '.join(where_clauses)} "
-        "ORDER BY (d.last_message_at IS NULL), d.last_message_at DESC, d.updated_at DESC, d.id DESC"
-    )
-    rows = conn.execute(sql, params).fetchall()
-    found = [_public(row) for row in rows]
-    _resolve_missing_lead_status_by_phone(conn, found)
+    acc_key = int(account_id) if (account_id is not None and int(account_id) != 0) else 0
+    cache_sig = _inbox_cache_sig(conn)
+    cache_key = (
+        cache_sig[0],
+        cache_sig[1],
+        acc_key,
+        clean_provider,
+        bool(crm_only),
+        str(INBOX_MEDIA_DIR),
+    ) if cache_sig is not None else None
+    found: list[dict] | None = None
+    if cache_key is not None:
+        now_m = time.monotonic()
+        with _INBOX_ROWS_CACHE_LOCK:
+            hit = _INBOX_ROWS_CACHE.get(cache_key)
+            if hit is not None and (now_m - hit[0]) < _INBOX_ROWS_CACHE_TTL:
+                found = [dict(item) for item in hit[1]]
 
-    if crm_only:
-        found = _filter_crm_only_rows(conn, found)
-    _attach_last_message_is_read(conn, found)
-    _attach_ai_inbox_signals(conn, found)
-    _attach_avatar_cache_flags(found)
+    if found is None:
+        sql = (
+            f"{_INBOX_SELECT_SQL} "
+            f"WHERE {' AND '.join(where_clauses)} "
+            "ORDER BY (d.last_message_at IS NULL), d.last_message_at DESC, d.updated_at DESC, d.id DESC"
+        )
+        rows = conn.execute(sql, params).fetchall()
+        found = [_public(row) for row in rows]
+        _resolve_missing_lead_status_by_phone(conn, found)
+
+        if crm_only:
+            found = _filter_crm_only_rows(conn, found)
+        _attach_last_message_is_read(conn, found)
+        _attach_ai_inbox_signals(conn, found)
+        _attach_avatar_cache_flags(found)
+        if cache_key is not None:
+            now_m = time.monotonic()
+            snapshot_rows = [dict(item) for item in found]
+            with _INBOX_ROWS_CACHE_LOCK:
+                if len(_INBOX_ROWS_CACHE) > 32:
+                    _INBOX_ROWS_CACHE.clear()
+                _INBOX_ROWS_CACHE[cache_key] = (now_m, snapshot_rows)
 
     raw_status = (status or "").strip()
     if raw_status:
@@ -3173,22 +3245,30 @@ def _query_inbox_rows(
             clean_status = normalize_status(raw_status, conn).strip().lower()
         except ValueError:
             clean_status = raw_status.lower()
-        found = [
-            row
-            for row in found
-            if row.get("lead_status")
-            and (
-                str(row["lead_status"]).strip().lower() == clean_status
-                or normalize_status(str(row["lead_status"]), conn).strip().lower() == clean_status
-            )
-        ]
+        norm_cache_s: dict[str, str] = {}
+        matched_s: list[dict] = []
+        for row in found:
+            lst = row.get("lead_status")
+            if not lst:
+                continue
+            lst_low = str(lst).strip().lower()
+            if lst_low == clean_status:
+                matched_s.append(row)
+                continue
+            norm_val = norm_cache_s.get(lst_low)
+            if norm_val is None:
+                norm_val = normalize_status(str(lst), conn).strip().lower()
+                norm_cache_s[lst_low] = norm_val
+            if norm_val == clean_status:
+                matched_s.append(row)
+        found = matched_s
 
     needle = (q or "").strip()
     if needle.startswith("@"):
         needle = needle[1:]
     if needle:
         folded = needle.casefold()
-        needle_digits = re.sub(r"\D", "", needle)
+        needle_digits = _NON_DIGIT_RE.sub("", needle)
         lead_search_by_id: dict[int, tuple[str, str, str]] = {}
         try:
             for lr in conn.execute(
@@ -3204,7 +3284,7 @@ def _query_inbox_rows(
         matched = []
         for row in found:
             phone_str = row.get("phone") or ""
-            phone_digits = re.sub(r"\D", "", phone_str)
+            phone_digits = _NON_DIGIT_RE.sub("", phone_str)
             lid = row.get("lead_id")
             l_name, l_company, l_note = (
                 lead_search_by_id.get(int(lid), ("", "", ""))
@@ -5441,13 +5521,28 @@ def _set_public_avatar_miss(cd_key: tuple[str, int], seconds: float) -> None:
     _PUBLIC_AVATAR_MISS_UNTIL[cd_key] = now + max(1.0, float(seconds))
 
 
-def _scan_avatar_cache_sets() -> tuple[set[int], set[int]]:
-    """Return (cached_jpg_dialog_ids, fresh_none_dialog_ids) from the disk cache."""
+def _scan_avatar_cache_sets() -> tuple[frozenset[int], frozenset[int]]:
+    """Return (cached_jpg_dialog_ids, fresh_none_dialog_ids) from the disk cache with 15s + dir mtime cache."""
     avatars_dir = INBOX_MEDIA_DIR / "avatars"
+    try:
+        dir_st = avatars_dir.stat()
+    except OSError:
+        empty: frozenset[int] = frozenset()
+        return empty, empty
+    dir_mtime_ns = int(getattr(dir_st, "st_mtime_ns", 0))
+    cache_key = str(INBOX_MEDIA_DIR)
+    now_m = time.monotonic()
+    with _AVATAR_SCAN_LOCK:
+        hit = _AVATAR_SCAN_CACHE.get(cache_key)
+        if (
+            hit is not None
+            and hit[1] == dir_mtime_ns
+            and (now_m - hit[0]) < _AVATAR_SCAN_TTL_SECONDS
+        ):
+            return hit[2], hit[3]
+
     cached_jpg_ids: set[int] = set()
     fresh_none_ids: set[int] = set()
-    if not avatars_dir.is_dir():
-        return cached_jpg_ids, fresh_none_ids
     now_ts = time.time()
     try:
         with os.scandir(avatars_dir) as entries:
@@ -5474,8 +5569,20 @@ def _scan_avatar_cache_sets() -> tuple[set[int], set[int]]:
                     except OSError as exc:
                         logger.debug("avatar miss stat skipped %s: %s", name, exc)
     except OSError:
-        return cached_jpg_ids, fresh_none_ids
-    return cached_jpg_ids, fresh_none_ids
+        return frozenset(cached_jpg_ids), frozenset(fresh_none_ids)
+
+    frozen_jpg = frozenset(cached_jpg_ids)
+    frozen_none = frozenset(fresh_none_ids)
+    with _AVATAR_SCAN_LOCK:
+        if len(_AVATAR_SCAN_CACHE) > 8:
+            _AVATAR_SCAN_CACHE.clear()
+        _AVATAR_SCAN_CACHE[cache_key] = (
+            time.monotonic(),
+            dir_mtime_ns,
+            frozen_jpg,
+            frozen_none,
+        )
+    return frozen_jpg, frozen_none
 
 
 def _attach_avatar_cache_flags(rows: list[dict]) -> None:
@@ -5900,6 +6007,7 @@ async def _fetch_dialog_avatar_from_gateway(
                 tmp_jpg.write_bytes(jpg_bytes)
                 os.replace(tmp_jpg, cached_jpg)
             _AVATAR_ERROR_COOLDOWN_UNTIL.pop(cd_key, None)
+            _invalidate_avatar_cache_sets()
             return (jpg_bytes, False)
 
         outcome = (
@@ -5919,6 +6027,7 @@ async def _fetch_dialog_avatar_from_gateway(
             return (None, True)
         try:
             miss_marker.write_bytes(b"0")
+            _invalidate_avatar_cache_sets()
         except Exception:
             pass
         return (None, False)

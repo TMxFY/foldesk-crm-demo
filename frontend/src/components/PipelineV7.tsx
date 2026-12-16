@@ -305,26 +305,54 @@ export function PipelineV7() {
       const [leadsRes, stagesRes, inboxRes] = await Promise.all([
         fetchLeadsApi(),
         fetchStagesApi().catch(() => []),
-        apiFetch<{
-          dialogs?: Array<{
-            id?: number;
-            lead_id?: number | null;
-            avatar_url?: string | null;
-            last_message_is_read?: boolean | null;
-            last_from_peer?: number | null;
-            account_username?: string | null;
-            account_name?: string | null;
-          }>;
-        }>(
-          "/api/inbox?limit=200&crm_only=1",
+        apiFetch<
+          | Array<{
+              id?: number;
+              lead_id?: number | null;
+              avatar_url?: string | null;
+              last_message_is_read?: boolean | null;
+              last_from_peer?: number | null;
+              account_username?: string | null;
+              account_name?: string | null;
+            }>
+          | {
+              workspace_total_dialogs?: number | null;
+              total_dialogs?: number | null;
+              dialogs?: Array<{
+                id?: number;
+                lead_id?: number | null;
+                avatar_url?: string | null;
+                last_message_is_read?: boolean | null;
+                last_from_peer?: number | null;
+                account_username?: string | null;
+                account_name?: string | null;
+              }>;
+            }
+        >(
+          "/api/inbox?limit=200&crm_only=1&compact=1&with_counts=1",
         ).catch(() => null),
       ]);
-      setLeads(Array.isArray(leadsRes) ? (leadsRes as PipeLead[]) : []);
+      const nextLeads = Array.isArray(leadsRes) ? (leadsRes as PipeLead[]) : [];
+      setLeads(nextLeads);
+      window.__CRM_BRIDGE__?.setWorkspaceLeads?.(nextLeads);
       if (Array.isArray(stagesRes) && stagesRes.length) {
         setStages(stagesRes);
       }
       const nextMap: Record<number, InboxMapEntry> = {};
-      const dialogs = Array.isArray(inboxRes?.dialogs) ? inboxRes.dialogs : [];
+      const dialogs = Array.isArray(inboxRes)
+        ? inboxRes
+        : Array.isArray(inboxRes?.dialogs)
+          ? inboxRes.dialogs
+          : [];
+      const totalDialogs =
+        !Array.isArray(inboxRes) && inboxRes?.workspace_total_dialogs != null
+          ? Number(inboxRes.workspace_total_dialogs)
+          : !Array.isArray(inboxRes) && inboxRes?.total_dialogs != null
+            ? Number(inboxRes.total_dialogs)
+            : dialogs.length;
+      if (inboxRes != null && Number.isFinite(totalDialogs)) {
+        window.__CRM_BRIDGE__?.setWorkspaceDialogsTotal?.(totalDialogs);
+      }
       for (const dlg of dialogs) {
         const lid = Number(dlg?.lead_id);
         const did = Number(dlg?.id);

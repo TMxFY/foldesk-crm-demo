@@ -54,11 +54,63 @@ async function parseApiResponse<T>(resp: Response): Promise<T> {
   return parsed as T;
 }
 
+const GET_CACHE_TTL_MS = 8000;
+const MSG_PREFETCH_TTL_MS = 15000;
+const _getCache = new Map<string, { expiresAt: number; promise: Promise<unknown> }>();
+const _msgPrefetchCache = new Map<number, { expiresAt: number; promise: Promise<MessageItem[]> }>();
+
+function invalidateGetCaches(mutatedPath?: string): void {
+  _getCache.clear();
+  if (mutatedPath) {
+    const dlgMatch = mutatedPath.match(/^\/api\/(?:inbox\/)?dialogs\/(\d+)\//);
+    if (dlgMatch) {
+      _msgPrefetchCache.delete(Number(dlgMatch[1]));
+    } else if (mutatedPath.includes("/sync") || mutatedPath.includes("/open-by-lead")) {
+      _msgPrefetchCache.clear();
+    }
+  }
+}
+
+export function invalidateDialogMessagesCache(dialogId?: number): void {
+  if (dialogId == null) {
+    _msgPrefetchCache.clear();
+    return;
+  }
+  const id = Number(dialogId);
+  if (Number.isFinite(id) && id > 0) {
+    _msgPrefetchCache.delete(id);
+  }
+}
+
+function cachedGet<T>(key: string, fetcher: () => Promise<T>, ttlMs = GET_CACHE_TTL_MS): Promise<T> {
+  const now = Date.now();
+  const hit = _getCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    return hit.promise as Promise<T>;
+  }
+  const promise = fetcher().catch((err) => {
+    const cur = _getCache.get(key);
+    if (cur && cur.promise === promise) {
+      _getCache.delete(key);
+    }
+    throw err;
+  });
+  _getCache.set(key, { expiresAt: now + ttlMs, promise });
+  return promise;
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   options?: { method?: string; body?: unknown; signal?: AbortSignal },
 ): Promise<T> {
-  const method = options?.method || "GET";
+  const method = (options?.method || "GET").toUpperCase();
+  if (
+    method !== "GET" &&
+    !path.endsWith("/presence") &&
+    !path.endsWith("/typing")
+  ) {
+    invalidateGetCaches(path);
+  }
   const headers: Record<string, string> = {};
   let body: string | undefined;
   if (options?.body !== undefined) {
@@ -105,6 +157,7 @@ export async function fetchInbox(params: {
     account_id: params.accountId || "0",
     crm_only: "1",
     with_counts: "1",
+    compact: "1",
   });
   if (params.groupByLead) qs.set("group_by_lead", "1");
   if (params.chips.length) qs.set("chip", params.chips.join(","));
@@ -145,21 +198,72 @@ export async function syncInboxNow(accountId: number | null): Promise<void> {
   });
 }
 
+export function prefetchDialogMessages(dialogId: number, limit = 50): Promise<MessageItem[]> {
+  const id = Number(dialogId);
+  if (!Number.isFinite(id) || id <= 0) return Promise.resolve([]);
+  const now = Date.now();
+  const hit = _msgPrefetchCache.get(id);
+  if (hit && hit.expiresAt > now) {
+    return hit.promise;
+  }
+  const promise = apiFetch<MessageItem[] | { messages?: MessageItem[] }>(
+    `/api/dialogs/${id}/messages?limit=${limit}&fast=1`,
+  )
+    .then((res) => (Array.isArray(res) ? res : Array.isArray(res?.messages) ? res.messages : []))
+    .catch((err) => {
+      const cur = _msgPrefetchCache.get(id);
+      if (cur && cur.promise === promise) {
+        _msgPrefetchCache.delete(id);
+      }
+      throw err;
+    });
+  _msgPrefetchCache.set(id, { expiresAt: now + MSG_PREFETCH_TTL_MS, promise });
+  return promise;
+}
+
 export async function fetchDialogMessages(
   dialogId: number,
   opts?: { beforeId?: number | null; limit?: number; q?: string; fast?: boolean },
 ): Promise<MessageItem[]> {
+  if (
+    opts?.fast &&
+    opts?.beforeId == null &&
+    !(opts?.q && opts.q.trim()) &&
+    (opts?.limit == null || opts.limit === 50)
+  ) {
+    const hit = _msgPrefetchCache.get(Number(dialogId));
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.promise;
+    }
+  }
   const qs = new URLSearchParams();
   if (opts?.beforeId != null) qs.set("before_id", String(opts.beforeId));
   if (opts?.limit != null) qs.set("limit", String(opts.limit));
   if (opts?.q && opts.q.trim()) qs.set("q", opts.q.trim());
   if (opts?.fast) qs.set("fast", "1");
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
-  const res = await apiFetch<MessageItem[] | { messages?: MessageItem[] }>(
-    `/api/dialogs/${dialogId}/messages${suffix}`,
-  );
-  if (Array.isArray(res)) return res;
-  return Array.isArray(res?.messages) ? res.messages : [];
+  const fetcher = () =>
+    apiFetch<MessageItem[] | { messages?: MessageItem[] }>(
+      `/api/dialogs/${dialogId}/messages${suffix}`,
+    ).then((res) => (Array.isArray(res) ? res : Array.isArray(res?.messages) ? res.messages : []));
+  if (
+    opts?.fast &&
+    opts?.beforeId == null &&
+    !(opts?.q && opts.q.trim()) &&
+    (opts?.limit == null || opts.limit === 50)
+  ) {
+    const promise = fetcher().catch((err) => {
+      const cur = _msgPrefetchCache.get(Number(dialogId));
+      if (cur && cur.promise === promise) _msgPrefetchCache.delete(Number(dialogId));
+      throw err;
+    });
+    _msgPrefetchCache.set(Number(dialogId), {
+      expiresAt: Date.now() + MSG_PREFETCH_TTL_MS,
+      promise,
+    });
+    return promise;
+  }
+  return fetcher();
 }
 
 export async function sendDialogMessage(
@@ -554,14 +658,16 @@ export async function fetchFocusToday(): Promise<TodayFocusData> {
 }
 
 export async function fetchFoldersApi(accountId?: number): Promise<FolderItem[]> {
-  try {
-    const path = accountId != null ? `/api/accounts/${accountId}/folders` : "/api/folders";
-    const res = await apiFetch<FolderItem[] | { folders?: FolderItem[] }>(path);
-    if (Array.isArray(res)) return res;
-    return Array.isArray(res?.folders) ? res.folders : [];
-  } catch {
-    return [];
-  }
+  const path = accountId != null ? `/api/accounts/${accountId}/folders` : "/api/folders";
+  return cachedGet(`folders:${path}`, async () => {
+    try {
+      const res = await apiFetch<FolderItem[] | { folders?: FolderItem[] }>(path);
+      if (Array.isArray(res)) return res;
+      return Array.isArray(res?.folders) ? res.folders : [];
+    } catch {
+      return [];
+    }
+  });
 }
 
 export async function fetchClientProfile(
@@ -600,8 +706,10 @@ export async function addLeadNoteApi(leadId: number, body: string): Promise<void
 }
 
 export async function fetchSnippetsApi(): Promise<SnippetItem[]> {
-  const res = await apiFetch<SnippetItem[]>("/api/snippets");
-  return Array.isArray(res) ? res : [];
+  return cachedGet("snippets", async () => {
+    const res = await apiFetch<SnippetItem[]>("/api/snippets");
+    return Array.isArray(res) ? res : [];
+  });
 }
 
 export async function createSnippetApi(payload: {
@@ -620,18 +728,24 @@ export async function deleteSnippetApi(snippetId: number): Promise<void> {
 }
 
 export async function fetchAccountsApi(): Promise<AccountItem[]> {
-  const res = await apiFetch<AccountItem[]>("/api/accounts");
-  return Array.isArray(res) ? res : [];
+  return cachedGet("accounts", async () => {
+    const res = await apiFetch<AccountItem[]>("/api/accounts");
+    return Array.isArray(res) ? res : [];
+  });
 }
 
 export async function fetchLeadsApi(): Promise<LeadItem[]> {
-  const res = await apiFetch<LeadItem[]>("/api/leads");
-  return Array.isArray(res) ? res : [];
+  return cachedGet("leads:compact", async () => {
+    const res = await apiFetch<LeadItem[]>("/api/leads?compact=1");
+    return Array.isArray(res) ? res : [];
+  });
 }
 
 export async function fetchStagesApi(): Promise<StageItem[]> {
-  const res = await apiFetch<StageItem[]>("/api/pipeline/stages");
-  return Array.isArray(res) ? res : [];
+  return cachedGet("stages", async () => {
+    const res = await apiFetch<StageItem[]>("/api/pipeline/stages");
+    return Array.isArray(res) ? res : [];
+  });
 }
 
 export async function fetchAiReplyDraft(

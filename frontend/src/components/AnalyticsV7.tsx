@@ -193,7 +193,9 @@ export function AnalyticsV7() {
         void refreshLiveBudget(isManual);
 
         const [sumRes, dailyRes, leadsRes, accsRes] = await Promise.all([
-          apiFetch<AnalyticsSummaryPayload>(`/api/analytics/summary?period=${targetPeriod}`),
+          apiFetch<AnalyticsSummaryPayload>(
+            `/api/analytics/summary?period=${targetPeriod}${isManual ? "&fresh=1" : ""}`,
+          ),
           fetchLeadgenDailyAnalytics(targetPeriod).catch(() => null),
           fetchLeadsApi().catch(() => []),
           fetchAccountsApi().catch(() => []),
@@ -724,6 +726,12 @@ export function AnalyticsV7() {
           />
         </div>
 
+        {loading && !summary ? (
+          <div className="crm-table-wrap" style={{ padding: "18px", color: "var(--text-muted)", fontSize: 13 }}>
+            Загрузка аналитики…
+          </div>
+        ) : (
+          <>
         {/* Row 4A: Accounts Health Table */}
         <div className="crm-table-wrap" id="stats-accounts-health">
           <div
@@ -941,6 +949,8 @@ export function AnalyticsV7() {
             <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>Рассылок пока нет</div>
           )}
         </div>
+          </>
+        )}
       </div>
     </div>
   );

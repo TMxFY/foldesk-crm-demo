@@ -20,7 +20,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { apiFetch, fetchDialogMessages } from "../api";
+import { apiFetch, fetchDialogMessages, prefetchDialogMessages } from "../api";
 import type {
   AccountItem,
   ChipKey,
@@ -45,6 +45,9 @@ import {
   resolveDialogAvatarSrc,
   resolveSenderAccountMeta,
 } from "../utils/format";
+
+const DIALOG_ROW_HEIGHT_EST = 82;
+const DIALOG_OVERSCAN = 12;
 
 const DIALOG_AVATAR_PALETTE = [
   "#2D323E",
@@ -468,6 +471,64 @@ export function DialogListPane({
   const peekPopoverRef = useRef<HTMLDivElement | null>(null);
   const peekMessagesRef = useRef<HTMLDivElement | null>(null);
   const peekSeqRef = useRef<number>(0);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const hoverPrefetchTimerRef = useRef<number | null>(null);
+  const rafScrollRef = useRef<number | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(640);
+
+  const accountsById = useMemo(() => {
+    const map = new Map<number, AccountItem>();
+    for (const acc of accounts) {
+      map.set(Number(acc.id), acc);
+    }
+    return map;
+  }, [accounts]);
+
+  const stagesByKey = useMemo(() => {
+    const map = new Map<string, StageItem>();
+    for (const st of stages) {
+      map.set(st.key, st);
+    }
+    return map;
+  }, [stages]);
+
+  useEffect(() => {
+    const el = listScrollRef.current;
+    if (!el) return;
+    const updateH = () => {
+      const h = el.clientHeight || 640;
+      setViewportH((prev) => (prev === h ? prev : h));
+    };
+    updateH();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(updateH);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hoverPrefetchTimerRef.current != null) {
+        window.clearTimeout(hoverPrefetchTimerRef.current);
+      }
+      if (rafScrollRef.current != null) {
+        window.cancelAnimationFrame(rafScrollRef.current);
+      }
+    };
+  }, []);
+
+  const handleListScroll = useCallback(() => {
+    if (rafScrollRef.current != null) return;
+    rafScrollRef.current = window.requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      if (listScrollRef.current) {
+        setScrollTop(listScrollRef.current.scrollTop);
+      }
+    });
+  }, []);
 
   const hasWhatsappAccount = useMemo(
     () => accounts.some((a) => normalizeProvider(a.provider) === "whatsapp"),
@@ -837,6 +898,16 @@ export function DialogListPane({
         ? "none"
         : "empty"
       : inboxViewState;
+
+  useEffect(() => {
+    const el = listScrollRef.current;
+    if (!el) return;
+    const maxScrollPx = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (el.scrollTop > maxScrollPx) {
+      el.scrollTop = maxScrollPx;
+      setScrollTop(maxScrollPx);
+    }
+  }, [visibleFilteredDialogs.length, viewportH]);
 
   const handleTabClick = (tab: ListTabKey) => {
     setActiveTab(tab);
@@ -1507,6 +1578,8 @@ export function DialogListPane({
       {/* Dialog List Stream */}
       <div
         id="inbox-view"
+        ref={listScrollRef}
+        onScroll={handleListScroll}
         className="chat-list-scroll"
         data-state={effectiveViewState}
         aria-busy={effectiveViewState === "loading" ? "true" : "false"}
@@ -1552,18 +1625,43 @@ export function DialogListPane({
           {inboxError}
         </p>
 
+        {(() => {
+          const totalRows = visibleFilteredDialogs.length;
+          const useWindowing = totalRows > 40;
+          const maxScrollPx = Math.max(0, totalRows * DIALOG_ROW_HEIGHT_EST - Math.max(320, viewportH));
+          const effScrollTop = Math.min(scrollTop, maxScrollPx);
+          const winStart = useWindowing
+            ? Math.max(0, Math.floor(effScrollTop / DIALOG_ROW_HEIGHT_EST) - DIALOG_OVERSCAN)
+            : 0;
+          const winEnd = useWindowing
+            ? Math.min(
+                totalRows,
+                Math.ceil((effScrollTop + Math.max(320, viewportH)) / DIALOG_ROW_HEIGHT_EST) + DIALOG_OVERSCAN,
+              )
+            : totalRows;
+          const padTopPx = useWindowing ? winStart * DIALOG_ROW_HEIGHT_EST : 0;
+          const padBottomPx = useWindowing ? Math.max(0, (totalRows - winEnd) * DIALOG_ROW_HEIGHT_EST) : 0;
+          const renderedDialogs = useWindowing
+            ? visibleFilteredDialogs.slice(winStart, winEnd)
+            : visibleFilteredDialogs;
+
+          return (
         <ul
           data-when="filled"
           id="dialog-results"
           className="dialog-list"
           hidden={effectiveViewState !== "filled"}
+          style={
+            useWindowing
+              ? { paddingTop: `${padTopPx}px`, paddingBottom: `${padBottomPx}px` }
+              : undefined
+          }
         >
-          {visibleFilteredDialogs.map((dialog) => {
+          {renderedDialogs.map((dialog) => {
             const dlgId = Number(dialog.id);
             const patch = localChatPatches[dlgId];
             const name = dialog.name || dialog.title || "Без имени";
-            const ownerAcc =
-              accounts.find((a) => Number(a.id) === Number(dialog.account_id)) || null;
+            const ownerAcc = accountsById.get(Number(dialog.account_id)) || null;
             const provider = normalizeProvider(dialog.provider || ownerAcc?.provider);
             const userHandle = dialog.username
               ? `@${dialog.username.replace(/^@+/, "")}`
@@ -1591,7 +1689,7 @@ export function DialogListPane({
 
             const stageKey = lead?.status || dialog.lead_status || "new";
             const stageLabel =
-              stages.find((s) => s.key === stageKey)?.label || (stageKey ? stageKey : "CRM");
+              stagesByKey.get(stageKey)?.label || (stageKey ? stageKey : "CRM");
             const stageColor = STAGE_DOT_COLORS[stageKey] || "#8E8E93";
             const peerCount = dialog.peer_dialogs?.length || 1;
             const isPinned = patch?.pinned ?? Boolean(dialog.is_pinned_chat);
@@ -1608,8 +1706,27 @@ export function DialogListPane({
                   aria-current={isSelected ? "true" : "false"}
                   aria-label={unread ? `${name}, не прочитано, ${unread}` : `${name}, ${userHandle}`}
                   onClick={() => {
+                    if (hoverPrefetchTimerRef.current != null) {
+                      window.clearTimeout(hoverPrefetchTimerRef.current);
+                      hoverPrefetchTimerRef.current = null;
+                    }
                     setPeekState(null);
                     handleRowClick(dialog);
+                  }}
+                  onMouseEnter={() => {
+                    if (hoverPrefetchTimerRef.current != null) {
+                      window.clearTimeout(hoverPrefetchTimerRef.current);
+                    }
+                    hoverPrefetchTimerRef.current = window.setTimeout(() => {
+                      hoverPrefetchTimerRef.current = null;
+                      prefetchDialogMessages(dlgId).catch(() => {});
+                    }, 80);
+                  }}
+                  onMouseLeave={() => {
+                    if (hoverPrefetchTimerRef.current != null) {
+                      window.clearTimeout(hoverPrefetchTimerRef.current);
+                      hoverPrefetchTimerRef.current = null;
+                    }
                   }}
                   onContextMenu={(ev) => {
                     ev.preventDefault();
@@ -1808,6 +1925,8 @@ export function DialogListPane({
             );
           })}
         </ul>
+          );
+        })()}
       </div>
 
       {/* Right-click Dialog Context Menu */}
