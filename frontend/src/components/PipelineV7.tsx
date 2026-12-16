@@ -7,6 +7,7 @@ import {
   fetchClientProfile,
   fetchLeadsApi,
   fetchStagesApi,
+  invalidateLeadsCache,
   patchLeadApi,
 } from "../api";
 import type { ClientProfileData, LeadItem, StageItem } from "../types";
@@ -102,7 +103,14 @@ function LeadAvatar({
       style={showImg ? undefined : { background: fallbackColor }}
     >
       {showImg ? (
-        <img src={src} alt="" role="presentation" onError={() => setBroken(true)} />
+        <img
+          src={src}
+          alt=""
+          role="presentation"
+          loading="lazy"
+          decoding="async"
+          onError={() => setBroken(true)}
+        />
       ) : (
         getInitials(name)
       )}
@@ -273,6 +281,8 @@ export function PipelineV7() {
   const [filter, setFilter] = useState<PipeFilter>("all");
   const [query, setQuery] = useState<string>("");
   const [tableLimit, setTableLimit] = useState<number>(50);
+  const [colLimits, setColLimits] = useState<Record<string, number>>({});
+  const KANBAN_COL_PAGE_SIZE = 40;
   const [dragLeadId, setDragLeadId] = useState<number | null>(null);
   const [dragOverStage, setDragOverStage] = useState<string | null>(null);
 
@@ -295,6 +305,7 @@ export function PipelineV7() {
   const [creating, setCreating] = useState<boolean>(false);
 
   const profileReqSeq = useRef(0);
+  const whoIsDirtyRef = useRef<boolean>(false);
 
   const showToast = useCallback((msg: string, kind: "ok" | "error" = "ok") => {
     window.__CRM_BRIDGE__?.showToast?.(msg, kind);
@@ -383,6 +394,7 @@ export function PipelineV7() {
   useEffect(() => {
     void loadData();
     const onLeadsUpdated = () => {
+      invalidateLeadsCache();
       void loadData();
     };
     const onSheetChanged = (ev: Event) => {
@@ -557,6 +569,7 @@ export function PipelineV7() {
   const openDrawer = useCallback(async (lead: PipeLead) => {
     const lid = Number(lead.id);
     setDrawerLeadId(lid);
+    whoIsDirtyRef.current = false;
     setBudgetDraft(String(parseLeadAmount(lead)));
     setWhoIsDraft(String(lead.who_is_summary || lead.who_is || lead.role || ""));
     setNoteDraft("");
@@ -567,10 +580,8 @@ export function PipelineV7() {
       const prof = await fetchClientProfile(lead.dialog_id ?? null, lid);
       if (seq === profileReqSeq.current) {
         setDrawerProfile(prof);
-        if (prof?.lead) {
-          setWhoIsDraft((prev) =>
-            prev || String(prof.lead?.who_is_summary || prof.lead?.who_is || prof.lead?.role || ""),
-          );
+        if (prof?.lead && !whoIsDirtyRef.current) {
+          setWhoIsDraft(String(prof.lead?.who_is_summary || prof.lead?.who_is || prof.lead?.role || ""));
         }
       }
     } catch {
@@ -746,7 +757,9 @@ export function PipelineV7() {
   );
 
   const effDrawerLead: PipeLead | null = drawerLead
-    ? (drawerProfile?.lead ? { ...(drawerProfile.lead as PipeLead), ...drawerLead } : drawerLead)
+    ? drawerProfile?.lead && Number(drawerProfile.lead.id) === Number(drawerLead.id)
+      ? { ...drawerLead, ...(drawerProfile.lead as PipeLead) }
+      : drawerLead
     : (drawerProfile?.lead as PipeLead | undefined) ?? null;
   const drawerTg = drawerProfile?.telegram_profile || null;
   const drawerOutreach = Array.isArray(drawerProfile?.outreach) ? drawerProfile.outreach[0] : null;
@@ -990,86 +1003,122 @@ export function PipelineV7() {
                   </header>
 
                   {items.length ? (
-                    items.map((lead) => {
-                      const amt = parseLeadAmount(lead);
-                      const photo = resolveLeadAvatar(lead);
-                      const displayName = lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
-                      const subLabel =
-                        lead.company || normalizeHandle(lead.username) || lead.niche || "Telegram CRM";
-                      const vChip = renderVideoChip(lead.video_status);
-                      const readChip = renderLeadReadChip(lead, inboxMap[Number(lead.id)]);
-                      const leadAcc = resolveLeadAccount(lead, inboxMap[Number(lead.id)]);
-                      const timeLabel = formatShortTime(lead.last_message_at || lead.last_contacted);
+                    (() => {
+                      const effectiveLimit = query.trim()
+                        ? Math.max(80, colLimits[col.key] ?? KANBAN_COL_PAGE_SIZE)
+                        : (colLimits[col.key] ?? KANBAN_COL_PAGE_SIZE);
+                      const visibleItems = items.slice(0, effectiveLimit);
+                      const remaining = items.length - visibleItems.length;
                       return (
-                        <button
-                          key={lead.id}
-                          type="button"
-                          className="kanban-card lead-card"
-                          data-lead-id={lead.id}
-                          data-status={lead.status}
-                          data-amount={amt}
-                          draggable
-                          onDragStart={(ev) => {
-                            setDragLeadId(lead.id);
-                            ev.dataTransfer?.setData("text/plain", String(lead.id));
-                          }}
-                          onDragEnd={() => {
-                            setDragLeadId(null);
-                            setDragOverStage(null);
-                          }}
-                          onClick={() => void openDrawer(lead)}
-                        >
-                          <div className="kanban-card-top">
-                            <div className="kanban-lead-row">
-                              <LeadAvatar
-                                src={photo}
-                                name={displayName}
-                                fallbackColor={avatarColorFor(lead)}
-                              />
-                              <div className="kanban-lead-text">
-                                <div className="kanban-lead-name">{displayName}</div>
-                                <div className="kanban-lead-company">{subLabel}</div>
-                              </div>
-                            </div>
-                            <span className="card-amount kanban-card-amount" data-card-amount={amt}>
-                              {formatMoney(amt, lead.currency || "USD")}
-                            </span>
-                          </div>
-
-                          <div className="kanban-card-meta">
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 5,
-                                flexWrap: "wrap",
-                                minWidth: 0,
-                              }}
-                            >
-                              {readChip}
-                              {leadAcc.handle ? (
-                                <span
-                                  className="account-handle-pill"
-                                  data-account-handle={leadAcc.handle}
-                                  title={leadAcc.title}
-                                >
-                                  {leadAcc.handle}
-                                </span>
-                              ) : null}
-                              {vChip ||
-                                (!readChip && !leadAcc.handle ? (
-                                  <span className="kanban-card-source">
-                                    {lead.lead_source || "Telegram CRM"}
+                        <>
+                          {visibleItems.map((lead) => {
+                            const amt = parseLeadAmount(lead);
+                            const photo = resolveLeadAvatar(lead);
+                            const displayName =
+                              lead.name || normalizeHandle(lead.username) || `Лид #${lead.id}`;
+                            const subLabel =
+                              lead.company ||
+                              normalizeHandle(lead.username) ||
+                              lead.niche ||
+                              "Telegram CRM";
+                            const vChip = renderVideoChip(lead.video_status);
+                            const readChip = renderLeadReadChip(lead, inboxMap[Number(lead.id)]);
+                            const leadAcc = resolveLeadAccount(lead, inboxMap[Number(lead.id)]);
+                            const timeLabel = formatShortTime(
+                              lead.last_message_at || lead.last_contacted,
+                            );
+                            return (
+                              <button
+                                key={lead.id}
+                                type="button"
+                                className="kanban-card lead-card"
+                                data-lead-id={lead.id}
+                                data-status={lead.status}
+                                data-amount={amt}
+                                draggable
+                                onDragStart={(ev) => {
+                                  setDragLeadId(lead.id);
+                                  ev.dataTransfer?.setData("text/plain", String(lead.id));
+                                }}
+                                onDragEnd={() => {
+                                  setDragLeadId(null);
+                                  setDragOverStage(null);
+                                }}
+                                onClick={() => void openDrawer(lead)}
+                              >
+                                <div className="kanban-card-top">
+                                  <div className="kanban-lead-row">
+                                    <LeadAvatar
+                                      src={photo}
+                                      name={displayName}
+                                      fallbackColor={avatarColorFor(lead)}
+                                    />
+                                    <div className="kanban-lead-text">
+                                      <div className="kanban-lead-name">{displayName}</div>
+                                      <div className="kanban-lead-company">{subLabel}</div>
+                                    </div>
+                                  </div>
+                                  <span
+                                    className="card-amount kanban-card-amount"
+                                    data-card-amount={amt}
+                                  >
+                                    {formatMoney(amt, lead.currency || "USD")}
                                   </span>
-                                ) : null)}
-                            </span>
-                            <span className="kanban-card-time">{timeLabel || "—"}</span>
-                          </div>
+                                </div>
 
-                          <div className="kanban-card-preview">{getLeadPreview(lead)}</div>
-                        </button>
+                                <div className="kanban-card-meta">
+                                  <span
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 5,
+                                      flexWrap: "wrap",
+                                      minWidth: 0,
+                                    }}
+                                  >
+                                    {readChip}
+                                    {leadAcc.handle ? (
+                                      <span
+                                        className="account-handle-pill"
+                                        data-account-handle={leadAcc.handle}
+                                        title={leadAcc.title}
+                                      >
+                                        {leadAcc.handle}
+                                      </span>
+                                    ) : null}
+                                    {vChip ||
+                                      (!readChip && !leadAcc.handle ? (
+                                        <span className="kanban-card-source">
+                                          {lead.lead_source || "Telegram CRM"}
+                                        </span>
+                                      ) : null)}
+                                  </span>
+                                  <span className="kanban-card-time">{timeLabel || "—"}</span>
+                                </div>
+
+                                <div className="kanban-card-preview">{getLeadPreview(lead)}</div>
+                              </button>
+                            );
+                          })}
+                          {remaining > 0 ? (
+                            <button
+                              type="button"
+                              className="btn ghost sm kanban-load-more"
+                              onClick={() =>
+                                setColLimits((prev) => ({
+                                  ...prev,
+                                  [col.key]:
+                                    (prev[col.key] ?? KANBAN_COL_PAGE_SIZE) + KANBAN_COL_PAGE_SIZE,
+                                }))
+                              }
+                            >
+                              Показать ещё {Math.min(KANBAN_COL_PAGE_SIZE, remaining)} (осталось{" "}
+                              {remaining})
+                            </button>
+                          ) : null}
+                        </>
                       );
-                    })
+                    })()
                   ) : (
                     <div className="kanban-empty-col">Нет сделок</div>
                   )}
@@ -1359,9 +1408,14 @@ export function PipelineV7() {
                   rows={3}
                   placeholder="Краткое досье лида: роль, боли, объём роликов…"
                   value={whoIsDraft}
-                  onChange={(ev) => setWhoIsDraft(ev.target.value)}
+                  onChange={(ev) => {
+                    whoIsDirtyRef.current = true;
+                    setWhoIsDraft(ev.target.value);
+                  }}
                   onBlur={() => {
+                    if (!whoIsDirtyRef.current) return;
                     const current = String(effDrawerLead.who_is_summary || effDrawerLead.who_is || "");
+                    whoIsDirtyRef.current = false;
                     if (whoIsDraft.trim() !== current.trim()) {
                       void handlePatchLead(
                         effDrawerLead.id,

@@ -5,9 +5,11 @@ import hashlib
 import hmac
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any, Callable
 import urllib.parse
@@ -39,6 +41,120 @@ _TOKEN_SIGN_SECRET = b"foldesk_crm_persistent_auth_v1_secret"
 _PROCESS_FALLBACK_SECRET = secrets.token_bytes(32)
 _REVOKED_TOKENS: set[str] = set()
 _VERIFIED_SAFE_HASHES: set[tuple[int, str]] = set()
+_TOKEN_USER_CACHE_LOCK = threading.Lock()
+_TOKEN_USER_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_TOKEN_USER_CACHE_TTL = 15.0
+_TOKEN_USER_CACHE_MAX = 256
+
+
+def _resolve_auth_db_key(conn: sqlite3.Connection | None) -> str | None:
+    if conn is None:
+        return None
+    cached = getattr(conn, "_db_file_path", None)
+    if cached:
+        raw = str(cached).strip()
+        if not raw or raw == ":memory:":
+            return None
+        try:
+            resolved = str(Path(raw).resolve())
+        except OSError:
+            resolved = raw
+        if resolved != raw:
+            try:
+                setattr(conn, "_db_file_path", resolved)
+            except Exception:
+                pass
+        return resolved
+    try:
+        with locked_conn(conn):
+            rows = conn.execute("PRAGMA database_list").fetchall()
+        for r in rows:
+            name = r[1] if not isinstance(r, dict) else r.get("name")
+            file_p = r[2] if not isinstance(r, dict) else r.get("file")
+            if name == "main":
+                fp = str(file_p or "").strip()
+                if fp and fp != ":memory:":
+                    try:
+                        resolved = str(Path(fp).resolve())
+                    except OSError:
+                        resolved = fp
+                    try:
+                        setattr(conn, "_db_file_path", resolved)
+                    except Exception:
+                        pass
+                    return resolved
+                return None
+    except sqlite3.Error:
+        return None
+    return None
+
+
+def invalidate_auth_token_cache(
+    token: str | None = None,
+    user_id: int | None = None,
+    db_key: str | None = None,
+) -> None:
+    with _TOKEN_USER_CACHE_LOCK:
+        if token is None and user_id is None and db_key is None:
+            _TOKEN_USER_CACHE.clear()
+            return
+        to_delete = []
+        for k, (_, cached_user) in _TOKEN_USER_CACHE.items():
+            if db_key is not None and k[0] != db_key:
+                continue
+            if token is not None and k[1] != token:
+                continue
+            if user_id is not None and int(cached_user.get("id") or -1) != int(user_id):
+                continue
+            to_delete.append(k)
+        for k in to_delete:
+            _TOKEN_USER_CACHE.pop(k, None)
+
+
+def _cache_auth_token_user(
+    conn: sqlite3.Connection | None,
+    token: str,
+    user_pub: dict[str, Any] | None,
+) -> None:
+    if not token or user_pub is None:
+        return
+    db_key = _resolve_auth_db_key(conn)
+    if not db_key:
+        return
+    key = (db_key, token)
+    exp_m = time.monotonic() + _TOKEN_USER_CACHE_TTL
+    with _TOKEN_USER_CACHE_LOCK:
+        _TOKEN_USER_CACHE.pop(key, None)
+        while len(_TOKEN_USER_CACHE) >= _TOKEN_USER_CACHE_MAX:
+            _TOKEN_USER_CACHE.pop(next(iter(_TOKEN_USER_CACHE)), None)
+        _TOKEN_USER_CACHE[key] = (exp_m, dict(user_pub))
+
+
+def resolve_cached_request_user(
+    conn: sqlite3.Connection | None, request: Request
+) -> dict[str, Any] | None:
+    db_key = _resolve_auth_db_key(conn)
+    if not db_key:
+        return None
+    tokens = _extract_candidate_tokens(request)
+    if not tokens:
+        return None
+    token = tokens[0]
+    if not token or token in _REVOKED_TOKENS:
+        return None
+    if token.startswith("u") and "." in token and _parse_stateless_token(token) is None:
+        return None
+    now_m = time.monotonic()
+    key = (db_key, token)
+    with _TOKEN_USER_CACHE_LOCK:
+        hit = _TOKEN_USER_CACHE.get(key)
+        if hit is not None:
+            exp_m, cached_user = hit
+            if now_m < exp_m:
+                _TOKEN_USER_CACHE[key] = _TOKEN_USER_CACHE.pop(key)
+                return dict(cached_user)
+            _TOKEN_USER_CACHE.pop(key, None)
+    return None
 _ENV_PASSWORD_KEYS: dict[str, str] = {
     "tim": "CRM_ADMIN_PASSWORD",
     "vlad": "CRM_VLAD_PASSWORD",
@@ -234,6 +350,7 @@ def ensure_default_crm_users(conn: sqlite3.Connection) -> None:
                             "DELETE FROM crm_auth_sessions WHERE user_id = ?",
                             (uid,),
                         )
+                        invalidate_auth_token_cache(user_id=uid, db_key=_resolve_auth_db_key(conn))
                         _VERIFIED_SAFE_HASHES.add((uid, new_hash))
                 elif enforced and (uid, stored_hash) not in _VERIFIED_SAFE_HASHES:
                     if any(
@@ -249,6 +366,7 @@ def ensure_default_crm_users(conn: sqlite3.Connection) -> None:
                             "DELETE FROM crm_auth_sessions WHERE user_id = ?",
                             (uid,),
                         )
+                        invalidate_auth_token_cache(user_id=uid, db_key=_resolve_auth_db_key(conn))
                         _VERIFIED_SAFE_HASHES.add((uid, new_hash))
                     else:
                         _VERIFIED_SAFE_HASHES.add((uid, stored_hash))
@@ -301,6 +419,7 @@ def _create_session(
             int(user_id), exp_unix, nonce, conn=conn, pwd_hash=pwd_hash
         )
         _REVOKED_TOKENS.discard(token)
+        invalidate_auth_token_cache(token=token, db_key=_resolve_auth_db_key(conn))
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%S")
         exp_iso = exp_dt.strftime("%Y-%m-%dT%H:%M:%S")
         conn.execute(
@@ -364,8 +483,11 @@ def get_user_by_token(conn: sqlite3.Connection, token: str | None) -> dict[str, 
             if str(row["expires_at"] or "") < now_iso:
                 conn.execute("DELETE FROM crm_auth_sessions WHERE token = ?", (token,))
                 conn.commit()
+                invalidate_auth_token_cache(token=token, db_key=_resolve_auth_db_key(conn))
                 return None
-            return _public_user(row)
+            user_pub = _public_user(row)
+            _cache_auth_token_user(conn, token, user_pub)
+            return user_pub
 
         # Stateless HMAC token recovery across container restarts / R2 restores
         parsed = _parse_stateless_token(token)
@@ -400,7 +522,9 @@ def get_user_by_token(conn: sqlite3.Connection, token: str | None) -> dict[str, 
                         conn.commit()
                     except Exception:
                         pass
-                    return _public_user(urow)
+                    user_pub = _public_user(urow)
+                    _cache_auth_token_user(conn, token, user_pub)
+                    return user_pub
         return None
 
 
@@ -620,6 +744,7 @@ def register_crm_user(
 def logout_crm_token(conn: sqlite3.Connection, token: str | None) -> None:
     if token:
         _REVOKED_TOKENS.add(token)
+        invalidate_auth_token_cache(token=token)
         exp_unix = int(time.time()) + SESSION_MAX_AGE
         parts = token.split(".")
         if len(parts) == 4:

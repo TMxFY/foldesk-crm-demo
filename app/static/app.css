@@ -10573,6 +10573,53 @@ html[data-theme="light"] .account-avatar-badge.is-whatsapp {
 html[data-theme="light"] .auth-status-msg[data-kind="ok"] {
   color: #15803D;
 }
+.auth-login-hint {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.auth-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+.auth-password-wrap .auth-input {
+  width: 100%;
+  padding-right: 40px !important;
+}
+.auth-password-toggle {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.auth-password-toggle:hover,
+.auth-password-toggle[aria-pressed="true"] {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.kanban-load-more {
+  width: 100%;
+  margin-top: 6px;
+  justify-content: center;
+  border-style: dashed;
+}
 
 /* ==================== C. SECONDARY MODALS & SCREENS ==================== */
 /* #modal & #crm-auth-modal & #mcp-modal-box */

@@ -522,6 +522,12 @@ def _resolve_request_user(request: Request):
             return resolve_request_crm_user(auth_conn, request)
 
 
+def _resolve_cached_user_fast(request: Request):
+    from app.crm_auth import resolve_cached_request_user
+
+    return resolve_cached_request_user(getattr(request.app.state, "conn", None), request)
+
+
 def close_auth_connection(app: FastAPI) -> None:
     auth_lock = getattr(app.state, "_auth_db_lock", None)
 
@@ -575,8 +581,9 @@ def register_security_middleware(app: FastAPI) -> None:
             user = None
             api_mcp_ok = False
 
-            if not has_creds:
-                if is_rate_checked_api:
+            is_public_asset = _is_public_path(path) and not path.startswith("/api/")
+            if not has_creds or is_public_asset:
+                if is_rate_checked_api and not has_creds:
                     allowed, retry_after = _check_api_rate_limit(request, path)
                     if not allowed:
                         return _rate_limited_response(path, retry_after)
@@ -597,7 +604,9 @@ def register_security_middleware(app: FastAPI) -> None:
                     request
                 )
                 if not api_mcp_ok:
-                    user = await asyncio.to_thread(_resolve_request_user, request)
+                    user = _resolve_cached_user_fast(request)
+                    if user is None:
+                        user = await asyncio.to_thread(_resolve_request_user, request)
                 if user is None and not api_mcp_ok:
                     if is_rate_checked_api:
                         allowed, retry_after = _check_api_rate_limit(
@@ -630,8 +639,19 @@ def register_security_middleware(app: FastAPI) -> None:
                         ),
                         path,
                     )
+                next_target = f"{path}?{request.url.query}" if request.url.query else path
+                if (
+                    next_target
+                    and next_target != "/"
+                    and next_target.startswith("/")
+                    and not next_target.startswith("//")
+                    and not next_target.startswith("/login")
+                ):
+                    login_url = f"/login?next={urllib.parse.quote(next_target, safe='/')}"
+                else:
+                    login_url = "/login"
                 return apply_security_headers(
-                    RedirectResponse(url="/login", status_code=302), path
+                    RedirectResponse(url=login_url, status_code=302), path
                 )
 
             if (
