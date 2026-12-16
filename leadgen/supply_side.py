@@ -726,12 +726,14 @@ _B2B_OR_AGENCY_STRICT_RE = re.compile(
     r"\b(?:fractional|внештатн\w*|приходящ\w*)\s+cmo\b|\bcmo\s+consult\w*\b|"
     r"\b(?:seo|smm|gtm|pr)\s+(?:consultant|specialist|expert)s?\b|"
     r"(?:частн\w+\s+)?seo[- ]?специалист\w*|seo[- ]?консультант\w*|маркетинг[- ]?консультант\w*|консультант\w*\s+по\s+маркетингу|"
-    r"стратегическ\w+\s+(?:и\s+продуктов\w+\s+)?маркетинг\w*|развиваю\s+бренды\s+и\s+маркетингов\w*\s+команд\w*|"
+    r"стратегическ\w+\s+(?:и\s+продуктов\w+\s+)?маркетинг\w*|развиваю\s+бренды(?:\s*,\s*|\s+и\s+)маркетингов\w*\s+команд\w*|"
+    r"строю\s+автоворонк\w*|привожу\s+трафик(?:\s+из\s+(?:reels|рилс|tiktok|тикток|shorts|тг|telegram))?|"
     r"\bweb\s+(?:studio|dev(?:elopment)?\s+studio)\b|веб[- ]?студи\w*|сайты?\s+под\s+ключ|создани\w+\s+сайтов(?:\s+под\s+ключ)?|"
     r"лендинг\w*\s+под\s+ключ|виза\s+талантов|\btalent\s+visa\b|\bstartup\s+visa\b|"
     r"\brelocation\s+(?:agency|consultant|consultancy|services?)\b|"
     # Competitors / AI content factories / Mass TG outreach / Trend trackers / Ad slots
-    r"контент[- ]?завод\w*|\bcontent\s+factory\b|"
+    r"контент[- ]?завод\w*|kontent[-_ ]?zavod(?!ai\b)\w*|\bcontent\s+factory\b|"
+    r"t\.me/apergrex\b|\bai_technology_avto\b|"
     r"\bавтопостинг\w*\b|\bauto[- ]?posting\s+(?:tool|service|bot|platform|saas)\b|"
     r"\b\d+\s+вирусн\w+\s+ролик\w+\s+из\s+одного\b|"
     r"\brepurpose\s+videos?\s+into\s+(?:\d+\s+)?(?:viral\s+)?(?:clips|reels|shorts)\b|"
@@ -751,7 +753,7 @@ _B2B_OR_AGENCY_STRICT_RE = re.compile(
     r"внедрени\w+\s+(?:crm|rag)|настройк\w+\s+crm|\bcrm\s+(?:for\s+(?:b2b|sales|teams)|implementation|integration)\b|"
     r"\bhighload\s+(?:systems?\s+)?architect\b|\b(?:systems?|software)\s+architect\b|"
     r"\b(?:devops|dev)\s+consult\w*\b|\b(?:it|ит)[- ]?аутсорс\w*\b|\boutsource\s+(?:dev|development|studio|team|it)\b|"
-    r"\bwhatsapp\s+business\s+(?:api|platform)\b|api[- ]?коннектор\w*\s+для\s+(?:ai|ии)[- ]?агент\w*|"
+    r"\bbusiness\s+messaging\s*(?:&|and)\s*automation\b|\bwhatsapp\s+business\s+(?:api|platfor\w*)\b|api[- ]?коннектор\w*\s+для\s+(?:ai|ии)[- ]?агент\w*|"
     r"\bsocial\s+api\s+connector\b|\bapi\s+key\s+resell\w*\b|"
     r"\b(?:claude\s+code|agentic\s+engineering)\b|\brag\s+(?:pipeline|for\s+business|for\s+enterprise)\b|"
     # B2B SaaS / Merchant tools / B2B Payments / Acquiring / Chargeback / Company incorporation
@@ -770,8 +772,9 @@ _B2B_OR_AGENCY_STRICT_RE = re.compile(
     r"курс\w*\s+для\s+(?:управленц\w*|руководител\w*|предпринимател\w*|топ[- ]?менеджер\w*)|"
     r"\bbusiness\s+(?:mentor|mentoring|school)\b|бизнес[- ]?(?:наставник\w*|ментор\w*|трекер\w*|школ\w*)|"
     r"\b(?:gtm|sales)\s+community\b|\bwarming\s+vc\b|\bvc\s+fundraising\s+(?:consult\w*|advisor\w*|agency)\b|"
-    r"прачечн\w*|химчистк\w*|\blaundry\s+(?:service|delivery)\b|\bmusic\s+conference\b|концертно[- ]?фестивальн\w*|шоу[- ]?продюсер\w*|"
+    r"прачечн\w*|химчистк\w*|\blaundry\s+(?:service|delivery)\b|\bmusic\s+conference\b|концертно[- ]?фестивальн\w*|шоу[- ]?продюсер\w*|директор\w*\s+(?:музыкальн\w+\s+)?коллектив\w*|"
     # iGaming / Gambling / Betting affiliate recruiters (not SoftUGC UGC buyers)
+    r"@sohoglobal(?:ru)?\b|\bftds?\s+cooker\b|"
     r"\b(?:igaming|gambling|betting|casino)\s+(?:affiliate|affiliates|media\s+buy\w*|traffic|offers?)\b|"
     r"\b(?:affiliate|affiliates|media\s+buyers?)\b[\s\S]{0,60}\b(?:gambling|betting|igaming|casino|ftd)\b|"
     r"\b(?:gambling|betting|igaming|casino|ftd)\b[\s\S]{0,60}\b(?:affiliate|affiliates|media\s+buyers?|cpa\s+offers?)\b|"
@@ -794,6 +797,7 @@ _B2B_CATEGORY_RE = re.compile(
 
 _B2B_AND_COMPETITOR_LEAK_DOMAINS = frozenset(
     {
+        "tecai.ru",
         "reels-boss.io",
         "trndwtch.com",
         "ev.agency",
@@ -1387,6 +1391,7 @@ _NON_ICP_COMPETITOR_DOMAINS = frozenset(
         "billo.app",
         "insense.pro",
         "argil.ai",
+        "tecai.ru",
         "reels-boss.io",
         "trndwtch.com",
     }

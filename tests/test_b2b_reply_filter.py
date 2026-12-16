@@ -217,8 +217,35 @@ LEAKED_B2B_CASES: list[dict[str, str]] = [
         "bio": "Hiring affiliate managers and media buyers for gambling and betting FTD offers",
     },
     {
+        "username": "soho_raw_bio",
+        "bio": "FTDs cooker in @sohoglobal | from @sohoglobal @sohoglobalru",
+    },
+    {
         "username": "lexximedia",
         "bio": "Ищем медиабайеров и арбитражников, льём трафик на гемблинг и беттинг офферы",
+    },
+    # Exact raw prod DB leak replays verified in #10
+    {
+        "username": "AI_Technology_avto",
+        "company": "Apergrex",
+        "url": "https://apergrex.ru",
+        "note": "Почта support@apergrex.ru, @kontentzavodai, https://apergrex.ru , https://tecai.ru , https://t.me/apergrex",
+    },
+    {
+        "username": "nastyaemotion",
+        "bio": "развиваю бренды, маркетинговые команды и лидеров",
+    },
+    {
+        "username": "IskanderSadykov",
+        "bio": "13 лет в маркетинге онлайн-школ | Строю автоворонки и привожу трафик из Reels",
+    },
+    {
+        "username": "fagazeAPI_raw",
+        "bio": "Business Messaging & Automation Solutions 🚀 WhatsApp Business Platfor",
+    },
+    {
+        "username": "fomingr_spb",
+        "bio": "Продюсер | CEO компании vibe+, директор коллективов «Симфонические звери»",
     },
     # OFM guard
     {
@@ -487,23 +514,7 @@ GOLDEN_B2C_CASES: list[dict[str, str]] = [
         "role": "Founder",
         "bio": "Crypto spread scanner & retail trader terminal ($49/mo)",
     },
-    # Campaign #5 recoverable B2C leads
-    {
-        "username": "ballseyes",
-        "company": "Invite",
-        "project_url": "https://invite.verychat.io/cryptolegend",
-        "category": "SaaS / AI app",
-        "role": "Founder",
-        "bio": "On-device AI Chat-to-Earn mobile consumer app",
-    },
-    {
-        "username": "vap0urised",
-        "company": "Lighter Exchange",
-        "project_url": "https://app.lighter.xyz",
-        "category": "DeFi / DEX",
-        "role": "Marketing",
-        "bio": "Decentralized perpetual exchange for active crypto traders",
-    },
+    # Campaign #5 recoverable B2C leads (6 verified untouched B2C)
     {
         "username": "tom_boris",
         "company": "Placewave",
