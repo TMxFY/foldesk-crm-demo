@@ -5287,12 +5287,20 @@ def _run_autonomous_replenish_locked(
                         _exec_stage("tg_scrape_posters", scrape_cmd)
 
                         comment_excluded = set(quarantined) | {str(g).strip().lstrip("@").lower() for g in all_effective_groups}
-                        comment_batch = _pick_comment_channels_batch(
-                            state_dir,
-                            excluded=comment_excluded,
-                            batch_size=10,
-                            include_repo_seed=is_real_subprocess_runner,
-                            configured_channels=b2b_cfg.get("tg_comment_channels") or None,
+                        comment_batch = (
+                            _pick_comment_channels_batch(
+                                state_dir,
+                                excluded=comment_excluded,
+                                batch_size=10,
+                                include_repo_seed=is_real_subprocess_runner,
+                                configured_channels=(
+                                    (b2b_cfg.get("tg_comment_channels") or None)
+                                    if is_real_subprocess_runner
+                                    else None
+                                ),
+                            )
+                            if sources_cfg.get("tg_comments", True)
+                            else []
                         )
                         if comment_batch:
                             comment_sess = (
