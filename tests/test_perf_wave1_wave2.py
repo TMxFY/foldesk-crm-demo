@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -746,4 +747,242 @@ def test_wave31_avatar_ro_fastpath_and_async_focus_today(
         assert focus_data["waiting_reply"][0]["dialog_id"] == did_jpg
         assert isinstance(focus_data.get("counts"), dict)
         assert focus_data["counts"]["waiting_reply"] == 1
+
+
+def test_wave32_leads_and_inbox_counts_cache_immune_to_presence_wal_churn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import app.main as app_main
+
+    db_file = tmp_path / "wave32_perf.db"
+    conn = connect(db_file)
+    init_db(conn)
+    now = utc_now()
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (
+                phone, session_path, status, telegram_user_id, telegram_username, telegram_name,
+                created_at, updated_at, health, provider
+            ) VALUES (?, ?, 'connected', 941, 'w32_acc', 'W32 Acc', ?, ?, 'active', 'telegram')
+            """,
+            ("+79001110041", "data/sessions/w32_acc.session", now, now),
+        ).lastrowid
+    )
+    camp_id = int(
+        conn.execute(
+            """
+            INSERT INTO campaigns (name, status, account_id, created_at, updated_at)
+            VALUES ('W32 Camp', 'running', ?, ?, ?)
+            """,
+            (acc_id, now, now),
+        ).lastrowid
+    )
+    conn.execute(
+        """
+        INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at)
+        VALUES (?, 2, 12, 'Follow up', ?)
+        """,
+        (camp_id, now),
+    )
+    lid = int(
+        conn.execute(
+            """
+            INSERT INTO leads (
+                account_id, telegram_user_id, username, name, company, status, created_at, updated_at
+            ) VALUES (?, 9701, 'w32_lead', 'W32 Lead', 'W32Corp', 'talking', ?, ?)
+            """,
+            (acc_id, now, now),
+        ).lastrowid
+    )
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, status, current_step,
+            last_sent_at, sent_account_id, created_at, updated_at
+        ) VALUES (?, ?, 9701, 'w32_lead', 'in_progress', 1, '2026-12-01T10:00:00', ?, ?, ?)
+        """,
+        (camp_id, lid, acc_id, now, now),
+    )
+    did = int(
+        conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_id, username, title, peer_type, lead_id, unread_count,
+                last_message_at, last_message_preview, last_from_peer, created_at, updated_at
+            ) VALUES (?, 9701, 'w32_lead', 'W32 Lead', 'user', ?, 1, ?, 'Hello', 1, ?, ?)
+            """,
+            (acc_id, lid, now, now, now),
+        ).lastrowid
+    )
+    conn.commit()
+
+    app = create_app(conn=conn, gateway=None)
+    with TestClient(app) as client:
+        # 1. Warm /api/leads?compact=1 & /api/inbox/counts + verify next_followup_at from _build_enrich_cache
+        r_leads1 = client.get("/api/leads", params={"compact": 1})
+        assert r_leads1.status_code == 200
+        leads1 = r_leads1.json()
+        assert len(leads1) == 1
+        assert leads1[0]["next_followup_at"] == "2026-12-01T22:00:00"
+        assert leads1[0]["sent_account_username"] == "w32_acc"
+
+        r_cnt1 = client.get(
+            "/api/inbox/counts", params={"account_id": 0, "crm_only": 1}
+        )
+        assert r_cnt1.status_code == 200
+        assert r_cnt1.json()["workspace_total_dialogs"] == 1
+
+        # 2. Simulate presence WAL write (unrelated to leads/dialogs/recipients/messages) -> cache MUST still hit
+        r_pres = client.post(
+            f"/api/dialogs/{did}/presence",
+            json={"actor": "tim", "action": "viewing"},
+        )
+        assert r_pres.status_code == 200
+
+        search_calls = {"n": 0}
+        count_calls = {"n": 0}
+        orig_search = app_main.search_leads
+        orig_counts = app_main.get_inbox_counts
+
+        def _counting_search(*a, **kw):
+            search_calls["n"] += 1
+            return orig_search(*a, **kw)
+
+        def _counting_counts(*a, **kw):
+            count_calls["n"] += 1
+            return orig_counts(*a, **kw)
+
+        monkeypatch.setattr(app_main, "search_leads", _counting_search)
+        monkeypatch.setattr(app_main, "get_inbox_counts", _counting_counts)
+
+        # Immediately (0s wait): watermark matches despite presence WAL churn -> 0 full rebuilds
+        r_leads2 = client.get("/api/leads", params={"compact": 1})
+        assert r_leads2.status_code == 200 and len(r_leads2.json()) == 1
+        r_cnt2 = client.get(
+            "/api/inbox/counts", params={"account_id": 0, "crm_only": 1}
+        )
+        assert r_cnt2.status_code == 200 and r_cnt2.json()["workspace_total_dialogs"] == 1
+        assert search_calls["n"] == 0
+        assert count_calls["n"] == 0
+
+        # Direct external SQLite write bypassing HTTP _db_write_seq -> immediately detected (0ms staleness!)
+        ext_conn = connect(db_file)
+        try:
+            lid2 = int(
+                ext_conn.execute(
+                    """
+                    INSERT INTO leads (
+                        account_id, telegram_user_id, username, name, company, status, created_at, updated_at
+                    ) VALUES (?, 9702, 'w32_ext', 'W32 Ext', 'ExtCorp', 'new', ?, ?)
+                    """,
+                    (acc_id, now, now),
+                ).lastrowid
+            )
+            ext_conn.execute(
+                """
+                INSERT INTO dialogs (
+                    account_id, peer_id, username, title, peer_type, lead_id, unread_count,
+                    last_message_at, last_message_preview, last_from_peer, created_at, updated_at
+                ) VALUES (?, 9702, 'w32_ext', 'W32 Ext', 'user', ?, 1, ?, 'Ext', 1, ?, ?)
+                """,
+                (acc_id, lid2, now, now, now),
+            )
+            ext_conn.commit()
+        finally:
+            ext_conn.close()
+
+        r_leads3 = client.get("/api/leads", params={"compact": 1})
+        assert r_leads3.status_code == 200
+        assert len(r_leads3.json()) == 2
+        assert search_calls["n"] == 1
+
+        r_cnt3 = client.get("/api/inbox/counts", params={"account_id": 0, "crm_only": 1})
+        assert r_cnt3.status_code == 200
+        assert r_cnt3.json()["workspace_total_dialogs"] == 2
+        assert count_calls["n"] == 1
+
+        # 3. Async RO GET /api/pipeline/stages and GET /api/accounts return 200
+        r_stages = client.get("/api/pipeline/stages")
+        assert r_stages.status_code == 200
+        assert isinstance(r_stages.json(), list) and len(r_stages.json()) >= 5
+
+        r_accs = client.get("/api/accounts")
+        assert r_accs.status_code == 200
+        accs = r_accs.json()
+        assert len(accs) == 1 and accs[0]["telegram_username"] == "w32_acc"
+
+        # 4. Duplicate account in DB -> RO deduplicate_accounts raises readonly, _call_ro_async falls back to RW cleanly
+        conn.execute(
+            """
+            INSERT INTO accounts (
+                phone, session_path, status, telegram_user_id, telegram_username, telegram_name,
+                created_at, updated_at, health, provider
+            ) VALUES (?, ?, 'error', 941, 'w32_acc', 'W32 Dup', ?, ?, 'active', 'telegram')
+            """,
+            ("+79001110041", "data/sessions/w32_dup.session", now, now),
+        )
+        conn.commit()
+        r_accs_dup = client.get("/api/accounts")
+        assert r_accs_dup.status_code == 200
+        assert len(r_accs_dup.json()) == 1
+
+        # 5. Uncommitted write (conn.in_transaction == True) -> _call_ro_async routes via conn itself
+        conn.execute(
+            """
+            INSERT INTO accounts (
+                phone, session_path, status, telegram_user_id, telegram_username, telegram_name,
+                created_at, updated_at, health, provider
+            ) VALUES (?, ?, 'connected', 949, 'w32_uncommitted', 'Uncommitted Acc', ?, ?, 'active', 'telegram')
+            """,
+            ("+79001110049", "data/sessions/w32_uncom.session", now, now),
+        )
+        assert getattr(conn, "in_transaction", False) is True
+        r_accs_uncom = client.get("/api/accounts")
+        assert r_accs_uncom.status_code == 200
+        assert len(r_accs_uncom.json()) == 2
+        conn.rollback()
+
+
+def test_wave32_build_enrich_cache_works_without_campaign_recipients_read_at_col(
+    tmp_path: Path,
+) -> None:
+    from app.leads import search_leads
+
+    conn = connect(tmp_path / "no_read_at.db")
+    init_db(conn)
+    now = utc_now()
+    # Fresh init_db has no campaign_recipients.read_at until ensure_funnel_columns runs
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(campaign_recipients)").fetchall()}
+    assert "read_at" not in cols
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (phone, session_path, status, created_at, updated_at, provider)
+            VALUES ('+79001119999', 'data/sessions/no_ra.session', 'connected', ?, ?, 'telegram')
+            """,
+            (now, now),
+        ).lastrowid
+    )
+    camp_id = int(
+        conn.execute(
+            "INSERT INTO campaigns (name, status, account_id, created_at, updated_at) VALUES ('NR', 'running', ?, ?, ?)",
+            (acc_id, now, now),
+        ).lastrowid
+    )
+    lid = int(
+        conn.execute(
+            "INSERT INTO leads (account_id, username, name, status, created_at, updated_at) VALUES (?, 'nr_user', 'NR User', 'new', ?, ?)",
+            (acc_id, now, now),
+        ).lastrowid
+    )
+    conn.execute(
+        "INSERT INTO campaign_recipients (campaign_id, lead_id, username, status, current_step, created_at, updated_at) VALUES (?, ?, 'nr_user', 'pending', 0, ?, ?)",
+        (camp_id, lid, now, now),
+    )
+    conn.commit()
+    rows = search_leads(conn, "", None, None)
+    assert len(rows) == 1 and rows[0]["username"] == "nr_user"
+
+
 

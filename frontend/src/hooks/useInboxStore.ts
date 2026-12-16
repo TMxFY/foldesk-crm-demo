@@ -675,45 +675,57 @@ export function useInboxStore() {
 
   // Initial metadata hydration deferred until Inbox sheet is active; skip redundant 4.9 MB /api/leads dump
   useEffect(() => {
-    let active = true;
-    const bootNow = window.__CRM_BRIDGE__?.getBootData?.();
-    if (!bootNow?.accounts?.length) {
-      fetchAccountsApi()
-        .then((rows) => {
-          if (active && rows.length) setAccounts(rows);
-        })
-        .catch(() => {});
-    }
-    if (!bootNow?.stages?.length) {
-      fetchStagesApi()
-        .then((rows) => {
-          if (active && rows.length) setStages(rows);
-        })
-        .catch(() => {});
-    }
     if (!isInboxActive || bootMetadataLoadedRef.current) {
-      return () => {
-        active = false;
-      };
+      return;
     }
     bootMetadataLoadedRef.current = true;
-    fetchSnippetsApi()
-      .then((rows) => {
-        if (active) setSnippets(rows);
-      })
-      .catch(() => {});
-    fetchFoldersApi()
-      .then((rows) => {
-        if (active) setFolders(rows);
-      })
-      .catch(() => {});
-    fetchNotifications(false)
-      .then((rows) => {
-        if (active) setNotifications(rows);
-      })
-      .catch(() => {});
+    let active = true;
+    const bootNow = window.__CRM_BRIDGE__?.getBootData?.();
+    const pending: Array<Promise<unknown>> = [];
+    if (!bootNow?.accounts?.length) {
+      pending.push(
+        fetchAccountsApi()
+          .then((rows) => {
+            if (active && rows.length) setAccounts(rows);
+          })
+          .catch(() => {}),
+      );
+    }
+    if (!bootNow?.stages?.length) {
+      pending.push(
+        fetchStagesApi()
+          .then((rows) => {
+            if (active && rows.length) setStages(rows);
+          })
+          .catch(() => {}),
+      );
+    }
+    pending.push(
+      fetchSnippetsApi()
+        .then((rows) => {
+          if (active) setSnippets(rows);
+        })
+        .catch(() => {}),
+      fetchFoldersApi()
+        .then((rows) => {
+          if (active) setFolders(rows);
+        })
+        .catch(() => {}),
+      fetchNotifications(false)
+        .then((rows) => {
+          if (active) setNotifications(rows);
+        })
+        .catch(() => {}),
+    );
+    let settled = false;
+    Promise.allSettled(pending).then(() => {
+      settled = true;
+    });
     return () => {
       active = false;
+      if (!settled) {
+        bootMetadataLoadedRef.current = false;
+      }
     };
   }, [isInboxActive]);
 

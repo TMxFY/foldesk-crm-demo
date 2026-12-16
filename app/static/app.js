@@ -9009,6 +9009,13 @@ function formatMoneyUsd(value) {
 function scheduleAnalyticsRefresh() {
   window.clearTimeout(analyticsRefreshTimer);
   if (isBootInFlight()) return;
+  if (
+    window.__ANALYTICS_V7_ACTIVE__ &&
+    state.viewMode === "sheet" &&
+    state.activeSheet !== "analytics"
+  ) {
+    return;
+  }
   analyticsRefreshTimer = window.setTimeout(() => {
     loadAnalyticsSummary().catch(() => {});
   }, 60);

@@ -2135,7 +2135,11 @@ def _run_on_ro_db(db_file: str, func, *args, **kwargs):
 
 async def _call_ro_async(conn_obj, func, *args, **kwargs):
     db_file = _resolve_db_file_path_fast(conn_obj)
-    if db_file and os.path.isfile(db_file):
+    if (
+        db_file
+        and os.path.isfile(db_file)
+        and not getattr(conn_obj, "in_transaction", False)
+    ):
         try:
             return await asyncio.to_thread(_run_on_ro_db, db_file, func, *args, **kwargs)
         except sqlite3.OperationalError as exc:
@@ -2163,6 +2167,30 @@ def _json_bytes(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode(
         "utf-8"
     )
+
+
+def _leads_logical_watermark(ro_conn: sqlite3.Connection) -> tuple:
+    row = ro_conn.execute(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM leads),
+            (SELECT COALESCE(MAX(id), 0) FROM leads),
+            (SELECT COALESCE(MAX(updated_at), '') FROM leads),
+            (SELECT COUNT(*) FROM dialogs),
+            (SELECT COALESCE(MAX(id), 0) FROM dialogs),
+            (SELECT COALESCE(MAX(updated_at), '') FROM dialogs),
+            (SELECT COALESCE(SUM(unread_count), 0) FROM dialogs),
+            (SELECT COUNT(*) FROM campaign_recipients),
+            (SELECT COALESCE(MAX(updated_at), '') FROM campaign_recipients),
+            (SELECT COUNT(*) FROM messages),
+            (SELECT COALESCE(MAX(id), 0) FROM messages),
+            (SELECT COUNT(*) FROM accounts),
+            (SELECT COUNT(*) FROM campaigns),
+            (SELECT COALESCE(MAX(updated_at), '') FROM campaigns),
+            (SELECT COUNT(*) FROM campaign_steps)
+        """
+    ).fetchone()
+    return tuple(row) if row is not None else ()
 
 
 _COMPACT_LEAD_STRIP_KEYS = (
@@ -2274,6 +2302,29 @@ def _search_leads_enriched_json_bytes(
             conn, q, status, folder_id, provider=provider, segment=segment, compact=compact
         )
     )
+
+
+def _search_leads_enriched_json_bytes_with_watermark(
+    conn: sqlite3.Connection,
+    q: str,
+    status: str | None,
+    folder_id: int | None,
+    provider: str | None,
+    segment: str,
+    compact: int = 0,
+) -> tuple[tuple | None, bytes]:
+    wm_before = _leads_logical_watermark(conn)
+    raw = _search_leads_enriched_json_bytes(
+        conn,
+        q,
+        status,
+        folder_id,
+        provider=provider,
+        segment=segment,
+        compact=compact,
+    )
+    wm_after = _leads_logical_watermark(conn)
+    return (wm_before if wm_before == wm_after else None, raw)
 
 
 def _fetch_inbox_and_enrich(
@@ -2472,6 +2523,24 @@ def _fetch_inbox_counts_bundle(
         "total_dialogs": workspace_total,
         **counts,
     }
+
+
+def _fetch_inbox_counts_bundle_json_bytes_with_watermark(
+    conn: sqlite3.Connection,
+    account_id: int | None,
+    q: str,
+    provider: str | None,
+    status: str | None,
+    crm_only: bool,
+) -> tuple[tuple | None, bytes]:
+    wm_before = _leads_logical_watermark(conn)
+    raw = _json_bytes(
+        _fetch_inbox_counts_bundle(
+            conn, account_id, q, provider, status, bool(crm_only)
+        )
+    )
+    wm_after = _leads_logical_watermark(conn)
+    return (wm_before if wm_before == wm_after else None, raw)
 
 
 def _fetch_campaigns_payload(conn: sqlite3.Connection, *, include_recipients: bool = True) -> list:
@@ -3333,6 +3402,11 @@ async def sync_crm_dialog_messages_backfill_once(
     return {"ok": True, "checked": checked, "backfilled": backfilled}
 
 
+def _heal_crm_hygiene_locked(conn) -> dict:
+    with locked_conn(conn):
+        return _heal_crm_hygiene_safe(conn)
+
+
 async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
     tick_counter = 0
     read_cursor = 0
@@ -3340,8 +3414,13 @@ async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
         try:
             await asyncio.sleep(interval_seconds)
             tick_counter += 1
-            with locked_conn(app.state.conn):
-                hygiene_healed = _heal_crm_hygiene_safe(app.state.conn)
+            if isinstance(app.state.conn, ThreadSafeConnection):
+                hygiene_healed = await asyncio.to_thread(
+                    _heal_crm_hygiene_locked, app.state.conn
+                )
+            else:
+                with locked_conn(app.state.conn):
+                    hygiene_healed = _heal_crm_hygiene_safe(app.state.conn)
             healed_dirty = isinstance(hygiene_healed, dict) and (
                 int(hygiene_healed.get("quarantined_recipients") or 0)
                 + int(hygiene_healed.get("quarantined_leads") or 0)
@@ -3413,6 +3492,10 @@ async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
                     if int(bf.get("backfilled") or 0) > 0:
                         dirty = True
             if dirty:
+                app.state._db_write_seq = int(getattr(app.state, "_db_write_seq", 0)) + 1
+                app.state._analytics_write_seq = (
+                    int(getattr(app.state, "_analytics_write_seq", 0)) + 1
+                )
                 from app.cloud_persistence import schedule_cloud_backup
 
                 schedule_cloud_backup(app)
@@ -4158,9 +4241,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         return _mask_account_payload_for_caller(request, result)
 
     @app.get("/api/accounts")
-    def accounts_list(request: Request):
-        with locked_conn(request.app.state.conn):
-            items = list_accounts(request.app.state.conn)
+    async def accounts_list(request: Request):
+        items = await _call_ro_async(request.app.state.conn, list_accounts)
         return _mask_account_payload_for_caller(request, items)
 
     @app.get("/api/accounts/health-matrix")
@@ -4684,20 +4766,53 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
         cache_key = (q, status or "", folder_id, provider or "", segment)
         db_seq = 0
-        db_sig = None
         if can_cache:
             leads_cache = getattr(request.app.state, "_leads_compact_cache", None)
             if not isinstance(leads_cache, dict):
                 leads_cache = {}
                 request.app.state._leads_compact_cache = leads_cache
             db_seq = int(getattr(request.app.state, "_db_write_seq", 0))
-            db_sig = _db_mtime_sig(db_file)
             entry = leads_cache.get(cache_key)
             now_mono = time.monotonic()
             if entry is not None:
-                c_at, c_seq, c_sig, c_bytes = entry
-                if c_seq == db_seq and c_sig == db_sig and (now_mono - c_at) < 30.0:
-                    return Response(content=c_bytes, media_type="application/json")
+                c_at, c_seq, c_wm, c_bytes = entry
+                if c_seq == db_seq and (now_mono - c_at) < 45.0:
+                    cur_wm = await _call_ro_async(conn, _leads_logical_watermark)
+                    if (
+                        cur_wm == c_wm
+                        and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
+                    ):
+                        leads_cache[cache_key] = (
+                            time.monotonic(),
+                            db_seq,
+                            c_wm,
+                            c_bytes,
+                        )
+                        return Response(content=c_bytes, media_type="application/json")
+            wm_built, raw_bytes = await _call_ro_async(
+                conn,
+                _search_leads_enriched_json_bytes_with_watermark,
+                q,
+                status or None,
+                folder_id,
+                provider or None,
+                segment,
+                compact,
+            )
+            if (
+                wm_built is not None
+                and not getattr(conn, "in_transaction", False)
+                and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
+            ):
+                if len(leads_cache) >= 16:
+                    leads_cache.clear()
+                leads_cache[cache_key] = (
+                    time.monotonic(),
+                    db_seq,
+                    wm_built,
+                    raw_bytes,
+                )
+            return Response(content=raw_bytes, media_type="application/json")
         raw_bytes = await _call_ro_async(
             conn,
             _search_leads_enriched_json_bytes,
@@ -4708,20 +4823,6 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             segment,
             compact,
         )
-        if can_cache and not getattr(conn, "in_transaction", False):
-            leads_cache = getattr(request.app.state, "_leads_compact_cache", None)
-            if isinstance(leads_cache, dict):
-                db_seq_after = int(getattr(request.app.state, "_db_write_seq", 0))
-                db_sig_after = _db_mtime_sig(db_file)
-                if db_seq_after == db_seq and db_sig_after == db_sig:
-                    if len(leads_cache) >= 16:
-                        leads_cache.clear()
-                    leads_cache[cache_key] = (
-                        time.monotonic(),
-                        db_seq,
-                        db_sig,
-                        raw_bytes,
-                    )
         return Response(content=raw_bytes, media_type="application/json")
 
     @app.get("/api/queues/manual-social")
@@ -5214,8 +5315,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         return {"ok": True, **res}
 
     @app.get("/api/pipeline/stages")
-    def pipeline_stages_list(request: Request):
-        return _call(list_pipeline_stages, request.app.state.conn)
+    async def pipeline_stages_list(request: Request):
+        return await _call_ro_async(request.app.state.conn, list_pipeline_stages)
 
     @app.post("/api/pipeline/stages")
     def pipeline_stages_create(body: PipelineStageIn, request: Request):
@@ -5450,8 +5551,62 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         status: str | None = None,
         crm_only: bool = False,
     ):
+        conn = request.app.state.conn
+        db_file = _resolve_db_file_path_fast(conn)
+        can_cache = (
+            bool(db_file)
+            and os.path.isfile(str(db_file))
+            and not getattr(conn, "in_transaction", False)
+        )
+        cache_key = (account_id, q or "", provider or "", status or "", bool(crm_only))
+        if can_cache:
+            cnt_cache = getattr(request.app.state, "_inbox_counts_cache", None)
+            if not isinstance(cnt_cache, dict):
+                cnt_cache = {}
+                request.app.state._inbox_counts_cache = cnt_cache
+            db_seq = int(getattr(request.app.state, "_db_write_seq", 0))
+            entry = cnt_cache.get(cache_key)
+            now_mono = time.monotonic()
+            if entry is not None:
+                c_at, c_seq, c_wm, c_bytes = entry
+                if c_seq == db_seq and (now_mono - c_at) < 30.0:
+                    cur_wm = await _call_ro_async(conn, _leads_logical_watermark)
+                    if (
+                        cur_wm == c_wm
+                        and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
+                    ):
+                        cnt_cache[cache_key] = (
+                            time.monotonic(),
+                            db_seq,
+                            c_wm,
+                            c_bytes,
+                        )
+                        return Response(content=c_bytes, media_type="application/json")
+            wm_built, raw_bytes = await _call_ro_async(
+                conn,
+                _fetch_inbox_counts_bundle_json_bytes_with_watermark,
+                account_id,
+                q,
+                provider,
+                status,
+                bool(crm_only),
+            )
+            if (
+                wm_built is not None
+                and not getattr(conn, "in_transaction", False)
+                and int(getattr(request.app.state, "_db_write_seq", 0)) == db_seq
+            ):
+                if len(cnt_cache) >= 32:
+                    cnt_cache.clear()
+                cnt_cache[cache_key] = (
+                    time.monotonic(),
+                    db_seq,
+                    wm_built,
+                    raw_bytes,
+                )
+            return Response(content=raw_bytes, media_type="application/json")
         return await _call_ro_async(
-            request.app.state.conn,
+            conn,
             _fetch_inbox_counts_bundle,
             account_id,
             q,
@@ -7282,23 +7437,17 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
     async def analytics_leadgen_daily(request: Request, period: str = "30d", fresh: int = 0):
         clean_period = str(period or "30d").strip() or "30d"
         conn = request.app.state.conn
-        db_file = _resolve_db_file_path_fast(conn)
-        can_cache = (
-            bool(db_file)
-            and os.path.isfile(str(db_file))
-            and not getattr(conn, "in_transaction", False)
-        )
+        can_cache = not getattr(conn, "in_transaction", False)
         lg_cache = getattr(request.app.state, "_leadgen_daily_cache", None)
         if not isinstance(lg_cache, dict):
             lg_cache = {}
             request.app.state._leadgen_daily_cache = lg_cache
         analytics_seq = int(getattr(request.app.state, "_analytics_write_seq", 0))
-        db_sig = _db_mtime_sig(db_file) if can_cache else None
         if can_cache and int(fresh or 0) != 1:
             entry = lg_cache.get(clean_period)
             if entry is not None:
-                c_at, c_seq, c_sig, c_bytes = entry
-                if c_seq == analytics_seq and c_sig == db_sig and (time.monotonic() - c_at) < 45.0:
+                c_at, c_seq, c_bytes = entry
+                if c_seq == analytics_seq and (time.monotonic() - c_at) < 45.0:
                     return Response(content=c_bytes, media_type="application/json")
         raw_bytes = await _call_ro_async(
             conn,
@@ -7309,9 +7458,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             can_cache
             and not getattr(conn, "in_transaction", False)
             and int(getattr(request.app.state, "_analytics_write_seq", 0)) == analytics_seq
-            and _db_mtime_sig(db_file) == db_sig
         ):
-            lg_cache[clean_period] = (time.monotonic(), analytics_seq, db_sig, raw_bytes)
+            lg_cache[clean_period] = (time.monotonic(), analytics_seq, raw_bytes)
         return Response(content=raw_bytes, media_type="application/json")
 
     @app.get("/api/analytics/deep-outreach")
