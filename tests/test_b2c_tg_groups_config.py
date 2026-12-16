@@ -70,6 +70,14 @@ FORBIDDEN_B2B_AND_DEAD_HANDLES: frozenset[str] = frozenset(
         "holaconsultingchat",
         "business_padel",
         "tondevgang",
+        "devs_cis",
+        "arbitrazh_chattt",
+        "app_growth",
+        "app2top",
+        "your_pet_project",
+        "c_hubai",
+        "findminiapp",
+        "its_capitan",
         "drop_shopfy",
         "klientizrg",
     }
@@ -85,8 +93,10 @@ def test_b2c_tg_groups_defaults_count_validity_and_uniqueness() -> None:
 
     assert tg_groups_old == []
     assert gcc_tg_groups == DEFAULT_GCC_TG_GROUPS
-    assert len(tg_groups_new) >= 25
-    assert len(tg_comment_channels) >= 15
+    assert len(tg_groups_new) == 38
+    assert len(tg_comment_channels) == 18
+    assert {"mpgo_chat", "ozon_chat", "cpa_podslushano", "mediabuyers_chat", "dropship_chat"} <= set(tg_groups_new)
+    assert {"mpgo_ru", "MyWalletEng"} <= set(tg_comment_channels)
 
     combined_b2c = tg_groups_new + tg_comment_channels
     assert len(combined_b2c) >= 25
@@ -137,6 +147,10 @@ def test_b2c_tg_groups_zero_forbidden_b2b_dev_seo_ofm_and_legacy_brand() -> None
     assert b2b["ofm_outreach_enabled"] is False
     assert DEFAULT_LEADGEN_CONFIG["follower_graph"]["ofm_share_pct"] == 0
     assert DEFAULT_LEADGEN_CONFIG["whales"]["paid_stars_enabled"] is False
+    assert cleanup_script.AUDITOR_B2B_ACTIVE_TALKING_IDS == (2306, 2515, 2517, 2421, 2480, 2513, 2529, 1440)
+    assert len(cleanup_script.AUDITOR_B2B_LEGACY_TALKING_IDS) == 17
+    assert 1062 not in cleanup_script.AUDITOR_B2B_LEGACY_TALKING_IDS
+    assert cleanup_script.AUDITOR_RECOVERABLE_CAMPAIGN5_CR_IDS == (2054, 2061, 2062, 2070, 2081, 2164)
     assert ("creator" + "os") not in json.dumps(DEFAULT_LEADGEN_CONFIG).lower()
 
 
@@ -225,12 +239,12 @@ def _seed_cleanup_test_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tu
             """,
             (
                 int(legacy_camp["id"]),
-                6046098801,
-                "ballseyes",
-                "Invite Founder",
-                "Invite App",
-                "https://invite.verychat.io",
-                "Consumer AI",
+                1749846275,
+                "sh4dowlegend",
+                "TraderWars Founder",
+                "TraderWars",
+                "https://traderwars.xyz",
+                "Consumer Trading",
                 ("Creator" + "OS stale text must never be copied"),
                 "Telegram отклонил холодный контакт со всех аккаунтов (региональное ограничение)",
                 now,
@@ -279,7 +293,7 @@ def test_apply_b2c_cleanup_and_groups_dry_run_and_apply(
         lost_id = int(conn_ro.execute("SELECT id FROM leads WHERE username='already_lost_lead'").fetchone()["id"])
         new_b2c_id = int(conn_ro.execute("SELECT id FROM leads WHERE username='fresh_b2c_founder'").fetchone()["id"])
         recov_cr_id = int(
-            conn_ro.execute("SELECT id FROM campaign_recipients WHERE username='ballseyes'").fetchone()["id"]
+            conn_ro.execute("SELECT id FROM campaign_recipients WHERE username='sh4dowlegend'").fetchone()["id"]
         )
         dead_cr_id = int(
             conn_ro.execute("SELECT id FROM campaign_recipients WHERE username='dead_user_404'").fetchone()["id"]
@@ -371,7 +385,7 @@ def test_apply_b2c_cleanup_and_groups_dry_run_and_apply(
             "SELECT username, current_step, status, step1_text FROM campaign_recipients WHERE campaign_id=?",
             (whales_id,),
         ).fetchall()
-        assert {r["username"] for r in enrolled_rows} == {"fresh_b2c_founder", "ballseyes"}
+        assert {r["username"] for r in enrolled_rows} == {"fresh_b2c_founder", "sh4dowlegend"}
         for r in enrolled_rows:
             assert r["current_step"] == 0
             assert r["status"] == "pending"

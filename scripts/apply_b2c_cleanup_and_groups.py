@@ -56,7 +56,6 @@ AUDITOR_B2B_LEGACY_TALKING_IDS: tuple[int, ...] = (
     948,
     1038,
     1043,
-    1062,
     1065,
     1068,
     1076,
@@ -71,8 +70,6 @@ AUDITOR_B2B_LEGACY_TALKING_IDS: tuple[int, ...] = (
     1134,
 )
 AUDITOR_RECOVERABLE_CAMPAIGN5_CR_IDS: tuple[int, ...] = (
-    1710,
-    1813,
     2054,
     2061,
     2062,
@@ -541,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset-auditor-b2b-legacy",
         action="store_true",
-        help="Include the 18 verified legacy #5/#3 B2B talking lead IDs from @b2b-auditor",
+        help="Include the 17 verified legacy #5/#3 B2B talking lead IDs from @b2b-auditor",
     )
     parser.add_argument(
         "--lost-note",
@@ -563,7 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset-auditor-cr-b2c",
         action="store_true",
-        help="Include the 8 verified untouched B2C campaign_recipients IDs from Campaign #5 audit",
+        help="Include the 6 verified untouched B2C campaign_recipients IDs from Campaign #5 audit",
     )
     parser.add_argument(
         "--target-campaign",
