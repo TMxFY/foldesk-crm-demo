@@ -205,6 +205,9 @@ def test_comment_channels_rotation_and_hybrid_mode(
         limits={"external_limit": 0},
         sources_override={"yc_ph": False, "buyer_catalogs": False, "tg_groups": True, "tg_identity_bridge": False},
     )
+    cfg = get_leadgen_config(conn)
+    cfg["b2b"]["tg_comment_channels"] = []
+    save_leadgen_config(conn, cfg)
     scraper_dir = tmp_path / "scraper_sessions"
     scraper_dir.mkdir(parents=True, exist_ok=True)
     primary = scraper_dir / "main.session"

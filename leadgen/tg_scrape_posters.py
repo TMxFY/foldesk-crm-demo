@@ -93,18 +93,54 @@ def save_entity_cache(cache):
         print(f"# warning: could not save entity cache: {e}", file=sys.stderr)
 
 
-async def resolve_entity(client, group, entity_cache):
+async def resolve_entity(
+    client,
+    group,
+    entity_cache,
+    *,
+    session_key: str = "",
+    resolve_delay: float = 0.0,
+    resolve_budget: dict | None = None,
+):
     """Return an entity usable for get_messages without re-resolving the username.
 
-    Uses cached InputPeerChannel when possible; falls back to get_entity once
-    (and caches the result) when the cache is missing or stale.
+    Uses per-session cached InputPeerChannel when possible; resolves broadcast
+    channels to their linked discussion group (``linked_chat_id``), enforces
+    per-session resolve FloodWait cooldowns, and bounds uncached resolves.
     """
-    cached = entity_cache.get(group)
+    cache_key = f"{session_key}::{group}" if session_key else group
+    cached = entity_cache.get(cache_key)
     if cached:
         try:
             return InputPeerChannel(int(cached["channel_id"]), int(cached["access_hash"]))
         except (KeyError, TypeError, ValueError):
-            entity_cache.pop(group, None)  # corrupt entry -> drop and re-resolve
+            entity_cache.pop(cache_key, None)  # corrupt entry -> drop and re-resolve
+
+    flood_map = entity_cache.setdefault("_resolve_flood_until", {})
+    if not isinstance(flood_map, dict):
+        flood_map = {}
+        entity_cache["_resolve_flood_until"] = flood_map
+    flood_key = session_key or "_default"
+    flood_until = float(flood_map.get(flood_key, 0) or 0)
+    if flood_until > time.time():
+        print(
+            f"# {group}: skipping uncached resolve (session {flood_key} flood-waited)",
+            file=sys.stderr,
+        )
+        return None
+
+    if resolve_budget is not None:
+        max_resolves = int(resolve_budget.get("max", 0) or 0)
+        used_before = int(resolve_budget.get("used", 0) or 0)
+        if max_resolves > 0 and used_before >= max_resolves:
+            print(
+                f"# {group}: new-resolve budget ({max_resolves}) reached -> deferring to next run",
+                file=sys.stderr,
+            )
+            return None
+        if resolve_delay > 0 and used_before > 0:
+            await asyncio.sleep(resolve_delay)
+        resolve_budget["used"] = used_before + 1
 
     try:
         if group.startswith("id") and group[2:].isdigit():
@@ -112,18 +148,68 @@ async def resolve_entity(client, group, entity_cache):
         else:
             entity = await client.get_entity(group)
     except FloodWaitError as fw:
+        wait_sec = int(getattr(fw, "seconds", 0) or 0)
+        if wait_sec > 60:
+            flood_map[flood_key] = time.time() + wait_sec
+            save_entity_cache(entity_cache)
         # Username-resolve rate-limited: skip this group, don't crash the run.
-        print(f"# {group}: resolve flood-wait {fw.seconds}s -> skip group", file=sys.stderr)
+        print(f"# {group}: resolve flood-wait {wait_sec}s -> skip group", file=sys.stderr)
         return None
     except Exception as e:
         print(f"# {group}: get_entity failed: {e}", file=sys.stderr)
         return None
-    if isinstance(entity, Channel):
-        entity_cache[group] = {
+
+    is_discussion = False
+    if getattr(entity, "broadcast", False) and not getattr(entity, "megagroup", False):
+        try:
+            full = await client(GetFullChannelRequest(entity))
+        except FloodWaitError as fw:
+            wait_sec = int(getattr(fw, "seconds", 0) or 0)
+            if wait_sec > 60:
+                flood_map[flood_key] = time.time() + wait_sec
+                save_entity_cache(entity_cache)
+            print(f"# {group}: full-channel flood-wait {wait_sec}s -> skip group", file=sys.stderr)
+            return None
+        except Exception as e:
+            print(f"# {group}: GetFullChannelRequest failed: {e}", file=sys.stderr)
+            return None
+        linked_id = getattr(getattr(full, "full_chat", None), "linked_chat_id", None)
+        if not linked_id:
+            print(f"# {group}: broadcast channel has no linked discussion group -> skip", file=sys.stderr)
+            return None
+        linked_ent = next(
+            (c for c in (getattr(full, "chats", None) or []) if getattr(c, "id", None) == linked_id),
+            None,
+        )
+        if linked_ent is None:
+            try:
+                linked_ent = await client.get_entity(PeerChannel(int(linked_id)))
+            except Exception as e:
+                print(f"# {group}: failed to resolve linked discussion {linked_id}: {e}", file=sys.stderr)
+                return None
+        entity = linked_ent
+        is_discussion = True
+
+    is_channel_like = (
+        isinstance(entity, Channel)
+        or bool(getattr(entity, "megagroup", False))
+        or bool(getattr(entity, "broadcast", False))
+        or is_discussion
+    )
+    if (
+        is_channel_like
+        and getattr(entity, "id", None) is not None
+        and getattr(entity, "access_hash", None) is not None
+    ):
+        entry = {
             "channel_id": entity.id,
             "access_hash": entity.access_hash,
             "title": getattr(entity, "title", None),
         }
+        if is_discussion:
+            entry["is_discussion"] = True
+            entry["source_channel"] = group
+        entity_cache[cache_key] = entry
         save_entity_cache(entity_cache)
     return entity
 
@@ -811,7 +897,8 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                        send=False, send_delay=45.0, max_send=0, send_state=None,
                        entity_cache=None, profile_cache=None, cursors=None,
                        allow_rule5_bypass=False, max_runtime_deadline=None,
-                       days_back=None):
+                       days_back=None, session_key="", resolve_delay=0.0,
+                       resolve_budget=None):
     _enforce_rule5_no_direct_send(bool(send), bool(allow_rule5_bypass))
     if entity_cache is None:
         entity_cache = {}
@@ -819,7 +906,15 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
         profile_cache = {}
     if cursors is None:
         cursors = {}
-    entity = await resolve_entity(client, group, entity_cache)
+    cache_key = f"{session_key}::{group}" if session_key else group
+    entity = await resolve_entity(
+        client,
+        group,
+        entity_cache,
+        session_key=session_key,
+        resolve_delay=resolve_delay,
+        resolve_budget=resolve_budget,
+    )
     if entity is None:
         return []
 
@@ -888,11 +983,18 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
         except Exception as e:
             # Cached InputPeerChannel may be stale (access_hash rotated / kicked) —
             # drop it and retry once with a fresh username resolve.
-            if group in entity_cache:
-                entity_cache.pop(group, None)
+            if cache_key in entity_cache:
+                entity_cache.pop(cache_key, None)
                 save_entity_cache(entity_cache)
                 print(f"# {group}: cached entity failed ({e}); re-resolving", file=sys.stderr)
-                entity = await resolve_entity(client, group, entity_cache)
+                entity = await resolve_entity(
+                    client,
+                    group,
+                    entity_cache,
+                    session_key=session_key,
+                    resolve_delay=resolve_delay,
+                    resolve_budget=resolve_budget,
+                )
                 if entity is None:
                     if mode == "hybrid" and participants:
                         messages = []
@@ -1255,6 +1357,10 @@ async def main():
                    help="Soft wall-clock budget in seconds across all groups (0 = unlimited)")
     p.add_argument("--days-back", type=int, default=0,
                    help="Only keep messages within last N days (0 = unlimited)")
+    p.add_argument("--max-new-resolves", type=int, default=0,
+                   help="Max uncached username resolves per run (0 = unlimited)")
+    p.add_argument("--resolve-delay", type=float, default=2.0,
+                   help="Seconds to pause between uncached username resolves")
     args = p.parse_args()
 
     _enforce_rule5_no_direct_send(bool(args.send), bool(args.i_ran_rule5_dry_run))
@@ -1279,6 +1385,8 @@ async def main():
     entity_cache = load_entity_cache()
     profile_cache = load_json_state(PROFILE_CACHE_PATH)
     cursors = load_json_state(CURSOR_PATH)
+    session_key = os.path.splitext(os.path.basename(args.session))[0]
+    resolve_budget = {"max": max(0, int(args.max_new_resolves)), "used": 0}
     deadline = (time.monotonic() + args.max_runtime_sec) if args.max_runtime_sec > 0 else None
     total = 0
     try:
@@ -1301,7 +1409,10 @@ async def main():
                                           member_limit=args.member_limit,
                                           allow_rule5_bypass=args.i_ran_rule5_dry_run,
                                           max_runtime_deadline=deadline,
-                                          days_back=args.days_back or None)
+                                          days_back=args.days_back or None,
+                                          session_key=session_key,
+                                          resolve_delay=args.resolve_delay,
+                                          resolve_budget=resolve_budget)
                 matched = sum(1 for r in rows if r["icp_match"])
                 print(f"# {g}: {len(rows)} users, {matched} ICP-match", file=sys.stderr)
                 total += len(rows)
