@@ -1852,6 +1852,95 @@ if _tg_guards_ab.is_file():
                 'Gate AB violation in app/tg_outreach_guards.py: _SIM_GEO_PREFIXES must map ("995", "GE") without prefix shadowing'
             )
 
+_req_file_ac = root / "requirements.txt"
+if _req_file_ac.is_file():
+    _req_lines_ac = [
+        _ln.strip().lower()
+        for _ln in _req_file_ac.read_text(encoding="utf-8").splitlines()
+        if _ln.strip() and not _ln.strip().startswith("#")
+    ]
+    for _pkg_ac in ("cryptg", "python-multipart"):
+        if not any(_ln.startswith(_pkg_ac) for _ln in _req_lines_ac):
+            errors.append(
+                f"Gate AC violation in requirements.txt: missing required media package '{_pkg_ac}'"
+            )
+
+_tg_gw_file_ac = root / "app" / "telegram_gateway.py"
+if _tg_gw_file_ac.is_file():
+    _tg_gw_src_ac = _tg_gw_file_ac.read_text(encoding="utf-8")
+    if "def _media_upload_timeout_for(" not in _tg_gw_src_ac:
+        errors.append(
+            "Gate AC violation in app/telegram_gateway.py: missing _media_upload_timeout_for scaling helper"
+        )
+    try:
+        _tg_gw_tree_ac = ast.parse(_tg_gw_src_ac, filename=str(_tg_gw_file_ac))
+    except SyntaxError:
+        _tg_gw_tree_ac = None
+    if _tg_gw_tree_ac is not None:
+        _tg_cls_ac = next(
+            (
+                _n
+                for _n in _tg_gw_tree_ac.body
+                if isinstance(_n, ast.ClassDef) and _n.name == "TelethonGateway"
+            ),
+            None,
+        )
+        _send_media_fn_ac = (
+            next(
+                (
+                    _m
+                    for _m in _tg_cls_ac.body
+                    if isinstance(_m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and _m.name == "send_media_message"
+                ),
+                None,
+            )
+            if _tg_cls_ac is not None
+            else None
+        )
+        if _send_media_fn_ac is None:
+            errors.append("Gate AC violation in app/telegram_gateway.py: missing TelethonGateway.send_media_message")
+        else:
+            _uses_rpc_timeout_ac = any(
+                isinstance(_sub, ast.Attribute)
+                and isinstance(_sub.value, ast.Name)
+                and _sub.value.id == "self"
+                and _sub.attr == "_rpc_timeout"
+                for _sub in ast.walk(_send_media_fn_ac)
+            )
+            if _uses_rpc_timeout_ac:
+                errors.append(
+                    "Gate AC violation in app/telegram_gateway.py: send_media_message must NOT use self._rpc_timeout (use _media_upload_timeout_for)"
+                )
+
+_v3_copy_file_ac = root / "leadgen" / "softugc_v3_copy.py"
+if _v3_copy_file_ac.is_file():
+    if "def has_v3_legacy_or_tag_violation(" not in _v3_copy_file_ac.read_text(encoding="utf-8"):
+        errors.append(
+            "Gate AC violation in leadgen/softugc_v3_copy.py: missing has_v3_legacy_or_tag_violation"
+        )
+for _v3_guard_rel in ("app/mcp_server.py", "app/outreach.py"):
+    _v3_guard_path = root / _v3_guard_rel
+    if _v3_guard_path.is_file() and "has_v3_legacy_or_tag_violation(" not in _v3_guard_path.read_text(encoding="utf-8"):
+        errors.append(
+            f"Gate AC violation in {_v3_guard_rel}: must call has_v3_legacy_or_tag_violation()"
+        )
+_mcp_path_ac = root / "app" / "mcp_server.py"
+if _mcp_path_ac.is_file():
+    _mcp_src_ac = _mcp_path_ac.read_text(encoding="utf-8")
+    _skip_idx_ac = _mcp_src_ac.find("skip_v2_revshare = bool(")
+    if _skip_idx_ac == -1 or '"softugc_v3"' not in _mcp_src_ac[_skip_idx_ac : _skip_idx_ac + 1000]:
+        errors.append(
+            "Gate AC violation in app/mcp_server.py: skip_v2_revshare must include softugc_v3/softugc_v3_ru"
+        )
+_outreach_path_ac = root / "app" / "outreach.py"
+if _outreach_path_ac.is_file():
+    _outreach_src_ac = _outreach_path_ac.read_text(encoding="utf-8")
+    if "Заблокировано v3-гейтом:" not in _outreach_src_ac:
+        errors.append(
+            "Gate AC violation in app/outreach.py: run_campaign_batch missing last-mile v3 send blocker"
+        )
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)

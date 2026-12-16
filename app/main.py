@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import importlib
+import importlib.util
 import inspect
 import json
 import logging
@@ -692,6 +693,19 @@ def _parse_multipart_payload(content_type: str, raw_body: bytes) -> tuple[dict[s
         if not field_name:
             continue
         filename = part.get_param("filename", header="content-disposition")
+        if isinstance(filename, tuple):
+            charset, _lang, raw_fn = filename
+            if isinstance(raw_fn, bytes):
+                filename = raw_fn.decode(charset or "utf-8", errors="replace")
+            else:
+                filename = str(raw_fn or "")
+        elif isinstance(filename, str):
+            try:
+                decoded_utf8 = filename.encode("latin-1").decode("utf-8")
+                if decoded_utf8 != filename:
+                    filename = decoded_utf8
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                pass
         payload = part.get_payload(decode=True)
         if payload is None:
             raw_val = part.get_payload()
@@ -5882,26 +5896,47 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
         if "multipart/form-data" in content_type:
             raw_ct = request.headers.get("content-type") or ""
-            raw_body = await request.body()
-            form = None
             try:
-                form = await request.form()
-            except (AssertionError, RuntimeError):
-                form = None
+                from starlette.formparsers import MultiPartException as _StarletteMultiPartException
+            except ImportError:
+                class _StarletteMultiPartException(Exception):  # type: ignore[no-redef]
+                    pass
+
+            form = None
+            has_multipart_pkg = (
+                importlib.util.find_spec("python_multipart") is not None
+                or importlib.util.find_spec("multipart") is not None
+            )
+            if has_multipart_pkg:
+                try:
+                    form = await request.form()
+                except _StarletteMultiPartException as exc:
+                    raise HTTPException(
+                        status_code=400, detail="Некорректный multipart-файл"
+                    ) from exc
+                except (AssertionError, RuntimeError):
+                    form = None
 
             if form is not None:
-                upload = form.get("file")
-                if upload is None or not hasattr(upload, "read"):
-                    raise HTTPException(status_code=400, detail="Файл не передан")
-                file_bytes = await upload.read()
-                filename = str(getattr(upload, "filename", None) or form.get("filename") or "upload.bin")
-                mime_type = str(getattr(upload, "content_type", None) or form.get("mime_type") or "")
-                media_type = str(form.get("media_type") or "document")
-                caption = str(form.get("caption") or "")
-                raw_reply = form.get("reply_to") if form.get("reply_to") is not None else form.get("reply_to_msg_id")
-                raw_dur = form.get("duration")
-                schedule_date = str(form.get("schedule_date") or "").strip() or None
+                try:
+                    upload = form.get("file")
+                    if upload is None or not hasattr(upload, "read"):
+                        raise HTTPException(status_code=400, detail="Файл не передан")
+                    file_bytes = await upload.read()
+                    filename = str(getattr(upload, "filename", None) or form.get("filename") or "upload.bin")
+                    mime_type = str(getattr(upload, "content_type", None) or form.get("mime_type") or "")
+                    media_type = str(form.get("media_type") or "document")
+                    caption = str(form.get("caption") or "")
+                    raw_reply = form.get("reply_to") if form.get("reply_to") is not None else form.get("reply_to_msg_id")
+                    raw_dur = form.get("duration")
+                    schedule_date = str(form.get("schedule_date") or "").strip() or None
+                finally:
+                    try:
+                        await form.close()
+                    except Exception:
+                        pass
             else:
+                raw_body = await request.body()
                 fields_map, files_map = _parse_multipart_payload(raw_ct, raw_body)
                 file_tuple = files_map.get("file") or (next(iter(files_map.values())) if files_map else None)
                 if file_tuple is None:

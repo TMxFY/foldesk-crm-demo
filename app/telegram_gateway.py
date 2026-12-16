@@ -845,6 +845,7 @@ class TelegramGateway(ABC):
         reply_to=None,
         duration: int | None = None,
         schedule_date=None,
+        filename: str | None = None,
     ) -> dict:
         raise GatewayError("Отправка медиа не подключена")
 
@@ -2099,6 +2100,9 @@ class TelethonGateway(TelegramGateway):
         self._disconnect_events: dict[str, list[float]] = {}
         self._leaked_task_events: list[float] = []
         self._rpc_timeout: float = float(os.getenv("TG_RPC_TIMEOUT", "25.0") or "25.0")
+        self._media_upload_timeout: float = float(
+            os.getenv("TG_MEDIA_UPLOAD_TIMEOUT", "180.0") or "180.0"
+        )
         self._disconnect_timeout: float = float(
             os.getenv("TG_DISCONNECT_TIMEOUT", "5.0") or "5.0"
         )
@@ -2124,6 +2128,26 @@ class TelethonGateway(TelegramGateway):
         )
         self._avatar_cooldowns: dict[tuple[str, str], float] = {}
         self._avatar_last_outcomes: dict[tuple[str, str], str] = {}
+
+    def _media_upload_timeout_for(self, file_path: str) -> float:
+        """Compute upload timeout scaled to file size (min TG_MEDIA_UPLOAD_TIMEOUT, max 600s)."""
+        try:
+            size_bytes = os.path.getsize(file_path)
+        except OSError:
+            size_bytes = 0
+        size_mb = max(0.0, float(size_bytes) / (1024.0 * 1024.0))
+        return min(
+            600.0,
+            max(self._media_upload_timeout, self._rpc_timeout * 5.0, 60.0 + size_mb * 10.0),
+        )
+
+    async def _warm_dialogs_once(self, client, session_path: str) -> None:
+        """Populate Telethon entity cache once per session before retrying peer resolution."""
+        try:
+            await asyncio.wait_for(client.get_dialogs(limit=150), timeout=self._rpc_timeout)
+            self._warmed_dialogs.add(session_path)
+        except Exception:
+            pass
 
     def _sid_key_from_proxy(self, proxy_url: str | None) -> str | None:
         raw = str(proxy_url or "").strip()
@@ -3550,35 +3574,37 @@ class TelethonGateway(TelegramGateway):
                             error_tag="blocked_non_private_chat",
                         )
 
-                async def _do_send():
-                    if clean_img:
-                        from app.db import resolve_outreach_media
+                media_target_str = ""
+                if clean_img:
+                    from app.db import resolve_outreach_media
 
-                        media_target = resolve_outreach_media(clean_img)
+                    media_target_str = str(resolve_outreach_media(clean_img))
+                send_timeout = (
+                    self._media_upload_timeout_for(media_target_str)
+                    if media_target_str
+                    else self._rpc_timeout
+                )
+
+                async def _do_send():
+                    if media_target_str:
                         return await client.send_file(
                             target,
-                            str(media_target),
+                            media_target_str,
                             caption=body or None,
                             **kwargs,
                         )
                     return await client.send_message(target, body, **kwargs)
 
                 try:
-                    msg = await asyncio.wait_for(_do_send(), timeout=self._rpc_timeout)
+                    msg = await asyncio.wait_for(_do_send(), timeout=send_timeout)
                 except Exception as first_exc:
                     if (
                         isinstance(target, int)
                         and "could not find the input entity" in str(first_exc).casefold()
                         and session_path not in self._warmed_dialogs
                     ):
-                        try:
-                            await asyncio.wait_for(
-                                client.get_dialogs(limit=150), timeout=self._rpc_timeout
-                            )
-                            self._warmed_dialogs.add(session_path)
-                        except Exception:
-                            pass
-                        msg = await asyncio.wait_for(_do_send(), timeout=self._rpc_timeout)
+                        await self._warm_dialogs_once(client, session_path)
+                        msg = await asyncio.wait_for(_do_send(), timeout=send_timeout)
                     else:
                         raise
             except GatewayError:
@@ -3782,6 +3808,7 @@ class TelethonGateway(TelegramGateway):
         reply_to=None,
         duration: int | None = None,
         schedule_date=None,
+        filename: str | None = None,
     ) -> dict:
         clean_path = str(file_path or "").strip()
         if not clean_path:
@@ -3789,39 +3816,57 @@ class TelethonGateway(TelegramGateway):
         body = (caption or "").strip()
         parsed_schedule = _parse_schedule_date(schedule_date)
         schedule_label = _format_schedule_date_label(parsed_schedule)
+        upload_timeout = self._media_upload_timeout_for(clean_path)
+        clean_fname = Path(str(filename or "").replace("\\", "/")).name if filename else ""
         async with self._session_lock(session_path):
             client, owned = await self._open(session_path)
             try:
                 target = self._normalize_peer_target(peer_id)
+                try:
+                    sf_params = inspect.signature(client.send_file).parameters
+                    sf_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sf_params.values()
+                    )
+                except Exception:
+                    sf_params = {}
+                    sf_var_kw = False
+
                 kwargs: dict = {
                     "caption": body or None,
                     "voice_note": media_type == "voice",
                     "video_note": media_type == "video_note",
                 }
+                if media_type == "video" and ("supports_streaming" in sf_params or sf_var_kw):
+                    kwargs["supports_streaming"] = True
+                elif media_type == "document" and ("force_document" in sf_params or sf_var_kw):
+                    kwargs["force_document"] = True
                 if reply_to:
                     kwargs["reply_to"] = int(reply_to)
                 if parsed_schedule is not None:
                     kwargs["schedule"] = parsed_schedule
 
+                if clean_fname and media_type in ("document", "video", "audio"):
+                    if "attributes" in sf_params or sf_var_kw:
+                        try:
+                            from telethon.tl.types import DocumentAttributeFilename
+
+                            kwargs["attributes"] = [DocumentAttributeFilename(clean_fname)]
+                        except Exception:
+                            pass
+
                 async def _do_send_media():
                     return await client.send_file(target, clean_path, **kwargs)
 
                 try:
-                    msg = await asyncio.wait_for(_do_send_media(), timeout=self._rpc_timeout)
+                    msg = await asyncio.wait_for(_do_send_media(), timeout=upload_timeout)
                 except Exception as first_exc:
                     if (
                         isinstance(target, int)
                         and "could not find the input entity" in str(first_exc).casefold()
                         and session_path not in self._warmed_dialogs
                     ):
-                        try:
-                            await asyncio.wait_for(
-                                client.get_dialogs(limit=150), timeout=self._rpc_timeout
-                            )
-                            self._warmed_dialogs.add(session_path)
-                        except Exception:
-                            pass
-                        msg = await asyncio.wait_for(_do_send_media(), timeout=self._rpc_timeout)
+                        await self._warm_dialogs_once(client, session_path)
+                        msg = await asyncio.wait_for(_do_send_media(), timeout=upload_timeout)
                     else:
                         raise
             except GatewayError:
