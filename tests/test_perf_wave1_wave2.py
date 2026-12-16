@@ -985,4 +985,136 @@ def test_wave32_build_enrich_cache_works_without_campaign_recipients_read_at_col
     assert len(rows) == 1 and rows[0]["username"] == "nr_user"
 
 
+def test_wave33_async_index_request_state_user_and_chunked_backup(tmp_path, monkeypatch):
+    import asyncio
+    import inspect
+    import threading
+    from unittest.mock import MagicMock
+
+    import app.crm_auth as crm_auth
+    import app.outreach as outreach_mod
+    from app.cloud_persistence import backup_to_cloud
+    from app.db import init_db
+    from app.main import create_app
+
+    assert crm_auth._TOKEN_USER_CACHE_TTL >= 60.0
+
+    monkeypatch.setenv("CRM_REQUIRE_AUTH", "1")
+    monkeypatch.setenv("MCP_API_KEY", "test-mcp-w33")
+    monkeypatch.setenv("CRM_ADMIN_PASSWORD", "SecretPass123!")
+    monkeypatch.setenv("CRM_VLAD_PASSWORD", "VladPass123!")
+    monkeypatch.setenv("CRM_OPERATOR_PASSWORD", "OpPass123!")
+    crm_auth.invalidate_auth_token_cache()
+
+    db_file = tmp_path / "w33.db"
+    conn = connect(db_file)
+    init_db(conn)
+    now = "2026-06-01T10:00:00"
+    conn.execute(
+        """
+        INSERT INTO accounts (phone, session_path, proxy_url, status, created_at, updated_at, provider)
+        VALUES ('+79001230001', 'data/sessions/w33.session', 'http://secret:pass@1.2.3.4:8080', 'connected', ?, ?, 'telegram')
+        """,
+        (now, now),
+    )
+    conn.commit()
+
+    app = create_app(conn=conn)
+    index_routes = [r for r in app.routes if getattr(r, "path", None) == "/"]
+    assert index_routes and inspect.iscoroutinefunction(index_routes[0].endpoint)
+
+    from fastapi.testclient import TestClient
+
+    with TestClient(app, follow_redirects=False) as client:
+        resp_login = client.post(
+            "/api/auth/login", json={"username": "tim", "password": "SecretPass123!"}
+        )
+        assert resp_login.status_code == 200
+        assert client.get("/").status_code == 200
+
+        # Prime auth cache, then assert /api/accounts uses request.state.crm_user without DB lookup
+        assert client.get("/api/accounts").status_code == 200
+        monkeypatch.setattr(
+            crm_auth,
+            "resolve_request_crm_user",
+            MagicMock(side_effect=AssertionError("unexpected DB auth resolution")),
+        )
+        resp_accs = client.get("/api/accounts")
+        assert resp_accs.status_code == 200
+        accs = resp_accs.json()
+        assert accs and "secret:pass@" in str(accs[0].get("proxy_url") or "")
+
+    # Verify chunked backup_to_cloud invocation and clean DB copy
+    import types
+
+    uploaded_payloads: list[dict] = []
+
+    class _FakeHttpxClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def put(self, url, **kwargs):
+            uploaded_payloads.append({"url": url, **kwargs})
+            return types.SimpleNamespace(status_code=200, text="ok")
+
+    import app.cloud_persistence as cp_mod
+
+    monkeypatch.setattr(
+        cp_mod,
+        "_resolve_r2_config",
+        lambda _c=None: {
+            "account_id": "acc",
+            "access_key": "ak",
+            "secret_key": "sk",
+            "bucket": "test-bucket",
+        },
+    )
+    monkeypatch.setattr(cp_mod.httpx, "Client", _FakeHttpxClient)
+    backup_calls: list[dict] = []
+
+    class _SrcProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def backup(self, target, **kwargs):
+            backup_calls.append(dict(kwargs))
+            return self._inner.backup(target, **kwargs)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    monkeypatch.setattr(
+        cp_mod,
+        "locked_raw_connection",
+        lambda c: __import__("contextlib").nullcontext(_SrcProxy(c)),
+    )
+    b_res = backup_to_cloud(conn=conn, db_path=db_file)
+    assert b_res.get("ok") is True
+    assert uploaded_payloads
+    assert backup_calls and backup_calls[0].get("pages") == 100
+    assert backup_calls[0].get("sleep") == 0.01
+
+    # Verify run_autopilot_tick executes preflight/status off the event-loop thread
+    preflight_threads: list[int] = []
+    orig_heal = outreach_mod.heal_transient_failed_recipients
+
+    def _spy_heal(c, *a, **kw):
+        preflight_threads.append(threading.get_ident())
+        return orig_heal(c, *a, **kw)
+
+    monkeypatch.setattr(outreach_mod, "heal_transient_failed_recipients", _spy_heal)
+    main_tid = threading.get_ident()
+    tick_res = asyncio.run(outreach_mod.run_autopilot_tick(conn, force=True))
+    assert tick_res.get("ok") is True
+    assert preflight_threads and all(tid != main_tid for tid in preflight_threads)
+    conn.close()
+
+
+
 

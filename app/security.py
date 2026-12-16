@@ -607,6 +607,8 @@ def register_security_middleware(app: FastAPI) -> None:
                     user = _resolve_cached_user_fast(request)
                     if user is None:
                         user = await asyncio.to_thread(_resolve_request_user, request)
+                    if user is not None:
+                        request.state.crm_user = user
                 if user is None and not api_mcp_ok:
                     if is_rate_checked_api:
                         allowed, retry_after = _check_api_rate_limit(

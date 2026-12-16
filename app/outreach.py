@@ -33,6 +33,7 @@ from app.accounts import (
 )
 from app.db import (
     DEFAULT_DB,
+    ThreadSafeConnection,
     as_dict,
     clean_tg_username,
     clean_tg_username_lookup,
@@ -43,6 +44,20 @@ from app.db import (
     utc_now,
     utc_today,
 )
+
+
+async def _run_db_off_loop(conn, fn, *args, use_lock: bool = True, **kwargs):
+    """Run synchronous DB work in a worker thread when using ThreadSafeConnection."""
+
+    def _runner():
+        if use_lock:
+            with locked_conn(conn):
+                return fn(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    if isinstance(conn, ThreadSafeConnection):
+        return await asyncio.to_thread(_runner)
+    return _runner()
 
 logger = logging.getLogger(__name__)
 PREWARM_STORIES_TIMEOUT_SEC: float = 8.0
@@ -7290,15 +7305,19 @@ async def run_campaign_batch(
             strict=True,
         )
     async with get_db_outreach_lock(conn):
-        heal_transient_failed_recipients(conn, int(campaign_id))
-        heal_orphaned_followups_from_dead_accounts(conn, int(campaign_id))
-        camp = get_campaign(conn, campaign_id)
-        pool_violations = find_vacancy_account_pool_violations(conn, int(campaign_id), camp=camp)
-        if pool_violations:
-            raise ValueError("; ".join(v["message"] for v in pool_violations))
-        account_ids = camp.get("account_ids") or []
-        if not account_ids:
-            raise ValueError("Выберите хотя бы один подключённый аккаунт для рассылки")
+        def _prepare_batch():
+            heal_transient_failed_recipients(conn, int(campaign_id))
+            heal_orphaned_followups_from_dead_accounts(conn, int(campaign_id))
+            camp_local = get_campaign(conn, campaign_id)
+            pool_violations = find_vacancy_account_pool_violations(conn, int(campaign_id), camp=camp_local)
+            if pool_violations:
+                raise ValueError("; ".join(v["message"] for v in pool_violations))
+            account_ids_local = camp_local.get("account_ids") or []
+            if not account_ids_local:
+                raise ValueError("Выберите хотя бы один подключённый аккаунт для рассылки")
+            return camp_local, account_ids_local
+
+        camp, account_ids = await _run_db_off_loop(conn, _prepare_batch)
 
         eff_now_dt = now_dt if isinstance(now_dt, datetime) else _parse_iso_dt(utc_now())
         if eff_now_dt is None:
@@ -10097,7 +10116,7 @@ async def run_autopilot_tick(
             else utc_now()
         )
     )
-    with locked_conn(conn):
+    def _start_tick() -> tuple[bool, bool, dict | None]:
         if hasattr(conn, "transaction"):
             with conn.transaction():
                 _set_kv(conn, "outreach_autopilot_last_tick", tick_iso)
@@ -10113,41 +10132,55 @@ async def run_autopilot_tick(
                         pass
                 raise
 
-    sched = get_outreach_schedule(conn, now_dt=effective_now)
-    enabled = bool(sched["autopilot_enabled"])
-    within_window = bool(sched["within_window"])
+        sched = get_outreach_schedule(conn, now_dt=effective_now)
+        enabled_local = bool(sched["autopilot_enabled"])
+        within_local = bool(sched["within_window"])
 
-    if not enabled and not force:
-        return {
-            "ok": True,
-            "ran": False,
-            "enabled": False,
-            "within_schedule": within_window,
-            "reason": "autopilot_disabled",
-            "campaigns_checked": 0,
-            "sent": 0,
-            "results": [],
-            "campaigns": [],
-            "status": get_autopilot_status(conn, now_dt=effective_now),
-        }
+        if not enabled_local and not force:
+            return (
+                False,
+                within_local,
+                {
+                    "ok": True,
+                    "ran": False,
+                    "enabled": False,
+                    "within_schedule": within_local,
+                    "reason": "autopilot_disabled",
+                    "campaigns_checked": 0,
+                    "sent": 0,
+                    "results": [],
+                    "campaigns": [],
+                    "status": get_autopilot_status(conn, now_dt=effective_now),
+                },
+            )
 
-    if not within_window and not force:
-        return {
-            "ok": True,
-            "ran": False,
-            "enabled": enabled,
-            "within_schedule": False,
-            "reason": "outside_schedule",
-            "campaigns_checked": 0,
-            "sent": 0,
-            "results": [],
-            "campaigns": [],
-            "status": get_autopilot_status(conn, now_dt=effective_now),
-        }
+        if not within_local and not force:
+            return (
+                enabled_local,
+                False,
+                {
+                    "ok": True,
+                    "ran": False,
+                    "enabled": enabled_local,
+                    "within_schedule": False,
+                    "reason": "outside_schedule",
+                    "campaigns_checked": 0,
+                    "sent": 0,
+                    "results": [],
+                    "campaigns": [],
+                    "status": get_autopilot_status(conn, now_dt=effective_now),
+                },
+            )
+
+        return enabled_local, within_local, None
+
+    enabled, within_window, early_res = await _run_db_off_loop(conn, _start_tick)
+    if early_res is not None:
+        return early_res
 
     from app.hygiene import heal_crm_hygiene
 
-    with locked_conn(conn):
+    def _preflight_tick() -> tuple[list[int], list, list[dict[str, Any]]]:
         heal_crm_hygiene(conn)
         heal_transient_failed_recipients(conn)
         heal_orphaned_followups_from_dead_accounts(conn)
@@ -10172,12 +10205,23 @@ async def run_autopilot_tick(
             ):
                 continue
             _guard_failover_dead_account_pending(conn, d_aid, now_iso=tick_iso)
-        unread_drop_cooled_ids = _maybe_run_unread_drop_cooldown(conn, now_dt=effective_now)
-        a2a_warmup_pairs = _maybe_plan_a2a_warmup_tick(conn, now_dt=effective_now)
+        unread_cooled = _maybe_run_unread_drop_cooldown(conn, now_dt=effective_now)
+        a2a_pairs = _maybe_plan_a2a_warmup_tick(conn, now_dt=effective_now)
         promote_due_secondary_contacts(conn, now=tick_iso)
-        running_rows = conn.execute(
+        raw_running = conn.execute(
             "SELECT id, name FROM campaigns WHERE status = 'running' ORDER BY id"
         ).fetchall()
+        running_list = [
+            as_dict(r)
+            if isinstance(r, sqlite3.Row)
+            else (dict(r) if isinstance(r, Mapping) else {"id": r[0], "name": r[1]})
+            for r in raw_running
+        ]
+        return unread_cooled, a2a_pairs, running_list
+
+    unread_drop_cooled_ids, a2a_warmup_pairs, running_rows = await _run_db_off_loop(
+        conn, _preflight_tick
+    )
 
     await _maybe_auto_heal_expired_spambot_accounts(
         conn, gateway, now_dt=effective_now
@@ -10244,7 +10288,19 @@ async def run_autopilot_tick(
                 }
             )
 
-    slo_watchdog = check_outreach_slo_watchdog(conn, now_dt=effective_now)
+    slo_watchdog = await _run_db_off_loop(
+        conn,
+        check_outreach_slo_watchdog,
+        conn,
+        now_dt=effective_now,
+        use_lock=False,
+    )
+    status_snapshot = await _run_db_off_loop(
+        conn,
+        get_autopilot_status,
+        conn,
+        now_dt=effective_now,
+    )
     return {
         "ok": True,
         "ran": True,
@@ -10258,7 +10314,7 @@ async def run_autopilot_tick(
         "unread_drop_cooled_ids": unread_drop_cooled_ids,
         "a2a_warmup_pairs": a2a_warmup_pairs,
         "slo_watchdog": slo_watchdog,
-        "status": get_autopilot_status(conn, now_dt=effective_now),
+        "status": status_snapshot,
     }
 
 

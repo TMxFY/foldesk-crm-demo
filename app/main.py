@@ -3463,9 +3463,14 @@ async def autopilot_loop(app: FastAPI, interval_seconds: float = 30.0) -> None:
                 slo_watchdog_fn = getattr(_outreach_mod, "check_outreach_slo_watchdog", None)
                 if callable(slo_watchdog_fn):
                     try:
-                        maybe_wd = slo_watchdog_fn(app.state.conn)
-                        if inspect.isawaitable(maybe_wd):
-                            await maybe_wd
+                        if isinstance(
+                            app.state.conn, ThreadSafeConnection
+                        ) and not inspect.iscoroutinefunction(slo_watchdog_fn):
+                            await asyncio.to_thread(slo_watchdog_fn, app.state.conn)
+                        else:
+                            maybe_wd = slo_watchdog_fn(app.state.conn)
+                            if inspect.isawaitable(maybe_wd):
+                                await maybe_wd
                     except Exception:
                         _runtime_logger.exception("check_outreach_slo_watchdog failed")
             if tick_counter % 2 == 0 and not is_ephemeral_runtime():
@@ -4101,7 +4106,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         )
 
     @app.get("/", response_class=HTMLResponse)
-    def index(request: Request):
+    async def index(request: Request):
         default_view_mode = os.getenv("CRM_VIEW_MODE") or "sheet"
         return templates.TemplateResponse(
             request,
@@ -4117,10 +4122,14 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         if not (is_auth_enforced() and not has_valid_mcp_api_key(request)):
             return payload
         from app.accounts import mask_proxy_url
-        from app.crm_auth import resolve_request_crm_user
+        from app.crm_auth import resolve_cached_request_user, resolve_request_crm_user
 
-        with locked_conn(request.app.state.conn):
-            caller = resolve_request_crm_user(request.app.state.conn, request)
+        caller = getattr(request.state, "crm_user", None)
+        if caller is None:
+            caller = resolve_cached_request_user(request.app.state.conn, request)
+        if caller is None:
+            with locked_conn(request.app.state.conn):
+                caller = resolve_request_crm_user(request.app.state.conn, request)
         if caller is not None and caller.get("role") == "admin":
             return payload
 

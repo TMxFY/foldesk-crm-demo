@@ -43,7 +43,7 @@ _REVOKED_TOKENS: set[str] = set()
 _VERIFIED_SAFE_HASHES: set[tuple[int, str]] = set()
 _TOKEN_USER_CACHE_LOCK = threading.Lock()
 _TOKEN_USER_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-_TOKEN_USER_CACHE_TTL = 15.0
+_TOKEN_USER_CACHE_TTL = 60.0
 _TOKEN_USER_CACHE_MAX = 256
 
 
