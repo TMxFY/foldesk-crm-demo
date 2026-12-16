@@ -2506,6 +2506,7 @@ def _default_steps_for_profile(
     if profile in ("softugc_v3", "softugc_v3_ru"):
         try:
             from leadgen.softugc_v3_copy import (
+                _clean_brand_for_copy,
                 _infer_buyer_type,
                 build_v3_fallback_step1,
                 build_v3_step2,
@@ -2513,6 +2514,7 @@ def _default_steps_for_profile(
             )
         except ImportError:
             from softugc_v3_copy import (  # type: ignore[no-redef]
+                _clean_brand_for_copy,
                 _infer_buyer_type,
                 build_v3_fallback_step1,
                 build_v3_step2,
@@ -2525,9 +2527,10 @@ def _default_steps_for_profile(
         if first_name and not lead_ctx.get("name"):
             lead_ctx["name"] = first_name
         buyer_t = str(lead.get("buyer_type") or "").strip().lower() or _infer_buyer_type(lead_ctx)
+        v3_brand = _clean_brand_for_copy(lead_ctx) or brand
         s1 = build_v3_fallback_step1(lead_ctx, lang=v3_lang)
-        s2 = build_v3_step2(v3_lang, brand=brand, buyer_type=buyer_t)
-        s3 = build_v3_step3(v3_lang, brand=brand, buyer_type=buyer_t)
+        s2 = build_v3_step2(v3_lang, brand=v3_brand, buyer_type=buyer_t)
+        s3 = build_v3_step3(v3_lang, brand=v3_brand, buyer_type=buyer_t)
         return s1, s2, s3
     if profile == "gcc_mena_ar":
         return _build_gcc_mena_steps(lang="ar", brand=brand, first_name=first_name, lead=lead)
