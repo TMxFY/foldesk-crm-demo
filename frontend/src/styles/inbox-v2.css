@@ -4548,9 +4548,10 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
 
 /* ==================== MOBILE MASTER-DETAIL (<= 900px) ==================== */
 @media (max-width: 900px) {
-  .workspace[data-view-mode="sheet"] #inbox-v2-host[data-inbox-v2="mounted"] {
-    height: calc(100dvh - 56px);
-    min-height: 440px;
+  .workspace[data-view-mode="sheet"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]),
+  .sheet-view[data-active-sheet="inbox"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]) {
+    height: calc(100dvh - 64px);
+    min-height: 360px;
   }
   #inbox-v2-host .inbox-v2-shell {
     grid-template-columns: minmax(0, 1fr);
@@ -4561,6 +4562,12 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
   #inbox-v2-host .inbox-v2-shell[data-mobile-pane="list"] > #s05 {
     display: none !important;
   }
+  #inbox-v2-host .inbox-v2-center-head {
+    padding: 6px 12px;
+    min-height: 36px;
+    border-bottom: 1px solid var(--hairline);
+    flex-shrink: 0;
+  }
   #inbox-v2-host #inbox-shortcuts-btn {
     display: none;
   }
@@ -4569,7 +4576,87 @@ html[data-theme="light"] .ai-intent-pill.intent-hot {
   }
   .composer-wrap,
   #inbox-v2-host .composer-wrap {
-    padding: 0 12px 12px;
+    padding: 0 12px 10px;
+  }
+  #inbox-v2-host .composer-pill {
+    flex-wrap: wrap;
+    align-items: center;
+    border-radius: 18px;
+    padding: 8px 10px;
+    gap: 4px 5px;
+  }
+  #inbox-v2-host .composer-pill .note-mode-tag {
+    order: -2;
+  }
+  #inbox-v2-host .composer-textarea,
+  #inbox-v2-host #reply-text,
+  #s05 #inbox-v2-host #reply-text.composer-textarea {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    min-height: 44px;
+    max-height: 148px;
+    padding: 4px 2px 6px;
+    font-size: 16px;
+    line-height: 1.4;
+  }
+  #inbox-v2-host .composer-pill .comp-btn {
+    width: 32px;
+    height: 32px;
+  }
+  #inbox-v2-host .composer-pill > #reply-send-snooze-btn.send-snooze-btn {
+    margin-left: auto;
+    height: 32px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  #inbox-v2-host .composer-pill > #reply-submit-btn.send-btn {
+    width: 36px;
+    height: 36px;
+    margin-left: auto;
+  }
+  #inbox-v2-host .composer-pill > #reply-send-snooze-btn + #reply-submit-btn.send-btn {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace[data-view-mode="sheet"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]),
+  .sheet-view[data-active-sheet="inbox"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]) {
+    height: calc(100dvh - 110px - env(safe-area-inset-bottom, 0px));
+    min-height: 360px;
+  }
+  #inbox-v2-host #thread-head,
+  .thread-header {
+    height: auto;
+    min-height: 0;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 6px;
+  }
+  #inbox-v2-host #thread-head .thread-peer,
+  #inbox-v2-host .thread-title-group {
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+  }
+  #inbox-v2-host #thread-head .thread-actions,
+  #inbox-v2-host .thread-head-actions {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  #inbox-v2-host .ai-copilot-bar {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 5px;
+    padding: 0 2px;
+  }
+  #inbox-v2-host .ai-copilot-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 }
 

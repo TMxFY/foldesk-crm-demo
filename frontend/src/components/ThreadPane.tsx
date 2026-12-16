@@ -664,10 +664,14 @@ export function ThreadPane({
       window.requestAnimationFrame(() => {
         const area = textareaRef.current;
         if (area) {
-          area.focus();
+          area.focus({ preventScroll: true });
           area.style.height = "auto";
-          area.style.height = `${Math.min(112, Math.max(20, area.scrollHeight))}px`;
+          const maxH = window.innerWidth <= 900 ? 148 : 112;
+          area.style.height = `${Math.min(maxH, Math.max(24, area.scrollHeight))}px`;
           area.setSelectionRange(draftText.length, draftText.length);
+          if (window.innerWidth <= 900) {
+            window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+          }
         }
       });
     },
@@ -899,7 +903,8 @@ export function ThreadPane({
     }
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
-      textareaRef.current.style.height = `${Math.min(112, Math.max(20, textareaRef.current.scrollHeight))}px`;
+      const maxH = window.innerWidth <= 900 ? 148 : 112;
+      textareaRef.current.style.height = `${Math.min(maxH, Math.max(20, textareaRef.current.scrollHeight))}px`;
     }
     if (selectedDialog?.id && !noteMode && val.trim()) {
       window.clearTimeout(typingTimerRef.current);
