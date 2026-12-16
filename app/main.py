@@ -152,12 +152,19 @@ from app.properties import (
     list_property_defs,
     set_lead_property,
 )
-from app.bot_login import apply_bot_update, handle_bot_reply_to_lead, operator_status, poll_bot_login
+from app.bot_login import (
+    apply_bot_update,
+    handle_bot_reply_to_lead,
+    handle_send_draft_callback,
+    operator_status,
+    poll_bot_login,
+)
 from app.digest import (
     _norm_ts,
     apply_digest_callback,
     callback_data_from_update,
     forward_urgent_notification_to_bot,
+    get_bot_reply_draft,
     is_ineligible_reply_notify_peer,
     send_morning_digest,
     send_sla_breach_alerts,
@@ -5595,12 +5602,38 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         data = _call(callback_data_from_update, update)
         cb_q = update.get("callback_query") if isinstance(update, dict) else None
         chat_id = None
+        cb_id = None
         if isinstance(cb_q, dict):
+            if cb_q.get("id") is not None:
+                cb_id = str(cb_q["id"])
             msg = cb_q.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("chat"), dict) and msg["chat"].get("id") is not None:
                 chat_id = str(msg["chat"]["id"])
             elif isinstance(cb_q.get("from"), dict) and cb_q["from"].get("id") is not None:
                 chat_id = str(cb_q["from"]["id"])
+        if data.startswith("send_draft:"):
+            _, _, raw_draft_id = data.partition(":")
+            try:
+                draft_id_int = int(raw_draft_id.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Некорректный draft_id") from exc
+            opener = getattr(request.app.state, "digest_opener", None) or getattr(request.app.state, "bot_opener", None)
+            gateway = getattr(request.app.state, "gateway", None)
+            if gateway is None:
+                with locked_conn(request.app.state.conn):
+                    tg_id, tg_hash = _resolve_tg_creds(request.app.state.conn)
+                if tg_id and tg_hash:
+                    gateway = _resolve_app_gateway(request.app, "telegram")
+            return await _call_async(
+                handle_send_draft_callback,
+                request.app.state.conn,
+                draft_id_int,
+                chat_id=chat_id,
+                callback_query_id=cb_id,
+                gateway=gateway,
+                wa_gateway=_resolve_app_gateway(request.app, "whatsapp"),
+                opener=opener,
+            )
         return _call(apply_digest_callback, request.app.state.conn, data, chat_id=chat_id)
 
     @app.get("/api/operator")
@@ -6625,6 +6658,14 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 "app.ai_inbox", "generate_grounded_reply_draft"
             )
         return _call(draft_fn, conn, int(dialog_id), mode=mode)
+
+    @app.get("/api/bot-drafts/{draft_id}")
+    def bot_draft_get(draft_id: int, request: Request):
+        with locked_conn(request.app.state.conn):
+            row = get_bot_reply_draft(request.app.state.conn, int(draft_id))
+        if row is None:
+            raise HTTPException(status_code=404, detail="Черновик не найден")
+        return row
 
     @app.post("/api/dialogs/{dialog_id}/send-snooze")
     async def dialog_send_snooze(dialog_id: int, body: SendSnoozeIn, request: Request):

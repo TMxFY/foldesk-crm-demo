@@ -592,6 +592,7 @@ export interface CrmBridge {
 
 export interface InboxV2Bridge {
   selectDialogById: (dialogId: number) => Promise<void>;
+  prefillDraftForDialog?: (dialogId: number, text: string) => Promise<void>;
   openLeadDialog: (leadOrId: number | LeadItem) => Promise<void>;
   refresh: (opts?: { accountId?: string | number }) => Promise<void>;
   setAccounts: (accounts: AccountItem[]) => void;
@@ -620,6 +621,7 @@ declare global {
     __INBOX_V2_ACTIVE__?: boolean;
     __INBOX_V2_BRIDGE__?: InboxV2Bridge;
     __CRM_BRIDGE__?: CrmBridge;
+    __PENDING_DEEP_LINK_DRAFT__?: { dialogId: number; text: string } | null;
     __lastCopiedSnippet?: string;
   }
 }

@@ -1175,6 +1175,26 @@ def stop_outreach_on_reply(
                     now=now,
                 )
 
+        from app.outreach import global_stop_all_channels_for_lead
+
+        for lid in sorted(matched_lead_ids):
+            if is_closed_lead_status(
+                prev_lead_statuses.get(lid),
+                prev_lead_airtable_statuses.get(lid),
+                won_only=True,
+            ):
+                continue
+            try:
+                gs_res = global_stop_all_channels_for_lead(
+                    conn,
+                    lid,
+                    reason="tg_reply",
+                    source_channel="telegram",
+                )
+                stopped_count += int(gs_res.get("stopped_recipients") or 0)
+            except Exception:
+                pass
+
     has_won_lead = any(
         is_closed_lead_status(
             prev_lead_statuses.get(lid), prev_lead_airtable_statuses.get(lid), won_only=True

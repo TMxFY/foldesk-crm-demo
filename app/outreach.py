@@ -34,6 +34,7 @@ from app.accounts import (
 from app.db import (
     DEFAULT_DB,
     ThreadSafeConnection,
+    _ensure_column,
     as_dict,
     clean_tg_username,
     clean_tg_username_lookup,
@@ -6781,6 +6782,45 @@ def _check_recipient_global_stop_or_dnc(
     )
 
     if _table_exists_outreach(conn, "global_channel_stops"):
+        gcs_cols = _table_columns_set(conn, "global_channel_stops")
+        raw_domain = _normalize_stop_domain(
+            rec.get("company_domain") or extra_obj.get("company_domain"),
+            raw_email,
+            rec.get("website") or rec.get("url") or extra_obj.get("website"),
+        )
+        raw_linkedin = _normalize_stop_linkedin_url(
+            rec.get("linkedin_url")
+            or rec.get("manual_action_url")
+            or extra_obj.get("linkedin_url")
+            or rec.get("website")
+            or rec.get("url")
+        )
+        if lead_id is not None and (not raw_domain or not raw_linkedin) and _table_exists_outreach(conn, "leads"):
+            lcols_stop = _table_columns_set(conn, "leads")
+            sel_stop = ["email", "url"]
+            if "company_domain" in lcols_stop:
+                sel_stop.append("company_domain")
+            if "manual_action_url" in lcols_stop:
+                sel_stop.append("manual_action_url")
+            if "linkedin_url" in lcols_stop:
+                sel_stop.append("linkedin_url")
+            lstop_row = conn.execute(
+                f"SELECT {', '.join(sel_stop)} FROM leads WHERE id = ? LIMIT 1",
+                (lead_id,),
+            ).fetchone()
+            if lstop_row is not None:
+                lstop = as_dict(lstop_row)
+                if not raw_domain:
+                    raw_domain = _normalize_stop_domain(
+                        lstop.get("company_domain"),
+                        lstop.get("email"),
+                        lstop.get("url"),
+                    )
+                if not raw_linkedin:
+                    raw_linkedin = _normalize_stop_linkedin_url(
+                        lstop.get("linkedin_url") or lstop.get("manual_action_url") or lstop.get("url")
+                    )
+
         clauses: list[str] = []
         params: list[Any] = []
         if lead_id is not None:
@@ -6800,6 +6840,12 @@ def _check_recipient_global_stop_or_dnc(
         if raw_x:
             clauses.append("lower(trim(COALESCE(x_handle, ''), '@')) = ?")
             params.append(raw_x)
+        if "company_domain" in gcs_cols and raw_domain:
+            clauses.append("lower(COALESCE(company_domain, '')) = ?")
+            params.append(raw_domain)
+        if "linkedin_url" in gcs_cols and raw_linkedin:
+            clauses.append("lower(COALESCE(linkedin_url, '')) = ?")
+            params.append(raw_linkedin)
         if clauses:
             srow = conn.execute(
                 f"SELECT source_channel, reason FROM global_channel_stops WHERE {' OR '.join(clauses)} ORDER BY id DESC LIMIT 1",
@@ -6991,6 +7037,17 @@ def promote_due_secondary_contacts(conn, *, now: str | None = None) -> int:
     # Build existing promoted company_domain / lead_id index from lead_events
     promoted_lead_ids: set[int] = set()
     promoted_domains: set[str] = set()
+    stopped_lead_ids: set[int] = set()
+    stopped_domains: set[str] = set()
+    if _table_exists_outreach(conn, "global_channel_stops"):
+        gcs_cols_sec = _table_columns_set(conn, "global_channel_stops")
+        dom_col_sec = "company_domain" if "company_domain" in gcs_cols_sec else "'' AS company_domain"
+        for gsr in conn.execute(f"SELECT lead_id, {dom_col_sec} FROM global_channel_stops").fetchall():
+            if gsr["lead_id"] is not None:
+                stopped_lead_ids.add(int(gsr["lead_id"]))
+            gs_dom = _normalize_stop_domain(gsr["company_domain"], None, None)
+            if gs_dom:
+                stopped_domains.add(gs_dom)
     try:
         has_domain_col = "company_domain" in lead_cols
         sel_domain = ", l.company_domain AS lead_domain, l.url AS lead_url" if has_domain_col else ", '' AS lead_domain, l.url AS lead_url"
@@ -7034,7 +7091,7 @@ def promote_due_secondary_contacts(conn, *, now: str | None = None) -> int:
     for lrow in whale_rows:
         lead = as_dict(lrow)
         primary_lid = int(lead["id"])
-        if primary_lid in promoted_lead_ids:
+        if primary_lid in promoted_lead_ids or primary_lid in stopped_lead_ids:
             continue
 
         cr_rows = conn.execute(
@@ -7088,10 +7145,14 @@ def promote_due_secondary_contacts(conn, *, now: str | None = None) -> int:
         if (eff_now_dt - last_sent_dt) < timedelta(days=fallback_days):
             continue
 
-        norm_domain = _normalize_company_domain_key(
+        norm_domain = _normalize_stop_domain(
+            lead.get("company_domain"),
+            lead.get("email"),
+            lead.get("url") or best_cr.get("website"),
+        ) or _normalize_company_domain_key(
             lead.get("company_domain") or lead.get("url") or best_cr.get("website")
         )
-        if norm_domain and norm_domain in promoted_domains:
+        if norm_domain and (norm_domain in promoted_domains or norm_domain in stopped_domains):
             continue
 
         sec_provider, sec_tg, sec_phone = _extract_valid_secondary_contact(
@@ -10955,6 +11016,85 @@ def preview_outreach_batch(
 
 
 _STOP_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+_GENERIC_EMAIL_DOMAINS: frozenset[str] = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "icloud.com",
+        "me.com",
+        "mail.ru",
+        "yandex.ru",
+        "ya.ru",
+        "bk.ru",
+        "inbox.ru",
+        "list.ru",
+        "proton.me",
+        "protonmail.com",
+        "aol.com",
+    }
+)
+_NON_COMPANY_STOP_HOSTS: frozenset[str] = frozenset(
+    {
+        "t.me",
+        "telegram.me",
+        "linkedin.com",
+        "x.com",
+        "twitter.com",
+        "instagram.com",
+        "youtube.com",
+        "youtu.be",
+        "facebook.com",
+        "tiktok.com",
+        "github.com",
+    }
+)
+_STOP_LINKEDIN_RE = re.compile(
+    r"(?:https?://)?(?:[A-Za-z0-9-]+\.)?linkedin\.com/(in|company)/([A-Za-z0-9_%\-]+)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_stop_domain(
+    raw_domain: Any = None,
+    raw_email: Any = None,
+    raw_url: Any = None,
+) -> str:
+    """Return normalized corporate domain (excluding free webmail & social hosts)."""
+    candidates: list[str] = []
+    if raw_domain:
+        candidates.append(str(raw_domain).strip())
+    norm_email = _normalize_stop_email(raw_email)
+    if norm_email and "@" in norm_email:
+        candidates.append(norm_email.split("@", 1)[1].strip())
+    if raw_url:
+        candidates.append(str(raw_url).strip())
+
+    for cand in candidates:
+        if "@" in cand and "://" not in cand:
+            cand = cand.rsplit("@", 1)[1].strip()
+        dom = _normalize_company_domain_key(cand)
+        if not dom or "." not in dom:
+            continue
+        if dom in _GENERIC_EMAIL_DOMAINS or dom in _NON_COMPANY_STOP_HOSTS:
+            continue
+        if any(dom.endswith(f".{host}") for host in _NON_COMPANY_STOP_HOSTS):
+            continue
+        return dom
+    return ""
+
+
+def _normalize_stop_linkedin_url(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = _STOP_LINKEDIN_RE.search(s)
+    if not m:
+        return ""
+    return f"linkedin.com/{m.group(1).lower()}/{m.group(2).rstrip('/').lower()}"
 
 
 def _ensure_global_channel_stops_table(conn: sqlite3.Connection) -> None:
@@ -10971,15 +11111,21 @@ def _ensure_global_channel_stops_table(conn: sqlite3.Connection) -> None:
             username TEXT,
             phone TEXT,
             x_handle TEXT,
+            company_domain TEXT,
+            linkedin_url TEXT,
             source_channel TEXT NOT NULL,
             reason TEXT NOT NULL,
             created_at TEXT NOT NULL
         )
         """
     )
+    _ensure_column(conn, "global_channel_stops", "company_domain", "TEXT")
+    _ensure_column(conn, "global_channel_stops", "linkedin_url", "TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_lead ON global_channel_stops(lead_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_email ON global_channel_stops(lower(email))")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_x ON global_channel_stops(lower(x_handle))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_domain ON global_channel_stops(lower(company_domain))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_global_stops_linkedin ON global_channel_stops(lower(linkedin_url))")
 
 
 def _normalize_stop_email(raw: Any) -> str:
@@ -11031,6 +11177,23 @@ def global_stop_all_channels_for_lead(
         else ""
     )
     lead_tg_uid = lead_row["telegram_user_id"] if lead_row is not None and "telegram_user_id" in lead_row.keys() else None
+    lead_domain = (
+        _normalize_stop_domain(
+            lead_row["company_domain"] if "company_domain" in lead_row.keys() else None,
+            lead_email,
+            lead_row["url"] if "url" in lead_row.keys() else None,
+        )
+        if lead_row is not None
+        else ""
+    )
+    lead_linkedin = ""
+    if lead_row is not None:
+        for col in ("linkedin_url", "manual_action_url", "url", "secondary_contact_json"):
+            if col in lead_row.keys() and lead_row[col]:
+                found_li = _normalize_stop_linkedin_url(lead_row[col])
+                if found_li:
+                    lead_linkedin = found_li
+                    break
     lead_x_handle = ""
     if lead_row is not None:
         for col in ("manual_action_url", "url", "secondary_contact_json"):
@@ -11039,6 +11202,56 @@ def global_stop_all_channels_for_lead(
                 if found_x:
                     lead_x_handle = found_x
                     break
+
+    sibling_lead_ids: set[int] = set()
+    if _table_exists_outreach(conn, "leads") and (lead_domain or lead_linkedin):
+        lcols_all = _table_columns_set(conn, "leads")
+        sel_cols = ["id", "email", "url"]
+        if "company_domain" in lcols_all:
+            sel_cols.append("company_domain")
+        if "manual_action_url" in lcols_all:
+            sel_cols.append("manual_action_url")
+        if "linkedin_url" in lcols_all:
+            sel_cols.append("linkedin_url")
+        sib_clauses: list[str] = []
+        sib_params: list[Any] = [lid]
+        if lead_domain:
+            if "company_domain" in lcols_all:
+                sib_clauses.append("lower(COALESCE(company_domain, '')) LIKE ?")
+                sib_params.append(f"%{lead_domain}%")
+            sib_clauses.append("lower(COALESCE(url, '')) LIKE ?")
+            sib_params.append(f"%{lead_domain}%")
+            sib_clauses.append("lower(COALESCE(email, '')) LIKE ?")
+            sib_params.append(f"%@{lead_domain}")
+        if lead_linkedin:
+            if "linkedin_url" in lcols_all:
+                sib_clauses.append("lower(COALESCE(linkedin_url, '')) LIKE ?")
+                sib_params.append(f"%{lead_linkedin}%")
+            if "manual_action_url" in lcols_all:
+                sib_clauses.append("lower(COALESCE(manual_action_url, '')) LIKE ?")
+                sib_params.append(f"%{lead_linkedin}%")
+            sib_clauses.append("lower(COALESCE(url, '')) LIKE ?")
+            sib_params.append(f"%{lead_linkedin}%")
+        if sib_clauses:
+            cand_rows = conn.execute(
+                f"SELECT {', '.join(sel_cols)} FROM leads WHERE id != ? AND ({' OR '.join(sib_clauses)})",
+                sib_params,
+            ).fetchall()
+            for crow in cand_rows:
+                cd = as_dict(crow)
+                matched_sib = False
+                if lead_domain:
+                    c_dom = _normalize_stop_domain(cd.get("company_domain"), cd.get("email"), cd.get("url"))
+                    if c_dom == lead_domain:
+                        matched_sib = True
+                if not matched_sib and lead_linkedin:
+                    c_li = _normalize_stop_linkedin_url(
+                        cd.get("linkedin_url") or cd.get("manual_action_url") or cd.get("url")
+                    )
+                    if c_li == lead_linkedin:
+                        matched_sib = True
+                if matched_sib:
+                    sibling_lead_ids.add(int(cd["id"]))
 
     reason_low = clean_reason.lower()
     is_reply = "reply" in reason_low or "replied" in reason_low
@@ -11053,6 +11266,10 @@ def global_stop_all_channels_for_lead(
     if _table_exists_outreach(conn, "campaign_recipients"):
         rec_clauses = ["cr.lead_id = ?"]
         rec_params: list[Any] = [lid]
+        if sibling_lead_ids:
+            ph_sib = ",".join("?" for _ in sibling_lead_ids)
+            rec_clauses.append(f"cr.lead_id IN ({ph_sib})")
+            rec_params.extend(sorted(sibling_lead_ids))
         if lead_tg_uid is not None:
             rec_clauses.append("cr.telegram_user_id = ?")
             rec_params.append(int(lead_tg_uid))
@@ -11067,10 +11284,14 @@ def global_stop_all_channels_for_lead(
             ph = ",".join("?" for _ in variants)
             rec_clauses.append(f"(cr.phone IS NOT NULL AND cr.phone IN ({ph}))")
             rec_params.extend(sorted(variants))
+        if lead_domain:
+            rec_clauses.append("(cr.website IS NOT NULL AND lower(cr.website) LIKE ?)")
+            rec_params.append(f"%{lead_domain}%")
 
         rows = conn.execute(
             f"""
-            SELECT cr.id, cr.campaign_id, cr.status,
+            SELECT cr.id, cr.lead_id, cr.campaign_id, cr.status, cr.website,
+                   cr.telegram_user_id, cr.username, cr.phone,
                    COALESCE(a.provider, 'telegram') AS provider
             FROM campaign_recipients cr
             LEFT JOIN accounts a ON a.id = COALESCE(cr.sent_account_id, cr.assigned_account_id)
@@ -11080,13 +11301,25 @@ def global_stop_all_channels_for_lead(
             rec_params,
         ).fetchall()
         for rr in rows:
+            rr_lid = int(rr["lead_id"]) if rr["lead_id"] is not None else None
+            is_primary_match = (
+                rr_lid == lid
+                or (lead_tg_uid is not None and rr["telegram_user_id"] is not None and int(rr["telegram_user_id"]) == int(lead_tg_uid))
+                or (lead_user and rr["username"] and clean_tg_username_lookup(rr["username"]) == lead_user)
+            )
+            if not is_primary_match and rr_lid not in sibling_lead_ids:
+                # Matched solely by website LIKE -> verify exact domain match
+                if not (lead_domain and _normalize_stop_domain(None, None, rr["website"]) == lead_domain):
+                    continue
+            row_status = target_rec_status if is_primary_match else "failed"
+            row_err = stop_error_text if is_primary_match else f"global_stop:{clean_channel}:{clean_reason}:company_domain"
             conn.execute(
                 """
                 UPDATE campaign_recipients
                 SET status = ?, error_text = COALESCE(?, error_text), updated_at = ?
                 WHERE id = ?
                 """,
-                (target_rec_status, stop_error_text, now, int(rr["id"])),
+                (row_status, row_err, now, int(rr["id"])),
             )
             stopped_recipients += 1
             if rr["campaign_id"] is not None:
@@ -11094,10 +11327,12 @@ def global_stop_all_channels_for_lead(
             stopped_channels.add(str(rr["provider"] or "telegram").strip().lower())
 
     stopped_email_rows = 0
+    all_stop_lead_ids = sorted({lid, *sibling_lead_ids})
     if _table_exists_outreach(conn, "warmbly_dispatches"):
         warmbly_status = "replied" if is_reply else "unsubscribed" if is_unsub else "stopped"
-        w_clauses = ["lead_id = ?"]
-        w_params: list[Any] = [lid]
+        ph_all = ",".join("?" for _ in all_stop_lead_ids)
+        w_clauses = [f"lead_id IN ({ph_all})"]
+        w_params: list[Any] = list(all_stop_lead_ids)
         if lead_email:
             w_clauses.append("lower(email) = ?")
             w_params.append(lead_email)
@@ -11115,8 +11350,9 @@ def global_stop_all_channels_for_lead(
 
     stopped_x_rows = 0
     if _table_exists_outreach(conn, "x_dm_dispatches"):
-        x_clauses = ["lead_id = ?"]
-        x_params: list[Any] = [lid]
+        ph_all = ",".join("?" for _ in all_stop_lead_ids)
+        x_clauses = [f"lead_id IN ({ph_all})"]
+        x_params: list[Any] = list(all_stop_lead_ids)
         if lead_x_handle:
             x_clauses.append("lower(x_handle) = ?")
             x_params.append(lead_x_handle)
@@ -11134,35 +11370,52 @@ def global_stop_all_channels_for_lead(
 
     stopped_trojan_rows = 0
     if _table_exists_outreach(conn, "trojan_demo_queue"):
+        ph_all = ",".join("?" for _ in all_stop_lead_ids)
         cur_t = conn.execute(
-            """
+            f"""
             UPDATE trojan_demo_queue
             SET status = 'stopped', decision_note = ?, decided_at = ?, updated_at = ?
-            WHERE lead_id = ? AND status = 'pending'
+            WHERE lead_id IN ({ph_all}) AND status = 'pending'
             """,
-            (f"global_stop:{clean_channel}:{clean_reason}", now, now, lid),
+            (f"global_stop:{clean_channel}:{clean_reason}", now, now, *all_stop_lead_ids),
         )
         stopped_trojan_rows = int(cur_t.rowcount or 0)
         if stopped_trojan_rows > 0:
             stopped_channels.add("trojan_demo")
 
-    conn.execute(
-        """
-        INSERT INTO global_channel_stops (
-            lead_id, email, username, phone, x_handle, source_channel, reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            lid if lead_row is not None else None,
-            lead_email or None,
-            lead_user or None,
-            lead_phone or None,
-            lead_x_handle or None,
-            clean_channel,
-            clean_reason,
-            now,
-        ),
+    existing_gcs = (
+        conn.execute(
+            """
+            SELECT id FROM global_channel_stops
+            WHERE lead_id = ? AND lower(source_channel) = ? AND lower(reason) = ?
+            LIMIT 1
+            """,
+            (lid, clean_channel, clean_reason.lower()),
+        ).fetchone()
+        if lead_row is not None
+        else None
     )
+    if existing_gcs is None:
+        conn.execute(
+            """
+            INSERT INTO global_channel_stops (
+                lead_id, email, username, phone, x_handle, company_domain, linkedin_url,
+                source_channel, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                lid if lead_row is not None else None,
+                lead_email or None,
+                lead_user or None,
+                lead_phone or None,
+                lead_x_handle or None,
+                lead_domain or None,
+                lead_linkedin or None,
+                clean_channel,
+                clean_reason,
+                now,
+            ),
+        )
 
     if lead_row is not None:
         prev_status = str(lead_row["status"] or "").strip().lower()
@@ -11190,6 +11443,9 @@ def global_stop_all_channels_for_lead(
     event_meta: dict[str, Any] = {
         "source_channel": clean_channel,
         "reason": clean_reason,
+        "company_domain": lead_domain or None,
+        "linkedin_url": lead_linkedin or None,
+        "stopped_company_lead_ids": sorted(sibling_lead_ids),
         "stopped_recipients": stopped_recipients,
         "stopped_campaign_ids": sorted(stopped_campaign_ids),
         "stopped_email_rows": stopped_email_rows,
@@ -11217,6 +11473,9 @@ def global_stop_all_channels_for_lead(
         "lead_found": lead_row is not None,
         "reason": clean_reason,
         "source_channel": clean_channel,
+        "company_domain": lead_domain or None,
+        "linkedin_url": lead_linkedin or None,
+        "stopped_company_lead_ids": sorted(sibling_lead_ids),
         "stopped_recipients": stopped_recipients,
         "stopped_campaign_ids": sorted(stopped_campaign_ids),
         "stopped_email_rows": stopped_email_rows,

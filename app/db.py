@@ -754,6 +754,21 @@ def init_db(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (chat_id, bot_message_id)
         );
 
+        CREATE TABLE IF NOT EXISTS bot_reply_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dialog_id INTEGER NOT NULL,
+            lead_id INTEGER,
+            variant_index INTEGER NOT NULL,
+            mode TEXT NOT NULL,
+            draft_text TEXT NOT NULL,
+            why_short TEXT,
+            matched_qa_ids TEXT,
+            created_at TEXT NOT NULL,
+            used_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_bot_reply_drafts_dialog ON bot_reply_drafts(dialog_id, created_at);
+
         CREATE TABLE IF NOT EXISTS notes (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             lead_id INTEGER NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
@@ -1255,12 +1270,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "messages", "deleted_by", "TEXT")
     _ensure_column(conn, "messages", "is_pinned", "INTEGER DEFAULT 0")
     from app.digest import (
+        ensure_bot_reply_drafts_table,
         ensure_bot_reply_notifications_table,
         ensure_dialog_notify_columns,
     )
 
     ensure_dialog_notify_columns(conn)
     ensure_bot_reply_notifications_table(conn)
+    ensure_bot_reply_drafts_table(conn)
     _ensure_column(conn, "campaigns", "account_ids_json", "TEXT")
     _ensure_column(conn, "campaigns", "csv_headers_json", "TEXT")
     _ensure_column(conn, "campaigns", "leadgen_enabled", "INTEGER NOT NULL DEFAULT 0")

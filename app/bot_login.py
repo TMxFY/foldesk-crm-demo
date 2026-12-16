@@ -4,11 +4,14 @@ import re
 import urllib.error
 import urllib.request
 
-from app.db import as_dict, utc_now
+from app.db import as_dict, locked_conn, utc_now
 from app.digest import (
+    ANSWER_CALLBACK_URL,
     SEND_URL,
     _post as _digest_post,
+    ensure_bot_reply_drafts_table,
     ensure_bot_reply_notifications_table,
+    get_bot_reply_draft,
     is_ineligible_reply_notify_peer,
     resolve_colleague_bot_credentials,
 )
@@ -641,5 +644,129 @@ async def handle_bot_reply_to_lead(
         "ok": True,
         "replied": True,
         "dialog_id": int(dialog_id),
+        "message": sent_msg,
+    }
+
+
+def _answer_callback_safe(
+    token: str,
+    callback_query_id: str | None,
+    text: str,
+    opener=None,
+) -> None:
+    if not token or not callback_query_id:
+        return
+    try:
+        _digest_post(
+            ANSWER_CALLBACK_URL.format(token=token),
+            {"callback_query_id": str(callback_query_id), "text": str(text or "")[:180]},
+            opener,
+        )
+    except Exception:
+        pass
+
+
+async def handle_send_draft_callback(
+    conn,
+    draft_id: int,
+    *,
+    chat_id: str | None = None,
+    callback_query_id: str | None = None,
+    gateway=None,
+    wa_gateway=None,
+    opener=None,
+) -> dict:
+    did = int(draft_id)
+    with locked_conn(conn):
+        token, expected_chat = resolve_colleague_bot_credentials(conn, default_chat_id=False)
+        clean_expected = str(expected_chat or "").strip()
+        if clean_expected and chat_id and str(chat_id).strip() != clean_expected:
+            _answer_callback_safe(token, callback_query_id, "Нет доступа к чату", opener)
+            return {"ok": False, "sent": False, "error": "unauthorized_chat", "draft_id": did}
+
+        ensure_bot_reply_drafts_table(conn)
+        draft = get_bot_reply_draft(conn, did)
+        if draft is None:
+            _answer_callback_safe(token, callback_query_id, "Черновик не найден", opener)
+            return {"ok": False, "sent": False, "error": "not_found", "draft_id": did}
+
+        if draft.get("used_at"):
+            _answer_callback_safe(token, callback_query_id, "Уже отправлено", opener)
+            return {
+                "ok": True,
+                "sent": False,
+                "already_sent": True,
+                "draft_id": did,
+                "dialog_id": int(draft["dialog_id"]),
+            }
+
+        dialog_id = int(draft["dialog_id"])
+        variant_index = int(draft.get("variant_index") or 1)
+        draft_text = str(draft.get("draft_text") or "").strip()
+        if not draft_text:
+            _answer_callback_safe(token, callback_query_id, "Пустой черновик", opener)
+            return {"ok": False, "sent": False, "error": "empty_draft", "draft_id": did}
+
+        prov_row = conn.execute(
+            """
+            SELECT a.provider
+            FROM dialogs d
+            JOIN accounts a ON a.id = d.account_id
+            WHERE d.id = ?
+            """,
+            (dialog_id,),
+        ).fetchone()
+        dialog_provider = str((prov_row["provider"] if prov_row else None) or "telegram").strip().lower()
+
+    target_gateway = wa_gateway if dialog_provider == "whatsapp" else gateway
+    sent_msg = await send_reply(conn, dialog_id, draft_text, target_gateway)
+
+    used_ts = utc_now()
+    with locked_conn(conn):
+        conn.execute(
+            "UPDATE bot_reply_drafts SET used_at = ? WHERE id = ? AND used_at IS NULL",
+            (used_ts, did),
+        )
+        keys_to_clear = ["bot_active_reply_dialog_default"]
+        if chat_id:
+            keys_to_clear.append(f"bot_active_reply_dialog_{chat_id}")
+        for k in set(keys_to_clear):
+            conn.execute("DELETE FROM kv_settings WHERE key = ?", (k,))
+        conn.commit()
+
+        dlg_row = conn.execute(
+            "SELECT username, title, phone FROM dialogs WHERE id = ?",
+            (dialog_id,),
+        ).fetchone()
+        lead_label = f"#{dialog_id}"
+        if dlg_row is not None:
+            if dlg_row["username"]:
+                lead_label = f"@{str(dlg_row['username']).strip().lstrip('@')}"
+            elif dlg_row["title"]:
+                lead_label = str(dlg_row["title"]).strip()
+            elif dlg_row["phone"]:
+                lead_label = str(dlg_row["phone"]).strip()
+        send_token, cfg_chat_id = resolve_colleague_bot_credentials(conn)
+        target_chat = str(chat_id or cfg_chat_id or "").strip()
+
+    _answer_callback_safe(send_token or token, callback_query_id, f"Вариант {variant_index} отправлен", opener)
+    if (send_token or token) and target_chat:
+        try:
+            _digest_post(
+                SEND_URL.format(token=(send_token or token)),
+                {"chat_id": target_chat, "text": f"✅ Вариант {variant_index} отправлен для {lead_label}"},
+                opener,
+            )
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "sent": True,
+        "already_sent": False,
+        "draft_id": did,
+        "dialog_id": dialog_id,
+        "variant_index": variant_index,
+        "used_at": used_ts,
         "message": sent_msg,
     }

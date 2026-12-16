@@ -654,6 +654,56 @@ export function ThreadPane({
     }
   }, [editingMessage]);
 
+  const applyExternalDraftPrefill = useCallback(
+    (draftText: string) => {
+      if (!selectedDialog || !draftText.trim()) return;
+      setNoteMode(false);
+      setComposerText(draftText);
+      writeDraft(selectedDialog, draftText);
+      onDraftSaved();
+      window.requestAnimationFrame(() => {
+        const area = textareaRef.current;
+        if (area) {
+          area.focus();
+          area.style.height = "auto";
+          area.style.height = `${Math.min(112, Math.max(20, area.scrollHeight))}px`;
+          area.setSelectionRange(draftText.length, draftText.length);
+        }
+      });
+    },
+    [onDraftSaved, selectedDialog],
+  );
+
+  // Consume deep-link draft prefill when selectedDialog mounts or matches
+  useEffect(() => {
+    if (!selectedDialog) return;
+    const pending = window.__PENDING_DEEP_LINK_DRAFT__;
+    if (!pending || !pending.text) return;
+    const targetId = Number(pending.dialogId);
+    const matches =
+      Number(selectedDialog.id) === targetId ||
+      Boolean(selectedDialog.peer_dialogs?.some((p) => Number(p.dialog_id) === targetId));
+    if (!matches) return;
+    window.__PENDING_DEEP_LINK_DRAFT__ = null;
+    applyExternalDraftPrefill(pending.text);
+  }, [applyExternalDraftPrefill, selectedDialog]);
+
+  useEffect(() => {
+    const onPrefillEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ dialogId?: number; text?: string }>).detail;
+      if (!selectedDialog || !detail?.text) return;
+      const targetId = Number(detail.dialogId || 0);
+      const matches =
+        Number(selectedDialog.id) === targetId ||
+        Boolean(selectedDialog.peer_dialogs?.some((p) => Number(p.dialog_id) === targetId));
+      if (!matches) return;
+      window.__PENDING_DEEP_LINK_DRAFT__ = null;
+      applyExternalDraftPrefill(detail.text);
+    };
+    window.addEventListener("softugc:prefill-draft", onPrefillEvent);
+    return () => window.removeEventListener("softugc:prefill-draft", onPrefillEvent);
+  }, [applyExternalDraftPrefill, selectedDialog]);
+
   // Merge messages with local optimistic patches & send-snooze responses
   const effectiveMessages: ExtendedMessageItem[] = useMemo(() => {
     const base = (messages as ExtendedMessageItem[]).map((m) => {

@@ -1,0 +1,424 @@
+[
+  {
+    "id": "pricing_anchor",
+    "category": "Цена и пакеты",
+    "sources": ["MOZG AI", "Kinescope", "Putevka", "Virixlabs", "HealthAILens"],
+    "intent_tags": ["pricing_question"],
+    "trigger_keywords": [
+      "сколько стоит",
+      "прайс",
+      "расценк",
+      "стоимость",
+      "бюджет",
+      "тариф",
+      "пакет",
+      "условия",
+      "фикс",
+      "how much",
+      "pricing",
+      "price",
+      "package",
+      "cost",
+      "rates",
+      "quote"
+    ],
+    "links_to": ["book_call", "budget_downsell"],
+    "ru": {
+      "real_client_question": "Какая стоимость за фикс просмотров? Какие расценки и минимальный пакет?",
+      "winning_reply": "Ориентир по SoftUGC: $2-$3 CPM в зависимости от объёма и ГЕО. Для быстрого старта есть разовый тест 500K гарантированных органических просмотров за $1,500 ($3 CPM), основной рабочий масштаб 2M просмотров в месяц за $5,000 ($2.5 CPM). Чтобы подобрать формат под ваш продукт и показать релевантные кейсы, давайте созвонимся на 15 минут в чт или пт после 13:00 мск?",
+      "anti_example": "Условия зависят от задачи, сразу так не скажу. Назовите сначала ваш текущий CAC и CPC, чтобы мы посчитали.",
+      "why_logic": "Прямой ценовой якорь ($2-$3 CPM, тест $1,500 / масштаб $5,000) сразу квалифицирует бюджет и снимает ощущение закрытости. В живой базе уход от ответа о цене с требованием CAC/CPC слил диалоги с Kinescope, Putevka и Virixlabs, а прозрачный ответ в MOZG AI сразу довёл лида до передачи условий руководителю."
+    },
+    "en": {
+      "real_client_question": "Hey, may I know the package and pricing for guaranteed views?",
+      "winning_reply": "SoftUGC runs at $2-$3 CPM depending on monthly volume and target geo. For a fast validation we offer a one-time 500K guaranteed Tier-1 views pilot at $1,500 ($3 CPM), and our core Growth tier is 2M views/mo at $5,000 ($2.5 CPM). Easier to show real creatives and map your funnel live: Thu or Fri for a quick 15?",
+      "anti_example": "The exact package depends on your goals, so it is hard to say right off the bat. Share your current CAC and CPC numbers first.",
+      "why_logic": "Giving clear CPM and entry-pilot numbers earns trust and filters tire-kickers upfront, whereas deflecting into CAC spreadsheets stalls busy founders before they even book a call."
+    }
+  },
+  {
+    "id": "budget_downsell",
+    "category": "Возражение по бюджету",
+    "sources": ["Lotti", "Stepanenko", "voicemoat"],
+    "intent_tags": ["objection", "pricing_question"],
+    "trigger_keywords": [
+      "дорого",
+      "не по бюджету",
+      "меньше объем",
+      "небольш",
+      "маленьк",
+      "дешевле",
+      "пока нет $5",
+      "пока не готов на 5",
+      "lean budget",
+      "too expensive",
+      "out of budget",
+      "smaller budget",
+      "smaller package",
+      "cheaper"
+    ],
+    "links_to": ["book_call", "partner_later"],
+    "ru": {
+      "real_client_question": "Понял, но $5k за 2M просмотров пока не по бюджету. Можно начать с меньшего объёма?",
+      "winning_reply": "Понял вас, $5,000 на старте не всегда нужен. Именно для проверки конверсии у нас есть разовый пилот: 500K гарантированных органических просмотров за 30 дней за $1,500 ($3 CPM), с полным подбором форматов и отчётностью по UTM. Если такой вход комфортен, давайте на 15 минут разберём запуск в чт или пт?",
+      "anti_example": "Ок, можем сделать подешевле, сколько вы готовы платить?",
+      "why_logic": "Вместо демпинга или провала в торг даётся чёткий, ограниченный по сроку и объёму платный тест ($1,500 за 500K). Он сохраняет ценность основного тарифа $5,000 и конвертирует в ретейнер в 60-80% случаев, в отличие от бесплатных нарезок."
+    },
+    "en": {
+      "real_client_question": "Got it, $5K/mo is out of budget right now. I am working with a lean budget, any smaller way to start?",
+      "winning_reply": "Makes sense, no need to commit to the $5,000 Growth tier before seeing unit economics. We offer a scoped one-time pilot: 500K guaranteed Tier-1 views over 30 days for $1,500 ($3 CPM), full production and UTM tracking included. Open to walking through that on Thu or Fri for a quick 15?",
+      "anti_example": "Sure, we can figure out a custom discount. What is your maximum budget?",
+      "why_logic": "Anchoring on a fixed $1,500 paid pilot protects margin and moves budget-sensitive buyers out of limbo without discounting the core $5K retainer."
+    }
+  },
+  {
+    "id": "how_it_works_infra",
+    "category": "Механика, ферма и анти-бот защита",
+    "sources": ["MOZG AI", "Stepanenko", "Lotti", "Denis", "LinguaFUSION"],
+    "intent_tags": ["demo_request", "hot_positive"],
+    "trigger_keywords": [
+      "как это работает",
+      "откуда просмотры",
+      "что за сеть",
+      "боты",
+      "накрутк",
+      "уникализац",
+      "абуз",
+      "устройств",
+      "how does it work",
+      "how it works",
+      "account network",
+      "bots",
+      "real views",
+      "physical phones",
+      "setup"
+    ],
+    "links_to": ["examples_and_no_links", "book_call"],
+    "ru": {
+      "real_client_question": "Как у вас устроена работа? Откуда идут просмотры, это не боты и не накрутка с уникализацией?",
+      "winning_reply": "Работаем в три шага без ботов и переупаковки чужих нарезок: 1) сначала собираем бриф по продукту и согласуем с вами 3-5 референсов и форматов; 2) поднимаем выделенную сетку аккаунтов TikTok/Reels/Shorts на реальных физических устройствах под ваше целевое ГЕО; 3) генерируем оригинальные нативные ролики с нуля, тестируем хуки и масштабируем только те связки, что дают живые переходы. Скинуть живой дашборд или созвонимся на 15 минут в чт/пт?",
+      "anti_example": "Мы генерируем много видео и заливаем на сотни аккаунтов, чтобы набрать миллионы охватов.",
+      "why_logic": "Клиенты, обжигавшиеся на биржах с ботами за $0.2 CPM, сразу проверяют три вещи: контроль бренда (бриф + согласование), физическую инфраструктуру (реальные телефоны, а не эмуляторы) и отсутствие дублей/накрутки."
+    },
+    "en": {
+      "real_client_question": "How does your distribution network actually work? Where do views come from and how do you avoid bots or spam?",
+      "winning_reply": "Zero bots or recycled clips: 1) we build a creative brief with you and get your approval on 3-5 format references first; 2) we run dedicated TikTok, Reels, and Shorts accounts on physical devices tuned to your target Tier-1 geo; 3) we produce original native AI videos from scratch, test hooks, and scale winners into your funnel. Want to see a live dashboard peek or hop on Thu or Fri for a quick 15?",
+      "anti_example": "We automate bulk reposting across hundreds of accounts so your brand gets maximum impressions.",
+      "why_logic": "Concrete mechanics (brief approval + physical devices + original generation) cleanly separate SoftUGC from low-quality bot/spam farms."
+    }
+  },
+  {
+    "id": "tracking_and_cac",
+    "category": "Атрибуция, UTM и CAC",
+    "sources": ["MOZG AI", "Denis Kaydunov", "Teesunday", "Neohive"],
+    "intent_tags": ["pricing_question", "demo_request"],
+    "trigger_keywords": [
+      "отслеживать",
+      "utm",
+      "конверси",
+      "регистрац",
+      "продаж",
+      "cac",
+      "cpl",
+      "roas",
+      "метрик",
+      "установк",
+      "track",
+      "attribution",
+      "installs",
+      "signups",
+      "conversions",
+      "roi",
+      "postback"
+    ],
+    "links_to": ["book_call", "pricing_anchor"],
+    "ru": {
+      "real_client_question": "Как вы отслеживаете переходы, регистрации и оплаты, а не просто просмотры? Какой реальный CAC по кейсам?",
+      "winning_reply": "Атрибуция строится через UTM-ссылки, которые выпускаете вы на своей стороне и мы ставим в воронки аккаунтов, поэтому вы сами видите переходы, регистрации и оплаты в вашей аналитике. По живым кейсам SoftUGC: в XPLabs 8M просмотров дали 9,800 установок, в Animus 700K просмотров принесли 36 покупок, а по AI-сервисам стоимость регистрации выходила около $3 и платящего пользователя около $33 при конверсии сайта ~30%. Подробнее кейсы здесь: https://softugc.com/casestudies. Давайте на 15 минут прикинем воронку под ваш проект в чт или пт?",
+      "anti_example": "Мы гарантируем просмотры, а конверсия в покупки полностью зависит от вашего сайта.",
+      "why_logic": "Сильные маркетологи (как MOZG AI и Denis Kaydunov) покупают не просмотры, а предсказуемую стоимость целевого действия. Связка клиентских UTM + реальных нижневоронковых цифр (установки, регистрации, покупки) снимает страх пустого охвата."
+    },
+    "en": {
+      "real_client_question": "How do you track actual traffic, signups, and conversions rather than just views? Do you have real CAC benchmarks?",
+      "winning_reply": "You issue your own UTM tracking links and we place them across the account funnels, so every click, signup, and purchase is verified in your own analytics. Real SoftUGC benchmarks: XPLabs hit 8M views -> 9,800 installs in 90d, Animus hit 700K views -> 36 buyers in 30d, and AI SaaS runs averaged ~$3 per signup / ~$33 per paid user at ~30% landing conversion (https://softugc.com/casestudies). Worth 15 min on Thu or Fri to map this to your funnel?",
+      "anti_example": "We focus strictly on top-of-funnel view delivery and do not track conversions.",
+      "why_logic": "Giving client-owned UTM control plus concrete install/buyer numbers moves the conversation from vanity views to measurable acquisition math."
+    }
+  },
+  {
+    "id": "examples_and_no_links",
+    "category": "Запрос примеров и недоверие к ссылкам",
+    "sources": ["storm (Andrey K)", "Xenia Ferz", "Reels Boss"],
+    "intent_tags": ["demo_request"],
+    "trigger_keywords": [
+      "пример",
+      "кейс",
+      "ссылк",
+      "портфолио",
+      "по незнакомым",
+      "не перехожу",
+      "ролик",
+      "examples",
+      "cases",
+      "case studies",
+      "portfolio",
+      "showcases",
+      "samples",
+      "links"
+    ],
+    "links_to": ["book_call"],
+    "ru": {
+      "real_client_question": "Скиньте кейсы и примеры роликов. По незнакомым ссылкам не перехожу, можно прямо сюда?",
+      "winning_reply": "Без проблем, ссылки открывать не нужно. Коротко по цифрам: XPLabs (8M просмотров за 90 дней -> 9,800 установок) и Animus (700K просмотров за 30 дней -> 36 продаж). Страница с разбором есть на https://softugc.com/casestudies, и могу прямо сюда в чат закинуть 2-3 готовых видео под вашу нишу, чтобы вы оценили визуал. Под ваш продукт сейчас важнее нативные UGC-обзоры или цепляющие короткие хуки?",
+      "anti_example": "Все наши кейсы доступны только по ссылке или на созвоне.",
+      "why_logic": "В Telegram и крипто/tech-среде (как кейс Andrey K / storm) запрет кликать внешние ссылки обычное дело. Отдать 2-3 готовых MP4 прямо в чат и сузить выбор форматом удерживает диалог без трения."
+    },
+    "en": {
+      "real_client_question": "Can you share real examples and case numbers? I do not click unfamiliar links, please send them directly here.",
+      "winning_reply": "Of course, no link clicks required. Quick proof in text: XPLabs reached 8M views in 90d (9,800 installs) and Animus reached 700K views in 30d (36 buyers). Full breakdown is on https://softugc.com/casestudies, and I can drop 2-3 finished MP4 examples directly in this chat so you can inspect quality right here. Are you leaning toward founder-style AI UGC or fast product hooks?",
+      "anti_example": "Please check our website link first and then book a call.",
+      "why_logic": "Meeting security-minded founders inside the chat (MP4 files + text metrics) removes friction and earns the next reply."
+    }
+  },
+  {
+    "id": "ai_vs_ugc_factory",
+    "category": "AI UGC, персоны и SaaS/Digital-форматы",
+    "sources": ["HealthHeroBot", "Denis", "Teesunday"],
+    "intent_tags": ["objection", "demo_request"],
+    "trigger_keywords": [
+      "ai ugc",
+      "контент-ферм",
+      "персон",
+      "аватар",
+      "шаблон",
+      "нейросет",
+      "сложный продукт",
+      "b2b",
+      "saas",
+      "content factory",
+      "avatar",
+      "personas",
+      "uncanny",
+      "digital product",
+      "complex product"
+    ],
+    "links_to": ["examples_and_no_links", "book_call"],
+    "ru": {
+      "real_client_question": "Это AI UGC или обычная контент-ферма? Вы делаете фиксированных персон и подходит ли это для SaaS/сложных сервисов?",
+      "winning_reply": "Это управляемая AI контент-фабрика: мы создаём как постоянных консистентных персон под ваш бренд, так и живые продуктовые/SaaS-форматы с интерфейсом. Все сценарии и форматы перед запуском согласуются по вашему брифу, так что ролики не выглядят как шаблонный пластик. Можем показать релевантные примеры под ваш продукт на 15-минутном созвоне в чт или пт?",
+      "anti_example": "Мы просто прогоняем стандартные AI-аватары с текстом под любой бизнес.",
+      "why_logic": "Основатели SaaS и брендов боятся либо шаблонного AI-слопа, либо потери смысла в сложном продукте. Упор на консистентных персон, показ интерфейса и согласование форматов по брифу закрывает оба страха."
+    },
+    "en": {
+      "real_client_question": "Is this AI UGC or a generic content factory? Can you create consistent personas and adapt this for SaaS or digital products?",
+      "winning_reply": "It is a dedicated AI content factory that includes consistent brand personas alongside native SaaS and app screen-hook formats. Every creative angle is trained on your brief and approved by you before scaling, so nothing looks like generic AI slop. Happy to walk through live SaaS examples - Thu or Fri for a quick 15?",
+      "anti_example": "Yes, we generate automated AI avatar clips for any product.",
+      "why_logic": "Separates bespoke consistent brand characters + brief-locked messaging from cheap one-click avatar spam."
+    }
+  },
+  {
+    "id": "geo_targeting",
+    "category": "Гео-таргетинг и языки",
+    "sources": ["Lotti", "MOZG AI", "Xenia Ferz", "Denis Kaydunov"],
+    "intent_tags": ["hot_positive", "demo_request"],
+    "trigger_keywords": [
+      "гео",
+      "стран",
+      "барселон",
+      "сша",
+      "европ",
+      "язык",
+      "русскоязыч",
+      "tier-1",
+      "локальн",
+      "geo",
+      "country",
+      "countries",
+      "usa",
+      "europe",
+      "language",
+      "location",
+      "barcelona"
+    ],
+    "links_to": ["pricing_anchor", "book_call"],
+    "ru": {
+      "real_client_question": "Какие страны и языки вы покрываете? Можно ли таргетироваться на конкретный регион (США/Европа, конкретный город или RU)?",
+      "winning_reply": "Да, мы настраиваем связку под конкретное целевое ГЕО и язык: физические устройства и сетка аккаунтов регистрируются под нужный регион (Tier-1 США/Европа, локальные рынки или RU), плюс в самих сценариях и визуале делаем прямой акцент на вашем городе или аудитории. Давайте на 15 минут в чт или пт разберём нужный охват под ваш регион?",
+      "anti_example": "Алгоритмы сами покажут видео по всему миру, точную страну мы не настраиваем.",
+      "why_logic": "Локальные и US-ориентированные проекты (как Lotti в Барселоне и Denis Kaydunov с 3 языками) покупают уверенность, что трафик не сольётся в нецелевые страны. Двойной контроль (железо/аккаунты + контекст сценария) сразу даёт эту гарантию."
+    },
+    "en": {
+      "real_client_question": "Which countries and languages can you cover? Can we target Tier-1 US/Europe or a specific city/language?",
+      "winning_reply": "Yes - both the infrastructure and the creative scripts are configured for your target geo and language. We set up physical devices and accounts for Tier-1 US/Europe or specific local markets and weave regional context directly into the hooks. Let us scope the exact rollout for your market - Thu or Fri for a quick 15?",
+      "anti_example": "Views come organically from global feeds so we cannot focus on a specific region.",
+      "why_logic": "Showing both technical geo isolation (devices + accounts) and creative localization immediately builds confidence for geo-sensitive offers."
+    }
+  },
+  {
+    "id": "positive_book_call",
+    "category": "Горячий интерес и перевод на созвон",
+    "sources": ["Анастасия", "foradam.health", "Maison Sarah Lavoine", "AURA DEX"],
+    "intent_tags": ["hot_positive"],
+    "trigger_keywords": [
+      "интересно",
+      "готов обсудить",
+      "давайте",
+      "расскажите",
+      "go ahead",
+      "sounds good",
+      "interested",
+      "sure",
+      "yes",
+      "explain further",
+      "more info",
+      "tell me more"
+    ],
+    "links_to": ["how_it_works_infra"],
+    "ru": {
+      "real_client_question": "Привет, да, интересно! Расскажите подробнее, как можем запустить?",
+      "winning_reply": "Отлично! Проще всего за 15 минут показать живые примеры SoftUGC под ваш продукт, дашборд по Tier-1 и прикинуть реальный объём просмотров для запуска (от теста 500K за $1,500). Можем созвониться завтра в 13:00 мск или в четверг в 15:00 мск (либо выберите удобный слот здесь: https://cal.com/timorlenok/softugc). Скиньте, пожалуйста, ссылку на продукт, чтобы мы подготовили примеры заранее.",
+      "anti_example": "Скиньте ваш календарь или вот мой: https://cal.com/timorlenok/softugc",
+      "why_logic": "Ответить в течение 5 минут с двумя конкретными слотами времени и просьбой скинуть ссылку на продукт (как сработало с foradam.health) повышает доходимость до созвона в 3-4 раза по сравнению с голой ссылкой на календарь."
+    },
+    "en": {
+      "real_client_question": "Hey, sounds interesting. Go ahead, can you explain this further?",
+      "winning_reply": "Great - easiest way is a quick 15-min walkthrough where we show SoftUGC niche examples, our live Tier-1 dashboard, and map a scoped 500K test ($1,500) or 2M Growth rollout. Would Thu 11:00 UTC or Fri 14:00 UTC work (or grab any slot here: https://cal.com/timorlenok/softugc)? Also drop your product link so we prepare relevant references ahead of the call.",
+      "anti_example": "Here is my calendar link, pick a time whenever: https://cal.com/timorlenok/softugc",
+      "why_logic": "Offering 2 concrete slots + pre-call product research turns passive curiosity into a locked meeting without sounding pushy."
+    }
+  },
+  {
+    "id": "account_ownership_and_bans",
+    "category": "Владение аккаунтами и баны",
+    "sources": ["Teesunday", "LinguaFUSION"],
+    "intent_tags": ["objection"],
+    "trigger_keywords": [
+      "принадлежат",
+      "доступ к аккаунт",
+      "забан",
+      "блокировк",
+      "логин",
+      "ownership",
+      "own the accounts",
+      "access",
+      "banned",
+      "ban",
+      "suspended",
+      "flagged"
+    ],
+    "links_to": ["book_call"],
+    "ru": {
+      "real_client_question": "Аккаунты и видео будут закреплены только за нами? Что будет, если один из аккаунтов забанят?",
+      "winning_reply": "Да, выделенная сетка работает эксклюзивно под ваш бренд, чужой контент на ней не публикуется, а все готовые видео остаются у вас. Прямые логины с внешних устройств мы не раздаём, чтобы смена IP и железа не провоцировала блокировки, и если аккаунт проседает или получает бан по нашей вине, мы бесплатно заменяем его из прогретого резерва. Обсудим детали на 15-минутном созвоне в чт или пт?",
+      "anti_example": "Нет, аккаунты наши, доступа у вас не будет, а если забанят, запустим новые за доплату.",
+      "why_logic": "Чёткое разделение: бренд-эксклюзивность и гарантия бесплатной замены из резерва успокаивают клиента, а техническое объяснение про смену IP/устройств снимает подозрения, почему не отдаются прямые пароли."
+    },
+    "en": {
+      "real_client_question": "Will these accounts be exclusively ours and who owns the videos? What happens if an account gets banned?",
+      "winning_reply": "The account network created for your campaign is dedicated exclusively to your brand, and you keep rights to all produced creatives. We do not share direct external logins because device/IP switches trigger platform flags, and if any account ever gets flagged on our side we replace it from our warmed reserve at zero extra cost. Does Thu or Fri work for a quick 15 to walk through the setup?",
+      "anti_example": "We own the accounts and cannot give you any control or replacement guarantee.",
+      "why_logic": "Frames restricted login as anti-ban protection for the client's reach while taking 100% replacement accountability."
+    }
+  },
+  {
+    "id": "partner_or_later_ooo",
+    "category": "Согласование с партнёром / не сейчас / отпуск",
+    "sources": ["MOZG AI", "Calorie.ai", "Lotti", "Fredtrading"],
+    "intent_tags": ["later_ooo"],
+    "trigger_keywords": [
+      "руководител",
+      "партнер",
+      "партнёр",
+      "команд",
+      "после праздников",
+      "в январе",
+      "позже",
+      "отпуск",
+      "вернусь",
+      "partner",
+      "team",
+      "next week",
+      "next month",
+      "january",
+      "holiday",
+      "vacation",
+      "out of office",
+      "ooo",
+      "later"
+    ],
+    "links_to": ["book_call"],
+    "ru": {
+      "real_client_question": "Спасибо, передам условия руководителю / партнёру и вернёмся после праздников.",
+      "winning_reply": "Принял, без давления. Чтобы вам было проще защитить бюджет перед партнёром, могу прямо сейчас подготовить короткую выжимку по цифрам теста 500K за $1,500 и 2 примера из вашей вертикали. Как вернётесь к задаче, напишите, и в чт или пт за 15 минут всё разберём 🤝",
+      "anti_example": "Хорошо, когда точно ждать ответа? Давайте всё равно забронируем слот на завтра.",
+      "why_logic": "Давление на этапе согласования убивает доверие. Помощь с мини-резюме для партнёра и спокойный выход оставляют дверь открытой (как в кейсах MOZG AI и Calorie.ai)."
+    },
+    "en": {
+      "real_client_question": "Thanks, I need to run this by my partner / we are busy with launch and holidays right now, will reach out later.",
+      "winning_reply": "Got it, zero rush. To make it easy to share internally, happy to summarize the $1,500 / 500K test scope and 2 relevant benchmarks in 4 lines. Ping me once you are back on track and we can grab Thu or Fri for a quick 15 🤝",
+      "anti_example": "Just checking in, did your partner review it yet? I would love to book you today.",
+      "why_logic": "Zero-neediness + equipping the champion with a 4-line summary keeps deal momentum alive without triggering spam fatigue."
+    }
+  },
+  {
+    "id": "free_test_redirect",
+    "category": "Запрос бесплатных тестовых видео",
+    "sources": ["Walbi", "Teesunday"],
+    "intent_tags": ["demo_request", "objection"],
+    "trigger_keywords": [
+      "бесплатн",
+      "тестовое видео",
+      "в виде теста",
+      "под нас сделайте",
+      "sample specifically",
+      "free test",
+      "free trial",
+      "custom sample",
+      "make videos for us first"
+    ],
+    "links_to": ["examples_and_no_links", "pricing_anchor"],
+    "ru": {
+      "real_client_question": "Если готовы сделать пару роликов бесплатно под наш бренд в виде теста, мы не откажемся посмотреть результат.",
+      "winning_reply": "Бесплатные кастомные съёмки под бренд мы не делаем, потому что качество и результат видны только в связке с прогретой сеткой. Вместо этого можем прямо сейчас показать 2-3 уже готовых ролика и дашборд из похожей ниши, а в работу зайти через ограниченный платный тест: 500K гарантированных просмотров за 30 дней за $1,500 ($3 CPM). Удобно глянуть живые примеры на 15-минутном созвоне в чт или пт?",
+      "anti_example": "Ок, подготовим под вас ролики на пробу без оплаты и потом решим.",
+      "why_logic": "По нашей собственной статистике бесплатные тестовые ролики дали ~0/13 закрытий, потому что покупатель не рискует бюджетом и сливается. Редирект на готовые кейсы + платный пилот $1,500 отсеивает халявщиков и переводит реальных байеров в работу."
+    },
+    "en": {
+      "real_client_question": "Could you first create a few free sample reels specifically for our brand so we can evaluate results?",
+      "winning_reply": "We do not produce custom free trials because real distribution performance only shows up on our warmed account network. Instead, I can share 2-3 finished examples and a live client dashboard right now, and for validation we run a scoped one-time pilot: 500K guaranteed Tier-1 views over 30 days for $1,500 ($3 CPM). Open to Thu or Fri for a quick 15 to look at the live numbers?",
+      "anti_example": "Sure, we can produce custom drafts for your brand without a pilot commitment.",
+      "why_logic": "Custom free work historically yields ~0% closes and burns production capacity; redirecting cleanly to existing proof + the $1,500 scoped test preserves unit economics."
+    }
+  },
+  {
+    "id": "rejection_or_wrong_icp",
+    "category": "Отказ или нецелевой лид",
+    "sources": ["Искандер Садыков", "ArtWorkout", "Cure Hydration", "Олег мерч"],
+    "intent_tags": ["not_interested"],
+    "trigger_keywords": [
+      "не интересно",
+      "не актуально",
+      "отпиш",
+      "не наша ца",
+      "делаем за полчаса",
+      "not interested",
+      "wrong person",
+      "not related",
+      "no thanks",
+      "unsubscribe"
+    ],
+    "links_to": [],
+    "ru": {
+      "real_client_question": "Нет, пока не интересно / не наша ЦА / мы сами делаем больше просмотров.",
+      "winning_reply": "Понял, тогда не релевантны для вашей задачи на этом этапе. Хорошего дня 🤝",
+      "anti_example": "Почему не интересно? Давайте я всё-таки объясню, чем мы можем быть полезны.",
+      "why_logic": "Спокойный 1-строчный выход без споров защищает Telegram-аккаунты от жалоб Report Spam и PeerFlood и сразу фиксирует DNC/Global Stop."
+    },
+    "en": {
+      "real_client_question": "Not interested right now / I am not related to that company / we do more views in-house.",
+      "winning_reply": "Got it, makes total sense then. Have a great day 🤝",
+      "anti_example": "Are you sure? Even big brands benefit from an extra organic layer.",
+      "why_logic": "Zero-friction exit protects account health against spam reports and preserves brand goodwill."
+    }
+  }
+]
