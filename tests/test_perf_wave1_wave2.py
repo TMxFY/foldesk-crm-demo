@@ -1116,5 +1116,226 @@ def test_wave33_async_index_request_state_user_and_chunked_backup(tmp_path, monk
     conn.close()
 
 
+def test_wave34_lockfree_uncommitted_tx_and_noise_free_watermark(tmp_path):
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+
+    from app.db import init_db, locked_conn
+    from app.main import _conn_has_uncommitted_tx, _leads_logical_watermark, create_app
+
+    db_file = tmp_path / "w34.db"
+    conn = connect(db_file)
+    init_db(conn)
+    now = "2026-06-01T10:00:00"
+    acc_id = int(
+        conn.execute(
+            """
+            INSERT INTO accounts (phone, session_path, status, created_at, updated_at, provider)
+            VALUES ('+79001230099', 'data/sessions/w34.session', 'connected', ?, ?, 'telegram')
+            """,
+            (now, now),
+        ).lastrowid
+    )
+    lead_id = int(
+        conn.execute(
+            "INSERT INTO leads (account_id, username, name, status, created_at, updated_at) VALUES (?, 'w34_user', 'W34 Lead', 'new', ?, ?)",
+            (acc_id, now, now),
+        ).lastrowid
+    )
+    dlg_id = int(
+        conn.execute(
+            """
+            INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, unread_count, last_message_at, last_from_peer, archived, lead_id, created_at, updated_at)
+            VALUES (?, 'user', 998877, 'w34_user', 'W34 Lead', 1, '2026-06-01T09:50:00', 1, 0, ?, ?, ?)
+            """,
+            (acc_id, lead_id, now, now),
+        ).lastrowid
+    )
+    conn.execute("UPDATE leads SET dialog_id = ? WHERE id = ?", (dlg_id, lead_id))
+    conn.commit()
+
+    # 1. _conn_has_uncommitted_tx reflects raw uncommitted SQL & transaction() and clears on commit
+    assert _conn_has_uncommitted_tx(conn) is False
+    conn.execute("UPDATE leads SET name = 'Temp' WHERE id = ?", (lead_id,))
+    assert _conn_has_uncommitted_tx(conn) is True
+    conn.commit()
+    assert _conn_has_uncommitted_tx(conn) is False
+    with conn.transaction():
+        assert _conn_has_uncommitted_tx(conn) is True
+    assert _conn_has_uncommitted_tx(conn) is False
+
+    # 2. Updating ONLY dialogs.updated_at must not mutate _leads_logical_watermark;
+    # mutating semantic columns must invalidate immediately.
+    wm0 = _leads_logical_watermark(conn)
+    conn.execute("UPDATE dialogs SET updated_at = '2026-06-01T12:00:00' WHERE id = ?", (dlg_id,))
+    conn.commit()
+    assert _leads_logical_watermark(conn) == wm0
+
+    conn.execute("UPDATE dialogs SET unread_count = 0 WHERE id = ?", (dlg_id,))
+    conn.commit()
+    wm1 = _leads_logical_watermark(conn)
+    assert wm1 != wm0
+
+    conn.execute("UPDATE dialogs SET last_message_at = '2026-06-01T12:05:00' WHERE id = ?", (dlg_id,))
+    conn.commit()
+    wm2 = _leads_logical_watermark(conn)
+    assert wm2 != wm1
+
+    conn.execute("UPDATE dialogs SET archived = 1 WHERE id = ?", (dlg_id,))
+    conn.commit()
+    wm3 = _leads_logical_watermark(conn)
+    assert wm3 != wm2
+
+    conn.execute("UPDATE leads SET updated_at = '2026-06-01T12:10:00' WHERE id = ?", (lead_id,))
+    conn.commit()
+    assert _leads_logical_watermark(conn) != wm3
+
+    # 3. _conn_has_uncommitted_tx and /api/leads?compact=1 + /api/inbox/counts
+    # do NOT block on conn._lock while a worker thread holds locked_conn(conn).
+    app = create_app(conn=conn)
+    hold_started = threading.Event()
+    release_hold = threading.Event()
+
+    def _hold_conn_lock():
+        with locked_conn(conn):
+            hold_started.set()
+            release_hold.wait(timeout=3.0)
+
+    holder = threading.Thread(target=_hold_conn_lock, daemon=True)
+    holder.start()
+    assert hold_started.wait(timeout=1.0)
+    try:
+        t0 = time.perf_counter()
+        assert _conn_has_uncommitted_tx(conn) is False
+        assert (time.perf_counter() - t0) < 0.25
+
+        with TestClient(app) as client:
+            t1 = time.perf_counter()
+            r_leads = client.get("/api/leads?compact=1")
+            r_cnt = client.get("/api/inbox/counts?account_id=0&crm_only=1")
+            elapsed = time.perf_counter() - t1
+            assert r_leads.status_code == 200
+            assert r_cnt.status_code == 200
+            assert elapsed < 1.5
+    finally:
+        release_hold.set()
+        holder.join(timeout=2.0)
+
+    # 4. read_outbox_max_id changes must invalidate /api/leads?compact=1 immediately (0ms staleness)
+    from app.funnel_analytics import apply_read_outbox_update, ensure_funnel_columns
+
+    ensure_funnel_columns(conn)
+    conn.execute(
+        """
+        INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
+        VALUES (?, 105, 'out', 'Ping', '2026-06-01T12:15:00', ?, ?)
+        """,
+        (dlg_id, now, now),
+    )
+    conn.execute(
+        "UPDATE dialogs SET unread_count = 0, last_from_peer = 0, read_outbox_max_id = 100 WHERE id = ?",
+        (dlg_id,),
+    )
+    conn.commit()
+    with TestClient(app) as client2:
+        r_before = client2.get("/api/leads?compact=1")
+        assert r_before.status_code == 200
+        lead_before = next(x for x in r_before.json() if x["id"] == lead_id)
+        assert lead_before["read_status"] == "unread"
+        assert lead_before["last_message_is_read"] is False
+
+        apply_read_outbox_update(conn, acc_id, 998877, 105)
+        r_after = client2.get("/api/leads?compact=1")
+        assert r_after.status_code == 200
+        lead_after = next(x for x in r_after.json() if x["id"] == lead_id)
+        assert lead_after["read_status"] == "read"
+        assert lead_after["last_message_is_read"] is True
+        assert lead_after["read_outbox_max_id"] == 105
+    conn.close()
+
+
+def test_wave34_single_flight_coalescing_shield_and_error_cleanup(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    import app.main as main_mod
+    from app.db import init_db
+
+    db_file = tmp_path / "w34_sf.db"
+    conn = connect(db_file)
+    init_db(conn)
+    app = main_mod.create_app(conn=conn)
+
+    leads_calls = 0
+    cnt_calls = 0
+    fail_next = False
+
+    def _fake_leads(ro_c, *a, **kw):
+        nonlocal leads_calls, fail_next
+        leads_calls += 1
+        time.sleep(0.06)
+        if fail_next:
+            raise ValueError("boom_leads")
+        return (1, 2), b'[{"id":1}]'
+
+    def _fake_cnt(ro_c, *a, **kw):
+        nonlocal cnt_calls
+        cnt_calls += 1
+        time.sleep(0.06)
+        return (1, 2), b'{"all":0}'
+
+    monkeypatch.setattr(
+        main_mod, "_search_leads_enriched_json_bytes_with_watermark", _fake_leads
+    )
+    monkeypatch.setattr(
+        main_mod, "_fetch_inbox_counts_bundle_json_bytes_with_watermark", _fake_cnt
+    )
+
+    async def _run_scenario():
+        nonlocal fail_next
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as ac:
+            # Coalesce concurrent cache misses & shield second caller from first cancellation
+            t1 = asyncio.create_task(ac.get("/api/leads?compact=1"))
+            t2 = asyncio.create_task(ac.get("/api/leads?compact=1"))
+            await asyncio.sleep(0.01)
+            t1.cancel()
+            res2 = await t2
+            try:
+                await t1
+            except asyncio.CancelledError:
+                pass
+            assert res2.status_code == 200
+            assert leads_calls == 1
+
+            c1, c2 = await asyncio.gather(
+                ac.get("/api/inbox/counts?account_id=0&crm_only=1"),
+                ac.get("/api/inbox/counts?account_id=0&crm_only=1"),
+            )
+            assert c1.status_code == 200 and c2.status_code == 200
+            assert cnt_calls == 1
+
+            # Error propagation & cleanup allows clean retry
+            app.state._leads_compact_cache.clear()
+            fail_next = True
+            err1, err2 = await asyncio.gather(
+                ac.get("/api/leads?compact=1"),
+                ac.get("/api/leads?compact=1"),
+            )
+            assert err1.status_code == 400 and err2.status_code == 400
+            assert not app.state._leads_inflight
+
+            fail_next = False
+            ok_retry = await ac.get("/api/leads?compact=1")
+            assert ok_retry.status_code == 200
+
+    asyncio.run(_run_scenario())
+    conn.close()
+
+
+
+
 
 
