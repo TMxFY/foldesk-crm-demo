@@ -80,6 +80,7 @@ from app.outreach import (  # noqa: E402
     _dialog_has_client_reply,
     _find_recipient_dialogs,
     _latest_dialog_in_meta,
+    _normalize_stop_domain,
 )
 from app.runtime_config import is_vps_runtime  # noqa: E402
 from app.telegram_gateway import (  # noqa: E402
@@ -1747,6 +1748,87 @@ def _heal_v3_copy_integrity(conn: sqlite3.Connection) -> int:
     return healed
 
 
+def _audit_global_domain_stop_leaks(conn: sqlite3.Connection) -> dict:
+    """Detect active campaign_recipients whose normalized company_domain is already in global_channel_stops."""
+    gcs_cols = _table_columns(conn, "global_channel_stops")
+    rec_cols = _table_columns(conn, "campaign_recipients")
+    lead_cols = _table_columns(conn, "leads")
+    if not (gcs_cols and rec_cols and lead_cols):
+        return {"ok": True, "leak_count": 0, "leaks": []}
+
+    if "company_domain" not in gcs_cols:
+        return {"ok": True, "leak_count": 0, "leaks": []}
+
+    stopped_domains: set[str] = set()
+    for r in conn.execute(
+        "SELECT company_domain FROM global_channel_stops WHERE COALESCE(trim(company_domain), '') != ''"
+    ).fetchall():
+        dom = _normalize_stop_domain(r["company_domain"], None, None)
+        if dom:
+            stopped_domains.add(dom)
+    if not stopped_domains:
+        return {"ok": True, "leak_count": 0, "leaks": []}
+
+    dom_sel = "l.company_domain" if "company_domain" in lead_cols else "'' AS company_domain"
+    email_sel = "l.email" if "email" in lead_cols else "'' AS email"
+    url_sel = "l.url" if "url" in lead_cols else "'' AS url"
+    rows = conn.execute(
+        f"""
+        SELECT cr.id AS recipient_id, cr.campaign_id, cr.lead_id, cr.username, cr.website,
+               {dom_sel}, {email_sel}, {url_sel}
+        FROM campaign_recipients cr
+        LEFT JOIN leads l ON l.id = cr.lead_id
+        WHERE cr.status IN ('pending', 'in_progress')
+        """
+    ).fetchall()
+    leaks: list[dict] = []
+    for row in rows:
+        dom = _normalize_stop_domain(
+            row["company_domain"],
+            row["email"],
+            row["url"] or row["website"],
+        )
+        if dom and dom in stopped_domains:
+            leaks.append(
+                {
+                    "recipient_id": int(row["recipient_id"]),
+                    "campaign_id": int(row["campaign_id"]),
+                    "lead_id": row["lead_id"],
+                    "username": str(row["username"] or ""),
+                    "company_domain": dom,
+                }
+            )
+    return {
+        "ok": len(leaks) == 0,
+        "leak_count": len(leaks),
+        "leaks": leaks[:50],
+    }
+
+
+def _heal_global_domain_stop_leaks(conn: sqlite3.Connection) -> int:
+    report = _audit_global_domain_stop_leaks(conn)
+    leaks = report.get("leaks") or []
+    if not leaks:
+        return 0
+    now = utc_now()
+    rec_ids = [int(item["recipient_id"]) for item in leaks if item.get("recipient_id") is not None]
+    if not rec_ids:
+        return 0
+    ph = ",".join("?" for _ in rec_ids)
+    cur = conn.execute(
+        f"""
+        UPDATE campaign_recipients
+        SET status = 'failed',
+            error_text = COALESCE(error_text, 'global_stop:company_domain_heal'),
+            updated_at = ?
+        WHERE id IN ({ph}) AND status IN ('pending', 'in_progress')
+        """,
+        [now, *rec_ids],
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
+
+
 def _collect_v2_audit_reports(conn: sqlite3.Connection) -> tuple[dict, dict]:
     return (
         _audit_ru_language_campaigns(conn),
@@ -1782,6 +1864,7 @@ def _audit_local_db(
             healed_sessions = reconcile_disk_sessions_with_db(conn)
             healed_links = _heal_lead_dialog_links(conn)
             healed_v3 = _heal_v3_copy_integrity(conn)
+            healed_domain_stops = _heal_global_domain_stop_leaks(conn)
             print(
                 "proactive_audit: healed "
                 + json.dumps(
@@ -1792,6 +1875,7 @@ def _audit_local_db(
                         "session_parity": healed_sessions,
                         "lead_dialog_links": healed_links,
                         "v3_copy_integrity": healed_v3,
+                        "global_domain_stop_leaks": healed_domain_stops,
                     },
                     ensure_ascii=False,
                 )
@@ -1811,6 +1895,7 @@ def _audit_local_db(
             ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
             wave_c_report = audit_wave_c_hygiene(conn)
             v3_copy_report = _audit_v3_copy_integrity(conn)
+            domain_stop_report = _audit_global_domain_stop_leaks(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
                     conn, enforce_vps_checks=True
@@ -1837,6 +1922,7 @@ def _audit_local_db(
             ru_lang_report, ledger_report = _collect_v2_audit_reports(conn)
             wave_c_report = audit_wave_c_hygiene(conn)
             v3_copy_report = _audit_v3_copy_integrity(conn)
+            domain_stop_report = _audit_global_domain_stop_leaks(conn)
             if check_readiness:
                 readiness_report = _audit_server_leadgen_readiness(
                     conn, enforce_vps_checks=True
@@ -1860,6 +1946,7 @@ def _audit_local_db(
             and bool(ledger_report.get("ok"))
             and bool(wave_c_report.get("ok"))
             and bool(v3_copy_report.get("ok"))
+            and bool(domain_stop_report.get("ok"))
         )
         if readiness_report is not None and not bool(readiness_report.get("ok")):
             overall_ok = False
@@ -1888,6 +1975,8 @@ def _audit_local_db(
     combined["wave_c_hygiene"] = wave_c_report
     combined["v3_copy_integrity_ok"] = bool(v3_copy_report.get("ok"))
     combined["v3_copy_integrity"] = v3_copy_report
+    combined["global_domain_stop_leaks_ok"] = bool(domain_stop_report.get("ok"))
+    combined["global_domain_stop_leaks"] = domain_stop_report
     if readiness_report is not None:
         combined["leadgen_ready"] = bool(readiness_report.get("ok"))
         combined["leadgen_readiness"] = readiness_report
@@ -1958,6 +2047,10 @@ def _audit_local_db(
         if not v3_copy_report.get("ok"):
             reasons.append(
                 f"v3_copy_integrity(violations={v3_copy_report.get('violation_count', 0)})"
+            )
+        if not domain_stop_report.get("ok"):
+            reasons.append(
+                f"global_domain_stop_leaks(leaks={domain_stop_report.get('leak_count', 0)})"
             )
         if readiness_report is not None and not readiness_report.get("ok"):
             missing = readiness_report.get("missing_components") or []
@@ -2891,6 +2984,61 @@ def _run_self_test() -> int:
                 if rc_v3_clean != 0:
                     print(
                         f"SELFTEST FAILED: clean v3 DB failed audit: rc={rc_v3_clean} err={err_v3_clean!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                # (o) Global company_domain stop leak negative case -> exit 1, then heal -> exit 0
+                from app.outreach import _ensure_global_channel_stops_table
+                _ensure_global_channel_stops_table(v2_conn)
+                stop_sib_lead = int(
+                    v2_conn.execute(
+                        """
+                        INSERT INTO leads (name, username, company, company_domain, status, created_at, updated_at)
+                        VALUES ('Stop Sibling', 'stop_sibling_cto', 'StopCo', 'stopco-selftest.io', 'new', ?, ?)
+                        """,
+                        (now, now),
+                    ).lastrowid
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO global_channel_stops (company_domain, source_channel, reason, created_at)
+                    VALUES ('stopco-selftest.io', 'telegram', 'tg_reply', ?)
+                    """,
+                    (now,),
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, lead_id, username, name, company, website,
+                        step1_text, step2_text, step3_text, current_step, status, created_at, updated_at
+                    ) VALUES (?, ?, 'stop_sibling_cto', 'Stop Sibling', 'StopCo', 'https://stopco-selftest.io',
+                              'Hey, checked out StopCo. Would you be open to testing this as an extra acquisition layer?',
+                              'Bumping this with quick proof for StopCo. Shall I send a screenshot of a live client dashboard?',
+                              'Closing the loop here for StopCo. One-time Test tier: 500K guaranteed Tier-1 views over 30 days for $1,500.',
+                              0, 'pending', ?, ?)
+                    """,
+                    (v3_en_camp_id, stop_sib_lead, now, now),
+                )
+                v2_conn.commit()
+                rc_dom_leak, err_dom_leak = _run_v2_db_audit()
+                if rc_dom_leak != 1 or "global_domain_stop_leaks" not in err_dom_leak:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed company_domain global stop leak: rc={rc_dom_leak} err={err_dom_leak!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                healed_dom_n = _heal_global_domain_stop_leaks(v2_conn)
+                if healed_dom_n < 1:
+                    print(
+                        f"SELFTEST FAILED: _heal_global_domain_stop_leaks healed {healed_dom_n} rows (expected >=1)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                rc_dom_clean, err_dom_clean = _run_v2_db_audit()
+                if rc_dom_clean != 0:
+                    print(
+                        f"SELFTEST FAILED: DB after domain stop heal failed audit: rc={rc_dom_clean} err={err_dom_clean!r}",
                         file=sys.stderr,
                     )
                     return 1

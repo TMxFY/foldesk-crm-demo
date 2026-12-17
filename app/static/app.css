@@ -5855,6 +5855,21 @@ tr.bulk-selected,
     padding: 10px 12px 76px;
   }
 
+  .app-frame:has(.workspace[data-view-mode="sheet"][data-active-sheet="inbox"]) {
+    height: 100dvh;
+    max-height: 100dvh;
+    min-height: 0;
+    padding-bottom: 0;
+    overflow: hidden;
+  }
+
+  .app-frame .workspace[data-view-mode="sheet"][data-active-sheet="inbox"] {
+    min-height: 0;
+    height: 100%;
+    padding: 0 0 calc(62px + env(safe-area-inset-bottom, 0px));
+    overflow: hidden;
+  }
+
   .miniapp-bottom-nav {
     position: fixed;
     left: 0;
@@ -8219,6 +8234,29 @@ html[data-theme="light"] {
   margin: 0;
   border: 0;
   border-radius: 0;
+}
+
+@media (max-width: 900px) {
+  .workspace[data-view-mode="sheet"][data-active-sheet="inbox"] {
+    height: 100% !important;
+    min-height: 0 !important;
+    padding: 0 0 calc(62px + env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+  .workspace[data-view-mode="sheet"][data-active-sheet="inbox"] #inbox-v2-host,
+  .workspace[data-view-mode="sheet"][data-active-sheet="inbox"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]) {
+    height: calc(100dvh - 64px - env(safe-area-inset-bottom, 0px)) !important;
+    min-height: 360px !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace[data-view-mode="sheet"][data-active-sheet="inbox"] #inbox-v2-host,
+  .workspace[data-view-mode="sheet"][data-active-sheet="inbox"] #inbox-v2-host[data-inbox-v2="mounted"]:not([hidden]) {
+    height: calc(100dvh - 110px - env(safe-area-inset-bottom, 0px)) !important;
+    min-height: 360px !important;
+  }
 }
 
 .workspace[data-view-mode="sheet"] .inbox-v2-segment-toolbar {

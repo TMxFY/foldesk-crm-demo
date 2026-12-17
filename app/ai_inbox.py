@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import logging
 import os
@@ -1239,6 +1240,112 @@ def load_softugc_cases_bank(*, cases_path: Path | None = None) -> list[str]:
     return bullets or fallback
 
 
+@lru_cache(maxsize=1)
+def _load_default_softugc_qa_dataset() -> tuple[dict[str, Any], ...]:
+    path = Path(__file__).resolve().parent / "softugc_qa_dataset.json"
+    if not path.is_file():
+        return ()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ()
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in raw if isinstance(item, dict) and item.get("id"))
+
+
+def load_softugc_qa_dataset(*, dataset_path: Path | None = None) -> list[dict[str, Any]]:
+    """Load the structured SoftUGC v3 real-client Q&A playbook dataset."""
+    if dataset_path is None:
+        return [dict(item) for item in _load_default_softugc_qa_dataset()]
+    if not dataset_path.is_file():
+        return []
+    try:
+        raw = json.loads(dataset_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict) and item.get("id")]
+
+
+def _first_sentence(text: str, *, max_len: int = 120) -> str:
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return ""
+    head = clean.split(". ", 1)[0].strip()
+    if not head:
+        head = clean
+    if len(head) > max_len:
+        return head[: max_len - 3].rstrip() + "..."
+    return head
+
+
+def select_relevant_qa_examples(
+    intent: str,
+    last_in_text: str,
+    lang: str,
+    limit: int = 3,
+    *,
+    dataset_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Pick top Q&A entries matching intent + incoming client question keywords."""
+    entries = load_softugc_qa_dataset(dataset_path=dataset_path)
+    if not entries:
+        return []
+
+    clean_lang = "ru" if str(lang or "").strip().lower().startswith("ru") else "en"
+    clean_intent = str(intent or "").strip().lower()
+    text_low = str(last_in_text or "").strip().lower()
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, entry in enumerate(entries):
+        score = 0
+        tags = [str(t).strip().lower() for t in (entry.get("intent_tags") or [])]
+        if clean_intent and clean_intent in tags:
+            score += 5
+        for kw in entry.get("trigger_keywords") or []:
+            kw_low = str(kw or "").strip().lower()
+            if kw_low and kw_low in text_low:
+                score += 2
+        scored.append((score, idx, entry))
+
+    max_score = max((s for s, _idx, _e in scored), default=0)
+    if max_score <= 0:
+        fallback_order = {
+            "positive_book_call": 0,
+            "pricing_anchor": 1,
+            "how_it_works_infra": 2,
+        }
+        chosen = sorted(
+            entries,
+            key=lambda e: (fallback_order.get(str(e.get("id") or ""), 99), entries.index(e)),
+        )[: max(1, int(limit))]
+    else:
+        chosen = [
+            entry
+            for _s, _idx, entry in sorted(scored, key=lambda item: (-item[0], item[1]))
+        ][: max(1, int(limit))]
+
+    resolved: list[dict[str, Any]] = []
+    for entry in chosen:
+        lang_block = entry.get(clean_lang) or entry.get("en") or entry.get("ru") or {}
+        if not isinstance(lang_block, dict):
+            lang_block = {}
+        resolved.append(
+            {
+                "id": str(entry.get("id") or ""),
+                "category": str(entry.get("category") or ""),
+                "links_to": [str(x) for x in (entry.get("links_to") or []) if str(x).strip()],
+                "real_client_question": str(lang_block.get("real_client_question") or "").strip(),
+                "winning_reply": str(lang_block.get("winning_reply") or "").strip(),
+                "anti_example": str(lang_block.get("anti_example") or "").strip(),
+                "why_logic": str(lang_block.get("why_logic") or "").strip(),
+            }
+        )
+    return resolved
+
+
 def _detect_reply_language(messages: list[dict[str, Any]], lead_meta: dict[str, Any]) -> str:
     # Prefer the language of the latest incoming messages/transcripts
     for m in reversed(messages):
@@ -1268,51 +1375,73 @@ def _build_deterministic_draft(
     company: str,
     niche: str,
     last_in_text: str,
+    matched_qa: list[dict[str, Any]] | None = None,
 ) -> str:
     first_name = lead_name.split()[0] if lead_name else ""
-    greeting_en = f"Hey {first_name} — " if first_name else ""
+    greeting_en = f"Hey {first_name}, " if first_name else ""
     greeting_ru = f"{first_name}, " if first_name else ""
     target_en = company or niche or "your brand"
     target_ru = company or niche or "ваш проект"
+    has_specific_target = bool(company or niche)
 
     if mode == "the_go":
         if lang == "ru":
             return (
-                f"{greeting_ru}проще за 15 минут показать, как конвейер SoftUGC может закрыть "
-                f"поток AI UGC-креативов для {target_ru} (на кейсах вроде gutz156 — 183,5M просмотров за 90 дней). "
-                "Четверг или пятница на 15 минут — что удобнее?"
+                f"{greeting_ru}проще за 15 минут показать, как конвейер SoftUGC закрывает "
+                f"поток Tier-1 органики и AI UGC-креативов для {target_ru} (кейсы XPLabs 8M просмотров и Animus 700K). "
+                "Четверг или пятница на 15 минут, что удобнее?"
             )
         return (
             f"{greeting_en}easiest way is to walk through how our SoftUGC AI UGC pipeline would plug into {target_en} "
-            "(similar to the 183.5M-view / 90-day system we built for gutz156). "
+            "(similar to XPLabs 8M views / 9,800 installs and Animus 700K views / 36 buyers). "
             "Thu or Fri for a quick 15?"
         )
 
     if mode == "price_deflect":
         if lang == "ru":
             return (
-                f"{greeting_ru}вилка по SoftUGC зависит от объёма роликов, форматов и того, "
-                f"подключаем ли мы полный конвейер под ключ для {target_ru} (как на кейсе 90 видео/мес с ростом просмотров x3). "
-                "Чтобы не гадать с цифрами в чате — давай на 15 минут в чт или пт, разберём задачи и сразу дадим точный расчёт?"
+                f"{greeting_ru}вилка по SoftUGC зависит от объёма просмотров, форматов и целевого ГЕО "
+                f"для {target_ru}. Чтобы не гадать с цифрами в чате, давайте на 15 минут в чт или пт, "
+                "покажем живой дашборд и сразу дадим точный расчёт?"
             )
         return (
-            f"{greeting_en}pricing in SoftUGC depends on monthly video volume, creative formats, and whether "
-            f"you want our full turnkey pipeline for {target_en} (we run up to 90 AI UGC videos/mo on client accounts). "
-            "Easier to scope accurately live than guess in DM — Thu or Fri for a quick 15?"
+            f"{greeting_en}pricing in SoftUGC depends on monthly view volume, creative formats, and target geo "
+            f"for {target_en}. Easier to scope accurately live than guess in DM - Thu or Fri for a quick 15?"
         )
 
     if mode == "calm_bump":
         if lang == "ru":
             return (
-                f"{greeting_ru}если AI UGC для {target_ru} сейчас не в фокусе — спокойно закрою ветку, "
+                f"{greeting_ru}если AI UGC и органика для {target_ru} сейчас не в фокусе, спокойно закрою ветку, "
                 "без проблем. Если задача актуальна, можем за 15 минут разобрать формат SoftUGC в чт или пт."
             )
         return (
-            f"{greeting_en}if scaling AI UGC for {target_en} isn't a focus right now, I'll close the loop here. "
-            "If it is still on your radar, happy to walk through SoftUGC — Thu or Fri for a quick 15?"
+            f"{greeting_en}if scaling AI UGC for {target_en} is not a focus right now, I will close the loop here. "
+            "If it is still on your radar, happy to walk through SoftUGC - Thu or Fri for a quick 15?"
         )
 
-    # mode == "draft" (intent-grounded general response)
+    # mode == "draft" (Q&A playbook grounded response)
+    top_qa = matched_qa[0] if matched_qa else None
+    if top_qa and top_qa.get("winning_reply"):
+        base_reply = str(top_qa["winning_reply"]).strip()
+        if intent == "not_interested":
+            return base_reply
+        prefix = ""
+        if lang == "ru":
+            if has_specific_target and target_ru.lower() not in base_reply.lower():
+                prefix = f"{greeting_ru}для {target_ru}: "
+            elif greeting_ru:
+                prefix = greeting_ru
+        else:
+            if has_specific_target and target_en.lower() not in base_reply.lower():
+                prefix = f"{greeting_en}for {target_en}: "
+            elif greeting_en:
+                prefix = greeting_en
+        combined = f"{prefix}{base_reply}".strip()
+        if "softugc" not in combined.lower():
+            combined = f"SoftUGC: {combined}"
+        return combined
+
     if intent == "pricing_question":
         return _build_deterministic_draft(
             mode="price_deflect",
@@ -1322,43 +1451,44 @@ def _build_deterministic_draft(
             company=company,
             niche=niche,
             last_in_text=last_in_text,
+            matched_qa=matched_qa,
         )
 
     if intent == "demo_request":
         if lang == "ru":
             return (
                 f"{greeting_ru}понял, по SoftUGC можем показать релевантные примеры AI UGC под {target_ru} "
-                "(включая faceless-систему на 183,5M просмотров за 90 дней и конвейер 90 роликов/мес). "
-                "Какой формат сейчас в приоритете — короткие хуки под перформанс или органика Reels/TikTok?"
+                "(XPLabs 8M просмотров / 9,800 установок, Animus 700K просмотров / 36 продаж). "
+                "Какой формат сейчас в приоритете: короткие хуки под перформанс или нативные обзоры?"
             )
         return (
-            f"{greeting_en}got it — happy to share relevant SoftUGC AI UGC examples tailored to {target_en} "
-            "(including our 183.5M views / 90d faceless pipeline and 90 videos/mo client system). "
+            f"{greeting_en}got it, happy to share relevant SoftUGC AI UGC examples tailored to {target_en} "
+            "(XPLabs 8M views / 9,800 installs and Animus 700K views / 36 buyers). "
             "Are you mainly focused on paid performance hooks or organic Reels/TikTok right now?"
         )
 
     if intent == "objection":
         if lang == "ru":
             return (
-                f"{greeting_ru}понимаю скепсис — большинство AI-роликов действительно выглядят шаблонно. "
-                f"В SoftUGC мы делаем консистентных персонажей под продукт, которые дали 183,5M просмотров за 90 дней "
-                f"(94,8% холодный охват). Можем за 15 минут показать живые примеры под {target_ru} — чт или пт?"
+                f"{greeting_ru}понимаю скепсис, большинство AI-роликов действительно выглядят шаблонно. "
+                f"В SoftUGC мы делаем консистентных персон и нативные ролики с нуля под {target_ru} "
+                "(XPLabs 8M просмотров, Animus 700K). Можем за 15 минут показать живые примеры в чт или пт?"
             )
         return (
-            f"{greeting_en}fair point — most generic AI ads look uncanny. "
-            f"With SoftUGC we build consistent product-in-hand creators (183.5M views in 90d, 94.8% cold reach). "
-            f"Worth a quick look for {target_en} — Thu or Fri for a quick 15?"
+            f"{greeting_en}fair point, most generic AI ads look uncanny. "
+            f"With SoftUGC we build consistent product-in-hand creators and native reels for {target_en} "
+            "(XPLabs 8M views / Animus 700K). Worth a quick look on Thu or Fri for a quick 15?"
         )
 
     if lang == "ru":
         return (
             f"{greeting_ru}отлично, спасибо за ответ! В SoftUGC мы собираем системный AI UGC-конвейер "
-            f"под {target_ru} (до 90 роликов/мес без съёмок команды, кейс gutz156 — 183,5M просмотров за 90 дней). "
+            f"под {target_ru} с оплатой за гарантированные Tier-1 просмотры (XPLabs 8M, Animus 700K). "
             "Чт или пт на 15 минут, чтобы разобрать ваш формат?"
         )
     return (
         f"{greeting_en}makes sense. At SoftUGC we build repeatable AI UGC pipelines for teams like {target_en} "
-        "(up to 90 videos/mo, 183.5M views in 90d on gutz156 without creator bottlenecks). "
+        "where you pay strictly for guaranteed Tier-1 views (XPLabs 8M, Animus 700K). "
         "Thu or Fri for a quick 15?"
     )
 
@@ -1537,6 +1667,12 @@ def _prepare_grounded_reply_draft(
 
     lang = _detect_reply_language(recent_messages, lead_meta)
     cases_bullets = load_softugc_cases_bank()
+    matched_qa = select_relevant_qa_examples(intent, last_in_text, lang, limit=3)
+    matched_qa_ids = [str(item.get("id") or "") for item in matched_qa if item.get("id")]
+    why_short = _first_sentence(
+        matched_qa[0].get("why_logic", "") if matched_qa else "",
+        max_len=120,
+    )
 
     fallback_draft = _build_deterministic_draft(
         mode=clean_mode,
@@ -1546,21 +1682,45 @@ def _prepare_grounded_reply_draft(
         company=company,
         niche=niche,
         last_in_text=last_in_text,
+        matched_qa=matched_qa,
     )
+    qa_blocks: list[str] = []
+    for qa in matched_qa:
+        links_str = ", ".join(qa.get("links_to") or []) or "book_call"
+        qa_blocks.append(
+            f"[{qa['id']}] Client Q: {qa['real_client_question']}\n"
+            f"  Winning SoftUGC Reply: {qa['winning_reply']}\n"
+            f"  WHY it works (causal logic): {qa['why_logic']}\n"
+            f"  Next step link: {links_str}\n"
+            f"  AVOID (what lost real deals): {qa['anti_example']}"
+        )
+    qa_section = (
+        "- Real-Client Q&A Playbook Matches (mirror this exact style, causal logic, and next-step links):\n"
+        + "\n".join(qa_blocks)
+        + "\n"
+        if qa_blocks
+        else ""
+    )
+
     prompt = (
         "You are a senior SoftUGC B2B setter drafting ONE short DM reply for human approval.\n"
         "STRICT RULES:\n"
-        "- Brand is strictly SoftUGC.\n"
+        "- Brand is strictly SoftUGC. Geo wording strictly Tier-1. NEVER offer 3 free custom demos or revshare/CPA.\n"
+        "- SoftUGC v3 facts: $2-$3 CPM, paid pilot 500K views / $1,500, Growth 2M views / $5,000, "
+        "cases XPLabs (8M views, 9,800 installs) & Animus (700K views, 36 buyers), "
+        "casestudies https://softugc.com/casestudies, cal https://cal.com/timorlenok/softugc.\n"
+        "- Zero em-dashes and zero double hyphens (--). In Russian, always use formal 'вы'.\n"
         "- Follow @Dre_Ghost_ Anti-Needy & Sell-the-Call rules: NEVER use 'just checking in', "
         "'would love to', 'no worries if not', or apologetic filler.\n"
-        "- NEVER dump a full price list or internal production cost in DM; sell a quick 15-min call.\n"
+        "- In mode='price_deflect', never state dollar figures; sell a quick 15-min call.\n"
         "- For mode='the_go', close assumptively with 'Thu or Fri for a quick 15?' (or Russian equivalent).\n"
         f"- Language: {lang.upper()}\n"
         f"- Mode: {clean_mode} | Detected Intent: {intent}\n"
         f"- Lead Profile: name={lead_name or 'N/A'}, company={company or 'N/A'}, "
         f"niche={niche or 'N/A'}, website={website or 'N/A'}, source={lead_source or 'N/A'}\n"
         "- SoftUGC Verified Cases:\n  - " + "\n  - ".join(cases_bullets[:4]) + "\n"
-        "- Last 10 Messages (including voice transcripts):\n"
+        + qa_section
+        + "- Last 10 Messages (including voice transcripts):\n"
         + ("\n".join(convo_lines) if convo_lines else "(no prior messages)")
         + "\n\nReturn ONLY the reply text."
     )
@@ -1570,6 +1730,8 @@ def _prepare_grounded_reply_draft(
         "lang": lang,
         "fallback_draft": fallback_draft,
         "prompt": prompt,
+        "matched_qa_ids": matched_qa_ids,
+        "why_short": why_short,
     }
 
 
@@ -1613,6 +1775,9 @@ def _finalize_grounded_reply_draft(
         "draft": final_draft,
         "mode": ctx["mode"],
         "intent": ctx["intent"],
+        "lang": ctx["lang"],
+        "matched_qa_ids": list(ctx.get("matched_qa_ids") or []),
+        "why_short": str(ctx.get("why_short") or ""),
         "used_llm": used_llm,
         "model": model_used if used_llm else None,
         "warnings": warnings,
@@ -1679,6 +1844,66 @@ async def generate_grounded_reply_draft_async(
         llm_attempted=active_llm is not None,
         llm_error=llm_error,
     )
+
+
+def generate_dual_reply_drafts(
+    conn: sqlite3.Connection,
+    dialog_id: int,
+    *,
+    llm_fn=None,
+    allow_llm: bool = True,
+    timeout: int = 4,
+) -> list[dict[str, Any]]:
+    """Generate 2 distinct Q&A-grounded reply options (outside locked_conn during LLM HTTP)."""
+    with locked_conn(conn):
+        ctx_1 = _prepare_grounded_reply_draft(conn, dialog_id, mode="draft")
+        mode_2 = (
+            "calm_bump"
+            if ctx_1["intent"] in ("later_ooo", "objection", "not_interested")
+            else "the_go"
+        )
+        ctx_2 = _prepare_grounded_reply_draft(conn, dialog_id, mode=mode_2)
+
+    active_llm = llm_fn
+    if active_llm is None and allow_llm and is_ai_copilot_llm_enabled():
+        from leadgen.relay_route import has_llm_api_key
+
+        if has_llm_api_key():
+            def _fast_llm(prompt_text: str) -> dict[str, str]:
+                return call_copilot_relayfast(
+                    prompt_text,
+                    timeout=timeout,
+                    deadline_cap=float(timeout) + 2.0,
+                )
+
+            active_llm = _fast_llm
+
+    def _run_ctx(ctx_obj: dict[str, Any]) -> dict[str, Any]:
+        llm_out = None
+        llm_error: BaseException | None = None
+        if active_llm is not None:
+            try:
+                llm_out = active_llm(ctx_obj["prompt"])
+            except Exception as exc:
+                logger.debug("generate_dual_reply_drafts llm fallback: %s", exc)
+                llm_error = exc
+        return _finalize_grounded_reply_draft(
+            ctx_obj,
+            llm_out=llm_out,
+            llm_attempted=active_llm is not None,
+            llm_error=llm_error,
+        )
+
+    res_1 = _run_ctx(ctx_1)
+    res_2 = _run_ctx(ctx_2)
+    norm_1 = " ".join(str(res_1.get("draft") or "").lower().split())
+    norm_2 = " ".join(str(res_2.get("draft") or "").lower().split())
+    if norm_2 == norm_1:
+        alt_mode = "calm_bump" if mode_2 == "the_go" else "the_go"
+        with locked_conn(conn):
+            alt_ctx = _prepare_grounded_reply_draft(conn, dialog_id, mode=alt_mode)
+        res_2 = _finalize_grounded_reply_draft(alt_ctx)
+    return [res_1, res_2]
 
 
 def compute_dialog_sla(

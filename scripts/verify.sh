@@ -24,6 +24,7 @@ echo "== [1/4] Python AST & Sacred Rules static harness =="
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import re
 import sys
@@ -1940,6 +1941,77 @@ if _outreach_path_ac.is_file():
         errors.append(
             "Gate AC violation in app/outreach.py: run_campaign_batch missing last-mile v3 send blocker"
         )
+
+# Gate AD: Cross-channel stop_outreach_on_reply wiring + SoftUGC Q&A dataset SSOT compliance
+_inbox_path_ad = root / "app" / "inbox.py"
+if _inbox_path_ad.is_file():
+    _inbox_src_ad = _inbox_path_ad.read_text(encoding="utf-8")
+    try:
+        _inbox_tree_ad = ast.parse(_inbox_src_ad, filename=str(_inbox_path_ad))
+    except SyntaxError:
+        _inbox_tree_ad = None
+    _stop_fn_ad = (
+        next(
+            (
+                _n
+                for _n in _inbox_tree_ad.body
+                if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _n.name == "stop_outreach_on_reply"
+            ),
+            None,
+        )
+        if _inbox_tree_ad is not None
+        else None
+    )
+    _calls_global_stop_ad = bool(
+        _stop_fn_ad is not None
+        and any(
+            isinstance(_sub, ast.Call)
+            and (
+                (isinstance(_sub.func, ast.Name) and _sub.func.id == "global_stop_all_channels_for_lead")
+                or (isinstance(_sub.func, ast.Attribute) and _sub.func.attr == "global_stop_all_channels_for_lead")
+            )
+            for _sub in ast.walk(_stop_fn_ad)
+        )
+    )
+    if not _calls_global_stop_ad:
+        errors.append(
+            "Gate AD violation in app/inbox.py: stop_outreach_on_reply must call global_stop_all_channels_for_lead()"
+        )
+
+_qa_json_ad = root / "app" / "softugc_qa_dataset.json"
+if _qa_json_ad.is_file():
+    _qa_raw_ad = _qa_json_ad.read_text(encoding="utf-8")
+    _qa_low_ad = _qa_raw_ad.lower()
+    for _banned_ad in ("creatoros", "revshare", "rev-share", "50%+ us", "3 free", "—", "--"):
+        if _banned_ad in _qa_low_ad:
+            errors.append(
+                f"Gate AD violation in app/softugc_qa_dataset.json: forbidden token '{_banned_ad}'"
+            )
+    try:
+        _qa_items_ad = json.loads(_qa_raw_ad)
+    except Exception as _qa_exc:
+        _qa_items_ad = None
+        errors.append(f"Gate AD violation in app/softugc_qa_dataset.json: invalid JSON ({_qa_exc})")
+    if isinstance(_qa_items_ad, list):
+        if len(_qa_items_ad) < 10:
+            errors.append(f"Gate AD violation in app/softugc_qa_dataset.json: expected >= 10 entries, got {len(_qa_items_ad)}")
+        for _entry_ad in _qa_items_ad:
+            if not isinstance(_entry_ad, dict) or not _entry_ad.get("id"):
+                errors.append("Gate AD violation in app/softugc_qa_dataset.json: entry missing 'id'")
+                break
+            for _lg_ad in ("ru", "en"):
+                _blk_ad = _entry_ad.get(_lg_ad)
+                if not isinstance(_blk_ad, dict) or not all(
+                    str(_blk_ad.get(_k_ad) or "").strip()
+                    for _k_ad in ("real_client_question", "winning_reply", "why_logic")
+                ):
+                    errors.append(
+                        f"Gate AD violation in app/softugc_qa_dataset.json: entry '{_entry_ad.get('id')}' incomplete '{_lg_ad}' block"
+                    )
+                    break
+    elif _qa_items_ad is not None:
+        errors.append("Gate AD violation in app/softugc_qa_dataset.json: root must be a JSON array")
 
 if errors:
     for err in errors:

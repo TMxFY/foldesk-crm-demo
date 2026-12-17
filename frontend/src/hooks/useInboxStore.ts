@@ -2833,6 +2833,33 @@ export function useInboxStore() {
         const found = findTarget(loaded);
         if (found) await selectDialog(found, { markRead: true });
       },
+      prefillDraftForDialog: async (dialogId: number, text: string) => {
+        const cleanId = Number(dialogId);
+        const cleanText = String(text || "");
+        if (cleanText.trim()) {
+          window.__PENDING_DEEP_LINK_DRAFT__ = { dialogId: cleanId, text: cleanText };
+        }
+        await window.__INBOX_V2_BRIDGE__?.selectDialogById?.(cleanId);
+        if (!cleanText.trim()) return;
+        const map = stateRef.current.dialogsById;
+        let target: DialogItem | undefined = map[cleanId];
+        if (!target) {
+          target = Object.values(map).find(
+            (row) =>
+              Number(row.id) === cleanId ||
+              row.peer_dialogs?.some((p) => Number(p.dialog_id) === cleanId),
+          );
+        }
+        if (target) {
+          writeDraft(target, cleanText);
+          setDraftRevision((r) => r + 1);
+        }
+        window.dispatchEvent(
+          new CustomEvent("softugc:prefill-draft", {
+            detail: { dialogId: cleanId, text: cleanText },
+          }),
+        );
+      },
       openLeadDialog: async (leadOrId: number | LeadItem) => {
         let lead =
           typeof leadOrId === "number"

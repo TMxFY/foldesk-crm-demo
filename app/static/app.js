@@ -9666,6 +9666,73 @@ function isBootInFlight() {
   return bootingSeq !== 0 && bootingSeq === bootSeq;
 }
 
+async function handleDeepLinkDialogAndDraft() {
+  const urlParams = new URLSearchParams(window.location.search);
+  const dialogId = Number(urlParams.get("dialog_id") || 0);
+  const draftId = Number(urlParams.get("draft_id") || 0);
+  if (!Number.isFinite(dialogId) || dialogId <= 0) return;
+
+  state.viewMode = "sheet";
+  activateSheet("inbox", false);
+
+  let draftText = "";
+  if (Number.isFinite(draftId) && draftId > 0) {
+    try {
+      const res = await api(`/api/bot-drafts/${draftId}`);
+      if (res && typeof res.draft_text === "string") {
+        draftText = res.draft_text.trim();
+      }
+    } catch (_err) {
+      draftText = "";
+    }
+  }
+
+  if (draftText) {
+    window.__PENDING_DEEP_LINK_DRAFT__ = { dialogId, text: draftText };
+  }
+
+  // Wait briefly if Inbox v2 React bundle is still mounting its bridge
+  if (!window.__INBOX_V2_BRIDGE__ && document.querySelector("#inbox-v2-host")) {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((r) => window.setTimeout(r, 100));
+      if (window.__INBOX_V2_BRIDGE__) break;
+    }
+  }
+
+  const bridge = window.__INBOX_V2_BRIDGE__;
+  if (bridge) {
+    if (draftText && typeof bridge.prefillDraftForDialog === "function") {
+      await bridge.prefillDraftForDialog(dialogId, draftText);
+    } else if (typeof bridge.selectDialogById === "function") {
+      await bridge.selectDialogById(dialogId);
+    }
+  } else {
+    let targetDlg = (state.dialogs || []).find((d) => Number(d.id) === dialogId);
+    if (!targetDlg) {
+      try {
+        targetDlg = await api(`/api/dialogs/${dialogId}`);
+      } catch (_err) {
+        targetDlg = { id: dialogId };
+      }
+    }
+    await selectDialog(targetDlg, { markRead: true });
+    if (draftText) {
+      const reply = document.querySelector("#reply-text");
+      if (reply) {
+        reply.value = draftText;
+        reply.focus();
+      }
+    }
+  }
+
+  if (urlParams.has("draft_id") && window.history && typeof window.history.replaceState === "function") {
+    urlParams.delete("draft_id");
+    const qs = urlParams.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash || "#inbox"}`;
+    window.history.replaceState(null, "", nextUrl);
+  }
+}
+
 async function boot() {
   watchInboxV2Flag();
   registerCrmBridge();
@@ -9791,6 +9858,7 @@ async function boot() {
     }
     if (mySeq !== bootSeq) return;
     updateWorkspaceStats({ refreshAnalytics: false });
+    handleDeepLinkDialogAndDraft().catch(() => {});
     window.setTimeout(() => {
       if (mySeq !== bootSeq) return;
       loadViews().catch(() => {});

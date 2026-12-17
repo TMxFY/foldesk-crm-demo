@@ -397,6 +397,7 @@ def _get_notify_inflight_lock(
         return lock
 
 SEND_URL = "https://api.telegram.org/bot{token}/sendMessage"
+ANSWER_CALLBACK_URL = "https://api.telegram.org/bot{token}/answerCallbackQuery"
 EMPTY_TEXT = "На сегодня задач нет."
 REJECTED = "Telegram не принял сообщение"
 NO_OPERATOR = "Нет BOT_TOKEN или BOT_CHAT_ID"
@@ -671,6 +672,165 @@ def ensure_bot_reply_notifications_table(conn) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_bot_notif_turn ON bot_reply_notifications(chat_id, turn_key)"
     )
+
+
+def ensure_bot_reply_drafts_table(conn) -> None:
+    if conn is None:
+        return
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_reply_drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dialog_id INTEGER NOT NULL,
+            lead_id INTEGER,
+            variant_index INTEGER NOT NULL,
+            mode TEXT NOT NULL,
+            draft_text TEXT NOT NULL,
+            why_short TEXT,
+            matched_qa_ids TEXT,
+            created_at TEXT NOT NULL,
+            used_at TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bot_reply_drafts_dialog ON bot_reply_drafts(dialog_id, created_at)"
+    )
+
+
+def save_bot_reply_drafts(
+    conn,
+    dialog_id: int,
+    lead_id: int | None,
+    drafts: list[dict],
+) -> list[dict]:
+    if conn is None or not drafts:
+        return []
+    ensure_bot_reply_drafts_table(conn)
+    now_stamp = utc_now()
+    saved: list[dict] = []
+    for idx, item in enumerate(drafts, start=1):
+        draft_text = str(item.get("draft") or item.get("draft_text") or "").strip()
+        if not draft_text:
+            continue
+        mode = str(item.get("mode") or "draft").strip() or "draft"
+        why_short = str(item.get("why_short") or "").strip() or None
+        qa_ids_val = item.get("matched_qa_ids")
+        if isinstance(qa_ids_val, (list, tuple)):
+            qa_ids_json = json.dumps([str(x) for x in qa_ids_val if x], ensure_ascii=False)
+        else:
+            qa_ids_json = str(qa_ids_val or "[]")
+        cur = conn.execute(
+            """
+            INSERT INTO bot_reply_drafts (
+                dialog_id, lead_id, variant_index, mode, draft_text,
+                why_short, matched_qa_ids, created_at, used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                int(dialog_id),
+                int(lead_id) if lead_id is not None else None,
+                int(idx),
+                mode,
+                draft_text,
+                why_short,
+                qa_ids_json,
+                now_stamp,
+            ),
+        )
+        saved.append(
+            {
+                "id": int(cur.lastrowid),
+                "dialog_id": int(dialog_id),
+                "lead_id": int(lead_id) if lead_id is not None else None,
+                "variant_index": int(idx),
+                "mode": mode,
+                "draft_text": draft_text,
+                "why_short": why_short,
+                "matched_qa_ids": json.loads(qa_ids_json) if qa_ids_json.startswith("[") else [],
+                "created_at": now_stamp,
+                "used_at": None,
+            }
+        )
+    conn.commit()
+    return saved
+
+
+def get_bot_reply_draft(conn, draft_id: int) -> dict | None:
+    if conn is None:
+        return None
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_reply_drafts'"
+    ).fetchone()
+    if exists is None:
+        return None
+    row = conn.execute(
+        "SELECT * FROM bot_reply_drafts WHERE id = ? LIMIT 1",
+        (int(draft_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    item = as_dict(row)
+    raw_qa = item.get("matched_qa_ids")
+    if isinstance(raw_qa, str) and raw_qa.strip():
+        try:
+            item["matched_qa_ids"] = json.loads(raw_qa)
+        except ValueError:
+            item["matched_qa_ids"] = []
+    elif not isinstance(raw_qa, list):
+        item["matched_qa_ids"] = []
+    return item
+
+
+def _is_bot_drafts_enabled(include_drafts: bool | None = None) -> bool:
+    if include_drafts is not None:
+        return bool(include_drafts)
+    explicit = os.getenv("BOT_INCLUDE_DRAFTS", "").strip().lower()
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    return bool(
+        explicit == "1"
+        or os.getenv("BOT_INCLUDE_PREVIEW", "").strip() == "1"
+        or os.getenv("CRMTG_VPS_RUNTIME", "").strip() == "1"
+    )
+
+
+def _format_enriched_drafts_block(
+    base_text: str,
+    saved_drafts: list[dict],
+    chat_url: str,
+    *,
+    max_total_len: int = 3800,
+) -> str:
+    if len(saved_drafts) < 2:
+        return base_text
+    d1, d2 = saved_drafts[0], saved_drafts[1]
+    why = str(d1.get("why_short") or "").strip()[:120]
+    why_line = f"\n↳ {why}" if why else ""
+    link_line = f"🔗 Чат с готовым ответом: {chat_url}"
+
+    def _render(t1: str, t2: str) -> str:
+        parts = [
+            base_text.rstrip(),
+            f"💡 Вариант 1:\n{t1}{why_line}",
+            f"💡 Вариант 2:\n{t2}",
+            link_line,
+        ]
+        return "\n\n".join(parts)
+
+    t1 = str(d1.get("draft_text") or "").strip()
+    t2 = str(d2.get("draft_text") or "").strip()
+    rendered = _render(t1, t2)
+    if len(rendered) > max_total_len:
+        overhead = len(_render("", ""))
+        budget = max(240, max_total_len - overhead)
+        half = max(100, budget // 2)
+        if len(t1) > half:
+            t1 = t1[: half - 3].rstrip() + "..."
+        if len(t2) > half:
+            t2 = t2[: half - 3].rstrip() + "..."
+        rendered = _render(t1, t2)
+    return rendered
 
 
 def _resolve_notify_dialog(
@@ -1016,6 +1176,7 @@ def send_lead_reply_notification(
     incoming_sent_at: str | None = None,
     telegram_message_id: int | None = None,
     allow_read: bool = False,
+    include_drafts: bool | None = None,
 ) -> bool:
     try:
         if os.getenv("DISABLE_BOT_ALERTS", "").strip() == "1":
@@ -1134,21 +1295,54 @@ def send_lead_reply_notification(
                 lead_name=lead_name,
             )
             payload: dict = {"chat_id": chat_id, "text": text}
-            buttons: list[dict] = []
-            if final_dialog_id is not None:
-                buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_dlg:{final_dialog_id}"})
-            elif final_lead_id is not None:
-                buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_lead:{final_lead_id}"})
             base_url = (crm_url or os.getenv("CRM_PUBLIC_URL") or "").strip().rstrip("/")
-            if base_url.startswith("https://"):
-                buttons.append(
-                    {
-                        "text": "📱 Открыть CRM",
-                        "web_app": {"url": f"{base_url}/?tg_miniapp=1#inbox"},
-                    }
-                )
-            if buttons:
-                payload["reply_markup"] = {"inline_keyboard": [buttons]}
+            drafts_enabled = _is_bot_drafts_enabled(include_drafts)
+            saved_drafts: list[dict] = []
+            if drafts_enabled and final_dialog_id is not None and conn is not None:
+                try:
+                    from app.ai_inbox import generate_dual_reply_drafts
+
+                    dual_drafts = generate_dual_reply_drafts(conn, int(final_dialog_id), timeout=4)
+                    if dual_drafts:
+                        with locked_conn(conn):
+                            saved_drafts = save_bot_reply_drafts(
+                                conn,
+                                int(final_dialog_id),
+                                final_lead_id,
+                                dual_drafts,
+                            )
+                except Exception as draft_exc:
+                    logger.debug("send_lead_reply_notification dual draft fallback: %s", draft_exc)
+
+            if len(saved_drafts) >= 2 and final_dialog_id is not None:
+                d1, d2 = saved_drafts[0], saved_drafts[1]
+                effective_base_url = base_url or "https://crm.softugc.com"
+                chat_url = f"{effective_base_url}/?dialog_id={final_dialog_id}&draft_id={d1['id']}#inbox"
+                payload["text"] = _format_enriched_drafts_block(text, saved_drafts, chat_url)
+                row1: list[dict] = []
+                if chat_url.startswith(("https://", "http://")):
+                    row1.append({"text": "💬 Открыть чат с ответом", "url": chat_url})
+                row1.append({"text": "✍️ Свой ответ", "callback_data": f"reply_dlg:{final_dialog_id}"})
+                row2: list[dict] = [
+                    {"text": "✅ Отправить 1", "callback_data": f"send_draft:{d1['id']}"},
+                    {"text": "✅ Отправить 2", "callback_data": f"send_draft:{d2['id']}"},
+                ]
+                payload["reply_markup"] = {"inline_keyboard": [row1, row2]}
+            else:
+                buttons: list[dict] = []
+                if final_dialog_id is not None:
+                    buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_dlg:{final_dialog_id}"})
+                elif final_lead_id is not None:
+                    buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_lead:{final_lead_id}"})
+                if base_url.startswith("https://"):
+                    buttons.append(
+                        {
+                            "text": "📱 Открыть CRM",
+                            "web_app": {"url": f"{base_url}/?tg_miniapp=1#inbox"},
+                        }
+                    )
+                if buttons:
+                    payload["reply_markup"] = {"inline_keyboard": [buttons]}
 
             # HTTP call runs outside SQLite connection lock to avoid blocking DB readers/writers
             parsed = _post(SEND_URL.format(token=token), payload, opener)
@@ -1866,6 +2060,25 @@ def send_sla_breach_alerts(
         handle_suffix = f" (@{str(breach['username']).lstrip('@')})" if breach.get("username") else ""
         preview = str(breach.get("last_message_preview") or "").strip()[:240]
         chat_url = f"{base_url}/?dialog_id={did}#inbox"
+        sla_saved_drafts: list[dict] = []
+        if _is_bot_drafts_enabled() and conn is not None:
+            try:
+                from app.ai_inbox import generate_dual_reply_drafts
+
+                sla_dual = generate_dual_reply_drafts(conn, did, timeout=4)
+                if sla_dual:
+                    with locked_conn(conn):
+                        sla_saved_drafts = save_bot_reply_drafts(
+                            conn,
+                            did,
+                            breach.get("lead_id"),
+                            sla_dual,
+                        )
+            except Exception as sla_draft_exc:
+                logger.debug("send_sla_breach_alerts draft generation skipped: %s", sla_draft_exc)
+
+        if len(sla_saved_drafts) >= 2:
+            chat_url = f"{base_url}/?dialog_id={did}&draft_id={sla_saved_drafts[0]['id']}#inbox"
 
         lines = [
             f"⏰ SLA {wait_mins} мин без ответа — SoftUGC",
@@ -1874,20 +2087,30 @@ def send_sla_breach_alerts(
         if preview:
             lines.append(f"💬 {preview}")
         lines.append(f"Открыть чат: {chat_url}")
+        base_sla_text = "\n\n".join(lines)
 
         buttons: list[dict] = []
         if chat_url.startswith("https://"):
             buttons.append({"text": "💬 Открыть чат в CRM", "url": chat_url})
         buttons.append({"text": "✍️ Быстрый ответ", "callback_data": f"reply_dlg:{did}"})
+        keyboard_rows: list[list[dict]] = [buttons]
+        if len(sla_saved_drafts) >= 2:
+            base_sla_text = _format_enriched_drafts_block(base_sla_text, sla_saved_drafts, chat_url)
+            keyboard_rows.append(
+                [
+                    {"text": "✅ Отправить 1", "callback_data": f"send_draft:{sla_saved_drafts[0]['id']}"},
+                    {"text": "✅ Отправить 2", "callback_data": f"send_draft:{sla_saved_drafts[1]['id']}"},
+                ]
+            )
 
         payload: dict = {
             "chat_id": chat_id or "sla_alert",
-            "text": "\n\n".join(lines),
+            "text": base_sla_text,
             "dialog_id": did,
             "lead_id": breach.get("lead_id"),
             "ai_intent": intent_key,
             "sla_wait_minutes": breach.get("sla_wait_minutes"),
-            "reply_markup": {"inline_keyboard": [buttons]},
+            "reply_markup": {"inline_keyboard": keyboard_rows},
         }
 
         try:
