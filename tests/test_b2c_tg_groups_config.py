@@ -86,6 +86,13 @@ FORBIDDEN_B2B_AND_DEAD_HANDLES: frozenset[str] = frozenset(
         "vibevo_io_ru",
         "vibevo_io",
         "sellermp",
+        "playwallet_chat",
+        "mediabuyeronline",
+        "smol_digital",
+        "buyermedia",
+        "dropshipping3",
+        "cpa_podslushano",
+        "chat_affiliates",
     }
 )
 
@@ -99,10 +106,22 @@ def test_b2c_tg_groups_defaults_count_validity_and_uniqueness() -> None:
 
     assert tg_groups_old == []
     assert gcc_tg_groups == DEFAULT_GCC_TG_GROUPS
-    assert len(tg_groups_new) == 35
-    assert len(tg_comment_channels) == 15
-    assert {"mpgo_chat", "ozon_chat", "cpa_podslushano", "mediabuyers_chat", "dropship_chat"} <= set(tg_groups_new)
-    assert {"mpgo_ru", "MyWalletEng"} <= set(tg_comment_channels)
+    assert len(tg_groups_new) == 48
+    assert len(tg_comment_channels) == 22
+    assert {
+        "propfirm",
+        "The5ersOfficial",
+        "wildberries_experience",
+        "ads_creos",
+    } <= set(tg_groups_new)
+    assert {
+        "apple_developer_news",
+        "themobile",
+        "mobilemoneymakers",
+        "asonovosti",
+        "mpgo_ru",
+        "MyWalletEng",
+    } <= set(tg_comment_channels)
 
     combined_b2c = tg_groups_new + tg_comment_channels
     assert len(combined_b2c) >= 25

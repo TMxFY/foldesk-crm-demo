@@ -306,3 +306,157 @@ def test_supply_side_rejects_fulfillment_mp_manager_and_myageapp_spam() -> None:
     assert is_supply_side("Check out https://t.me/MyAgeApp?startapp=123") is True
     assert is_supply_side("Founder @novelia.app — AI story app") is False
     assert is_supply_side("SMM | AstrocoreVPN Бот – @astrocorvpn") is False
+
+
+def test_extract_user_last_seen_and_7d_activity_filter() -> None:
+    from datetime import datetime, timedelta, timezone
+    from telethon.tl.types import (
+        UserStatusEmpty,
+        UserStatusLastMonth,
+        UserStatusLastWeek,
+        UserStatusOffline,
+        UserStatusOnline,
+        UserStatusRecently,
+    )
+
+    now_dt = datetime(2026, 12, 17, 10, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=UserStatusOnline(expires=now_dt))),
+        7,
+        now_ts=now_ts,
+    ) is True
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=UserStatusRecently())),
+        7,
+        now_ts=now_ts,
+    ) is True
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=UserStatusLastWeek())),
+        7,
+        now_ts=now_ts,
+    ) is True
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(
+            SimpleNamespace(status=UserStatusOffline(was_online=now_dt - timedelta(days=3)))
+        ),
+        7,
+        now_ts=now_ts,
+    ) is True
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(
+            SimpleNamespace(status=UserStatusOffline(was_online=now_dt - timedelta(days=6, hours=20)))
+        ),
+        7,
+        now_ts=now_ts,
+    ) is True
+
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(
+            SimpleNamespace(status=UserStatusOffline(was_online=now_dt - timedelta(days=8)))
+        ),
+        7,
+        now_ts=now_ts,
+    ) is False
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=UserStatusLastMonth())),
+        7,
+        now_ts=now_ts,
+    ) is False
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=UserStatusEmpty())),
+        7,
+        now_ts=now_ts,
+    ) is False
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=None)),
+        7,
+        now_ts=now_ts,
+    ) is False
+    assert scraper.is_user_active_within_days(
+        scraper.extract_user_last_seen(SimpleNamespace(status=UserStatusLastMonth())),
+        0,
+        now_ts=now_ts,
+    ) is True
+
+
+def test_scrape_group_skips_inactive_users_before_get_full_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from telethon.tl.types import (
+        UserStatusLastMonth,
+        UserStatusLastWeek,
+        UserStatusOffline,
+        UserStatusOnline,
+        UserStatusRecently,
+    )
+
+    monkeypatch.setattr(scraper, "ENTITY_CACHE_PATH", str(tmp_path / "ec.json"))
+    now_dt = datetime.now(timezone.utc)
+    grp = _ChannelLike(5001, 6001, title="PropFirms", megagroup=True)
+
+    users = [
+        SimpleNamespace(id=101, username="active_online", first_name="A", last_name="", bot=False, deleted=False, verified=False, premium=True, status=UserStatusOnline(expires=now_dt)),
+        SimpleNamespace(id=102, username="active_recent", first_name="B", last_name="", bot=False, deleted=False, verified=False, premium=False, status=UserStatusRecently()),
+        SimpleNamespace(id=103, username="active_week", first_name="C", last_name="", bot=False, deleted=False, verified=False, premium=False, status=UserStatusLastWeek()),
+        SimpleNamespace(id=104, username="active_2d", first_name="D", last_name="", bot=False, deleted=False, verified=False, premium=False, status=UserStatusOffline(was_online=now_dt - timedelta(days=2))),
+        SimpleNamespace(id=105, username="stale_month", first_name="E", last_name="", bot=False, deleted=False, verified=False, premium=False, status=UserStatusLastMonth()),
+        SimpleNamespace(id=106, username="stale_15d", first_name="F", last_name="", bot=False, deleted=False, verified=False, premium=False, status=UserStatusOffline(was_online=now_dt - timedelta(days=15))),
+    ]
+    user_map = {u.id: u for u in users}
+    msgs = [
+        SimpleNamespace(id=10 + idx, sender_id=u.id, sender=u, from_id=None, post=False, message=f"hi {u.username}", date=now_dt)
+        for idx, u in enumerate(users)
+    ]
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.full_user_calls: list[int] = []
+
+        async def get_entity(self, target):
+            return grp
+
+        async def iter_participants(self, entity, limit=100):
+            for u in users:
+                yield u
+
+        async def get_messages(self, entity, limit=400):
+            return msgs
+
+        async def __call__(self, req):
+            uid = int(req.id.user_id if hasattr(req.id, "user_id") else req.id)
+            self.full_user_calls.append(uid)
+            u = user_map[uid]
+            return SimpleNamespace(
+                users=[u],
+                full_user=SimpleNamespace(about=f"Founder App {uid}", personal_channel_id=None, personal_chat_id=None),
+            )
+
+    client = FakeClient()
+    out_file = tmp_path / "out.jsonl"
+    with out_file.open("w", encoding="utf-8") as fh:
+        rows = asyncio.run(
+            scraper.scrape_group(
+                client,
+                "propfirms",
+                msg_limit=100,
+                delay=0.0,
+                fh=fh,
+                exclude_paths=[],
+                mode="hybrid",
+                member_limit=100,
+                entity_cache={},
+                profile_cache={},
+                cursors={},
+                max_last_seen_days=7,
+            )
+        )
+    assert client.full_user_calls == [101, 102, 103, 104]
+    assert [r["id"] for r in rows] == [101, 102, 103, 104]
+    assert [r["last_seen_bucket"] for r in rows] == ["online", "recently", "last_week", "offline"]
+
+
+def test_channel_graph_not_in_zero_roi_deprioritizable_veins() -> None:
+    assert "channel_graph" not in repl.LEGACY_DEPRIORITIZABLE_VEINS

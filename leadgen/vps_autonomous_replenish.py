@@ -137,7 +137,6 @@ LEGACY_DEPRIORITIZABLE_VEINS: dict[str, tuple[str, ...]] = {
         "twitter",
     ),
     "external": ("external", "creator_external", "creator_external_leads"),
-    "channel_graph": ("channel_graph", "tg_channel_graph"),
     "tg_ad_spy": ("tg_ad_spy", "ad_spy"),
     "meta_ads": ("meta_ads", "meta_ad_leads", "meta_ads_library"),
     "high_yield_veins": (
@@ -5277,13 +5276,16 @@ def _run_autonomous_replenish_locked(
                         and effective_groups
                         and not _skip_roi_deprioritized("tg_groups")
                     ):
-                        tg_msg_base = min(400, max(50, int(limits_cfg.get("msg_limit") or 400)))
+                        tg_msg_base = min(2500, max(50, int(limits_cfg.get("msg_limit") or 1800)))
                         tg_msg_limit = _scale_source_limit(
                             tg_msg_base,
                             _source_roi_w("tg_groups"),
                             min_limit=50,
-                            max_limit=600,
+                            max_limit=3000,
                         )
+                        tg_member_limit = min(1500, max(300, int(limits_cfg.get("lurker_limit") or 1000)))
+                        raw_last_seen = limits_cfg.get("max_last_seen_days")
+                        tg_max_last_seen = max(0, int(7 if raw_last_seen is None else raw_last_seen))
                         effective_source_limits["tg_groups"] = tg_msg_limit
                         posters_sess = (
                             _pick_healthy_ro_session(ro_sessions, state_dir, preferred_idx=(wave_idx - 1))
@@ -5300,6 +5302,10 @@ def _run_autonomous_replenish_locked(
                             "hybrid",
                             "--msg-limit",
                             str(tg_msg_limit),
+                            "--member-limit",
+                            str(tg_member_limit),
+                            "--max-last-seen-days",
+                            str(tg_max_last_seen),
                             "--delay",
                             "0.8",
                             "--max-new-resolves",
@@ -5347,7 +5353,11 @@ def _run_autonomous_replenish_locked(
                                 "--mode",
                                 "hybrid",
                                 "--msg-limit",
-                                str(min(400, max(50, int(limits_cfg.get("msg_limit") or 400)))),
+                                str(min(2000, max(50, int(limits_cfg.get("msg_limit") or 1800)))),
+                                "--member-limit",
+                                str(tg_member_limit),
+                                "--max-last-seen-days",
+                                str(tg_max_last_seen),
                                 "--delay",
                                 "0.8",
                                 "--max-new-resolves",
