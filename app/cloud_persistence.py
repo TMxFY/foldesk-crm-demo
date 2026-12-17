@@ -485,6 +485,45 @@ def restore_from_cloud(
     force: bool = False,
     live_conn: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
+    db_file = Path(db_path)
+    if (
+        not force
+        and os.getenv("CRMTG_VPS_RUNTIME", "").strip().lower() in ("1", "true", "yes")
+        and os.getenv("CRMTG_FORCE_CLOUD_RESTORE_ON_BOOT", "0").strip().lower()
+        not in ("1", "true", "yes")
+        and db_file.is_file()
+        and db_file.stat().st_size >= 4096
+    ):
+        try:
+            with contextlib.closing(
+                sqlite3.connect(
+                    f"{db_file.resolve().as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=2.0,
+                )
+            ) as ro_conn:
+                qc_row = ro_conn.execute("PRAGMA quick_check").fetchone()
+                has_leads = ro_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leads'"
+                ).fetchone()
+                if (
+                    qc_row
+                    and str(qc_row[0] or "").strip().lower() == "ok"
+                    and has_leads is not None
+                ):
+                    return {
+                        "ok": True,
+                        "restored": False,
+                        "configured": True,
+                        "reason": "local_vps_db_present",
+                    }
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Local VPS DB quick_check failed for %s, falling back to R2 restore: %s",
+                db_file,
+                exc,
+            )
+
     cfg = _resolve_r2_config(live_conn)
     if not cfg:
         return {"ok": False, "restored": False, "configured": False}
