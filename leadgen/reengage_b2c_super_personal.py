@@ -16,6 +16,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import math
 import os
@@ -23,7 +24,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
@@ -100,9 +101,22 @@ except ImportError:
     from leadgen.tg_web_client import probe_tme_handle_web
 
 try:
-    from relay_route import completions_url, endpoint as relay_endpoint
+    from relay_route import chat_with_model, completions_url, endpoint as relay_endpoint
 except ImportError:
-    from leadgen.relay_route import completions_url, endpoint as relay_endpoint
+    from leadgen.relay_route import chat_with_model, completions_url, endpoint as relay_endpoint
+
+try:
+    from softugc_v3_copy import (
+        SOFTUGC_V3_STEP_DELAYS,
+        generate_v3_sequence_for_lead,
+        validate_v3_step1,
+    )
+except ImportError:
+    from leadgen.softugc_v3_copy import (
+        SOFTUGC_V3_STEP_DELAYS,
+        generate_v3_sequence_for_lead,
+        validate_v3_step1,
+    )
 
 REENGAGE_CAMPAIGN_EN = "SoftUGC — Super-Personal Re-engage EN (TG)"
 REENGAGE_CAMPAIGN_RU = "SoftUGC — Super-Personal Re-engage RU (TG)"
@@ -713,6 +727,7 @@ def fetch_deep_site_context(url: str) -> dict[str, Any]:
         if "text/html" not in r.headers.get("Content-Type", ""):
             return empty
         html_raw = (r.text or "")[:200000]
+        html_low = html_raw.lower()
         info = inspect_site_signals(html_raw, page_url=nu)
         desc = str(info.get("desc") or "").strip()
         if any(tok in desc.lower() for tok in _CF_CHALLENGE_PHRASES):
@@ -728,6 +743,8 @@ def fetch_deep_site_context(url: str) -> dict[str, Any]:
         hrefs = [str(a.get("href") or "").strip() for a in soup.find_all("a", href=True)]
         has_app_store = any("apps.apple.com" in h.lower() for h in hrefs)
         has_play_store = any("play.google.com" in h.lower() for h in hrefs)
+        has_meta_pixel = ("fbq(" in html_low) or ("connect.facebook.net" in html_low)
+        has_tiktok_pixel = "analytics.tiktok.com" in html_low
         socials: list[str] = []
         seen_soc: set[str] = set()
         for h in hrefs:
@@ -765,6 +782,8 @@ def fetch_deep_site_context(url: str) -> dict[str, Any]:
             "has_agency_signal": agency,
             "has_app_store": has_app_store,
             "has_play_store": has_play_store,
+            "has_meta_pixel": has_meta_pixel,
+            "has_tiktok_pixel": has_tiktok_pixel,
             "site_socials": socials,
         }
     except Exception:
@@ -1122,181 +1141,127 @@ def _enforce_greeting_name_guard(
 
 
 def _fallback_personal_dm(row: Mapping[str, Any], *, lang: str) -> str:
-    first_name = str(row.get("verified_first_name") or resolve_verified_first_name(row)).strip()
-    brand = str(row.get("company") or row.get("project") or row.get("url") or "").strip()
-    if lang == "ru":
-        greet = f"{first_name}, здравствуйте!" if first_name else "Здравствуйте!"
-        ref = f"по {brand}" if brand else "по вашему продукту"
-        return (
-            f"{greet} Кратко закидываю без лишних предысторий — в SoftUGC мы делаем массовую AI UGC "
-            f"органику для B2C-проектов (183.5M просмотров за 90 дней на нашей собственной сетке Reels/TikTok/Shorts, "
-            f"без съёмок и 13–40x дешевле клипперов). Если актуально затестить 3 бесплатных демо-ролика {ref}, скину сюда."
-        )
-    greet = f"Hey {first_name}," if first_name else "Hey!"
-    ref = f"for {brand}" if brand else "for your product"
-    return (
-        f"{greet} keeping this super brief — we run SoftUGC, an owned short-form AI UGC network "
-        f"(183.5M organic views in 90 days across TikTok/Reels/Shorts, zero physical shoots, 13-40x cheaper than clippers). "
-        f"Happy to drop 3 custom demo reels {ref} if you want to test a fresh acquisition angle."
+    v3_lead = _build_v3_lead_payload(row)
+    res = generate_v3_sequence_for_lead(
+        v3_lead,
+        lang=("ru" if str(lang).lower() == "ru" else "en"),
+        use_llm=False,
     )
+    return str(res["step1_text"])
 
 
-def _call_claude_messages(prompt_text: str, *, system_text: str, timeout: float = 30.0) -> str:
-    kie_key = (os.getenv("KIE_API_KEY") or "").strip()
-    if kie_key:
-        resp = requests.post(
-            os.getenv("KIE_CLAUDE_URL", "https://api.kie.ai/claude/v1/messages"),
-            headers={
-                "Authorization": f"Bearer {kie_key}",
-                "x-api-key": kie_key,
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
+def _build_v3_lead_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Map enriched CRM + live TG + website signals into SoftUGC v3 dossier schema."""
+    verified_fn = str(row.get("verified_first_name") or resolve_verified_first_name(row)).strip()
+    company = str(row.get("company") or row.get("project") or "").strip()
+    url_val = str(row.get("url") or row.get("project_url") or "").strip()
+    site_title = str(row.get("site_title") or "").strip()
+    site_h1 = str(row.get("site_h1") or "").strip()
+    site_desc = str(row.get("site_desc") or "").strip()
+    tg_bio = str(row.get("tg_bio") or row.get("bio_clean") or "").strip()
+    personal_ch = str(row.get("tg_personal_channel_title") or "").strip()
+    has_app = bool(row.get("has_app_store") or row.get("has_play_store"))
+    return {
+        "name": verified_fn,
+        "live_tg_name": verified_fn,
+        "first_name": verified_fn,
+        "company": company,
+        "project": company,
+        "website": url_val,
+        "project_url": url_val,
+        "live_site_title": site_title,
+        "live_site_description": site_desc,
+        "live_tg_bio": tg_bio,
+        "bio": tg_bio,
+        "personal_channel": personal_ch,
+        "their_angle": str(row.get("bio_clean") or "").strip(),
+        "dossier": {
+            "site": {
+                "hero_offer": site_h1 or site_title or site_desc,
+                "title": site_title,
+                "meta_description": site_desc,
+                "final_url": url_val,
             },
-            json={
-                "model": os.getenv("CLAUDE_COPY_MODEL", "claude-sonnet-5-5"),
-                "max_tokens": 1000,
-                "system": system_text,
-                "messages": [{"role": "user", "content": prompt_text}],
+            "pixels": {
+                "meta_pixel": bool(row.get("has_meta_pixel")),
+                "tiktok_pixel": bool(row.get("has_tiktok_pixel")),
             },
-            timeout=float(timeout),
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        blocks = data.get("content") or []
-        if isinstance(blocks, list) and blocks and isinstance(blocks[0], Mapping):
-            txt = str(blocks[0].get("text") or "").strip()
-            if txt:
-                return txt
-        choices = data.get("choices") or []
-        if isinstance(choices, list) and choices:
-            return str((choices[0].get("message") or {}).get("content") or "").strip()
+            "app_store": ({"app_name": company} if has_app and company else {}),
+        },
+    }
 
-    api_key, base_url = relay_endpoint()
-    if not api_key:
-        raise RuntimeError("Neither KIE_API_KEY nor RELAYFAST_API_KEY/LLM_API_KEY is set for Claude personalization")
-    last_exc: Exception | None = None
-    for mdl in ("claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6"):
-        try:
-            resp = requests.post(
-                completions_url(mdl, base_url),
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": mdl,
-                    "max_tokens": 1000,
-                    "temperature": 0.4,
-                    "messages": [
-                        {"role": "system", "content": system_text},
-                        {"role": "user", "content": prompt_text},
-                    ],
-                },
-                timeout=float(timeout),
+
+def _wrap_llm_for_v3(llm_fn: Callable[..., Any] | None) -> Callable[..., Any]:
+    """Use Claude primary (`claude-sonnet-5-5`) via `chat_with_model` or adapt test hooks."""
+    if llm_fn is None:
+        preferred_claude = (os.getenv("CLAUDE_COPY_MODEL") or "claude-sonnet-5-5").strip() or "claude-sonnet-5-5"
+
+        def _default_claude_v3(messages: list[dict[str, str]], **kw: Any) -> tuple[str, str]:
+            return chat_with_model(
+                messages,
+                max_tokens=int(kw.get("max_tokens", 2400) or 2400),
+                temperature=float(kw.get("temperature", 0.4) or 0.4),
+                timeout=int(kw.get("timeout", 45) or 45),
+                preferred_model=preferred_claude,
             )
-            resp.raise_for_status()
-            data = resp.json()
-            choices = data.get("choices") or []
-            if choices and isinstance(choices[0], Mapping):
-                txt = str((choices[0].get("message") or {}).get("content") or "").strip()
-                if txt:
-                    return txt
-        except Exception as exc:
-            last_exc = exc
-            continue
-    if last_exc is not None:
-        raise last_exc
-    raise RuntimeError("Claude completion returned empty text")
+
+        return _default_claude_v3
+
+    sig = inspect.signature(llm_fn)
+    pos_params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(pos_params) >= 2:
+        def _legacy_two_arg_adapter(messages: list[dict[str, str]], **_kw: Any) -> str:
+            sys_txt = next((m["content"] for m in messages if m.get("role") == "system"), "")
+            user_txt = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
+            return str(llm_fn(user_txt, sys_txt) or "")
+
+        return _legacy_two_arg_adapter
+    return llm_fn
 
 
 def _is_complete_dm(text: str) -> bool:
-    """Ensure LLM output was not cut off mid-sentence and passes copy invariants."""
+    """Validate Step 1 completeness against SoftUGC v3 rules (falls back to neutral EN/RU check)."""
     s = str(text or "").strip()
-    if len(s) < 50:
+    if len(s) < 50 or s[-1] not in ".!?)»" or _FORBIDDEN_COPY_RE.search(s):
         return False
-    if s[-1] not in ".!?)»":
-        return False
-    if _FORBIDDEN_COPY_RE.search(s):
-        return False
-    return "softugc" in s.lower()
+    lang_guess: Literal["ru", "en"] = "ru" if _CYRILLIC_RE.search(s) else "en"
+    ok, _ = validate_v3_step1(s, lang_guess)
+    if ok:
+        return True
+    return "softugc" in s.lower() and not ("183.5m" in s.lower() or "3 demo reels" in s.lower())
 
 
 def generate_super_personal_dm_claude(
     row: Mapping[str, Any],
     *,
     site_desc: str = "",
-    llm_fn: Callable[[str, str], str] | None = None,
+    llm_fn: Callable[..., Any] | None = None,
 ) -> str:
-    """Generate a hyper-personalized 2-3 sentence SoftUGC Telegram DM via Claude only."""
-    lang = "ru" if str(row.get("lang") or detect_reengage_language(row)).lower() == "ru" else "en"
-    verified_first_name = str(row.get("verified_first_name") or resolve_verified_first_name(row)).strip()
-    if verified_first_name:
-        if lang == "ru" and not _CYRILLIC_RE.search(verified_first_name):
-            greeting_rule = (
-                f"1) Address the verified founder name '{verified_first_name}' — write its natural Russian Cyrillic form "
-                f"if unambiguous (e.g. Ilia -> Илья, Dmitry -> Дмитрий) or greet neutrally with 'Здравствуйте!'. "
-                "NEVER mix a Latin first name into Russian prose and NEVER invent a different person's name. "
-            )
-        else:
-            greeting_rule = (
-                f"1) Address ONLY the exact verified first name '{verified_first_name}' — NEVER substitute, guess, or recall any other person's name. "
-            )
-    else:
-        greeting_rule = (
-            "1) NO person first name is verified — begin cleanly with a neutral greeting ('Здравствуйте!' in Russian, 'Hey!' in English). "
-            "NEVER guess or invent a person's name. "
-        )
-    system_prompt = (
-        "You write sharp, complete, 2-3 sentence Telegram re-engagement DMs on behalf of SoftUGC "
-        "(AI short-form UGC on an owned TikTok/Reels/Shorts network: 183.5M views in 90 days, "
-        "1,500+ reels/mo, zero shoots, 13-40x cheaper than standard clippers). "
-        "Rules: "
-        + greeting_rule
-        + "2) Reference concrete details from the founder's product/brand/site/TG bio/app naturally without sounding robotic. "
-        "3) NEVER mention any legacy/old agency name, OFM, OnlyFans, or generic clichés. "
-        "4) Include the brand name SoftUGC once. "
-        "5) Write strictly in " + ("Russian (Вы/нейтрально-уважительно)" if lang == "ru" else "English") + ". "
-        "6) End with a complete sentence offering 3 tailored demo reels (ending cleanly with '.' or '?'). Return ONLY the complete DM text."
+    """Generate validated SoftUGC v3 Step 1 copy via Claude only."""
+    work = dict(row)
+    if site_desc and not str(work.get("site_desc") or "").strip():
+        work["site_desc"] = site_desc
+    lang: Literal["ru", "en"] = "ru" if str(work.get("lang") or detect_reengage_language(work)).lower() == "ru" else "en"
+    seq = generate_v3_sequence_for_lead(
+        _build_v3_lead_payload(work),
+        lang=lang,
+        llm_fn=_wrap_llm_for_v3(llm_fn),
+        use_llm=True,
     )
-    clean_bio = str(row.get("bio_clean") or strip_internal_crm_annotations(str(row.get("note") or "")))
-    payload = {
-        "language": lang,
-        "verified_first_name": verified_first_name,
-        "company": str(row.get("company") or row.get("project") or "")[:100],
-        "url": str(row.get("url") or row.get("project_url") or "")[:180],
-        "site_title": str(row.get("site_title") or "")[:140],
-        "site_summary": str(site_desc or row.get("site_desc") or "")[:260],
-        "tg_bio": str(row.get("tg_bio") or "")[:220],
-        "tg_channel": str(row.get("tg_personal_channel_title") or "")[:120],
-        "has_mobile_app": bool(row.get("has_app_store") or row.get("has_play_store")),
-        "founder_bio": clean_bio[:240],
-    }
-    user_prompt = json.dumps(payload, ensure_ascii=False)
-    for _attempt in range(2):
-        try:
-            raw = llm_fn(user_prompt, system_prompt) if llm_fn is not None else _call_claude_messages(user_prompt, system_text=system_prompt)
-            cleaned = str(raw or "").strip().strip('"').strip()
-            cleaned = _enforce_greeting_name_guard(
-                cleaned,
-                verified_first_name,
-                lang=lang,
-                company=str(row.get("company") or row.get("project") or ""),
-            )
-            if _is_complete_dm(cleaned):
-                return cleaned
-        except Exception as exc:
-            print(f"[reengage_super_personal] Claude fallback for @{row.get('username')}: {exc}", file=sys.stderr)
-            break
-    return _fallback_personal_dm(row, lang=lang)
+    return str(seq["step1_text"])
 
 
 def enrich_and_personalize_finalists(
     finalists: Sequence[Mapping[str, Any]],
     *,
     fetch_sites: bool = True,
-    llm_fn: Callable[[str, str], str] | None = None,
+    llm_fn: Callable[..., Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Personalize finalists with verified language/name and live site context."""
+    """Personalize finalists with SoftUGC v3 3-step sequence (Claude primary + strict SSOT validator)."""
     items = [dict(r) for r in finalists]
     if fetch_sites:
         need_site = [r for r in items if not r.get("site_fetched") and str(r.get("url") or r.get("project_url") or "").startswith(("http://", "https://"))]
@@ -1308,16 +1273,30 @@ def enrich_and_personalize_finalists(
                 if lid is not None and int(lid) in by_id:
                     r.update(by_id[int(lid)])
 
+    wrapped_llm = _wrap_llm_for_v3(llm_fn)
     for r in items:
-        r["lang"] = detect_reengage_language(r)
+        lang: Literal["ru", "en"] = "ru" if detect_reengage_language(r) == "ru" else "en"
+        r["lang"] = lang
         r["verified_first_name"] = resolve_verified_first_name(r)
-        sdesc = str(r.get("site_desc") or "").strip()
-        r["step1_text"] = generate_super_personal_dm_claude(r, site_desc=sdesc, llm_fn=llm_fn)
+        seq = generate_v3_sequence_for_lead(
+            _build_v3_lead_payload(r),
+            lang=lang,
+            llm_fn=wrapped_llm,
+            use_llm=True,
+        )
+        r["copy_profile"] = seq["copy_profile"]
+        r["v3_branch"] = seq["branch"]
+        r["step1_text"] = seq["step1_text"]
+        r["step2_text"] = seq["step2_text"]
+        r["step3_text"] = seq["step3_text"]
+        r["personalization_source"] = seq["personalization_source"]
+        r["llm_model"] = seq["llm_model"]
+        r["fallback_reason"] = seq["fallback_reason"]
     return items
 
 
 def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Enroll personalized finalists into PAUSED RU/EN campaigns and run Rule 5 preview."""
+    """Enroll SoftUGC v3 3-step personalized finalists into PAUSED RU/EN campaigns and run Rule 5 preview."""
     by_lang: dict[str, list[dict[str, Any]]] = {"en": [], "ru": []}
     for r in finalists:
         lang = "ru" if str(r.get("lang") or "").lower() == "ru" else "en"
@@ -1326,29 +1305,64 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
     existing_camps = {str(c.get("name") or ""): c for c in list_campaigns(conn, include_recipients=False)}
     now = utc_now()
     results: dict[str, Any] = {}
+    v3_steps_spec = [
+        {"step_order": 1, "delay_hours": int(SOFTUGC_V3_STEP_DELAYS[0]), "template_text": "{first_touch}"},
+        {"step_order": 2, "delay_hours": int(SOFTUGC_V3_STEP_DELAYS[1]), "template_text": "{followup_1}"},
+        {"step_order": 3, "delay_hours": int(SOFTUGC_V3_STEP_DELAYS[2]), "template_text": "{followup_2}"},
+    ]
 
     for lang, rows in by_lang.items():
         if not rows:
             continue
         cname = REENGAGE_CAMPAIGN_RU if lang == "ru" else REENGAGE_CAMPAIGN_EN
+        copy_profile = "softugc_v3_ru" if lang == "ru" else "softugc_v3"
         camp = existing_camps.get(cname)
         if camp is None:
             camp = create_campaign(
                 conn,
                 name=cname,
                 daily_limit=15,
-                steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
+                steps=v3_steps_spec,
                 status="paused",
                 segment="whale",
                 language=lang,
-                copy_profile="default",
+                copy_profile=copy_profile,
             )
         cid = int(camp["id"])
-        # Always enforce paused state on re-engagement campaigns until human approves preview.
+        # Enforce paused status and upgrade campaign to SoftUGC v3 3-step cadence.
         conn.execute(
-            "UPDATE campaigns SET status = 'paused', updated_at = ? WHERE id = ?",
-            (now, cid),
+            "UPDATE campaigns SET status = 'paused', copy_profile = ?, updated_at = ? WHERE id = ?",
+            (copy_profile, now, cid),
         )
+        for st_spec in v3_steps_spec:
+            s_ord = int(st_spec["step_order"])
+            s_delay = int(st_spec["delay_hours"])
+            s_tmpl = str(st_spec["template_text"])
+            existing_step = conn.execute(
+                "SELECT id FROM campaign_steps WHERE campaign_id = ? AND step_order = ?",
+                (cid, s_ord),
+            ).fetchone()
+            if existing_step is not None:
+                conn.execute(
+                    "UPDATE campaign_steps SET delay_hours = ?, template_text = ? WHERE id = ?",
+                    (s_delay, s_tmpl, int(existing_step["id"])),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO campaign_steps (campaign_id, step_order, delay_hours, template_text, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (cid, s_ord, s_delay, s_tmpl, now),
+                )
+
+        by_lid: dict[int, dict[str, Any]] = {}
+        by_uname: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if _sniper_violation_for_row(row):
+                continue
+            by_lid[int(row["lead_id"])] = row
+            un_k = str(row.get("username") or "").strip().lstrip("@").lower()
+            if un_k:
+                by_uname[un_k] = row
+
         existing_rec = conn.execute(
             """
             SELECT id, lead_id, username, status, current_step, name, company, category, note, website
@@ -1360,6 +1374,7 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
         seen_lids: set[int] = set()
         seen_unames: set[str] = set()
         purged = 0
+        updated = 0
         for rec_row in existing_rec:
             is_unstaged_pending = (
                 str(rec_row["status"] or "").lower() == "pending"
@@ -1379,10 +1394,37 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
                 conn.execute("DELETE FROM campaign_recipients WHERE id = ?", (int(rec_row["id"]),))
                 purged += 1
                 continue
-            if rec_row["lead_id"]:
-                seen_lids.add(int(rec_row["lead_id"]))
-            if rec_row["username"]:
-                seen_unames.add(str(rec_row["username"]).strip().lstrip("@").lower())
+
+            rec_lid = int(rec_row["lead_id"]) if rec_row["lead_id"] else None
+            rec_uname = str(rec_row["username"] or "").strip().lstrip("@").lower()
+            if rec_lid:
+                seen_lids.add(rec_lid)
+            if rec_uname:
+                seen_unames.add(rec_uname)
+
+            fresh = (by_lid.get(rec_lid) if rec_lid else None) or (by_uname.get(rec_uname) if rec_uname else None)
+            if is_unstaged_pending and fresh is not None:
+                conn.execute(
+                    """
+                    UPDATE campaign_recipients
+                    SET name = ?, company = ?, note = ?, website = ?, category = ?,
+                        step1_text = ?, step2_text = ?, step3_text = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(fresh.get("verified_first_name") or fresh.get("name") or rec_uname),
+                        str(fresh.get("company") or fresh.get("project") or "") or None,
+                        str(fresh.get("bio") or fresh.get("note") or "") or None,
+                        str(fresh.get("url") or fresh.get("project_url") or "") or None,
+                        str(fresh.get("niche") or fresh.get("category") or "") or None,
+                        str(fresh.get("step1_text") or ""),
+                        str(fresh.get("step2_text") or ""),
+                        str(fresh.get("step3_text") or ""),
+                        now,
+                        int(rec_row["id"]),
+                    ),
+                )
+                updated += 1
 
         inserted = 0
         for row in rows:
@@ -1399,9 +1441,9 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
                 """
                 INSERT INTO campaign_recipients (
                     campaign_id, lead_id, telegram_user_id, username, name,
-                    company, note, website, category, step1_text,
+                    company, note, website, category, step1_text, step2_text, step3_text,
                     current_step, status, last_sent_at, error_text, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', NULL, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', NULL, NULL, ?, ?)
                 """,
                 (
                     cid,
@@ -1414,6 +1456,8 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
                     str(row.get("url") or row.get("project_url") or "") or None,
                     str(row.get("niche") or row.get("category") or "") or None,
                     str(row.get("step1_text") or ""),
+                    str(row.get("step2_text") or ""),
+                    str(row.get("step3_text") or ""),
                     now,
                     now,
                 ),
@@ -1426,10 +1470,13 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
         results[lang] = {
             "campaign_id": cid,
             "campaign_name": cname,
+            "copy_profile": copy_profile,
             "status": "paused",
             "inserted": inserted,
+            "updated": updated,
             "purged": purged,
             "total_recipients": len(seen_lids),
+            "llm_authored": sum(1 for r in rows if r.get("personalization_source") == "llm"),
             "preview_ok": bool(preview.get("ok")),
             "forbidden_pattern_count": int(preview.get("forbidden_pattern_count") or 0),
         }
