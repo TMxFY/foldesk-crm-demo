@@ -166,6 +166,7 @@ from app.digest import (
     forward_urgent_notification_to_bot,
     get_bot_reply_draft,
     is_ineligible_reply_notify_peer,
+    list_bot_reply_drafts,
     send_morning_digest,
     send_sla_breach_alerts,
 )
@@ -6666,6 +6667,14 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         if row is None:
             raise HTTPException(status_code=404, detail="Черновик не найден")
         return row
+
+    @app.get("/api/dialogs/{dialog_id}/bot-drafts")
+    def dialog_bot_drafts_list(dialog_id: int, request: Request, limit: int = 10):
+        safe_limit = max(1, min(50, int(limit or 10)))
+        with locked_conn(request.app.state.conn):
+            return list_bot_reply_drafts(
+                request.app.state.conn, int(dialog_id), limit=safe_limit
+            )
 
     @app.post("/api/dialogs/{dialog_id}/send-snooze")
     async def dialog_send_snooze(dialog_id: int, body: SendSnoozeIn, request: Request):

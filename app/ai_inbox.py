@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import json
@@ -1852,9 +1853,9 @@ def generate_dual_reply_drafts(
     *,
     llm_fn=None,
     allow_llm: bool = True,
-    timeout: int = 4,
+    timeout: int = 18,
 ) -> list[dict[str, Any]]:
-    """Generate 2 distinct Q&A-grounded reply options (outside locked_conn during LLM HTTP)."""
+    """Generate 2 distinct Q&A-grounded reply options (concurrently outside locked_conn)."""
     with locked_conn(conn):
         ctx_1 = _prepare_grounded_reply_draft(conn, dialog_id, mode="draft")
         mode_2 = (
@@ -1873,7 +1874,7 @@ def generate_dual_reply_drafts(
                 return call_copilot_relayfast(
                     prompt_text,
                     timeout=timeout,
-                    deadline_cap=float(timeout) + 2.0,
+                    deadline_cap=float(timeout) + 6.0,
                 )
 
             active_llm = _fast_llm
@@ -1894,8 +1895,15 @@ def generate_dual_reply_drafts(
             llm_error=llm_error,
         )
 
-    res_1 = _run_ctx(ctx_1)
-    res_2 = _run_ctx(ctx_2)
+    if active_llm is not None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_1 = pool.submit(_run_ctx, ctx_1)
+            fut_2 = pool.submit(_run_ctx, ctx_2)
+            res_1 = fut_1.result()
+            res_2 = fut_2.result()
+    else:
+        res_1 = _run_ctx(ctx_1)
+        res_2 = _run_ctx(ctx_2)
     norm_1 = " ".join(str(res_1.get("draft") or "").lower().split())
     norm_2 = " ".join(str(res_2.get("draft") or "").lower().split())
     if norm_2 == norm_1:
