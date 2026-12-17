@@ -154,10 +154,10 @@ _NAME_FIRST_GREETING_RE = re.compile(
 
 _CYR_TO_LAT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
-    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "ж": "zh", "з": "z", "и": "i", "й": "i", "к": "k", "л": "l", "м": "m",
     "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
     "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sh", "ъ": "",
-    "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    "ы": "i", "ь": "", "э": "e", "ю": "iu", "я": "ia",
 }
 
 
@@ -183,6 +183,8 @@ def _transliterate_to_latin(word: str) -> str:
     for ch in word.lower():
         if ch in _CYR_TO_LAT:
             out.append(_CYR_TO_LAT[ch])
+        elif ch == "y":
+            out.append("i")
         elif "a" <= ch <= "z":
             out.append(ch)
     return "".join(out)
@@ -492,8 +494,8 @@ def enrich_candidates_crm_live_profile(
     crm_base_url: str | None = None,
     mcp_api_key: str | None = None,
     cache_path: Path | None = DEFAULT_TG_CACHE_PATH,
-    timeout: float = 20.0,
-    max_runtime_sec: float = 180.0,
+    timeout: float = 25.0,
+    max_runtime_sec: float = 240.0,
     pace_sec: float = 0.15,
     profile_fetcher: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -1114,7 +1116,7 @@ def _call_claude_messages(prompt_text: str, *, system_text: str, timeout: float 
             },
             json={
                 "model": os.getenv("CLAUDE_COPY_MODEL", "claude-sonnet-5-5"),
-                "max_tokens": 350,
+                "max_tokens": 1000,
                 "system": system_text,
                 "messages": [{"role": "user", "content": prompt_text}],
             },
@@ -1145,7 +1147,7 @@ def _call_claude_messages(prompt_text: str, *, system_text: str, timeout: float 
                 },
                 json={
                     "model": mdl,
-                    "max_tokens": 350,
+                    "max_tokens": 1000,
                     "temperature": 0.4,
                     "messages": [
                         {"role": "system", "content": system_text},
@@ -1169,6 +1171,18 @@ def _call_claude_messages(prompt_text: str, *, system_text: str, timeout: float 
     raise RuntimeError("Claude completion returned empty text")
 
 
+def _is_complete_dm(text: str) -> bool:
+    """Ensure LLM output was not cut off mid-sentence and passes copy invariants."""
+    s = str(text or "").strip()
+    if len(s) < 50:
+        return False
+    if s[-1] not in ".!?)»":
+        return False
+    if _FORBIDDEN_COPY_RE.search(s):
+        return False
+    return "softugc" in s.lower()
+
+
 def generate_super_personal_dm_claude(
     row: Mapping[str, Any],
     *,
@@ -1178,13 +1192,24 @@ def generate_super_personal_dm_claude(
     """Generate a hyper-personalized 2-3 sentence SoftUGC Telegram DM via Claude only."""
     lang = "ru" if str(row.get("lang") or detect_reengage_language(row)).lower() == "ru" else "en"
     verified_first_name = str(row.get("verified_first_name") or resolve_verified_first_name(row)).strip()
-    greeting_rule = (
-        f"1) Address ONLY the exact verified first name '{verified_first_name}' — NEVER substitute, guess, or recall any other person's name. "
-        if verified_first_name
-        else "1) NO person first name is verified — begin cleanly with a neutral greeting ('Здравствуйте!' in Russian, 'Hey!' in English). NEVER guess or invent a person's name. "
-    )
+    if verified_first_name:
+        if lang == "ru" and not _CYRILLIC_RE.search(verified_first_name):
+            greeting_rule = (
+                f"1) Address the verified founder name '{verified_first_name}' — write its natural Russian Cyrillic form "
+                f"if unambiguous (e.g. Ilia -> Илья, Dmitry -> Дмитрий) or greet neutrally with 'Здравствуйте!'. "
+                "NEVER mix a Latin first name into Russian prose and NEVER invent a different person's name. "
+            )
+        else:
+            greeting_rule = (
+                f"1) Address ONLY the exact verified first name '{verified_first_name}' — NEVER substitute, guess, or recall any other person's name. "
+            )
+    else:
+        greeting_rule = (
+            "1) NO person first name is verified — begin cleanly with a neutral greeting ('Здравствуйте!' in Russian, 'Hey!' in English). "
+            "NEVER guess or invent a person's name. "
+        )
     system_prompt = (
-        "You write sharp, natural, 2-3 sentence Telegram re-engagement DMs on behalf of SoftUGC "
+        "You write sharp, complete, 2-3 sentence Telegram re-engagement DMs on behalf of SoftUGC "
         "(AI short-form UGC on an owned TikTok/Reels/Shorts network: 183.5M views in 90 days, "
         "1,500+ reels/mo, zero shoots, 13-40x cheaper than standard clippers). "
         "Rules: "
@@ -1193,7 +1218,7 @@ def generate_super_personal_dm_claude(
         "3) NEVER mention any legacy/old agency name, OFM, OnlyFans, or generic clichés. "
         "4) Include the brand name SoftUGC once. "
         "5) Write strictly in " + ("Russian (Вы/нейтрально-уважительно)" if lang == "ru" else "English") + ". "
-        "6) End with a low-friction offer to send 3 tailored demo reels. Return ONLY the DM text."
+        "6) End with a complete sentence offering 3 tailored demo reels (ending cleanly with '.' or '?'). Return ONLY the complete DM text."
     )
     clean_bio = str(row.get("bio_clean") or strip_internal_crm_annotations(str(row.get("note") or "")))
     payload = {
@@ -1209,19 +1234,21 @@ def generate_super_personal_dm_claude(
         "founder_bio": clean_bio[:240],
     }
     user_prompt = json.dumps(payload, ensure_ascii=False)
-    try:
-        raw = llm_fn(user_prompt, system_prompt) if llm_fn is not None else _call_claude_messages(user_prompt, system_text=system_prompt)
-        cleaned = str(raw or "").strip().strip('"').strip()
-        cleaned = _enforce_greeting_name_guard(
-            cleaned,
-            verified_first_name,
-            lang=lang,
-            company=str(row.get("company") or row.get("project") or ""),
-        )
-        if cleaned and not _FORBIDDEN_COPY_RE.search(cleaned) and "softugc" in cleaned.lower():
-            return cleaned
-    except Exception as exc:
-        print(f"[reengage_super_personal] Claude fallback for @{row.get('username')}: {exc}", file=sys.stderr)
+    for _attempt in range(2):
+        try:
+            raw = llm_fn(user_prompt, system_prompt) if llm_fn is not None else _call_claude_messages(user_prompt, system_text=system_prompt)
+            cleaned = str(raw or "").strip().strip('"').strip()
+            cleaned = _enforce_greeting_name_guard(
+                cleaned,
+                verified_first_name,
+                lang=lang,
+                company=str(row.get("company") or row.get("project") or ""),
+            )
+            if _is_complete_dm(cleaned):
+                return cleaned
+        except Exception as exc:
+            print(f"[reengage_super_personal] Claude fallback for @{row.get('username')}: {exc}", file=sys.stderr)
+            break
     return _fallback_personal_dm(row, lang=lang)
 
 
