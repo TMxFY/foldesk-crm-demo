@@ -10,13 +10,14 @@ import logging
 import mimetypes
 import os
 import re
+import signal
 import sqlite3
 import threading
 import time
 import urllib.parse
 import uuid
 import zlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from email.policy import default as _email_default_policy
@@ -2735,6 +2736,34 @@ class InboxHub:
         self._lock = threading.Lock()
         self._subs = {}
         self._loops = {}
+        self._closed = False
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def close_all(self) -> None:
+        self._closed = True
+        targets = []
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            for subs in list(self._subs.values()):
+                for queue in list(subs):
+                    targets.append((queue, self._loops.get(queue)))
+        except Exception:
+            targets = []
+        finally:
+            if acquired:
+                self._lock.release()
+        sentinel = {"__sse_shutdown__": True}
+        for queue, loop in targets:
+            try:
+                if loop is not None and not loop.is_closed() and loop.is_running():
+                    loop.call_soon_threadsafe(queue.put_nowait, dict(sentinel))
+                else:
+                    queue.put_nowait(dict(sentinel))
+            except Exception:
+                pass
 
     def subscribe(self, account_id: int) -> asyncio.Queue:
         queue = asyncio.Queue()
@@ -3865,9 +3894,39 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         delay_sec=0.08,
                     )
                 )
+        prev_sigterm = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread():
+            try:
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                if callable(prev_sigterm):
+                    def _graceful_sse_sigterm(signum, frame, _prev=prev_sigterm):
+                        hub_obj = getattr(app.state, "inbox_hub", None)
+                        if hub_obj is not None and hasattr(hub_obj, "close_all"):
+                            try:
+                                hub_obj.close_all()
+                            except Exception:
+                                pass
+                        return _prev(signum, frame)
+
+                    signal.signal(signal.SIGTERM, _graceful_sse_sigterm)
+                    installed_sigterm = True
+            except Exception:
+                installed_sigterm = False
         try:
             yield
         finally:
+            hub_obj = getattr(app.state, "inbox_hub", None)
+            if hub_obj is not None and hasattr(hub_obj, "close_all"):
+                try:
+                    hub_obj.close_all()
+                except Exception:
+                    pass
+            if installed_sigterm and threading.current_thread() is threading.main_thread():
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except Exception:
+                    pass
             boot_t = getattr(app.state, "tg_lease_boot_task", None)
             if boot_t is not None:
                 boot_t.cancel()
@@ -4065,6 +4124,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             return None
         return None
 
+    app.state._db_file_path = _resolve_db_file_path(conn)
+
     def _call_isolated_db(conn_obj, func, *args, **kwargs):
         db_file = _resolve_db_file_path(conn_obj)
         if not db_file:
@@ -4118,7 +4179,13 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         hygiene_audit: dict = {"ok": True}
         leadgen_readiness: dict = {"ok": True, "missing_components": []}
         try:
-            if conn_obj is not None:
+            db_file = getattr(request.app.state, "_db_file_path", None)
+            if not deep and db_file and str(db_file) != ":memory:":
+                db_uri = f"{Path(str(db_file)).resolve().as_uri()}?mode=ro"
+                with closing(sqlite3.connect(db_uri, uri=True, timeout=1.0)) as ro_conn:
+                    ro_conn.execute("SELECT 1").fetchone()
+                db_ok = True
+            elif conn_obj is not None:
                 with locked_conn(conn_obj):
                     conn_obj.execute("SELECT 1").fetchone()
                     db_ok = True
@@ -6022,15 +6089,19 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         )
                     },
                 )
-                while True:
+                while not hub.is_closed:
                     try:
                         dialog = await asyncio.wait_for(queue.get(), timeout=15)
                     except asyncio.TimeoutError:
-                        if await request.is_disconnected():
+                        if hub.is_closed or await request.is_disconnected():
                             break
                         yield _sse("live", {"ok": _watch_alive(request.app, account_id)})
                         yield ": ping\n\n"
                         continue
+                    if hub.is_closed or (
+                        isinstance(dialog, dict) and dialog.get("__sse_shutdown__")
+                    ):
+                        break
                     if isinstance(dialog, dict) and "__sse_event__" in dialog:
                         yield _sse(
                             str(dialog.get("__sse_event__") or "message"),

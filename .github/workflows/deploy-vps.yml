@@ -125,7 +125,7 @@ jobs:
             if [ -f "$APP_DIR/data/crm.db" ]; then
               OLD_UMASK="$(umask)"
               umask 077
-              "$APP_DIR/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('$APP_DIR/data/crm.db', timeout=30); d=sqlite3.connect('$APP_DIR/backups/crm.db.pre-${TARGET_SHA:0:8}'); s.backup(d); d.close(); s.close()"
+              "$APP_DIR/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('$APP_DIR/data/crm.db', timeout=30); d=sqlite3.connect('$APP_DIR/backups/crm.db.pre-${TARGET_SHA:0:8}'); s.backup(d, pages=100, sleep=0.02); d.close(); s.close()"
               chmod 600 "$APP_DIR/backups/crm.db.pre-${TARGET_SHA:0:8}"
               umask "$OLD_UMASK"
               ls -1t "$APP_DIR/backups"/crm.db.pre-* 2>/dev/null | tail -n +11 | xargs -r rm -f
@@ -220,10 +220,6 @@ jobs:
               fi
             fi
 
-            if [ -f "$APP_DIR/data/crm.db" ] && [ -f "$APP_DIR/scripts/proactive_audit.py" ]; then
-              "$APP_DIR/.venv/bin/python" "$APP_DIR/scripts/proactive_audit.py" --db "$APP_DIR/data/crm.db" --heal || true
-            fi
-
             systemctl restart crmtg.service
 
             hc_auth_args=()
@@ -266,6 +262,10 @@ jobs:
               fi
               systemctl restart crmtg.service
               exit 1
+            fi
+
+            if [ -f "$APP_DIR/data/crm.db" ] && [ -f "$APP_DIR/scripts/proactive_audit.py" ]; then
+              "$APP_DIR/.venv/bin/python" "$APP_DIR/scripts/proactive_audit.py" --db "$APP_DIR/data/crm.db" --heal || true
             fi
 
             echo "crmtg deployed and healthy at $TARGET_SHA"
