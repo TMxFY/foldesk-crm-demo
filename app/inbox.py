@@ -1190,6 +1190,8 @@ def stop_outreach_on_reply(
                     lid,
                     reason="tg_reply",
                     source_channel="telegram",
+                    min_sent_at=clean_min_sent,
+                    clear_snooze=(source != "apply_incoming"),
                 )
                 stopped_count += int(gs_res.get("stopped_recipients") or 0)
             except Exception:

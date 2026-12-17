@@ -11153,6 +11153,8 @@ def global_stop_all_channels_for_lead(
     reason: str,
     source_channel: str = "telegram",
     extra_meta: Mapping[str, Any] | None = None,
+    min_sent_at: str | None = None,
+    clear_snooze: bool = True,
 ) -> dict[str, Any]:
     """Stop ALL pending/in_progress outreach across SQLite queues for `lead_id` and log lead_events."""
     from app.events import record_lead_event
@@ -11161,6 +11163,7 @@ def global_stop_all_channels_for_lead(
     clean_reason = str(reason or "global_stop").strip() or "global_stop"
     clean_channel = str(source_channel or "telegram").strip().lower() or "telegram"
     now = utc_now()
+    min_sent_norm = _norm_ts(min_sent_at) if min_sent_at else ""
 
     _ensure_global_channel_stops_table(conn)
 
@@ -11290,7 +11293,7 @@ def global_stop_all_channels_for_lead(
 
         rows = conn.execute(
             f"""
-            SELECT cr.id, cr.lead_id, cr.campaign_id, cr.status, cr.website,
+            SELECT cr.id, cr.lead_id, cr.campaign_id, cr.status, cr.last_sent_at, cr.website,
                    cr.telegram_user_id, cr.username, cr.phone,
                    COALESCE(a.provider, 'telegram') AS provider
             FROM campaign_recipients cr
@@ -11301,6 +11304,10 @@ def global_stop_all_channels_for_lead(
             rec_params,
         ).fetchall()
         for rr in rows:
+            if min_sent_norm and str(rr["status"] or "").strip().lower() == "in_progress":
+                rec_sent_norm = _norm_ts(rr["last_sent_at"])
+                if rec_sent_norm and rec_sent_norm > min_sent_norm:
+                    continue
             rr_lid = int(rr["lead_id"]) if rr["lead_id"] is not None else None
             is_primary_match = (
                 rr_lid == lid
@@ -11420,16 +11427,27 @@ def global_stop_all_channels_for_lead(
     if lead_row is not None:
         prev_status = str(lead_row["status"] or "").strip().lower()
         if is_reply and prev_status not in ("won", "lost"):
-            conn.execute(
-                """
-                UPDATE leads
-                SET status = CASE WHEN status IN ('new', 'waiting') THEN 'talking' ELSE status END,
-                    snooze_until = CASE WHEN COALESCE(snooze_cancel_on_reply, 1) = 1 THEN NULL ELSE snooze_until END,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (now, lid),
-            )
+            if clear_snooze:
+                conn.execute(
+                    """
+                    UPDATE leads
+                    SET status = CASE WHEN status IN ('new', 'waiting') THEN 'talking' ELSE status END,
+                        snooze_until = CASE WHEN COALESCE(snooze_cancel_on_reply, 1) = 1 THEN NULL ELSE snooze_until END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, lid),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE leads
+                    SET status = CASE WHEN status IN ('new', 'waiting') THEN 'talking' ELSE status END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, lid),
+                )
         elif is_unsub and prev_status != "won":
             conn.execute(
                 """
