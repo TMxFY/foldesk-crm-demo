@@ -479,3 +479,29 @@ def test_parse_status_text_tme_web_and_crm_live_profile_enrichment() -> None:
     assert crm_kept[1]["verified_first_name"] == "Алексей"
     assert crm_st["crm_profile_dropped_scam_or_dead"] == 1
     assert crm_st["crm_profile_dropped_inactive"] == 2
+
+    # 4. Completeness check, retry on truncated output, and Ilia <-> Илья translit match
+    assert reengage_b2c_super_personal._is_complete_dm("Hey Tyler, with AI-made reels and z") is False
+    assert reengage_b2c_super_personal._is_complete_dm("Hey Tyler, SoftUGC runs an owned AI network with 183.5M views. Want 3 demo reels?") is True
+    assert reengage_b2c_super_personal._names_match("Ilia", "Илья") is True
+    preserved_ilia = reengage_b2c_super_personal._enforce_greeting_name_guard(
+        "Илья, добрый день! В SoftUGC делаем ролики.",
+        "Ilia",
+        lang="ru",
+        company="Higgsfield",
+    )
+    assert preserved_ilia.startswith("Илья, добрый день!")
+
+    attempts = []
+
+    def _retry_llm(_u, _s):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return "Hey Tyler, SoftUGC saw Timeline with AI-made reels and z"
+        return "Hey Tyler, SoftUGC helps consumer brands scale short-form organic views on an owned network. Want 3 demo reels?"
+
+    retried = reengage_b2c_super_personal.generate_super_personal_dm_claude(
+        {"lang": "en", "verified_first_name": "Tyler", "company": "Timeline", "username": "tylersmith"},
+        llm_fn=_retry_llm,
+    )
+    assert len(attempts) == 2 and retried.endswith("Want 3 demo reels?")
