@@ -1426,6 +1426,28 @@ async def try_send(client, user, text, send_state):
         return False
 
 
+def compute_group_deadline(
+    overall_deadline: float | None,
+    *,
+    remaining_groups: int,
+    per_group_sec: float = 0.0,
+    now_mono: float | None = None,
+    min_slice_sec: float = 15.0,
+) -> float | None:
+    """Compute a fair per-group deadline so one mega-chat never starves later groups."""
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    if float(per_group_sec or 0.0) > 0.0:
+        g_dl = now + float(per_group_sec)
+        return min(overall_deadline, g_dl) if overall_deadline is not None else g_dl
+    if overall_deadline is None:
+        return None
+    if int(remaining_groups or 0) <= 1:
+        return overall_deadline
+    rem_total = max(0.0, float(overall_deadline) - now)
+    fair_slice = max(float(min_slice_sec), rem_total / float(remaining_groups))
+    return min(float(overall_deadline), now + fair_slice)
+
+
 async def main():
     p = argparse.ArgumentParser()
     p.add_argument("--session", required=True)
@@ -1449,6 +1471,8 @@ async def main():
     p.add_argument("--max-runtime-sec", type=float,
                    default=float(os.getenv("TG_SCRAPE_BUDGET_SEC", "0")),
                    help="Soft wall-clock budget in seconds across all groups (0 = unlimited)")
+    p.add_argument("--per-group-runtime-sec", type=float, default=0.0,
+                   help="Soft wall-clock cap per group in seconds (0 = auto fair-share --max-runtime-sec across groups)")
     p.add_argument("--days-back", type=int, default=0,
                    help="Only keep messages within last N days (0 = unlimited)")
     p.add_argument("--max-new-resolves", type=int, default=0,
@@ -1490,10 +1514,15 @@ async def main():
     try:
         await client.start()
         with open(args.output, "a" if args.append else "w") as fh:
-            for g in groups:
+            for idx, g in enumerate(groups):
                 if deadline is not None and time.monotonic() >= deadline:
                     print("# runtime budget exhausted; stopping group scan early", file=sys.stderr)
                     break
+                group_deadline = compute_group_deadline(
+                    deadline,
+                    remaining_groups=len(groups) - idx,
+                    per_group_sec=float(getattr(args, "per_group_runtime_sec", 0.0) or 0.0),
+                )
                 print(f"# scraping {args.mode} in {g} ...", file=sys.stderr)
                 rows = await scrape_group(client, g, args.msg_limit, args.delay, fh,
                                           args.exclude, send=args.send,
@@ -1506,7 +1535,7 @@ async def main():
                                           mode=args.mode,
                                           member_limit=args.member_limit,
                                           allow_rule5_bypass=args.i_ran_rule5_dry_run,
-                                          max_runtime_deadline=deadline,
+                                          max_runtime_deadline=group_deadline,
                                           days_back=args.days_back or None,
                                           session_key=session_key,
                                           resolve_delay=args.resolve_delay,
