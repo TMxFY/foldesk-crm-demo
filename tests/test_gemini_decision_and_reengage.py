@@ -410,3 +410,72 @@ def test_reengage_language_name_guard_and_tg_online_site_enrichment() -> None:
     assert site_st["agency_rejected"] == 1
     assert site_kept[0]["lang"] == "en"
     assert site_kept[0]["verified_first_name"] == "Petko"
+
+
+def test_parse_status_text_tme_web_and_crm_live_profile_enrichment() -> None:
+    from datetime import datetime, timezone
+
+    ref_now = datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days("В сети", 7, now_utc=ref_now) == ("online", True)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days("Был(а) недавно", 7, now_utc=ref_now) == ("recently", True)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days("Был(а) на этой неделе", 7, now_utc=ref_now) == ("last_week", True)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days("Был(а) в этом месяце", 7, now_utc=ref_now) == ("last_month", False)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days("Был(а) 14.12 12:00 UTC", 7, now_utc=ref_now) == ("offline", True)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days("Был(а) 01.12 12:00 UTC", 7, now_utc=ref_now) == ("offline", False)
+    assert reengage_b2c_super_personal.parse_status_text_active_within_days(None, 7, now_utc=ref_now) == ("empty", False)
+
+    tme_cands = [
+        {"lead_id": 1, "telegram_user_id": 1001, "username": "rasta_selecta", "name": "Geo", "note": "Наш угол: тест"},
+        {"lead_id": 2, "telegram_user_id": 1002, "username": "some_bot", "name": "Bot", "note": ""},
+        {"lead_id": 3, "telegram_user_id": 1003, "username": "missing_with_uid", "name": "Alex", "note": "Founder"},
+        {"lead_id": 4, "telegram_user_id": None, "username": "missing_no_uid", "name": "Ghost", "note": ""},
+    ]
+    tme_res, tme_st = reengage_b2c_super_personal.enrich_candidates_tme_web(
+        tme_cands,
+        probe_fn=lambda u: (
+            {"kind": "user", "title": "George Basiladze", "bio": "Founder https://wert.io"}
+            if u == "rasta_selecta"
+            else ({"kind": "bot", "title": "HelperBot", "bio": ""} if u == "some_bot" else {"kind": "missing", "title": "", "bio": ""})
+        ),
+    )
+    assert [r["username"] for r in tme_res] == ["rasta_selecta", "missing_with_uid"]
+    assert tme_res[0]["url"] == "https://wert.io"
+    assert tme_res[0]["tg_first_name"] == "George"
+    assert tme_res[0]["tme_bio"] == "Founder https://wert.io"
+    assert tme_st["tme_dropped_bot_or_channel"] == 1
+    assert tme_st["tme_dropped_dead"] == 1
+    assert tme_st["tme_missing_kept_with_uid"] == 1
+
+    # Layer 3 live CRM profile check filters stale/scam/missing-non-live while keeping online users
+    crm_in = [
+        dict(tme_res[0], company="Wert.io"),
+        dict(tme_res[1], company="RealBrand"),
+        {"lead_id": 5, "telegram_user_id": 1005, "username": "stale_user", "name": "Ivan", "note": "Наш угол: тест"},
+        {"lead_id": 6, "telegram_user_id": 1006, "username": "null_status", "name": "Joe", "note": ""},
+        {"lead_id": 7, "telegram_user_id": 1007, "username": "scam_user", "name": "Scam", "note": ""},
+    ]
+
+    def _fake_profile_fetcher(row):
+        u = row["username"]
+        if u == "rasta_selecta":
+            return {"source": "telegram_live", "first_name": "George", "last_name": "Basiladze", "status_text": "В сети", "bio": "Founder @ Wert"}
+        if u == "missing_with_uid":
+            return {"source": "telegram_live", "first_name": "Алексей", "status_text": "Был(а) недавно", "bio": "Строю AI продукт"}
+        if u == "stale_user":
+            return {"source": "telegram_live", "first_name": "Ivan", "status_text": "Был(а) в этом месяце"}
+        if u == "scam_user":
+            return {"source": "telegram_live", "first_name": "Scam", "status_text": "В сети", "is_scam": True}
+        return {"source": "telegram_live", "first_name": "Joe", "status_text": None}
+
+    crm_kept, crm_st = reengage_b2c_super_personal.enrich_candidates_crm_live_profile(
+        crm_in,
+        require_online=True,
+        max_online_days=7,
+        profile_fetcher=_fake_profile_fetcher,
+    )
+    assert [r["username"] for r in crm_kept] == ["rasta_selecta", "missing_with_uid"]
+    assert crm_kept[0]["lang"] == "en"
+    assert crm_kept[1]["lang"] == "ru"
+    assert crm_kept[1]["verified_first_name"] == "Алексей"
+    assert crm_st["crm_profile_dropped_scam_or_dead"] == 1
+    assert crm_st["crm_profile_dropped_inactive"] == 2
