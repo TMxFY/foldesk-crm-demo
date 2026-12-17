@@ -241,6 +241,7 @@ Calibration Few-Shot Anchors (30-lead + prod campaign audit):
 
 For EACH lead in the input array decide:
 - is_lead: true ONLY if Founder/CEO/CMO/Marketing/Growth/Advertiser of an own monetized product with short-form viral potential and commercial budget/ads/store evidence — NEVER Gaming/Roblox/Fortnite/FiveM, agencies, consultancies, pure B2D dev-only CLI/SDK/infra, robotics/hardware makers, universities, or free hobbies
+- Note on famous / minimal-bio founders: do NOT reject a well-known or verified B2C founder solely because their Telegram bio is short or empty if `name` + `username`, `personal_channel`, `sample`, or `founder_evidence` proves they run/own a consumer/prosumer B2C product (still NEVER fabricate a product without evidence).
 - icp_score: integer 0..100 (70..95 for verified monetized products with Paid Scale Evidence or clear monetization + short_form_fit; < 70 for unmonetized, pure enterprise B2B ERP/devops without short-form consumer angle, agencies, or weak fit)
 - monetization: one of ["subscription", "ecom", "iap", "cpa_deposit", "paid_product", "none"]
 - short_form_fit: bool (true if product can convert from TikTok/Reels/Shorts)
@@ -261,8 +262,12 @@ def lead_view(i, r):
         "name": r.get("name") or "",
         "username": r.get("username") or "",
         "source": r.get("source") or r.get("lead_source") or "",
+        "group": r.get("group") or "",
         "role": r.get("role") or "",
         "bio": (r.get("bio") or "")[:400],
+        "personal_channel": (r.get("personal_channel") or "")[:240],
+        "sample": (r.get("sample") or "")[:240],
+        "founder_evidence": (r.get("founder_evidence") or "")[:300],
         "project": r.get("project") or r.get("company") or "",
         "project_url": r.get("project_url") or "",
         "what_they_do": (r.get("what_they_do") or "")[:200],
