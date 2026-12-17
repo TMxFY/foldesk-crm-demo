@@ -1588,7 +1588,7 @@ def call_copilot_relayfast(
             },
             {"role": "user", "content": prompt},
         ],
-        max_tokens=600,
+        max_tokens=1600,
         temperature=0.4,
         timeout=timeout,
         preferred_model=preferred_model,

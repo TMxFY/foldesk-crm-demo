@@ -699,7 +699,7 @@ def test_webhook_non_reply_200_and_llm_polish_no_em_dash(tmp_path: Path, monkeyp
         assert res_call["draft"] == "Тестовый ответ"
         assert res_call["model"] == "claude-sonnet-5"
         assert len(captured) == 1
-        assert captured[0]["max_tokens"] == 600
+        assert captured[0]["max_tokens"] == 1600
         assert captured[0]["timeout"] <= 8
     finally:
         conn.close()
