@@ -287,18 +287,22 @@ def test_super_personal_reengage_extracts_ranks_personalizes_and_stages_paused(t
         finalists,
         fetch_sites=False,
         llm_fn=lambda user_json, sys_txt: (
-            f"Дмитрий, видел Along.ae — в SoftUGC крутим массовую AI-органику для iOS-прил (183.5M просмотров за 90 дней без съёмок). Скинуть 3 демо-ролика?"
+            "Привет, Дмитрий! Посмотрели Along.ae для iOS. Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. Готовы протестировать это как дополнительный канал привлечения?"
             if '"language": "ru"' in user_json
-            else f"Hey Adam, noticed DirectMeds — we run SoftUGC's owned short-form AI network (183.5M organic views in 90 days, zero shoots). Want 3 demo reels for DirectMeds?"
+            else "Hey Adam, DirectMeds runs paid growth in telehealth weight loss. SoftUGC can layer 2M+ guaranteed Tier-1 organic views per month on top of your existing funnel across our owned TikTok, Reels and Shorts network without shoots: you pay for views, not videos. Would you be open to testing this as an extra acquisition layer?"
         ),
     )
     assert len(personalized) == 2
     assert all("creatoros" not in p["step1_text"].lower() for p in personalized)
-    assert all("softugc" in p["step1_text"].lower() for p in personalized)
+    assert all("183.5m" not in p["step1_text"].lower() for p in personalized)
+    assert all(p.get("step2_text") and p.get("step3_text") for p in personalized)
+    assert all(p.get("personalization_source") == "llm" for p in personalized)
 
     staged = reengage_b2c_super_personal.stage_paused_reengage_campaigns(conn, personalized)
     assert staged["en"]["status"] == "paused"
     assert staged["ru"]["status"] == "paused"
+    assert staged["en"]["copy_profile"] == "softugc_v3"
+    assert staged["ru"]["copy_profile"] == "softugc_v3_ru"
     assert staged["en"]["inserted"] == 1
     assert staged["ru"]["inserted"] == 1
     assert staged["en"]["preview_ok"] is True
@@ -480,17 +484,19 @@ def test_parse_status_text_tme_web_and_crm_live_profile_enrichment(tmp_path: Pat
     assert crm_st["crm_profile_dropped_scam_or_dead"] == 1
     assert crm_st["crm_profile_dropped_inactive"] == 2
 
-    # 4. Completeness check, retry on truncated output, and Ilia <-> Илья translit match
+    # 4. SoftUGC v3 completeness check, retry on truncated output, and Ilia <-> Илья translit match
     assert reengage_b2c_super_personal._is_complete_dm("Hey Tyler, with AI-made reels and z") is False
-    assert reengage_b2c_super_personal._is_complete_dm("Hey Tyler, SoftUGC runs an owned AI network with 183.5M views. Want 3 demo reels?") is True
+    assert reengage_b2c_super_personal._is_complete_dm(
+        "Hey Tyler, SoftUGC can layer 2M+ guaranteed Tier-1 organic views per month on top of your existing funnel across our owned TikTok, Reels and Shorts network: you pay for views, not videos. Would you be open to testing this as an extra acquisition layer?"
+    ) is True
     assert reengage_b2c_super_personal._names_match("Ilia", "Илья") is True
     preserved_ilia = reengage_b2c_super_personal._enforce_greeting_name_guard(
-        "Илья, добрый день! В SoftUGC делаем ролики.",
+        "Илья, привет! В SoftUGC запускаем органический трафик.",
         "Ilia",
         lang="ru",
         company="Higgsfield",
     )
-    assert preserved_ilia.startswith("Илья, добрый день!")
+    assert preserved_ilia.startswith("Илья, привет!")
 
     attempts = []
 
@@ -498,15 +504,18 @@ def test_parse_status_text_tme_web_and_crm_live_profile_enrichment(tmp_path: Pat
         attempts.append(1)
         if len(attempts) == 1:
             return "Hey Tyler, SoftUGC saw Timeline with AI-made reels and z"
-        return "Hey Tyler, SoftUGC helps consumer brands scale short-form organic views on an owned network. Want 3 demo reels?"
+        return (
+            "Hey Tyler, SoftUGC can add 2M+ guaranteed Tier-1 organic views per month for Timeline across our owned TikTok, Reels and Shorts network without shoots: you pay for views, not videos. "
+            "Would you be open to testing this as an extra acquisition layer?"
+        )
 
     retried = reengage_b2c_super_personal.generate_super_personal_dm_claude(
         {"lang": "en", "verified_first_name": "Tyler", "company": "Timeline", "username": "tylersmith"},
         llm_fn=_retry_llm,
     )
-    assert len(attempts) == 2 and retried.endswith("Want 3 demo reels?")
+    assert len(attempts) == 2 and "extra acquisition layer?" in retried
 
-    # 5. Sniper ICP parity drops Solo Founders & B2B autoposting before staging and purges violated pending rows
+    # 5. Sniper ICP parity drops Solo Founders & B2B autoposting, and staging refreshes old v2 copy in-place
     solo_row = {
         "lead_id": 9101,
         "username": "solo_rawmind",
@@ -535,26 +544,53 @@ def test_parse_status_text_tme_web_and_crm_live_profile_enrichment(tmp_path: Pat
     )
     assert kept_icp == [] and icp_st["deterministic_rejected"] == 2
 
-    # Also verify stage_paused_reengage_campaigns purges pre-existing violated pending recipient
     db_icp = connect(tmp_path / "icp_purge.db")
     init_db(db_icp)
     l_ok = create_lead(db_icp, name="Melissa Palmer", username="melissa_icp", company="OSEA Malibu", niche="E-com / D2C", url="https://oseamalibu.com", status="waiting")["id"]
     l_bad = create_lead(db_icp, name="Raw", username="solo_rawmind_db", company="Rawmind", niche="Web3 / Crypto", url="https://rawmind.xyz", status="waiting")["id"]
-    pc = create_campaign(db_icp, name=reengage_b2c_super_personal.REENGAGE_CAMPAIGN_EN, daily_limit=15, steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}], status="paused", segment="whale", language="en")
+    pc = create_campaign(db_icp, name=reengage_b2c_super_personal.REENGAGE_CAMPAIGN_EN, daily_limit=15, steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}], status="paused", segment="whale", language="en", copy_profile="default")
     now_s = utc_now()
     db_icp.execute(
         """
         INSERT INTO campaign_recipients (campaign_id, lead_id, telegram_user_id, username, name, company, note, website, category, step1_text, current_step, status, created_at, updated_at)
-        VALUES (?, ?, 9911, 'solo_rawmind_db', 'Raw', 'Rawmind', 'TG Group: Solo Founders', 'https://rawmind.xyz', 'Web3 / Crypto', 'Hey! SoftUGC demo.', 0, 'pending', ?, ?)
+        VALUES (?, ?, 9911, 'solo_rawmind_db', 'Raw', 'Rawmind', 'TG Group: Solo Founders', 'https://rawmind.xyz', 'Web3 / Crypto', 'Old bad copy', 0, 'pending', ?, ?)
         """,
         (int(pc["id"]), l_bad, now_s, now_s),
     )
+    db_icp.execute(
+        """
+        INSERT INTO campaign_recipients (campaign_id, lead_id, telegram_user_id, username, name, company, note, website, category, step1_text, current_step, status, created_at, updated_at)
+        VALUES (?, ?, 9912, 'melissa_icp', 'Melissa Palmer', 'OSEA Malibu', 'Skincare brand', 'https://oseamalibu.com', 'E-com / D2C', 'Old bad text', 0, 'pending', ?, ?)
+        """,
+        (int(pc["id"]), l_ok, now_s, now_s),
+    )
     db_icp.commit()
+    v3_melissa = "Hey Melissa, OSEA Malibu focuses on clean seaweed skincare. SoftUGC can layer 2M+ guaranteed Tier-1 organic views per month on top of your current funnel across our owned TikTok, Reels and Shorts network without shoots: you pay for views, not videos. Would you be open to testing this as an extra acquisition layer?"
     staged_purge = reengage_b2c_super_personal.stage_paused_reengage_campaigns(
         db_icp,
-        [{"lead_id": l_ok, "telegram_user_id": 9912, "username": "melissa_icp", "name": "Melissa Palmer", "verified_first_name": "Melissa", "company": "OSEA Malibu", "niche": "E-com / D2C", "url": "https://oseamalibu.com", "lang": "en", "bio": "Skincare brand", "step1_text": "Hey Melissa, OSEA Malibu looks awesome for SoftUGC. Want 3 demo reels?"}],
+        [{
+            "lead_id": l_ok,
+            "telegram_user_id": 9912,
+            "username": "melissa_icp",
+            "name": "Melissa Palmer",
+            "verified_first_name": "Melissa",
+            "company": "OSEA Malibu",
+            "niche": "E-com / D2C",
+            "url": "https://oseamalibu.com",
+            "lang": "en",
+            "bio": "Skincare brand",
+            "step1_text": v3_melissa,
+            "step2_text": "Bumping this with quick proof for OSEA Malibu.",
+            "step3_text": "Closing the loop here for OSEA Malibu.",
+            "personalization_source": "llm",
+        }],
     )
     assert staged_purge["en"]["purged"] == 1
-    assert staged_purge["en"]["inserted"] == 1
+    assert staged_purge["en"]["updated"] == 1
+    assert staged_purge["en"]["inserted"] == 0
+    assert staged_purge["en"]["copy_profile"] == "softugc_v3"
     assert staged_purge["en"]["preview_ok"] is True
     assert staged_purge["en"]["forbidden_pattern_count"] == 0
+    refreshed_row = db_icp.execute("SELECT step1_text, step2_text, step3_text FROM campaign_recipients WHERE lead_id = ?", (l_ok,)).fetchone()
+    assert refreshed_row["step1_text"] == v3_melissa
+    assert "OSEA Malibu" in refreshed_row["step2_text"]
