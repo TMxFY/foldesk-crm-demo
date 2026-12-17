@@ -5582,24 +5582,48 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
             update = await request.json()
         except Exception as exc:
             raise HTTPException(status_code=400, detail="Неизвестное действие") from exc
-        if isinstance(update, dict) and isinstance(update.get("message"), dict) and not update.get("callback_query"):
-            opener = getattr(request.app.state, "digest_opener", None) or getattr(request.app.state, "bot_opener", None)
-            gateway = getattr(request.app.state, "gateway", None)
-            if gateway is None:
-                with locked_conn(request.app.state.conn):
-                    tg_id, tg_hash = _resolve_tg_creds(request.app.state.conn)
-                if tg_id and tg_hash:
-                    gateway = _resolve_app_gateway(request.app, "telegram")
-            res = await _call_async(
-                handle_bot_reply_to_lead,
-                request.app.state.conn,
-                update,
-                gateway=gateway,
-                wa_gateway=_resolve_app_gateway(request.app, "whatsapp"),
-                opener=opener,
-            )
-            if res.get("replied"):
-                return res
+        if isinstance(update, dict) and not update.get("callback_query"):
+            if isinstance(update.get("message"), dict):
+                opener = getattr(request.app.state, "digest_opener", None) or getattr(request.app.state, "bot_opener", None)
+                gateway = getattr(request.app.state, "gateway", None)
+                if gateway is None:
+                    with locked_conn(request.app.state.conn):
+                        tg_id, tg_hash = _resolve_tg_creds(request.app.state.conn)
+                    if tg_id and tg_hash:
+                        gateway = _resolve_app_gateway(request.app, "telegram")
+                res = await _call_async(
+                    handle_bot_reply_to_lead,
+                    request.app.state.conn,
+                    update,
+                    gateway=gateway,
+                    wa_gateway=_resolve_app_gateway(request.app, "whatsapp"),
+                    opener=opener,
+                )
+                if isinstance(res, dict) and res.get("replied"):
+                    return res
+                msg_obj = update["message"]
+                msg_text = str(msg_obj.get("text") or "").strip()
+                if msg_text.startswith("/start"):
+                    chat_obj = msg_obj.get("chat") or {}
+                    from_obj = msg_obj.get("from") or {}
+                    _runtime_logger.info(
+                        "Bot /start received: chat_id=%s username=%s",
+                        chat_obj.get("id"),
+                        from_obj.get("username") or "",
+                    )
+                return {
+                    "ok": True,
+                    "replied": False,
+                    "ignored": True,
+                    "reason": str((res or {}).get("reason") or "ignored"),
+                }
+            if isinstance(update.get("edited_message"), dict):
+                return {
+                    "ok": True,
+                    "replied": False,
+                    "ignored": True,
+                    "reason": "edited_message",
+                }
         data = _call(callback_data_from_update, update)
         cb_q = update.get("callback_query") if isinstance(update, dict) else None
         chat_id = None

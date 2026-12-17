@@ -1529,6 +1529,12 @@ def _sanitize_reply_draft(
         text = fallback_draft
         warnings.append("scrubbed_price_dump")
 
+    text = re.sub(r"\s+—\s+", ", ", text)
+    text = re.sub(r"—\s+", ", ", text)
+    text = re.sub(r"\s+—(?=$|[.!?])", "", text)
+    text = text.replace("—", "-")
+    text = re.sub(r"\s{2,}", " ", text).strip()
+
     # 4. Enforce assumptive call close in the_go
     if mode == "the_go":
         has_assumptive = bool(
@@ -1540,11 +1546,14 @@ def _sanitize_reply_draft(
         )
         if not has_assumptive:
             closer = (
-                " Четверг или пятница на 15 минут — что удобнее?"
+                " Четверг или пятница на 15 минут, что удобнее?"
                 if lang == "ru"
                 else " Thu or Fri for a quick 15?"
             )
-            text = text.rstrip() + closer
+            body = text.rstrip()
+            if body and body[-1] not in ".!?":
+                body += "."
+            text = body + closer
             warnings.append("appended_assumptive_the_go")
 
     return text.strip(), warnings
@@ -1579,7 +1588,7 @@ def call_copilot_relayfast(
             },
             {"role": "user", "content": prompt},
         ],
-        max_tokens=320,
+        max_tokens=600,
         temperature=0.4,
         timeout=timeout,
         preferred_model=preferred_model,

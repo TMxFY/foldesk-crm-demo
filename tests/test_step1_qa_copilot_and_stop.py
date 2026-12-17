@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.ai_inbox import (
+    call_copilot_relayfast,
     ensure_ai_inbox_columns,
     generate_dual_reply_drafts,
     generate_grounded_reply_draft,
@@ -572,5 +573,133 @@ def test_bot_alert_draft_only_storage_deeplink_webhook_secret_and_concurrent_llm
         assert len(dual_conc) == 2
         assert len(seen_prompts) == 2
         assert all(item["used_llm"] is True for item in dual_conc)
+    finally:
+        conn.close()
+
+
+def test_webhook_non_reply_200_and_llm_polish_no_em_dash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import leadgen.relay_route as relay_route
+
+    conn = connect(tmp_path / "webhook_polish.db")
+    init_db(conn)
+    ensure_ai_inbox_columns(conn)
+    try:
+        gw = FakeGateway()
+        now = utc_now()
+        acc_id = _seed_account(conn)
+        lead = create_lead(
+            conn,
+            name="Иван",
+            username="ru_lead_polish",
+            telegram_user_id=9922001,
+            company="TestBrand",
+            niche="Beauty",
+            status="talking",
+            account_id=acc_id,
+        )
+        conn.execute("UPDATE leads SET language = 'ru' WHERE id = ?", (lead["id"],))
+        dlg_id = int(
+            conn.execute(
+                """
+                INSERT INTO dialogs (
+                    account_id, peer_type, peer_id, username, title, provider,
+                    is_group, unread_count, last_message_at, last_message_preview,
+                    last_from_peer, muted, lead_id, ai_intent, created_at, updated_at
+                )
+                VALUES (?, 'user', 9922001, 'ru_lead_polish', 'Иван', 'telegram',
+                        0, 1, ?, 'Сколько стоит тест?', 1, 0, ?, 'pricing_question', ?, ?)
+                """,
+                (acc_id, now, lead["id"], now, now),
+            ).lastrowid
+        )
+        conn.execute(
+            """
+            INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
+            VALUES (?, 1, 'in', 'Сколько стоит тест?', ?, ?, ?)
+            """,
+            (dlg_id, now, now, now),
+        )
+        conn.commit()
+
+        # 1. Webhook must return HTTP 200 on /start, plain non-reply messages, and edited_message
+        app = create_app(conn=conn, gateway=gw)
+        with TestClient(app) as client:
+            r_start = client.post(
+                "/api/digest/webhook",
+                json={
+                    "update_id": 1001,
+                    "message": {
+                        "message_id": 11,
+                        "chat": {"id": 999888777, "type": "private"},
+                        "from": {"id": 999888777, "username": "tim_tester"},
+                        "text": "/start",
+                    },
+                },
+            )
+            assert r_start.status_code == 200
+            j_start = r_start.json()
+            assert j_start["ok"] is True
+            assert j_start["replied"] is False
+            assert j_start["ignored"] is True
+
+            r_plain = client.post(
+                "/api/bot/webhook",
+                json={
+                    "update_id": 1002,
+                    "message": {
+                        "message_id": 12,
+                        "chat": {"id": 978069541, "type": "private"},
+                        "text": "просто проверка",
+                    },
+                },
+            )
+            assert r_plain.status_code == 200
+            assert r_plain.json()["ignored"] is True
+
+            r_edit = client.post(
+                "/api/digest/webhook",
+                json={
+                    "update_id": 1003,
+                    "edited_message": {
+                        "message_id": 12,
+                        "chat": {"id": 978069541, "type": "private"},
+                        "text": "отредактировано",
+                    },
+                },
+            )
+            assert r_edit.status_code == 200
+            j_edit = r_edit.json()
+            assert j_edit["ok"] is True
+            assert j_edit["replied"] is False
+            assert j_edit["ignored"] is True
+            assert j_edit["reason"] == "edited_message"
+
+            # Malformed update without message/edited_message/callback_query stays 400
+            assert client.post("/api/digest/webhook", json={"update_id": 1004}).status_code == 400
+
+        # 2. Russian draft sanitizer must scrub em-dash and punctuate before closer
+        res_ru = generate_grounded_reply_draft(
+            conn,
+            int(dlg_id),
+            mode="the_go",
+            llm_fn=lambda _p: "Стоимость теста на 500K просмотров — $1,500",
+        )
+        assert "—" not in res_ru["draft"]
+        assert "$1,500. Четверг или пятница на 15 минут, что удобнее?" in res_ru["draft"]
+
+        # 3. RelayFast helper must use max_tokens=600 while preserving default timeout<=8
+        captured: list[dict] = []
+        monkeypatch.setattr(relay_route, "has_llm_api_key", lambda: True)
+        monkeypatch.setattr(
+            relay_route,
+            "chat_with_model",
+            lambda _msgs, **kw: (captured.append(dict(kw)), ("Тестовый ответ", "claude-sonnet-5"))[1],
+        )
+        res_call = call_copilot_relayfast("test prompt")
+        assert res_call["draft"] == "Тестовый ответ"
+        assert res_call["model"] == "claude-sonnet-5"
+        assert len(captured) == 1
+        assert captured[0]["max_tokens"] == 600
+        assert captured[0]["timeout"] <= 8
     finally:
         conn.close()
