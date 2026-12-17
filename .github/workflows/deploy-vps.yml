@@ -176,6 +176,29 @@ jobs:
             mv "$NEXT_V2" "$LIVE_V2"
             rm -rf "$OLD_V2"
 
+            if [ -f "$APP_DIR/deploy/systemd/crmtg.service" ]; then
+              install -m 0644 "$APP_DIR/deploy/systemd/crmtg.service" /etc/systemd/system/crmtg.service
+              if [ -f "$APP_DIR/deploy/systemd/crmtg-leadgen.service" ]; then
+                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.service" /etc/systemd/system/crmtg-leadgen.service
+                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.timer" /etc/systemd/system/crmtg-leadgen.timer
+              fi
+              if [ -f "$APP_DIR/deploy/systemd/crmtg-dnat.service" ] && [ -f "$APP_DIR/deploy/systemd/crmtg-dnat.sh" ]; then
+                chmod 0755 "$APP_DIR/deploy/systemd/crmtg-dnat.sh"
+                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-dnat.service" /etc/systemd/system/crmtg-dnat.service
+              fi
+              systemctl daemon-reload
+              if [ -f /etc/systemd/system/crmtg-dnat.service ]; then
+                systemctl enable --now crmtg-dnat.service
+                systemctl disable --now softugc-crmtg-socat.service || true
+              fi
+              if [ -f /etc/systemd/system/crmtg-leadgen.timer ]; then
+                systemctl enable --now crmtg-leadgen.timer || true
+              fi
+              if [ -f /etc/systemd/system/crmtg-follower-graph.timer ]; then
+                systemctl disable --now crmtg-follower-graph.timer || true
+              fi
+            fi
+
             if [ -d "/opt/softugc/caddy/conf.d" ] && [ -f "$APP_DIR/deploy/caddy/crmtg.caddy" ]; then
               tmp_caddy="/opt/softugc/caddy/conf.d/crmtg.caddy.tmp"
               target_caddy="/opt/softugc/caddy/conf.d/crmtg.caddy"
@@ -194,21 +217,6 @@ jobs:
                 fi
                 rm -f /opt/softugc/caddy/conf.d/.crmtg.caddy.bak
                 docker exec softugc-shadow-caddy caddy reload --config /etc/caddy/Caddyfile
-              fi
-            fi
-
-            if [ -f "$APP_DIR/deploy/systemd/crmtg.service" ]; then
-              install -m 0644 "$APP_DIR/deploy/systemd/crmtg.service" /etc/systemd/system/crmtg.service
-              if [ -f "$APP_DIR/deploy/systemd/crmtg-leadgen.service" ]; then
-                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.service" /etc/systemd/system/crmtg-leadgen.service
-                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.timer" /etc/systemd/system/crmtg-leadgen.timer
-              fi
-              systemctl daemon-reload
-              if [ -f /etc/systemd/system/crmtg-leadgen.timer ]; then
-                systemctl enable --now crmtg-leadgen.timer || true
-              fi
-              if [ -f /etc/systemd/system/crmtg-follower-graph.timer ]; then
-                systemctl disable --now crmtg-follower-graph.timer || true
               fi
             fi
 

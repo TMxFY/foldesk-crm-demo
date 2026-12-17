@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -125,9 +126,41 @@ def test_github_actions_workflow_runs_pytest_then_deploys_to_vps():
     assert "caddy validate --config /etc/caddy/Caddyfile" in text
     assert "caddy reload --config /etc/caddy/Caddyfile" in text
     assert 'cmp -s "$tmp_caddy" "$target_caddy"' in text
+    assert "crmtg-dnat.service" in text
+    assert "crmtg-dnat.sh" in text
+    assert "systemctl enable --now crmtg-dnat.service" in text
+    assert "systemctl disable --now softugc-crmtg-socat.service" in text
+    assert text.index("systemctl enable --now crmtg-dnat.service") < text.index("caddy reload --config /etc/caddy/Caddyfile")
+    assert text.index("caddy reload --config /etc/caddy/Caddyfile") < text.index("systemctl restart crmtg.service")
 
     deploy_section = text.split("\n  deploy:\n", 1)[1]
     assert "npm ci" not in deploy_section, "deploy job must never run npm ci on VPS"
     assert "npm run build" not in deploy_section, "deploy job must never run npm run build on VPS"
+
+
+def test_crmtg_dnat_systemd_unit_and_script():
+    unit_path = ROOT / "deploy" / "systemd" / "crmtg-dnat.service"
+    script_path = ROOT / "deploy" / "systemd" / "crmtg-dnat.sh"
+    assert unit_path.exists(), "deploy/systemd/crmtg-dnat.service must exist"
+    assert script_path.exists(), "deploy/systemd/crmtg-dnat.sh must exist"
+    assert script_path.stat().st_mode & 0o111, "deploy/systemd/crmtg-dnat.sh must be executable"
+
+    unit_text = unit_path.read_text(encoding="utf-8")
+    assert "After=docker.service network-online.target" in unit_text
+    assert "Type=oneshot" in unit_text
+    assert "RemainAfterExit=yes" in unit_text
+    assert 'Environment="CRMTG_VPS_RUNTIME=1"' in unit_text
+    assert "ExecStart=/bin/bash /opt/crmtg/deploy/systemd/crmtg-dnat.sh" in unit_text
+
+    script_text = script_path.read_text(encoding="utf-8")
+    assert '-i "$BR_IFACE"' in script_text
+    assert "127.0.0.1:18084" in script_text
+    assert "route_localnet=1" in script_text
+    assert "PREROUTING" in script_text
+    assert "INPUT" in script_text
+
+    proc = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
+
 
 
