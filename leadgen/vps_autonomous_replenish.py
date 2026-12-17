@@ -5281,7 +5281,10 @@ def _run_autonomous_replenish_locked(
                             exc,
                         )
                         tg_groups_window_size = DEFAULT_TG_GROUPS_BATCH_SIZE
+                    effective_groups: list[str] = []
                     golden_groups: list[str] = []
+                    comment_batch: list[str] = []
+                    golden_comments: list[str] = []
                     if is_real_subprocess_runner:
                         effective_groups, golden_groups = select_prioritized_groups_window(
                             all_effective_groups,
@@ -5367,21 +5370,38 @@ def _run_autonomous_replenish_locked(
                         _exec_stage("tg_scrape_posters", scrape_cmd)
 
                         comment_excluded = set(quarantined) | {str(g).strip().lstrip("@").lower() for g in all_effective_groups}
-                        comment_batch = (
-                            _pick_comment_channels_batch(
+                        if not sources_cfg.get("tg_comments", True):
+                            comment_batch = []
+                        elif is_real_subprocess_runner:
+                            comment_pool = [
+                                ch
+                                for ch in _clean_chat_list(list(b2b_cfg.get("tg_comment_channels") or []))
+                                if ch.lower() not in comment_excluded
+                            ]
+                            if not comment_pool:
+                                comment_pool = _pick_comment_channels_batch(
+                                    state_dir,
+                                    excluded=comment_excluded,
+                                    batch_size=100,
+                                    include_repo_seed=True,
+                                    configured_channels=None,
+                                )
+                            comment_batch, golden_comments = select_prioritized_groups_window(
+                                comment_pool,
+                                state_path=state_dir / "b2c_group_yield.json",
+                                cursor_path=state_dir / "tg_comments_rotation_cursor.json",
+                                window_size=10,
+                                golden_slots=4,
+                                rotate_fn=_rotate_tg_groups_window,
+                            )
+                        else:
+                            comment_batch = _pick_comment_channels_batch(
                                 state_dir,
                                 excluded=comment_excluded,
                                 batch_size=10,
-                                include_repo_seed=is_real_subprocess_runner,
-                                configured_channels=(
-                                    (b2b_cfg.get("tg_comment_channels") or None)
-                                    if is_real_subprocess_runner
-                                    else None
-                                ),
+                                include_repo_seed=False,
+                                configured_channels=None,
                             )
-                            if sources_cfg.get("tg_comments", True)
-                            else []
-                        )
                         if comment_batch:
                             comment_sess = (
                                 _pick_healthy_ro_session(ro_sessions, state_dir, preferred_idx=wave_idx)
@@ -5416,6 +5436,20 @@ def _run_autonomous_replenish_locked(
                                 str(raw_jsonl),
                                 "--append",
                             ]
+                            if is_real_subprocess_runner:
+                                comment_cmd.extend([
+                                    "--days-back",
+                                    "180",
+                                    "--backfill-chunk-msgs",
+                                    "1000",
+                                ])
+                                if golden_comments:
+                                    comment_cmd.extend([
+                                        "--golden-groups",
+                                        ",".join(golden_comments),
+                                        "--golden-per-group-sec",
+                                        "45",
+                                    ])
                             if master_jsonl.is_file():
                                 comment_cmd.extend(["--exclude", str(master_jsonl)])
                             _exec_stage("tg_scrape_comment_channels", comment_cmd)
@@ -5928,7 +5962,8 @@ def _run_autonomous_replenish_locked(
                     if wave_stamp_rows:
                         _stamp_new_lead_v2_fields(conn, wave_stamp_rows)
                     if is_real_subprocess_runner:
-                        if effective_groups:
+                        scanned_all_groups = list(dict.fromkeys([*(effective_groups or []), *(comment_batch or [])]))
+                        if scanned_all_groups:
                             raw_by_g: dict[str, int] = {}
                             if raw_jsonl.is_file():
                                 for rr in _read_jsonl_dicts(raw_jsonl):
@@ -5947,7 +5982,7 @@ def _run_autonomous_replenish_locked(
                                     app_by_g[g_name] = app_by_g.get(g_name, 0) + 1
                             record_group_run_outcomes(
                                 state_dir / "b2c_group_yield.json",
-                                scanned_groups=effective_groups,
+                                scanned_groups=scanned_all_groups,
                                 raw_by_group=raw_by_g,
                                 qualified_by_group=qual_by_g,
                                 approved_by_group=app_by_g,

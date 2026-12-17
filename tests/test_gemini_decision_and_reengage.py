@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+
+import pytest
+
+WORKTREE_ROOT = Path(__file__).resolve().parents[1]
+if str(WORKTREE_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKTREE_ROOT))
+
+from app.db import connect, init_db, utc_now
+from app.leads import create_lead
+from app.outreach import create_campaign
+from leadgen import (
+    b2c_group_bandit,
+    gemini_decision,
+    reengage_b2c_super_personal,
+    tg_b2c_audit,
+    tg_llm_qualify,
+)
+
+
+def _mock_decision_response(
+    *,
+    is_b2c: float,
+    anti_icp: float,
+    category: str,
+    tier: float,
+    tokens: int = 120,
+):
+    return SimpleNamespace(
+        status_code=200,
+        text="{}",
+        json=lambda: {
+            "answers": {
+                "is_b2c_decision_maker": {"type": "noul", "noul": is_b2c, "confidence": is_b2c},
+                "is_anti_icp_leak": {"type": "noul", "noul": anti_icp, "confidence": 1.0 - anti_icp},
+                "b2c_category": {"type": "choice", "choice": category, "confidence": 0.91},
+                "icp_tier": {"type": "score", "score": tier, "confidence": 0.88},
+            },
+            "usage": {"total_input_tokens": tokens, "total_output_tokens": 0},
+        },
+    )
+
+
+def test_gemini_decision2_rest_payload_thresholds_and_fail_open() -> None:
+    captured: list[dict] = []
+
+    def _fake_post(url, *, headers=None, json=None, timeout=15.0):
+        captured.append({"url": url, "headers": headers, "json": json})
+        inp = (json or {}).get("input") or ""
+        if "smm_agency" in inp:
+            return _mock_decision_response(is_b2c=0.12, anti_icp=0.92, category="non_b2c", tier=0.2)
+        if "api_err" in inp:
+            return SimpleNamespace(status_code=500, text="upstream busy", json=lambda: {})
+        return _mock_decision_response(is_b2c=0.91, anti_icp=0.05, category="saas_ai_app", tier=3.8, tokens=140)
+
+    kept, dropped, stats = gemini_decision.filter_b2c_leads_batch(
+        [
+            {"username": "ios_founder", "name": "Timur", "bio": "Co-founder Gymtone.ai fitness app"},
+            {"username": "smm_agency", "name": "Max", "bio": "We run an SMM agency for local businesses"},
+            {"username": "api_err_user", "name": "Kate", "bio": "Founder skincare brand"},
+        ],
+        mode="sieve",
+        api_key="AIza_test_key",
+        http_post=_fake_post,
+    )
+    assert len(captured) == 3
+    assert captured[0]["url"] == "https://generativelanguage.googleapis.com/v1beta/decisions"
+    assert captured[0]["headers"]["x-goog-api-key"] == "AIza_test_key"
+    assert captured[0]["json"]["model"] == "gemini-decision-2"
+    assert [r["username"] for r in kept] == ["ios_founder", "api_err_user"]
+    assert [r["username"] for r in dropped] == ["smm_agency"]
+    assert stats["degraded"] == 1
+    assert stats["input_tokens"] == 260
+    assert kept[0]["decision2_tier"] == 3.8
+
+    # Chat decision test
+    chat_ok = gemini_decision.score_b2c_chat_decision(
+        "ios_makers",
+        "iOS Makers",
+        "App Store consumer app builders",
+        api_key="AIza_test_key",
+        http_post=lambda u, **kw: SimpleNamespace(
+            status_code=200,
+            text="{}",
+            json=lambda: {
+                "answers": {
+                    "is_b2c_founder_chat": {"type": "noul", "noul": 0.87},
+                    "is_spam_b2b_or_ofm_chat": {"type": "noul", "noul": 0.08},
+                }
+            },
+        ),
+    )
+    assert chat_ok["ok"] is True and chat_ok["pass_chat"] is True
+
+
+def test_tg_llm_qualify_prefilters_noise_before_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        {"username": "app_whale", "name": "Dmitrii Polushin", "bio": "Co-founder along.ae iOS consumer app", "project_url": "https://along.ae", "has_monetization_signal": True},
+        {"username": "noisy_trader", "name": "Joe", "bio": "Forex student asking MT5 questions"},
+    ]
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_test_key")
+    monkeypatch.setenv("RELAYFAST_API_KEY", "rf_test_key")
+    monkeypatch.setenv("GEMINI_DECISION_PREFILTER", "1")
+    monkeypatch.setenv("LEADGEN_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(tg_llm_qualify, "_is_d2_configured", lambda: True)
+    monkeypatch.setattr(tg_llm_qualify, "_run_typesafe_safely", lambda rs: [None] * len(rs))
+    monkeypatch.setattr(tg_llm_qualify, "chain", lambda: ["claude-sonnet-5-5"])
+    monkeypatch.setattr(tg_llm_qualify, "relay_endpoint", lambda: ("rf_test_key", "https://example.invalid"))
+
+    def _mock_d2_batch(items, mode="sieve"):
+        kept, drop = [], []
+        for r in items:
+            rc = dict(r)
+            if r["username"] == "app_whale":
+                rc.update({"decision2_b2c_prob": 0.92, "decision2_anti_icp_prob": 0.04, "decision2_tier": 3.7})
+                kept.append(rc)
+            else:
+                rc.update({"decision2_b2c_prob": 0.09, "decision2_anti_icp_prob": 0.89, "decision2_tier": 0.1})
+                drop.append(rc)
+        return kept, drop, {"evaluated": len(items), "kept": 1, "dropped": 1, "degraded": 0, "input_tokens": 200}
+
+    monkeypatch.setattr(tg_llm_qualify, "_d2_filter_b2c_leads_batch", _mock_d2_batch)
+
+    claude_seen: list[str] = []
+
+    def _fake_claude_retry(batch, *, deadline_mono=None):
+        claude_seen.extend(r["username"] for r in batch)
+        return [
+            {
+                "is_lead": True,
+                "icp_score": 88,
+                "monetization": "iap",
+                "short_form_fit": True,
+                "category": "SaaS / AI app",
+                "role": "Founder",
+                "project": "Along.ae",
+                "project_url": "https://along.ae",
+                "what_they_do": "Consumer iOS apps",
+            }
+            for _ in batch
+        ]
+
+    monkeypatch.setattr(tg_llm_qualify, "call_llm_retry", _fake_claude_retry)
+
+    quarantine_rows: list[dict] = []
+    kept_out, dropped_cnt = tg_llm_qualify.qualify_loaded(
+        rows,
+        batch_size=10,
+        quarantine_out=quarantine_rows,
+        quarantine_dir=str(tmp_path),
+    )
+    assert [r["username"] for r in kept_out] == ["app_whale"]
+    assert claude_seen == ["app_whale"]  # noisy_trader never even touched Claude!
+    assert dropped_cnt >= 1
+    assert any("gemini_decision2_sieve" in str(q.get("drop_reason") or q.get("reason") or q) for q in quarantine_rows)
+    assert "gemini_decision2_sieve" in (tmp_path / "quarantined_unqualified.jsonl").read_text(encoding="utf-8")
+
+
+def test_tg_b2c_audit_uses_decision2_when_key_set_and_falls_back_when_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cands = [
+        {"username": "fit_app", "name": "Timur", "bio": "Co-founder Gymtone.ai fitness AI app"},
+        {"username": "b2b_bot", "name": "Denis", "bio": "WhatsApp API integration for enterprise banks"},
+    ]
+
+    # 1. With GEMINI_API_KEY configured
+    monkeypatch.setattr(tg_b2c_audit, "_is_d2_configured", lambda: True)
+    monkeypatch.setattr(
+        tg_b2c_audit,
+        "_d2_filter_b2c_leads_batch",
+        lambda rows, mode="audit": (
+            [{**rows[0], "decision2_b2c_prob": 0.90, "decision2_anti_icp_prob": 0.05, "decision2_tier": 3.5}],
+            [{**rows[1], "decision2_b2c_prob": 0.14, "decision2_anti_icp_prob": 0.85, "decision2_tier": 0.4}],
+            {"evaluated": 2, "kept": 1, "dropped": 1, "degraded": 0, "input_tokens": 180},
+        ),
+    )
+    app1, rej1 = tg_b2c_audit.audit_b2c_candidates(cands, use_llm=True)
+    assert [r["username"] for r in app1] == ["fit_app"]
+    assert app1[0]["audit_status"] == "approved_decision2"
+    assert [r["username"] for r in rej1] == ["b2b_bot"]
+
+    # 2. When GEMINI_API_KEY unset -> falls back cleanly to Relay Fast / caller
+    monkeypatch.setattr(tg_b2c_audit, "_is_d2_configured", lambda: False)
+    app2, rej2 = tg_b2c_audit.audit_b2c_candidates(
+        cands,
+        use_llm=True,
+        llm_caller=lambda chunk: [{"approve": True, "confidence": 85, "reason": "ok"} for _ in chunk],
+    )
+    assert len(app2) == 2 and len(rej2) == 0
+
+
+def test_bandit_uses_decision2_chat_filter_when_configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(b2c_group_bandit, "_is_d2_configured", lambda: True)
+    monkeypatch.setattr(
+        b2c_group_bandit,
+        "_score_b2c_chat_decision",
+        lambda h, t, a, p: {"ok": True, "pass_chat": (h == "good_b2c_chat"), "is_b2c_prob": 0.9, "anti_prob": 0.05},
+    )
+    promoted = b2c_group_bandit.promote_discovered_b2c_chats(
+        tmp_path,
+        candidates=[
+            {"username": "good_b2c_chat", "title": "Consumer AI Apps Founders", "participants_count": 1200},
+            {"username": "bad_crypto_noise", "title": "App founders & AI Builders", "participants_count": 1200},
+        ],
+    )
+    assert promoted == ["good_b2c_chat"]
+
+
+def test_super_personal_reengage_extracts_ranks_personalizes_and_stages_paused(tmp_path: Path) -> None:
+    db_path = tmp_path / "crm.db"
+    conn = connect(db_path)
+    init_db(conn)
+    now = utc_now()
+
+    l_unread_en = create_lead(
+        conn,
+        name="Adam Pivko",
+        username="apivko_demo",
+        company="DirectMeds",
+        niche="E-com / D2C",
+        url="https://directmeds.com",
+        note="CMO @ DirectMeds telehealth weight-loss brand",
+        status="waiting",
+    )["id"]
+    l_untouched_ru = create_lead(
+        conn,
+        name="Дмитрий Полушин",
+        username="dmitrii_demo",
+        company="Along.ae",
+        niche="SaaS / AI app",
+        url="https://along.ae",
+        note="Co-founder along.ae | iOS apps",
+        status="new",
+    )["id"]
+    l_replied = create_lead(conn, name="Replied", username="replied_u", company="FitApp", niche="SaaS / AI app", status="talking")["id"]
+    l_won = create_lead(conn, name="Won", username="won_u", company="SkinBrand", niche="E-com / D2C", status="won")["id"]
+    l_ofm = create_lead(conn, name="OFM", username="ofm_u", company="ModelAgency", niche="OFM / AI UGC", status="new")["id"]
+
+    old_camp = create_campaign(conn, name="Old Outreach EN", daily_limit=20, status="paused", language="en")
+    old_cid = int(old_camp["id"])
+    # Sent Step 1 to l_unread_en (no read dialog -> unread_no_reply), and replied on l_replied
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (campaign_id, lead_id, telegram_user_id, username, name, current_step, status, last_sent_at, created_at, updated_at)
+        VALUES (?, ?, 1001, 'apivko_demo', 'Adam Pivko', 1, 'completed', ?, ?, ?)
+        """,
+        (old_cid, l_unread_en, now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (campaign_id, lead_id, telegram_user_id, username, name, current_step, status, last_sent_at, created_at, updated_at)
+        VALUES (?, ?, 1002, 'replied_u', 'Replied', 1, 'replied', ?, ?, ?)
+        """,
+        (old_cid, l_replied, now, now, now),
+    )
+    conn.commit()
+
+    cands = reengage_b2c_super_personal.load_norepliable_tg_leads(conn, unread_only=False)
+    cand_map = {c["username"]: c for c in cands}
+    assert set(cand_map.keys()) == {"apivko_demo", "dmitrii_demo"}
+    assert cand_map["apivko_demo"]["reengage_bucket"] == "unread_no_reply"
+    assert cand_map["dmitrii_demo"]["reengage_bucket"] == "never_contacted"
+    assert cand_map["apivko_demo"]["lang"] == "en"
+    assert cand_map["dmitrii_demo"]["lang"] == "ru"
+
+    # Inject pre-computed Decision 2 tiers and test ranking + top_pct slicing
+    cand_map["apivko_demo"].update({"decision2_tier": 3.9, "decision2_b2c_prob": 0.94})
+    cand_map["dmitrii_demo"].update({"decision2_tier": 3.7, "decision2_b2c_prob": 0.90})
+    finalists, stats = reengage_b2c_super_personal.select_and_rank_reengage_finalists(
+        list(cand_map.values()),
+        use_decision2=False,
+        min_tier=2.5,
+        top_pct=100,
+        max_finalists=10,
+    )
+    assert [f["username"] for f in finalists] == ["apivko_demo", "dmitrii_demo"]
+
+    personalized = reengage_b2c_super_personal.enrich_and_personalize_finalists(
+        finalists,
+        fetch_sites=False,
+        llm_fn=lambda user_json, sys_txt: (
+            f"Дмитрий, видел Along.ae — в SoftUGC крутим массовую AI-органику для iOS-прил (183.5M просмотров за 90 дней без съёмок). Скинуть 3 демо-ролика?"
+            if '"language": "ru"' in user_json
+            else f"Hey Adam, noticed DirectMeds — we run SoftUGC's owned short-form AI network (183.5M organic views in 90 days, zero shoots). Want 3 demo reels for DirectMeds?"
+        ),
+    )
+    assert len(personalized) == 2
+    assert all("creatoros" not in p["step1_text"].lower() for p in personalized)
+    assert all("softugc" in p["step1_text"].lower() for p in personalized)
+
+    staged = reengage_b2c_super_personal.stage_paused_reengage_campaigns(conn, personalized)
+    assert staged["en"]["status"] == "paused"
+    assert staged["ru"]["status"] == "paused"
+    assert staged["en"]["inserted"] == 1
+    assert staged["ru"]["inserted"] == 1
+    assert staged["en"]["preview_ok"] is True
+    assert staged["ru"]["preview_ok"] is True
+    assert staged["en"]["forbidden_pattern_count"] == 0
+    assert staged["ru"]["forbidden_pattern_count"] == 0

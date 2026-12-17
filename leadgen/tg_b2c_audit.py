@@ -55,6 +55,21 @@ except ImportError:
             resolve_model,
         )
 
+try:
+    from gemini_decision import (
+        filter_b2c_leads_batch as _d2_filter_b2c_leads_batch,
+        is_gemini_decision_configured as _is_d2_configured,
+    )
+except ImportError:
+    try:
+        from leadgen.gemini_decision import (
+            filter_b2c_leads_batch as _d2_filter_b2c_leads_batch,
+            is_gemini_decision_configured as _is_d2_configured,
+        )
+    except ImportError:
+        _d2_filter_b2c_leads_batch = None  # type: ignore[assignment]
+        _is_d2_configured = None  # type: ignore[assignment]
+
 TIMEOUT = 45.0
 
 _DECISION_MAKER_RE = re.compile(
@@ -337,10 +352,41 @@ def audit_b2c_candidates(
         _append_quarantine(Path(quarantine_path) if quarantine_path else None, rejected)
         return det_survivors, rejected
 
+    approved: list[dict[str, Any]] = []
+    if (
+        llm_caller is None
+        and _is_d2_configured is not None
+        and _d2_filter_b2c_leads_batch is not None
+        and _is_d2_configured()
+        and os.getenv("GEMINI_DECISION_AUDIT", "1") != "0"
+    ):
+        d2_kept, d2_rej, _d2_stats = _d2_filter_b2c_leads_batch(det_survivors, mode="audit")
+        for r_bad in d2_rej:
+            r_bad["audit_status"] = "rejected"
+            r_bad["audit_reason"] = (
+                f"gemini_decision2:b2c={r_bad.get('decision2_b2c_prob')}:anti={r_bad.get('decision2_anti_icp_prob')}:tier={r_bad.get('decision2_tier')}"
+            )
+            r_bad["audited_at"] = now_iso
+            rejected.append(r_bad)
+        fallback_rows: list[dict[str, Any]] = []
+        for r_ok in d2_kept:
+            if r_ok.get("decision2_error"):
+                fallback_rows.append(r_ok)
+            else:
+                prob = float(r_ok.get("decision2_b2c_prob") or 0.0)
+                r_ok["audit_status"] = "approved_decision2"
+                r_ok["audit_confidence"] = max(0, min(100, int(round(prob * 100))))
+                r_ok["audit_reason"] = f"decision2_tier={r_ok.get('decision2_tier')}"
+                r_ok["audited_at"] = now_iso
+                approved.append(r_ok)
+        det_survivors = fallback_rows
+        if not det_survivors:
+            _append_quarantine(Path(quarantine_path) if quarantine_path else None, rejected)
+            return approved, rejected
+
     caller = llm_caller or (lambda chunk: _call_audit_llm_retry(chunk, model=model))
     bsize = max(1, int(batch_size))
     conf_floor = max(0, int(min_confidence))
-    approved: list[dict[str, Any]] = []
 
     for start in range(0, len(det_survivors), bsize):
         chunk = det_survivors[start : start + bsize]

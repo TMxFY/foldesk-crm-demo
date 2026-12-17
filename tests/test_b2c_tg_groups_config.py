@@ -106,13 +106,16 @@ def test_b2c_tg_groups_defaults_count_validity_and_uniqueness() -> None:
 
     assert tg_groups_old == []
     assert gcc_tg_groups == DEFAULT_GCC_TG_GROUPS
-    assert len(tg_groups_new) == 48
+    assert len(tg_groups_new) == 68
     assert len(tg_comment_channels) == 22
     assert {
         "propfirm",
         "The5ersOfficial",
         "wildberries_experience",
         "ads_creos",
+        "wipchat",
+        "tiktokshop_sellers",
+        "propfirmmatch",
     } <= set(tg_groups_new)
     assert {
         "apple_developer_news",

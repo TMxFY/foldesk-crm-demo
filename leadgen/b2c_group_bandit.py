@@ -16,6 +16,21 @@ import re
 import time
 from typing import Any
 
+try:
+    from gemini_decision import (
+        is_gemini_decision_configured as _is_d2_configured,
+        score_b2c_chat_decision as _score_b2c_chat_decision,
+    )
+except ImportError:
+    try:
+        from leadgen.gemini_decision import (
+            is_gemini_decision_configured as _is_d2_configured,
+            score_b2c_chat_decision as _score_b2c_chat_decision,
+        )
+    except ImportError:
+        _is_d2_configured = None  # type: ignore[assignment]
+        _score_b2c_chat_decision = None  # type: ignore[assignment]
+
 _HANDLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
 _TME_MENTION_RE = re.compile(
     r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z][A-Za-z0-9_]{4,31})\b",
@@ -482,6 +497,16 @@ def promote_discovered_b2c_chats(
             continue
         if not is_b2c_promotable_chat(clean, title=title, about=about, participants_count=pcount):
             continue
+        if (
+            (title or about)
+            and _is_d2_configured is not None
+            and _score_b2c_chat_decision is not None
+            and _is_d2_configured()
+            and os.getenv("GEMINI_DECISION_CHAT_FILTER", "1") != "0"
+        ):
+            chat_verdict = _score_b2c_chat_decision(clean, title, about, pcount)
+            if chat_verdict.get("ok") and not chat_verdict.get("pass_chat"):
+                continue
         seen_low.add(low)
         stored_groups.append(
             {
