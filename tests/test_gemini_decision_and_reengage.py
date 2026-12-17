@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import time
 
 import pytest
 
@@ -304,3 +305,108 @@ def test_super_personal_reengage_extracts_ranks_personalizes_and_stages_paused(t
     assert staged["ru"]["preview_ok"] is True
     assert staged["en"]["forbidden_pattern_count"] == 0
     assert staged["ru"]["forbidden_pattern_count"] == 0
+
+
+def test_reengage_language_name_guard_and_tg_online_site_enrichment() -> None:
+    # 1. Russian internal CRM note ("Наш угол: ...") MUST NOT turn an EN founder into RU!
+    en_lead = {
+        "name": "Sarah Lee",
+        "username": "xsarahleee",
+        "company": "Glow Recipe",
+        "niche": "E-com / D2C",
+        "url": "https://glowrecipe.com",
+        "site_html_lang": "en-US",
+        "site_desc": "Clinically effective clean skincare",
+        "note": "Co-CEO, Co-Founder at Glow Recipe\nНаш угол: Привет, мы делаем AI UGC...",
+    }
+    assert reengage_b2c_super_personal.strip_internal_crm_annotations(en_lead["note"]) == "Co-CEO, Co-Founder at Glow Recipe"
+    assert reengage_b2c_super_personal.detect_reengage_language(en_lead) == "en"
+    assert reengage_b2c_super_personal.resolve_verified_first_name(en_lead) == "Sarah"
+
+    # RU lead detected via live TG Cyrillic bio even if site is English .ae
+    ru_lead = {
+        "name": "Dmitrii",
+        "username": "dmitrii_u",
+        "company": "Along.ae",
+        "url": "https://along.ae",
+        "tg_first_name": "Дмитрий",
+        "tg_bio": "Делаю iOS приложения",
+    }
+    assert reengage_b2c_super_personal.detect_reengage_language(ru_lead) == "ru"
+    assert reengage_b2c_super_personal.resolve_verified_first_name(ru_lead) == "Дмитрий"
+
+    # Non-human / brand / generic names rejected to "" so greeting stays neutral
+    assert reengage_b2c_super_personal.resolve_verified_first_name({"name": "SQUATWOLF Official", "company": "SQUATWOLF", "username": "squatwolf"}) == ""
+    assert reengage_b2c_super_personal.resolve_verified_first_name({"name": "apivko_123", "username": "apivko_123"}) == ""
+
+    # 2. Deterministic greeting/name guard catches wrong names and hallucinated names
+    fixed_wrong = reengage_b2c_super_personal._enforce_greeting_name_guard(
+        "Hey Avi, noticed Bright Money scales on TikTok. SoftUGC helps.",
+        "Petko",
+        lang="en",
+        company="Bright Money",
+    )
+    assert fixed_wrong.startswith("Hey Petko,")
+    fixed_none = reengage_b2c_super_personal._enforce_greeting_name_guard(
+        "Привет, Avi! Видел ваш бренд Bright Money. SoftUGC крутит AI-рилсы.",
+        "",
+        lang="ru",
+        company="Bright Money",
+    )
+    assert fixed_none.startswith("Здравствуйте!") and "Avi" not in fixed_none
+    preserved_same = reengage_b2c_super_personal._enforce_greeting_name_guard(
+        "Сара, привет! Glow Recipe делает крутую косметику. SoftUGC помогает.",
+        "Sarah",
+        lang="ru",
+        company="Glow Recipe",
+    )
+    assert preserved_same.startswith("Сара, привет!")
+
+    # 3. Live TG online filter + pure agency site reject
+    now_ts = time.time()
+    cands = [
+        {"lead_id": 1, "username": "active_founder", "name": "Petko Plachkov", "company": "Bright Money", "url": "https://brightmoney.co", "note": "Co-Founder\nНаш угол: тест"},
+        {"lead_id": 2, "username": "stale_founder", "name": "Old Lead", "company": "AppX", "url": "https://appx.io", "note": "Founder"},
+        {"lead_id": 3, "username": "agency_lead", "name": "Agency Boss", "company": "ScaleStudio", "url": "https://scalestudio.io", "note": "Marketing"},
+        {"lead_id": 4, "username": "dead_user", "name": "Gone", "company": "Zero", "note": "Founder"},
+    ]
+
+    def _fake_tg_enricher(rows):
+        out = []
+        for r in rows:
+            rc = dict(r)
+            u = rc["username"]
+            if u == "active_founder":
+                rc.update({"tg_lookup_status": "ok", "tg_first_name": "Petko", "tg_last_seen_bucket": "recently", "tg_bio": "Building Bright Money consumer fintech"})
+            elif u == "stale_founder":
+                rc.update({"tg_lookup_status": "ok", "tg_first_name": "Old", "tg_last_seen_bucket": "offline", "tg_was_online_ts": now_ts - 20 * 86400})
+            elif u == "agency_lead":
+                rc.update({"tg_lookup_status": "ok", "tg_first_name": "Agency", "tg_last_seen_bucket": "online"})
+            else:
+                rc.update({"tg_lookup_status": "not_found"})
+            out.append(rc)
+        return out
+
+    tg_kept, tg_st = reengage_b2c_super_personal.enrich_candidates_telegram_live(
+        cands,
+        require_online=True,
+        max_online_days=7,
+        tg_enricher=_fake_tg_enricher,
+    )
+    assert [r["username"] for r in tg_kept] == ["active_founder", "agency_lead"]
+    assert tg_st["tg_dropped_dead_or_bot"] == 1
+    assert tg_st["tg_dropped_inactive"] == 1
+
+    site_kept, site_st = reengage_b2c_super_personal.enrich_candidates_sites_batch(
+        tg_kept,
+        fetch_sites=True,
+        site_fetcher=lambda u: (
+            {"site_fetched": True, "site_html_lang": "en", "site_desc": "All-in-one money app", "has_monetization_signal": True, "has_agency_signal": False, "has_app_store": True, "has_play_store": True}
+            if "brightmoney" in u
+            else {"site_fetched": True, "site_html_lang": "en", "site_desc": "Marketing agency book a discovery call", "has_monetization_signal": False, "has_agency_signal": True, "has_app_store": False, "has_play_store": False}
+        ),
+    )
+    assert [r["username"] for r in site_kept] == ["active_founder"]
+    assert site_st["agency_rejected"] == 1
+    assert site_kept[0]["lang"] == "en"
+    assert site_kept[0]["verified_first_name"] == "Petko"
