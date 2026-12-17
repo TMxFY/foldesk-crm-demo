@@ -11,6 +11,7 @@ Usage:
 """
 import argparse
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -18,6 +19,7 @@ import os
 import re
 import sys
 import time
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -892,13 +894,73 @@ def _enforce_rule5_no_direct_send(send: bool, allow_rule5_bypass: bool = False) 
         )
 
 
+def extract_user_last_seen(user: Any) -> dict[str, Any]:
+    """Extract normalized Telegram online-status bucket and timestamp from a Telethon User."""
+    status = getattr(user, "status", None) if user is not None else None
+    if status is None:
+        return {"last_seen_bucket": "unknown", "was_online_ts": None}
+    cls_name = type(status).__name__
+    if cls_name == "UserStatusOnline":
+        return {"last_seen_bucket": "online", "was_online_ts": None}
+    if cls_name == "UserStatusRecently":
+        return {"last_seen_bucket": "recently", "was_online_ts": None}
+    if cls_name == "UserStatusLastWeek":
+        return {"last_seen_bucket": "last_week", "was_online_ts": None}
+    if cls_name == "UserStatusOffline":
+        raw_dt = getattr(status, "was_online", None)
+        ts_val: float | None = None
+        if isinstance(raw_dt, datetime):
+            dt_utc = raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=timezone.utc)
+            ts_val = float(dt_utc.timestamp())
+        elif isinstance(raw_dt, (int, float)):
+            ts_val = float(raw_dt)
+        return {"last_seen_bucket": "offline", "was_online_ts": ts_val}
+    if cls_name == "UserStatusLastMonth":
+        return {"last_seen_bucket": "last_month", "was_online_ts": None}
+    if cls_name == "UserStatusEmpty":
+        return {"last_seen_bucket": "empty", "was_online_ts": None}
+    return {"last_seen_bucket": "unknown", "was_online_ts": None}
+
+
+def is_user_active_within_days(
+    status_info: Mapping[str, Any] | None,
+    max_days: int,
+    *,
+    now_ts: float | None = None,
+) -> bool:
+    """Return True if a user's Telegram status shows activity within ``max_days``."""
+    if int(max_days or 0) <= 0:
+        return True
+    if not isinstance(status_info, Mapping):
+        return False
+    bucket = str(status_info.get("last_seen_bucket") or "unknown").strip().lower()
+    if bucket in {"online", "recently"}:
+        return True
+    if bucket == "last_week":
+        return int(max_days) >= 7
+    if bucket == "last_month":
+        return int(max_days) >= 30
+    if bucket == "offline":
+        raw_ts = status_info.get("was_online_ts")
+        if raw_ts is None:
+            return False
+        try:
+            was_ts = float(raw_ts)
+        except (TypeError, ValueError):
+            return False
+        ref_now = float(time.time() if now_ts is None else now_ts)
+        return (ref_now - was_ts) <= int(max_days) * 86400
+    return False
+
+
 async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                        mode="members", member_limit=100,
                        send=False, send_delay=45.0, max_send=0, send_state=None,
                        entity_cache=None, profile_cache=None, cursors=None,
                        allow_rule5_bypass=False, max_runtime_deadline=None,
                        days_back=None, session_key="", resolve_delay=0.0,
-                       resolve_budget=None):
+                       resolve_budget=None, max_last_seen_days=0,
+                       ignore_cursor=False):
     _enforce_rule5_no_direct_send(bool(send), bool(allow_rule5_bypass))
     if entity_cache is None:
         entity_cache = {}
@@ -952,7 +1014,7 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             last_members_ts = float(cursors.get(members_ts_key) or 0)
         except (TypeError, ValueError):
             last_members_ts = 0.0
-        if (time.time() - last_members_ts) >= HYBRID_MEMBERS_COOLDOWN_SEC:
+        if ignore_cursor or (time.time() - last_members_ts) >= HYBRID_MEMBERS_COOLDOWN_SEC:
             try:
                 async for user in client.iter_participants(entity, limit=member_limit or 300):
                     participants.append(user)
@@ -966,7 +1028,7 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
 
     if mode in ("posters", "hybrid"):
         try:
-            if previous_cursor:
+            if previous_cursor and not ignore_cursor:
                 messages = [m async for m in client.iter_messages(
                     entity,
                     min_id=previous_cursor,
@@ -1003,7 +1065,7 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                         return []
                 else:
                     try:
-                        if previous_cursor:
+                        if previous_cursor and not ignore_cursor:
                             messages = [m async for m in client.iter_messages(
                                 entity,
                                 min_id=previous_cursor,
@@ -1154,12 +1216,22 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                 file=sys.stderr,
             )
             break
+        user = user_by_id.get(sid)
+        live_status = extract_user_last_seen(user)
+        if max_last_seen_days > 0 and live_status["last_seen_bucket"] != "unknown":
+            if not is_user_active_within_days(live_status, max_last_seen_days):
+                continue
         cache_key = str(sid)
         cached = profile_cache.get(cache_key)
         cache_ttl = max(60, int(os.environ.get("TG_PROFILE_CACHE_TTL", "604800")))
         profile = cached.get("profile") if isinstance(cached, dict) else None
-        fresh = (profile and time.time() - float(cached.get("fetched_at", 0)) < cache_ttl)
-        user = user_by_id.get(sid)
+        fresh = bool(profile and time.time() - float(cached.get("fetched_at", 0)) < cache_ttl)
+        if fresh and max_last_seen_days > 0 and not profile.get("last_seen_bucket"):
+            if live_status["last_seen_bucket"] != "unknown":
+                profile["last_seen_bucket"] = live_status["last_seen_bucket"]
+                profile["was_online_ts"] = live_status["was_online_ts"]
+            else:
+                fresh = False
         try:
             if not fresh:
                 full = await client(GetFullUserRequest(sid))
@@ -1175,6 +1247,9 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                 personal_channel_txt = ""
                 if not raw_bio.strip() and personal_chat_id:
                     personal_channel_txt = await fetch_personal_channel_context(client, personal_chat_id)
+                full_status = extract_user_last_seen(user)
+                if full_status["last_seen_bucket"] == "unknown" and live_status["last_seen_bucket"] != "unknown":
+                    full_status = live_status
                 profile = {
                     "id": sid, "username": getattr(user, "username", None),
                     "first_name": getattr(user, "first_name", None),
@@ -1185,6 +1260,8 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                     "deleted": bool(getattr(user, "deleted", False)),
                     "verified": bool(getattr(user, "verified", False)),
                     "premium": bool(getattr(user, "premium", False)),
+                    "last_seen_bucket": full_status["last_seen_bucket"],
+                    "was_online_ts": full_status["was_online_ts"],
                 }
                 profile_cache[cache_key] = {"fetched_at": time.time(), "profile": profile}
         except FloodWaitError as fw:
@@ -1210,6 +1287,16 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             failed_message_ids.update(message_ids_by_sender.get(sid, []))
             continue
         if profile.get("bot") or profile.get("deleted"):
+            continue
+        eff_status = (
+            live_status
+            if live_status["last_seen_bucket"] != "unknown"
+            else {
+                "last_seen_bucket": profile.get("last_seen_bucket", "unknown"),
+                "was_online_ts": profile.get("was_online_ts"),
+            }
+        )
+        if max_last_seen_days > 0 and not is_user_active_within_days(eff_status, max_last_seen_days):
             continue
         bio = profile.get("bio", "")
         pc_text = str(profile.get("personal_channel") or "")
@@ -1275,6 +1362,8 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             "premium": profile.get("premium", False),
             "profile_green_flags": profile_signals["profile_green_flags"],
             "profile_quality_score": profile_signals["profile_quality_score"],
+            "last_seen_bucket": eff_status.get("last_seen_bucket", "unknown"),
+            "was_online_ts": eff_status.get("was_online_ts"),
         }
         rows.append(row)
         fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -1366,6 +1455,10 @@ async def main():
                    help="Max uncached username resolves per run (0 = unlimited)")
     p.add_argument("--resolve-delay", type=float, default=2.0,
                    help="Seconds to pause between uncached username resolves")
+    p.add_argument("--max-last-seen-days", type=int, default=0,
+                   help="Only keep users active within N days (0 = unlimited)")
+    p.add_argument("--ignore-cursor", action="store_true",
+                   help="Bypass saved message/member cursors for deep backfill")
     args = p.parse_args()
 
     _enforce_rule5_no_direct_send(bool(args.send), bool(args.i_ran_rule5_dry_run))
@@ -1417,7 +1510,9 @@ async def main():
                                           days_back=args.days_back or None,
                                           session_key=session_key,
                                           resolve_delay=args.resolve_delay,
-                                          resolve_budget=resolve_budget)
+                                          resolve_budget=resolve_budget,
+                                          max_last_seen_days=args.max_last_seen_days,
+                                          ignore_cursor=args.ignore_cursor)
                 matched = sum(1 for r in rows if r["icp_match"])
                 print(f"# {g}: {len(rows)} users, {matched} ICP-match", file=sys.stderr)
                 total += len(rows)
