@@ -367,6 +367,8 @@ def _has_auth_credentials(request: Request) -> bool:
         return True
     if (request.headers.get("x-bot-webhook-secret") or "").strip():
         return True
+    if (request.headers.get("x-telegram-bot-api-secret-token") or "").strip():
+        return True
     if (request.cookies.get(AUTH_COOKIE_NAME) or "").strip():
         return True
     return False
@@ -600,8 +602,12 @@ def register_security_middleware(app: FastAPI) -> None:
                     if exceeded:
                         return _rate_limited_response(path, retry_after)
 
-                api_mcp_ok = path.startswith("/api/") and has_valid_mcp_api_key(
-                    request
+                api_mcp_ok = (
+                    (path.startswith("/api/") and has_valid_mcp_api_key(request))
+                    or (
+                        path in ("/api/digest/webhook", "/api/bot/webhook")
+                        and has_valid_bot_webhook_secret(request)
+                    )
                 )
                 if not api_mcp_ok:
                     user = _resolve_cached_user_fast(request)

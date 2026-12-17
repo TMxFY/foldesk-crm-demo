@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import threading
 import urllib.request
 
 import pytest
@@ -16,7 +18,7 @@ from app.ai_inbox import (
     load_softugc_qa_dataset,
 )
 from app.db import connect, init_db, utc_now
-from app.digest import send_lead_reply_notification
+from app.digest import send_lead_reply_notification, send_sla_breach_alerts
 from app.inbox import apply_incoming
 from app.leads import create_lead
 from app.main import create_app
@@ -394,7 +396,7 @@ def test_ai_inbox_qa_grounding_and_dual_drafts(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_bot_alert_dual_drafts_deeplink_api_and_1tap_send_idempotent(
+def test_bot_alert_draft_only_storage_deeplink_webhook_secret_and_concurrent_llm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = _install_bot_spy(monkeypatch)
@@ -465,15 +467,36 @@ def test_bot_alert_dual_drafts_deeplink_api_and_1tap_send_idempotent(
         d2_id = int(draft_rows[1]["id"])
         assert draft_rows[0]["used_at"] is None
 
-        expected_url = f"https://crm.softugc.com/?dialog_id={dlg_id}&draft_id={d1_id}#inbox"
+        url_1 = f"https://crm.softugc.com/?dialog_id={dlg_id}&draft_id={d1_id}#inbox"
+        url_2 = f"https://crm.softugc.com/?dialog_id={dlg_id}&draft_id={d2_id}#inbox"
         assert "💡 Вариант 1:" in body["text"]
         assert "💡 Вариант 2:" in body["text"]
-        assert expected_url in body["text"]
+        assert url_1 in body["text"]
         kb = body["reply_markup"]["inline_keyboard"]
-        assert kb[0][0] == {"text": "💬 Открыть чат с ответом", "url": expected_url}
-        assert kb[0][1] == {"text": "✍️ Свой ответ", "callback_data": f"reply_dlg:{dlg_id}"}
-        assert kb[1][0] == {"text": "✅ Отправить 1", "callback_data": f"send_draft:{d1_id}"}
-        assert kb[1][1] == {"text": "✅ Отправить 2", "callback_data": f"send_draft:{d2_id}"}
+        assert kb[0][0] == {"text": "💬 Черновик 1 в чат", "url": url_1}
+        assert kb[0][1] == {"text": "💬 Черновик 2 в чат", "url": url_2}
+        assert kb[1][0] == {"text": "✍️ Свой ответ", "callback_data": f"reply_dlg:{dlg_id}"}
+        flat_json = json.dumps(kb, ensure_ascii=False)
+        assert "send_draft:" not in flat_json
+        assert "Отправить" not in flat_json
+
+        # Verify SLA breach alerts also stay draft-only (zero send_draft buttons)
+        monkeypatch.setenv("BOT_INCLUDE_DRAFTS", "1")
+        calls.clear()
+        sla_payloads: list[dict] = []
+        send_sla_breach_alerts(
+            conn,
+            crm_url="https://crm.softugc.com",
+            alert_min=5,
+            now_utc=datetime.now(timezone.utc) + timedelta(minutes=20),
+            send_fn=lambda p: (sla_payloads.append(p), True)[1],
+        )
+        assert len(sla_payloads) >= 1
+        sla_kb = json.dumps(sla_payloads[0]["reply_markup"], ensure_ascii=False)
+        assert "send_draft:" not in sla_kb
+        assert "Отправить" not in sla_kb
+        assert "💬 Черновик 1 в чат" in sla_kb
+        assert "💬 Черновик 2 в чат" in sla_kb
 
         app = create_app(conn=conn, gateway=gw)
         with TestClient(app) as client:
@@ -482,43 +505,72 @@ def test_bot_alert_dual_drafts_deeplink_api_and_1tap_send_idempotent(
             assert r_get.json()["draft_text"] == draft_rows[0]["draft_text"]
             assert client.get("/api/bot-drafts/999999").status_code == 404
 
-            calls.clear()
-            r_send1 = client.post(
-                "/api/digest/webhook",
-                json={
-                    "callback_query": {
-                        "id": "cb_send_1",
-                        "message": {"chat": {"id": 978069541}},
-                        "data": f"send_draft:{d1_id}",
-                    }
-                },
-            )
-            assert r_send1.status_code == 200
-            j1 = r_send1.json()
-            assert j1["ok"] is True
-            assert j1["sent"] is True
-            assert j1["already_sent"] is False
-            assert len(gw.sent) == 1
-            assert gw.sent[0]["text"] == draft_rows[0]["draft_text"]
-            assert any("answerCallbackQuery" in c["url"] for c in calls)
-            assert any("✅ Вариант 1 отправлен" in str(c["body"].get("text") or "") for c in calls)
+            r_list = client.get(f"/api/dialogs/{dlg_id}/bot-drafts")
+            assert r_list.status_code == 200
+            listed_ids = {int(x["id"]) for x in r_list.json()}
+            assert d1_id in listed_ids and d2_id in listed_ids
 
-            # Second click is idempotent and does NOT double-send
+            # Even a legacy cached send_draft callback NEVER sends anything to client
             calls.clear()
-            r_send2 = client.post(
+            r_disabled = client.post(
                 "/api/digest/webhook",
                 json={
                     "callback_query": {
-                        "id": "cb_send_2",
+                        "id": "cb_legacy_disabled",
                         "message": {"chat": {"id": 978069541}},
                         "data": f"send_draft:{d1_id}",
                     }
                 },
             )
-            assert r_send2.status_code == 200
-            j2 = r_send2.json()
-            assert j2["sent"] is False
-            assert j2["already_sent"] is True
-            assert len(gw.sent) == 1
+            assert r_disabled.status_code == 200
+            j_dis = r_disabled.json()
+            assert j_dis["ok"] is True
+            assert j_dis["sent"] is False
+            assert j_dis["disabled"] is True
+            assert len(gw.sent) == 0
+            assert any("answerCallbackQuery" in c["url"] for c in calls)
+
+            # Enforce VPS runtime auth: X-Telegram-Bot-Api-Secret-Token gates /api/digest/webhook
+            monkeypatch.setenv("CRMTG_VPS_RUNTIME", "1")
+            monkeypatch.setenv("MCP_API_KEY", "test_tg_secret_12345")
+            cb_payload = {
+                "callback_query": {
+                    "id": "cb_auth_chk",
+                    "message": {"chat": {"id": 978069541}},
+                    "data": f"send_draft:{d1_id}",
+                }
+            }
+            assert client.post("/api/digest/webhook", json=cb_payload).status_code == 401
+            assert (
+                client.post(
+                    "/api/digest/webhook",
+                    json=cb_payload,
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "wrong_secret"},
+                ).status_code
+                == 401
+            )
+            r_ok_secret = client.post(
+                "/api/digest/webhook",
+                json=cb_payload,
+                headers={"X-Telegram-Bot-Api-Secret-Token": "test_tg_secret_12345"},
+            )
+            assert r_ok_secret.status_code == 200
+            assert r_ok_secret.json()["disabled"] is True
+            assert len(gw.sent) == 0
+
+        # Verify generate_dual_reply_drafts runs both LLM calls concurrently
+        barrier = threading.Barrier(2, timeout=3.0)
+        seen_prompts: list[str] = []
+
+        def _concurrent_llm(prompt_text: str) -> str:
+            idx_num = len(seen_prompts) + 1
+            seen_prompts.append(prompt_text)
+            barrier.wait()
+            return f"SoftUGC Tier-1 test 500K views at $1,500 (option {idx_num}: {'the_go' if '2 sentences' in prompt_text else 'direct'})."
+
+        dual_conc = generate_dual_reply_drafts(conn, dlg_id, llm_fn=_concurrent_llm, timeout=18)
+        assert len(dual_conc) == 2
+        assert len(seen_prompts) == 2
+        assert all(item["used_llm"] is True for item in dual_conc)
     finally:
         conn.close()
