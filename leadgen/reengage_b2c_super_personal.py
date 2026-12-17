@@ -15,6 +15,7 @@ import argparse
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -86,6 +87,11 @@ except ImportError:
         _with_isolated_tg_client,
         validate_isolated_scraper_session,
     )
+
+try:
+    from tg_web_client import probe_tme_handle_web
+except ImportError:
+    from leadgen.tg_web_client import probe_tme_handle_web
 
 try:
     from relay_route import completions_url, endpoint as relay_endpoint
@@ -325,6 +331,305 @@ def _extract_product_urls_from_text(*texts: str) -> list[str]:
     return found
 
 
+_STATUS_OFFLINE_DT_RE = re.compile(
+    r"^Был\(а\)\s+(\d{2})\.(\d{2})\s+(\d{2}):(\d{2})\s+UTC$"
+)
+
+
+def parse_status_text_active_within_days(
+    status_text: str | None,
+    max_online_days: int = 7,
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[str, bool]:
+    """Parse CRM Telegram `status_text` into `(bucket, is_active_within_days)`."""
+    raw = str(status_text or "").strip()
+    limit_days = int(max_online_days or 0)
+    always_ok = limit_days <= 0
+
+    if raw == "В сети":
+        return "online", True
+    if raw == "Был(а) недавно":
+        return "recently", True
+    if raw == "Был(а) на этой неделе":
+        return "last_week", (True if always_ok else limit_days >= 7)
+    if raw == "Был(а) в этом месяце":
+        return "last_month", (True if always_ok else limit_days >= 30)
+
+    m = _STATUS_OFFLINE_DT_RE.match(raw)
+    if m:
+        dd, mm, hh, mi = (int(x) for x in m.groups())
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        dt: datetime | None = None
+        for yr in (ref_now.year, ref_now.year - 1):
+            try:
+                cand = datetime(yr, mm, dd, hh, mi, tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if cand - ref_now > timedelta(days=2) and yr == ref_now.year:
+                continue
+            dt = cand
+            break
+        if dt is None:
+            return "offline", always_ok
+        delta_days = (ref_now - dt).total_seconds() / 86400.0
+        return "offline", (True if always_ok else delta_days <= float(limit_days))
+
+    return "empty", always_ok
+
+
+def _merge_enriched_profile_text(row: dict[str, Any]) -> None:
+    """Recompute clean bio, true founder language, and verified first name after enrichment."""
+    bio_clean = strip_internal_crm_annotations(str(row.get("note") or row.get("bio_clean") or ""))
+    row["bio_clean"] = bio_clean
+    rich_parts = [
+        bio_clean,
+        str(row.get("tg_bio") or ""),
+        str(row.get("tg_personal_channel_title") or ""),
+        str(row.get("tg_personal_channel_about") or ""),
+        str(row.get("site_title") or ""),
+        str(row.get("site_h1") or ""),
+        str(row.get("site_desc") or ""),
+    ]
+    if row.get("has_app_store") or row.get("has_play_store"):
+        rich_parts.append("Mobile consumer app on App Store / Google Play")
+    merged = " | ".join(p.strip() for p in rich_parts if p and p.strip())[:700]
+    if merged:
+        row["bio"] = merged
+    row["lang"] = detect_reengage_language(row)
+    row["verified_first_name"] = resolve_verified_first_name(row)
+
+
+def enrich_candidates_tme_web(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    probe_fn: Callable[[str], Mapping[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Fast parallel `$0` Web probe via `t.me/<handle>` for live name, bio, and bot/dead filtering."""
+    items = [dict(r) for r in (candidates or ())]
+    stats = {
+        "tme_probed": 0,
+        "tme_users": 0,
+        "tme_dropped_bot_or_channel": 0,
+        "tme_dropped_dead": 0,
+        "tme_missing_kept_with_uid": 0,
+    }
+    if not items:
+        return [], stats
+
+    fn = probe_fn or (lambda handle: probe_tme_handle_web(handle, timeout=4.0))
+    unique_unames = sorted(
+        {
+            str(r.get("username") or "").strip().lstrip("@")
+            for r in items
+            if str(r.get("username") or "").strip().lstrip("@")
+        }
+    )
+    results_by_uname: dict[str, dict[str, Any]] = {}
+    if unique_unames:
+        with ThreadPoolExecutor(max_workers=min(12, len(unique_unames))) as pool:
+            for uname, res in zip(unique_unames, pool.map(fn, unique_unames)):
+                results_by_uname[uname.lower()] = dict(res or {})
+
+    kept: list[dict[str, Any]] = []
+    for row in items:
+        uname = str(row.get("username") or "").strip().lstrip("@")
+        res = results_by_uname.get(uname.lower()) or {}
+        stats["tme_probed"] += 1
+        kind = str(res.get("kind") or "unknown").strip().lower()
+
+        if kind in ("bot", "channel"):
+            stats["tme_dropped_bot_or_channel"] += 1
+            continue
+
+        if kind == "missing":
+            raw_uid = row.get("telegram_user_id")
+            try:
+                uid_ok = raw_uid is not None and int(raw_uid) > 0
+            except (TypeError, ValueError):
+                uid_ok = False
+            if not uid_ok:
+                stats["tme_dropped_dead"] += 1
+                continue
+            row["tme_missing"] = True
+            stats["tme_missing_kept_with_uid"] += 1
+            kept.append(row)
+            continue
+
+        if kind == "user":
+            stats["tme_users"] += 1
+            tme_title = str(res.get("title") or "").strip()
+            tme_bio = str(res.get("bio") or "").strip()
+            row["tme_title"] = tme_title
+            row["tme_bio"] = tme_bio
+            if tme_title and not str(row.get("tg_first_name") or "").strip() and tme_title.lower() != uname.lower():
+                parts = tme_title.split()
+                if parts:
+                    row["tg_first_name"] = parts[0]
+                    if len(parts) > 1:
+                        row["tg_last_name"] = " ".join(parts[1:])
+            if tme_bio and not str(row.get("tg_bio") or "").strip():
+                row["tg_bio"] = tme_bio
+            urls = _extract_product_urls_from_text(tme_bio)
+            if urls:
+                row["tg_extracted_urls"] = urls
+                if not str(row.get("url") or row.get("project_url") or "").strip():
+                    row["url"] = urls[0]
+                    row["project_url"] = urls[0]
+            _merge_enriched_profile_text(row)
+
+        kept.append(row)
+    return kept, stats
+
+
+def enrich_candidates_crm_live_profile(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    require_online: bool = True,
+    max_online_days: int = 7,
+    crm_base_url: str | None = None,
+    mcp_api_key: str | None = None,
+    cache_path: Path | None = DEFAULT_TG_CACHE_PATH,
+    timeout: float = 20.0,
+    max_runtime_sec: float = 180.0,
+    pace_sec: float = 0.15,
+    profile_fetcher: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Enrich Decision-2 B2C candidates via CRM live Telegram profile API and filter by online recency."""
+    items = [dict(r) for r in (candidates or ())]
+    stats = {
+        "crm_profile_checked": 0,
+        "crm_profile_cache_hits": 0,
+        "crm_profile_live_ok": 0,
+        "crm_profile_errors": 0,
+        "crm_profile_dropped_scam_or_dead": 0,
+        "crm_profile_dropped_inactive": 0,
+        "crm_profile_kept": 0,
+    }
+    if not items:
+        return [], stats
+
+    base_url = (crm_base_url or os.getenv("CRM_LOCAL_URL") or "http://127.0.0.1:18084").strip().rstrip("/")
+    api_key = (
+        mcp_api_key
+        if mcp_api_key is not None
+        else (os.getenv("MCP_API_KEY") or os.getenv("CRM_MCP_API_KEY") or os.getenv("API_KEY") or "")
+    ).strip()
+    cache = _load_json_cache(cache_path, TG_CACHE_TTL_SEC) if profile_fetcher is None else {}
+    started_mono = time.monotonic()
+    fetched_dirty = False
+
+    def _default_fetch(row: Mapping[str, Any]) -> dict[str, Any] | None:
+        lid = row.get("lead_id") or row.get("id")
+        if not lid:
+            return None
+        headers = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+            headers["X-MCP-API-Key"] = api_key
+        resp = requests.get(
+            f"{base_url}/api/leads/{int(lid)}/profile",
+            params={"refresh": "true"},
+            headers=headers,
+            timeout=float(timeout),
+        )
+        if not resp.ok:
+            return None
+        data = resp.json()
+        return dict(data.get("telegram_profile") or {}) if isinstance(data, Mapping) else None
+
+    fetcher = profile_fetcher or _default_fetch
+    kept: list[dict[str, Any]] = []
+    try:
+        for idx, row in enumerate(items, start=1):
+            stats["crm_profile_checked"] += 1
+            lid = row.get("lead_id") or row.get("id")
+            uname = str(row.get("username") or "").strip().lstrip("@").lower()
+            cache_key = f"lid:{lid}" if lid is not None else f"u:{uname}"
+
+            tp: dict[str, Any] | None = None
+            cached_rec = cache.get(cache_key) if profile_fetcher is None else None
+            if (
+                isinstance(cached_rec, Mapping)
+                and int(cached_rec.get("_crm_prof_v") or 0) == 2
+                and str(cached_rec.get("source") or "") == "telegram_live"
+            ):
+                tp = {k: v for k, v in cached_rec.items() if k not in ("cached_at", "_crm_prof_v")}
+                stats["crm_profile_cache_hits"] += 1
+            else:
+                if profile_fetcher is None and max_runtime_sec > 0 and (time.monotonic() - started_mono) >= float(max_runtime_sec):
+                    stats["crm_profile_errors"] += 1
+                    continue
+                try:
+                    raw_tp = fetcher(row)
+                    if isinstance(raw_tp, Mapping):
+                        tp = dict(raw_tp)
+                        if profile_fetcher is None and str(tp.get("source") or "") == "telegram_live":
+                            cache[cache_key] = {**tp, "_crm_prof_v": 2, "cached_at": time.time()}
+                            fetched_dirty = True
+                            stats["crm_profile_live_ok"] += 1
+                    else:
+                        stats["crm_profile_errors"] += 1
+                except Exception as exc:
+                    stats["crm_profile_errors"] += 1
+                    print(f"[reengage_super_personal] CRM profile fetch error for @{row.get('username')}: {exc}", file=sys.stderr)
+                if profile_fetcher is None and pace_sec > 0:
+                    time.sleep(float(pace_sec))
+
+            if profile_fetcher is None and fetched_dirty and idx % 10 == 0:
+                _save_json_cache(cache_path, cache)
+                fetched_dirty = False
+
+            tp = tp or {}
+            src = str(tp.get("source") or "").strip()
+            if tp.get("is_scam") or tp.get("is_fake") or (row.get("tme_missing") and src != "telegram_live"):
+                stats["crm_profile_dropped_scam_or_dead"] += 1
+                continue
+
+            status_text = tp.get("status_text")
+            bucket, is_active = parse_status_text_active_within_days(status_text, int(max_online_days))
+            row["tg_last_seen_bucket"] = bucket
+            row["tg_status_text"] = str(status_text or "")
+            row["tg_profile_source"] = src
+
+            if str(tp.get("first_name") or "").strip():
+                row["tg_first_name"] = str(tp["first_name"]).strip()
+            if str(tp.get("last_name") or "").strip():
+                row["tg_last_name"] = str(tp["last_name"]).strip()
+            if str(tp.get("bio") or "").strip():
+                row["tg_bio"] = str(tp["bio"]).strip()
+            if str(tp.get("personal_channel") or "").strip():
+                row["tg_personal_channel_title"] = str(tp["personal_channel"]).strip()
+            if "is_premium" in tp:
+                row["tg_premium"] = bool(tp.get("is_premium"))
+            if "is_verified" in tp:
+                row["tg_verified"] = bool(tp.get("is_verified"))
+
+            extra_urls = _extract_product_urls_from_text(
+                str(row.get("tg_bio") or ""),
+                str(row.get("tg_personal_channel_title") or ""),
+            )
+            if extra_urls and not str(row.get("url") or row.get("project_url") or "").strip():
+                row["url"] = extra_urls[0]
+                row["project_url"] = extra_urls[0]
+
+            _merge_enriched_profile_text(row)
+
+            if require_online and (src != "telegram_live" or not is_active):
+                stats["crm_profile_dropped_inactive"] += 1
+                continue
+
+            stats["crm_profile_kept"] += 1
+            kept.append(row)
+    finally:
+        if profile_fetcher is None and fetched_dirty:
+            _save_json_cache(cache_path, cache)
+
+    return kept, stats
+
+
 def enrich_candidates_telegram_live(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -335,170 +640,37 @@ def enrich_candidates_telegram_live(
     pace_sec: float = 0.35,
     tg_enricher: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Enrich CRM leads with live Telethon GetFullUser data + filter by online recency."""
+    """Backward-compatible helper for offline/mocked Telethon testing (`tg_enricher` hook)."""
     items = [dict(r) for r in (candidates or ())]
     stats = {
         "tg_checked": 0,
-        "tg_cache_hits": 0,
-        "tg_live_fetched": 0,
         "tg_dropped_dead_or_bot": 0,
         "tg_dropped_inactive": 0,
         "tg_kept": 0,
-        "tg_session_skipped": 0,
     }
     if not items:
         return [], stats
-
-    if tg_enricher is not None:
-        enriched_rows = [dict(r) for r in tg_enricher(items)]
-    else:
-        cache = _load_json_cache(cache_path, TG_CACHE_TTL_SEC)
-        to_fetch: list[dict[str, Any]] = []
-        for r in items:
-            key = str(r.get("username") or "").strip().lstrip("@").lower()
-            cached = cache.get(key)
-            if cached is not None:
-                stats["tg_cache_hits"] += 1
-                r.update({k: v for k, v in cached.items() if k != "cached_at"})
-            else:
-                to_fetch.append(r)
-
-        session_path: Path | None = None
-        if to_fetch and conn is not None:
-            try:
-                session_path = validate_isolated_scraper_session(conn)
-            except Exception as exc:
-                print(f"[reengage_super_personal] scraper session guard warning: {exc}", file=sys.stderr)
-                session_path = None
-
-        if to_fetch and session_path is not None:
-            async def _fetch_all(client) -> None:
-                from telethon.errors import FloodWaitError, UsernameInvalidError, UsernameNotOccupiedError
-                from telethon.tl.functions.channels import GetFullChannelRequest
-                from telethon.tl.functions.users import GetFullUserRequest
-
-                for idx, row in enumerate(to_fetch, start=1):
-                    uname = str(row.get("username") or "").strip().lstrip("@")
-                    key = uname.lower()
-                    uid_raw = row.get("telegram_user_id")
-                    record: dict[str, Any] = {
-                        "tg_lookup_status": "error",
-                        "tg_first_name": "",
-                        "tg_last_name": "",
-                        "tg_bio": "",
-                        "tg_deleted": False,
-                        "tg_bot": False,
-                        "tg_premium": False,
-                        "tg_verified": False,
-                        "tg_last_seen_bucket": "unknown",
-                        "tg_was_online_ts": None,
-                        "tg_personal_channel_title": "",
-                        "tg_personal_channel_about": "",
-                        "tg_extracted_urls": [],
-                        "cached_at": time.time(),
-                    }
-                    for attempt in range(2):
-                        try:
-                            target: Any = f"@{uname}" if uname else int(uid_raw)
-                            try:
-                                ent = await client.get_entity(target)
-                            except (UsernameNotOccupiedError, UsernameInvalidError, ValueError):
-                                if uid_raw and int(uid_raw) < 9000000000000 and str(target).startswith("@"):
-                                    ent = await client.get_entity(int(uid_raw))
-                                else:
-                                    record["tg_lookup_status"] = "not_found"
-                                    break
-                            full = await client(GetFullUserRequest(ent))
-                            fu = getattr(full, "full_user", None)
-                            users = getattr(full, "users", None) or []
-                            uobj = users[0] if users else ent
-                            last_seen = extract_user_last_seen(uobj)
-                            tg_bio = str(getattr(fu, "about", "") or "").strip()
-                            ch_title = ""
-                            ch_about = ""
-                            pch_id = getattr(fu, "personal_channel_id", None)
-                            if pch_id:
-                                try:
-                                    ch_ent = await client.get_entity(int(pch_id))
-                                    ch_title = str(getattr(ch_ent, "title", "") or "").strip()
-                                    ch_full = await client(GetFullChannelRequest(ch_ent))
-                                    ch_about = str(getattr(getattr(ch_full, "full_chat", None), "about", "") or "").strip()
-                                except Exception:
-                                    pass
-                            record.update(
-                                {
-                                    "tg_lookup_status": "ok",
-                                    "tg_first_name": str(getattr(uobj, "first_name", "") or "").strip(),
-                                    "tg_last_name": str(getattr(uobj, "last_name", "") or "").strip(),
-                                    "tg_bio": tg_bio,
-                                    "tg_deleted": bool(getattr(uobj, "deleted", False)),
-                                    "tg_bot": bool(getattr(uobj, "bot", False)),
-                                    "tg_premium": bool(getattr(uobj, "premium", False)),
-                                    "tg_verified": bool(getattr(uobj, "verified", False)),
-                                    "tg_last_seen_bucket": last_seen.get("last_seen_bucket", "unknown"),
-                                    "tg_was_online_ts": last_seen.get("was_online_ts"),
-                                    "tg_personal_channel_title": ch_title,
-                                    "tg_personal_channel_about": ch_about,
-                                    "tg_extracted_urls": _extract_product_urls_from_text(tg_bio, ch_about),
-                                    "cached_at": time.time(),
-                                }
-                            )
-                            stats["tg_live_fetched"] += 1
-                            break
-                        except FloodWaitError as fw:
-                            wait_s = min(int(getattr(fw, "seconds", 5) or 5) + 1, 35)
-                            await asyncio.sleep(wait_s)
-                        except (UsernameNotOccupiedError, UsernameInvalidError):
-                            record["tg_lookup_status"] = "not_found"
-                            break
-                        except Exception as exc:
-                            record["tg_lookup_error"] = str(exc)[:120]
-                            break
-
-                    row.update({k: v for k, v in record.items() if k != "cached_at"})
-                    if record["tg_lookup_status"] in ("ok", "not_found"):
-                        cache[key] = record
-                    if idx % 20 == 0:
-                        _save_json_cache(cache_path, cache)
-                    if pace_sec > 0:
-                        await asyncio.sleep(pace_sec)
-
-            try:
-                _with_isolated_tg_client(session_path, _fetch_all)
-            except Exception as exc:
-                print(f"[reengage_super_personal] live TG enrichment warning: {exc}", file=sys.stderr)
-            _save_json_cache(cache_path, cache)
-        elif to_fetch:
-            stats["tg_session_skipped"] = len(to_fetch)
-        enriched_rows = items
-
+    enriched_rows = [dict(r) for r in tg_enricher(items)] if tg_enricher is not None else items
     kept: list[dict[str, Any]] = []
     for row in enriched_rows:
         stats["tg_checked"] += 1
-        # Backfill missing product URL from TG bio / channel if discovered
         if not str(row.get("url") or row.get("project_url") or "").strip():
             extracted = row.get("tg_extracted_urls") or []
             if extracted:
                 row["url"] = str(extracted[0])
                 row["project_url"] = str(extracted[0])
-
         status = str(row.get("tg_lookup_status") or "")
         if row.get("tg_deleted") or row.get("tg_bot") or status in ("not_found", "invalid"):
             stats["tg_dropped_dead_or_bot"] += 1
             continue
-
         if require_online and status == "ok":
             active = is_user_active_within_days(
-                {
-                    "last_seen_bucket": row.get("tg_last_seen_bucket"),
-                    "was_online_ts": row.get("tg_was_online_ts"),
-                },
+                {"last_seen_bucket": row.get("tg_last_seen_bucket"), "was_online_ts": row.get("tg_was_online_ts")},
                 int(max_online_days),
             )
             if not active:
                 stats["tg_dropped_inactive"] += 1
                 continue
-
         stats["tg_kept"] += 1
         kept.append(row)
     return kept, stats
@@ -1167,6 +1339,32 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
     return results
 
 
+def _slice_top_finalists(
+    survivors: Sequence[Mapping[str, Any]],
+    *,
+    top_pct: float,
+    max_finalists: int,
+) -> list[dict[str, Any]]:
+    items = [dict(r) for r in survivors]
+    items.sort(
+        key=lambda r: (
+            float(r.get("decision2_tier") or 0.0),
+            float(r.get("decision2_b2c_prob") or 0.0),
+            1 if r.get("site_fetched") and r.get("has_monetization_signal") else 0,
+            1 if str(r.get("url") or r.get("project_url") or "").strip() else 0,
+            1 if r.get("reengage_bucket") == "unread_no_reply" else 0,
+        ),
+        reverse=True,
+    )
+    if not items:
+        return []
+    pct_val = max(1.0, min(100.0, float(top_pct or 20.0)))
+    limit_by_pct = max(1, math.ceil(len(items) * (pct_val / 100.0)))
+    cap = max(0, int(max_finalists or 0))
+    target_n = min(limit_by_pct, cap) if cap > 0 else limit_by_pct
+    return items[:target_n]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Super-personalized B2C re-engagement pipeline")
     mode_grp = ap.add_mutually_exclusive_group()
@@ -1174,8 +1372,8 @@ def main(argv: list[str] | None = None) -> int:
     mode_grp.add_argument("--apply", action="store_true", help="Stage PAUSED campaigns + recipients in CRM DB")
     ap.add_argument("--unread-only", action="store_true")
     ap.add_argument("--include-campaign-5", action="store_true")
-    ap.add_argument("--require-online", action="store_true", help="Enrich live TG profile and require recent activity")
-    ap.add_argument("--no-tg-enrich", action="store_true", help="Skip live Telethon lookup even if --require-online is passed")
+    ap.add_argument("--require-online", action="store_true", help="Require verified live CRM TG online recency")
+    ap.add_argument("--no-tg-enrich", action="store_true", help="Skip both t.me web probe and CRM live profile check")
     ap.add_argument("--max-online-days", type=int, default=7)
     ap.add_argument("--top-pct", type=float, default=20.0)
     ap.add_argument("--min-tier", type=float, default=2.5)
@@ -1191,27 +1389,41 @@ def main(argv: list[str] | None = None) -> int:
         include_campaign_5=bool(args.include_campaign_5),
         unread_only=bool(args.unread_only),
     )
-    tg_stats: dict[str, int] = {}
+    tme_stats: dict[str, int] = {}
     if not args.no_tg_enrich:
-        candidates, tg_stats = enrich_candidates_telegram_live(
-            candidates,
-            conn=conn,
-            require_online=bool(args.require_online),
-            max_online_days=int(args.max_online_days),
-        )
+        candidates, tme_stats = enrich_candidates_tme_web(candidates)
+
     candidates, site_stats = enrich_candidates_sites_batch(
         candidates,
         fetch_sites=(not args.no_site_fetch),
     )
+
+    defer_cut = not args.no_tg_enrich
     finalists, stats = select_and_rank_reengage_finalists(
         candidates,
         use_decision2=(not args.no_decision2),
         min_tier=float(args.min_tier),
-        top_pct=float(args.top_pct),
-        max_finalists=int(args.max_finalists),
+        top_pct=(100.0 if defer_cut else float(args.top_pct)),
+        max_finalists=(0 if defer_cut else int(args.max_finalists)),
     )
-    stats.update(tg_stats)
+
+    crm_stats: dict[str, int] = {}
+    if not args.no_tg_enrich and finalists:
+        finalists, crm_stats = enrich_candidates_crm_live_profile(
+            finalists,
+            require_online=bool(args.require_online),
+            max_online_days=int(args.max_online_days),
+        )
+        finalists = _slice_top_finalists(
+            finalists,
+            top_pct=float(args.top_pct),
+            max_finalists=int(args.max_finalists),
+        )
+        stats["finalists"] = len(finalists)
+
+    stats.update(tme_stats)
     stats.update(site_stats)
+    stats.update(crm_stats)
 
     enriched = enrich_and_personalize_finalists(finalists, fetch_sites=False)
 
