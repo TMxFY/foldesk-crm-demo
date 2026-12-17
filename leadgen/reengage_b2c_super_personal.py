@@ -34,8 +34,14 @@ if str(WORKTREE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKTREE_ROOT))
 
 from app.db import connect, utc_now
+from app.hygiene import sniper_lead_violation_reason
 from app.leads import search_leads
-from app.outreach import create_campaign, list_campaigns, preview_outreach_batch
+from app.outreach import (
+    _whale_icp_guard_reason,
+    create_campaign,
+    list_campaigns,
+    preview_outreach_batch,
+)
 
 try:
     from gemini_decision import (
@@ -619,6 +625,10 @@ def enrich_candidates_crm_live_profile(
 
             _merge_enriched_profile_text(row)
 
+            if _sniper_violation_for_row(row):
+                stats["crm_profile_dropped_scam_or_dead"] += 1
+                continue
+
             if require_online and (src != "telegram_live" or not is_active):
                 stats["crm_profile_dropped_inactive"] += 1
                 continue
@@ -977,6 +987,31 @@ def load_norepliable_tg_leads(
     return out
 
 
+def _sniper_violation_for_row(row: Mapping[str, Any], *, segment: str = "whale") -> str:
+    """Run CRM's canonical Sniper ICP + whale guard so staging never fails preview_outreach_batch."""
+    return (
+        sniper_lead_violation_reason(
+            name=str(row.get("verified_first_name") or row.get("name") or ""),
+            company=str(row.get("company") or row.get("project") or ""),
+            niche=str(row.get("niche") or row.get("category") or ""),
+            note=f"{row.get('bio') or ''}\n{row.get('note') or ''}".strip(),
+            url=str(row.get("url") or row.get("project_url") or ""),
+            lead_source=str(row.get("source") or ""),
+            segment=segment,
+        )
+        or _whale_icp_guard_reason(
+            {
+                "company": row.get("company") or row.get("project"),
+                "website": row.get("url") or row.get("project_url"),
+                "category": row.get("niche") or row.get("category"),
+                "note": row.get("bio") or row.get("note"),
+                "lead_note": row.get("note"),
+            },
+            {"segment": segment},
+        )
+    )
+
+
 def select_and_rank_reengage_finalists(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -996,6 +1031,9 @@ def select_and_rank_reengage_finalists(
             stats["deterministic_rejected"] += 1
             continue
         if deterministic_b2c_audit_reject_reason(r):
+            stats["deterministic_rejected"] += 1
+            continue
+        if _sniper_violation_for_row(r):
             stats["deterministic_rejected"] += 1
             continue
         clean.append(r)
@@ -1312,14 +1350,44 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
             (now, cid),
         )
         existing_rec = conn.execute(
-            "SELECT lead_id, username FROM campaign_recipients WHERE campaign_id = ?",
+            """
+            SELECT id, lead_id, username, status, current_step, name, company, category, note, website
+            FROM campaign_recipients
+            WHERE campaign_id = ?
+            """,
             (cid,),
         ).fetchall()
-        seen_lids = {int(x["lead_id"]) for x in existing_rec if x["lead_id"]}
-        seen_unames = {str(x["username"]).strip().lstrip("@").lower() for x in existing_rec if x["username"]}
+        seen_lids: set[int] = set()
+        seen_unames: set[str] = set()
+        purged = 0
+        for rec_row in existing_rec:
+            is_unstaged_pending = (
+                str(rec_row["status"] or "").lower() == "pending"
+                and int(rec_row["current_step"] or 0) == 0
+            )
+            if is_unstaged_pending and _sniper_violation_for_row(
+                {
+                    "name": rec_row["name"],
+                    "company": rec_row["company"],
+                    "category": rec_row["category"],
+                    "niche": rec_row["category"],
+                    "note": rec_row["note"],
+                    "bio": rec_row["note"],
+                    "url": rec_row["website"],
+                }
+            ):
+                conn.execute("DELETE FROM campaign_recipients WHERE id = ?", (int(rec_row["id"]),))
+                purged += 1
+                continue
+            if rec_row["lead_id"]:
+                seen_lids.add(int(rec_row["lead_id"]))
+            if rec_row["username"]:
+                seen_unames.add(str(rec_row["username"]).strip().lstrip("@").lower())
 
         inserted = 0
         for row in rows:
+            if _sniper_violation_for_row(row):
+                continue
             lid = int(row["lead_id"])
             uname = str(row.get("username") or "").strip().lstrip("@")
             if lid in seen_lids or uname.lower() in seen_unames:
@@ -1360,6 +1428,8 @@ def stage_paused_reengage_campaigns(conn, finalists: Sequence[Mapping[str, Any]]
             "campaign_name": cname,
             "status": "paused",
             "inserted": inserted,
+            "purged": purged,
+            "total_recipients": len(seen_lids),
             "preview_ok": bool(preview.get("ok")),
             "forbidden_pattern_count": int(preview.get("forbidden_pattern_count") or 0),
         }
