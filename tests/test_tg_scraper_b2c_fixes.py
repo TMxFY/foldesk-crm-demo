@@ -460,3 +460,30 @@ def test_scrape_group_skips_inactive_users_before_get_full_user(
 
 def test_channel_graph_not_in_zero_roi_deprioritizable_veins() -> None:
     assert "channel_graph" not in repl.LEGACY_DEPRIORITIZABLE_VEINS
+
+
+def test_compute_group_deadline_fair_share_and_explicit_cap() -> None:
+    now = 1000.0
+    overall = now + 180.0
+
+    # Auto fair-share splits 180s across 10 groups -> 18s for group 1
+    dl1 = scraper.compute_group_deadline(overall, remaining_groups=10, per_group_sec=0.0, now_mono=now)
+    assert dl1 == pytest.approx(now + 18.0)
+
+    # Unused time from fast group 1 (finished in 3s) rolls over to remaining 9 groups -> 177 / 9 = 19.6667s
+    dl2 = scraper.compute_group_deadline(overall, remaining_groups=9, per_group_sec=0.0, now_mono=now + 3.0)
+    assert dl2 == pytest.approx(now + 3.0 + 177.0 / 9.0)
+
+    # Single remaining group gets full remaining overall deadline
+    dl_last = scraper.compute_group_deadline(overall, remaining_groups=1, per_group_sec=0.0, now_mono=now + 50.0)
+    assert dl_last == pytest.approx(overall)
+
+    # Explicit per_group_sec caps each group and clamps to overall_deadline when less remains
+    dl_exp = scraper.compute_group_deadline(overall, remaining_groups=10, per_group_sec=25.0, now_mono=now)
+    assert dl_exp == pytest.approx(now + 25.0)
+    dl_clamped = scraper.compute_group_deadline(overall, remaining_groups=2, per_group_sec=25.0, now_mono=overall - 10.0)
+    assert dl_clamped == pytest.approx(overall)
+
+    # Unlimited overall + explicit per_group_sec still enforces per-group cap
+    assert scraper.compute_group_deadline(None, remaining_groups=5, per_group_sec=25.0, now_mono=now) == pytest.approx(now + 25.0)
+    assert scraper.compute_group_deadline(None, remaining_groups=5, per_group_sec=0.0, now_mono=now) is None
