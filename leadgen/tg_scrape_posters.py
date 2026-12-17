@@ -960,7 +960,7 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
                        allow_rule5_bypass=False, max_runtime_deadline=None,
                        days_back=None, session_key="", resolve_delay=0.0,
                        resolve_budget=None, max_last_seen_days=0,
-                       ignore_cursor=False):
+                       ignore_cursor=False, backfill_chunk_msgs=0):
     _enforce_rule5_no_direct_send(bool(send), bool(allow_rule5_bypass))
     if entity_cache is None:
         entity_cache = {}
@@ -1093,6 +1093,103 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
             [previous_cursor]
         )
 
+        def _parse_msg_dt(raw_dt):
+            if isinstance(raw_dt, datetime):
+                return raw_dt if raw_dt.tzinfo is not None else raw_dt.replace(tzinfo=timezone.utc)
+            if isinstance(raw_dt, (int, float)):
+                return datetime.fromtimestamp(float(raw_dt), tz=timezone.utc)
+            if isinstance(raw_dt, str) and raw_dt.strip():
+                try:
+                    parsed = datetime.fromisoformat(raw_dt.strip().replace("Z", "+00:00"))
+                    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+                except ValueError as exc:
+                    logger.debug("scrape_group: ignoring unparseable message date %r: %s", raw_dt, exc)
+            return None
+
+        backfill_msg_ids = set()
+        if (
+            int(backfill_chunk_msgs or 0) > 0
+            and not ignore_cursor
+            and not cursors.get(f"{group}__backfill_done")
+            and (max_runtime_deadline is None or (max_runtime_deadline - time.monotonic()) >= 8.0)
+        ):
+            bf_key = f"{group}__backfill_max_id"
+            bf_max_id = int(cursors.get(bf_key) or 0)
+            if bf_max_id <= 0:
+                bf_max_id = (
+                    min(
+                        (int(getattr(m, "id", 0) or 0) for m in messages if int(getattr(m, "id", 0) or 0) > 0),
+                        default=0,
+                    )
+                    or previous_cursor
+                )
+            if bf_max_id > 1:
+                try:
+                    older_msgs = [
+                        m
+                        async for m in client.iter_messages(
+                            entity,
+                            max_id=bf_max_id,
+                            limit=int(backfill_chunk_msgs),
+                        )
+                    ]
+                except FloodWaitError as fw:
+                    print(
+                        f"# {group}: backfill FloodWait {fw.seconds}s -> skip chunk",
+                        file=sys.stderr,
+                    )
+                    older_msgs = []
+                except Exception as exc:
+                    print(
+                        f"# {group}: backfill read failed ({exc}); keeping forward msgs",
+                        file=sys.stderr,
+                    )
+                    older_msgs = None
+
+                if older_msgs is not None:
+                    older_ids = [
+                        int(getattr(m, "id", 0) or 0)
+                        for m in older_msgs
+                        if int(getattr(m, "id", 0) or 0) > 0
+                    ]
+                    min_older_id = min(older_ids, default=0)
+                    bf_days = int(days_back) if days_back is not None and int(days_back) > 0 else 180
+                    bf_cutoff_dt = datetime.now(timezone.utc) - timedelta(days=bf_days)
+                    older_dts = [
+                        dt
+                        for dt in (_parse_msg_dt(getattr(m, "date", None)) for m in older_msgs)
+                        if dt is not None
+                    ]
+                    reached_cutoff = bool(older_dts) and min(older_dts) < bf_cutoff_dt
+                    if (
+                        len(older_msgs) < int(backfill_chunk_msgs)
+                        or min_older_id <= 1
+                        or reached_cutoff
+                    ):
+                        cursors[f"{group}__backfill_done"] = True
+                    if min_older_id > 0:
+                        cursors[bf_key] = min_older_id
+                    elif not cursors.get(bf_key):
+                        cursors[bf_key] = bf_max_id
+
+                    seen_mids = {
+                        int(getattr(m, "id", 0) or 0)
+                        for m in messages
+                        if int(getattr(m, "id", 0) or 0) > 0
+                    }
+                    for om in older_msgs:
+                        om_id = int(getattr(om, "id", 0) or 0)
+                        if om_id > 0:
+                            if om_id in seen_mids:
+                                continue
+                            seen_mids.add(om_id)
+                            backfill_msg_ids.add(om_id)
+                        messages.append(om)
+                    print(
+                        f"# {group}: backfill +{len(backfill_msg_ids)} older msgs (next max_id={cursors.get(bf_key)}, done={bool(cursors.get(f'{group}__backfill_done'))})",
+                        file=sys.stderr,
+                    )
+
         cutoff_dt = (
             datetime.now(timezone.utc) - timedelta(days=int(days_back))
             if days_back is not None and int(days_back) > 0
@@ -1101,18 +1198,7 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
         if cutoff_dt is not None:
             fresh_messages = []
             for message in messages:
-                raw_m_dt = getattr(message, "date", None)
-                m_dt = None
-                if isinstance(raw_m_dt, datetime):
-                    m_dt = raw_m_dt if raw_m_dt.tzinfo is not None else raw_m_dt.replace(tzinfo=timezone.utc)
-                elif isinstance(raw_m_dt, (int, float)):
-                    m_dt = datetime.fromtimestamp(float(raw_m_dt), tz=timezone.utc)
-                elif isinstance(raw_m_dt, str) and raw_m_dt.strip():
-                    try:
-                        parsed_dt = datetime.fromisoformat(raw_m_dt.strip().replace("Z", "+00:00"))
-                        m_dt = parsed_dt if parsed_dt.tzinfo is not None else parsed_dt.replace(tzinfo=timezone.utc)
-                    except ValueError as exc:
-                        logger.debug("scrape_group: ignoring unparseable message date %r: %s", raw_m_dt, exc)
+                m_dt = _parse_msg_dt(getattr(message, "date", None))
                 if m_dt is not None and m_dt < cutoff_dt:
                     continue
                 fresh_messages.append(message)
@@ -1388,11 +1474,12 @@ async def scrape_group(client, group, msg_limit, delay, fh, exclude_paths,
     # FloodWait or a transient profile failure interrupts the group, the next
     # run retries those messages instead of silently skipping them.
     if mode in ("posters", "hybrid") and not messages_read_failed:
-        if failed_message_ids:
-            safe_cursor = min(failed_message_ids) - 1
+        failed_forward_ids = failed_message_ids - backfill_msg_ids
+        if failed_forward_ids:
+            safe_cursor = min(failed_forward_ids) - 1
             cursors[group] = max(previous_cursor, safe_cursor)
             print(
-                f"# {group}: {len(failed_message_ids)} message(s) retryable; "
+                f"# {group}: {len(failed_forward_ids)} message(s) retryable; "
                 f"cursor held at {cursors[group]}",
                 file=sys.stderr,
             )
@@ -1483,6 +1570,12 @@ async def main():
                    help="Only keep users active within N days (0 = unlimited)")
     p.add_argument("--ignore-cursor", action="store_true",
                    help="Bypass saved message/member cursors for deep backfill")
+    p.add_argument("--backfill-chunk-msgs", type=int, default=0,
+                   help="Fetch up to N older historical messages per group behind backfill cursor (0 = disabled)")
+    p.add_argument("--golden-groups", default="",
+                   help="Comma-separated high-yield group handles receiving --golden-per-group-sec budget")
+    p.add_argument("--golden-per-group-sec", type=float, default=0.0,
+                   help="Optional per-group runtime cap (s) for groups listed in --golden-groups")
     args = p.parse_args()
 
     _enforce_rule5_no_direct_send(bool(args.send), bool(args.i_ran_rule5_dry_run))
@@ -1511,6 +1604,7 @@ async def main():
     resolve_budget = {"max": max(0, int(args.max_new_resolves)), "used": 0}
     deadline = (time.monotonic() + args.max_runtime_sec) if args.max_runtime_sec > 0 else None
     total = 0
+    golden_set = {x.strip().lstrip("@").lower() for x in str(getattr(args, "golden_groups", "") or "").split(",") if x.strip()}
     try:
         await client.start()
         with open(args.output, "a" if args.append else "w") as fh:
@@ -1518,10 +1612,14 @@ async def main():
                 if deadline is not None and time.monotonic() >= deadline:
                     print("# runtime budget exhausted; stopping group scan early", file=sys.stderr)
                     break
+                g_low = g.strip().lstrip("@").lower()
+                eff_per_group_sec = float(getattr(args, "per_group_runtime_sec", 0.0) or 0.0)
+                if g_low in golden_set and float(getattr(args, "golden_per_group_sec", 0.0) or 0.0) > 0.0:
+                    eff_per_group_sec = float(args.golden_per_group_sec)
                 group_deadline = compute_group_deadline(
                     deadline,
                     remaining_groups=len(groups) - idx,
-                    per_group_sec=float(getattr(args, "per_group_runtime_sec", 0.0) or 0.0),
+                    per_group_sec=eff_per_group_sec,
                 )
                 print(f"# scraping {args.mode} in {g} ...", file=sys.stderr)
                 rows = await scrape_group(client, g, args.msg_limit, args.delay, fh,
@@ -1541,7 +1639,8 @@ async def main():
                                           resolve_delay=args.resolve_delay,
                                           resolve_budget=resolve_budget,
                                           max_last_seen_days=args.max_last_seen_days,
-                                          ignore_cursor=args.ignore_cursor)
+                                          ignore_cursor=args.ignore_cursor,
+                                          backfill_chunk_msgs=int(getattr(args, "backfill_chunk_msgs", 0) or 0))
                 matched = sum(1 for r in rows if r["icp_match"])
                 print(f"# {g}: {len(rows)} users, {matched} ICP-match", file=sys.stderr)
                 total += len(rows)

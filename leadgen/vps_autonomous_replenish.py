@@ -103,6 +103,14 @@ try:
 except ImportError:
     tg_web_client = None  # type: ignore
 
+from leadgen.b2c_group_bandit import (
+    extract_b2c_chat_mentions_from_rows,
+    load_dynamic_b2c_groups,
+    promote_discovered_b2c_chats,
+    record_group_run_outcomes,
+    select_prioritized_groups_window,
+)
+
 try:
     from leadgen.tg_llm_qualify import MIN_ICP_SCORE
 except ImportError:
@@ -4288,6 +4296,9 @@ def _run_autonomous_replenish_locked(
     cooldown_sources: list[str] = []
     deprioritized_sources: list[str] = []
     private_dm_gate_rejected = 0
+    b2c_news_founders_count = 0
+    b2c_audit_rejected = 0
+    dynamic_b2c_groups_promoted = 0
     source_roi_weights: dict[str, float] = {}
     effective_source_limits: dict[str, int] = {}
     trojan_queue_stats: dict[str, int] = {"evaluated": 0, "enqueued": 0, "duplicates": 0, "skipped": 0}
@@ -4659,6 +4670,8 @@ def _run_autonomous_replenish_locked(
                     social_out = state_dir / f"social_{wave_ts}.jsonl"
                     channel_graph_out = state_dir / f"channel_graph_{wave_ts}.jsonl"
                     ad_spy_out = state_dir / f"tg_ad_spy_{wave_ts}.jsonl"
+                    news_founders_out = state_dir / f"b2c_news_{wave_ts}.jsonl"
+                    discovered_b2c_chats_jsonl = state_dir / f"discovered_b2c_chats_{wave_ts}.jsonl"
                     external_out = state_dir / f"external_{wave_ts}.jsonl"
                     yc_ph_out = state_dir / f"yc_ph_{wave_ts}.jsonl"
                     tma_apps_out = state_dir / f"tma_apps_{wave_ts}.jsonl"
@@ -5250,7 +5263,11 @@ def _run_autonomous_replenish_locked(
 
                     # Native TG scrapers (RO pool, non-overlapping SQLite session locking)
                     all_effective_groups: list[str] = []
-                    for g in [*(b2b_cfg.get("tg_groups_new") or []), *(b2b_cfg.get("tg_groups_old") or [])]:
+                    for g in [
+                        *(b2b_cfg.get("tg_groups_new") or []),
+                        *(b2b_cfg.get("tg_groups_old") or []),
+                        *load_dynamic_b2c_groups(state_dir),
+                    ]:
                         if g not in all_effective_groups:
                             all_effective_groups.append(g)
                     try:
@@ -5264,11 +5281,22 @@ def _run_autonomous_replenish_locked(
                             exc,
                         )
                         tg_groups_window_size = DEFAULT_TG_GROUPS_BATCH_SIZE
-                    effective_groups = _rotate_tg_groups_window(
-                        all_effective_groups,
-                        state_dir / "tg_groups_rotation_cursor.json",
-                        window_size=tg_groups_window_size,
-                    )
+                    golden_groups: list[str] = []
+                    if is_real_subprocess_runner:
+                        effective_groups, golden_groups = select_prioritized_groups_window(
+                            all_effective_groups,
+                            state_path=state_dir / "b2c_group_yield.json",
+                            cursor_path=state_dir / "tg_groups_rotation_cursor.json",
+                            window_size=tg_groups_window_size,
+                            golden_slots=5,
+                            rotate_fn=_rotate_tg_groups_window,
+                        )
+                    else:
+                        effective_groups = _rotate_tg_groups_window(
+                            all_effective_groups,
+                            state_dir / "tg_groups_rotation_cursor.json",
+                            window_size=tg_groups_window_size,
+                        )
 
                     if (
                         primary_ro_session is not None
@@ -5320,6 +5348,20 @@ def _run_autonomous_replenish_locked(
                             str(raw_jsonl),
                             "--append",
                         ]
+                        if is_real_subprocess_runner:
+                            scrape_cmd.extend([
+                                "--days-back",
+                                "180",
+                                "--backfill-chunk-msgs",
+                                "1000",
+                            ])
+                            if golden_groups:
+                                scrape_cmd.extend([
+                                    "--golden-groups",
+                                    ",".join(golden_groups),
+                                    "--golden-per-group-sec",
+                                    "45",
+                                ])
                         if master_jsonl.is_file():
                             scrape_cmd.extend(["--exclude", str(master_jsonl)])
                         _exec_stage("tg_scrape_posters", scrape_cmd)
@@ -5386,23 +5428,34 @@ def _run_autonomous_replenish_locked(
                     ):
                         wave_ran_sources.add("channel_graph")
                         graph_sess = ro_sessions[1 % len(ro_sessions)] if ro_sessions else primary_ro_session
-                        _exec_stage(
-                            "tg_channel_graph",
-                            [
-                                py_bin,
-                                str(ROOT / "leadgen" / "tg_channel_graph.py"),
-                                "--session",
-                                str(graph_sess),
-                                "--state-dir",
-                                str(state_dir),
-                                "--output",
-                                str(channel_graph_out),
-                                "--state",
-                                str(state_dir / "tg_channel_graph_seen.json"),
-                                "--max-runtime-sec",
-                                str(min(180, max(60, int(stage_timeout) - 60))),
-                            ],
-                        )
+                        graph_cmd = [
+                            py_bin,
+                            str(ROOT / "leadgen" / "tg_channel_graph.py"),
+                            "--session",
+                            str(graph_sess),
+                            "--state-dir",
+                            str(state_dir),
+                            "--output",
+                            str(channel_graph_out),
+                            "--state",
+                            str(state_dir / "tg_channel_graph_seen.json"),
+                            "--max-runtime-sec",
+                            str(min(180, max(60, int(stage_timeout) - 60))),
+                        ]
+                        if is_real_subprocess_runner:
+                            graph_cmd.extend(["--export-b2c-chats", str(discovered_b2c_chats_jsonl)])
+                        _exec_stage("tg_channel_graph", graph_cmd)
+                        if is_real_subprocess_runner and discovered_b2c_chats_jsonl.is_file():
+                            graph_chat_cands = _read_jsonl_dicts(discovered_b2c_chats_jsonl)
+                            if graph_chat_cands:
+                                dynamic_b2c_groups_promoted += len(
+                                    promote_discovered_b2c_chats(
+                                        state_dir,
+                                        candidates=graph_chat_cands,
+                                        existing_groups=all_effective_groups,
+                                    )
+                                )
+                            discovered_b2c_chats_jsonl.unlink(missing_ok=True)
 
                     if (
                         primary_ro_session is not None
@@ -5430,6 +5483,48 @@ def _run_autonomous_replenish_locked(
                             ],
                         )
 
+                    news_seen_path = state_dir / "b2c_news_seen.json"
+                    news_due = True
+                    if news_seen_path.is_file():
+                        try:
+                            ns_obj = json.loads(news_seen_path.read_text(encoding="utf-8"))
+                            if isinstance(ns_obj, dict) and float(ns_obj.get("last_run_ts") or 0.0) > (time.time() - 6 * 3600):
+                                news_due = False
+                        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                            news_due = True
+                    if (
+                        is_real_subprocess_runner
+                        and primary_ro_session is not None
+                        and wave_idx == 1
+                        and news_due
+                        and sources_cfg.get("b2c_news_founders", True)
+                        and "b2c_news_founders" not in quarantined
+                    ):
+                        wave_ran_sources.add("b2c_news_founders")
+                        news_sess = _pick_healthy_ro_session(ro_sessions, state_dir, preferred_idx=2) or primary_ro_session
+                        _exec_stage(
+                            "b2c_news_founders",
+                            [
+                                py_bin,
+                                str(ROOT / "leadgen" / "b2c_news_founders.py"),
+                                "--session",
+                                str(news_sess),
+                                "--output",
+                                str(news_founders_out),
+                                "--seen",
+                                str(news_seen_path),
+                                "--max-items",
+                                "30",
+                                "--max-tg-searches",
+                                "15",
+                                "--max-last-seen-days",
+                                "7",
+                                "--max-runtime-sec",
+                                "90",
+                            ],
+                        )
+                        b2c_news_founders_count += _count_jsonl_lines(news_founders_out)
+
                     wave_tg_groups_cnt = _count_jsonl_lines(raw_jsonl)
                     per_source_counts["tg_groups"] = per_source_counts.get("tg_groups", 0) + wave_tg_groups_cnt
                     wave_source_counts: dict[str, int] = {}
@@ -5447,6 +5542,7 @@ def _run_autonomous_replenish_locked(
                         ("treg_apollo", treg_apollo_out),
                         ("channel_graph", channel_graph_out),
                         ("tg_ad_spy", ad_spy_out),
+                        ("b2c_news_founders", news_founders_out),
                     ):
                         cnt_now = _count_jsonl_lines(src_path)
                         wave_source_counts[src_label] = cnt_now
@@ -5485,6 +5581,7 @@ def _run_autonomous_replenish_locked(
                             treg_apollo_out,
                             channel_graph_out,
                             ad_spy_out,
+                            news_founders_out,
                         ],
                         raw_jsonl,
                     )
@@ -5507,19 +5604,25 @@ def _run_autonomous_replenish_locked(
                     if has_new_rows or not is_real_subprocess_runner:
                         enriched_jsonl = state_dir / f"raw_{wave_ts}.enriched.jsonl"
                         if has_new_rows or not is_real_subprocess_runner:
-                            enrich_ok = _exec_stage(
-                                "tg_enrich_leads",
-                                [
-                                    py_bin,
-                                    str(ROOT / "leadgen" / "tg_enrich_leads.py"),
-                                    "--input",
-                                    str(new_jsonl),
-                                    "--output",
-                                    str(enriched_jsonl),
-                                    "--fetch",
-                                    "--skip-copy",
-                                ],
-                            )
+                            enrich_cmd = [
+                                py_bin,
+                                str(ROOT / "leadgen" / "tg_enrich_leads.py"),
+                                "--input",
+                                str(new_jsonl),
+                                "--output",
+                                str(enriched_jsonl),
+                                "--fetch",
+                                "--skip-copy",
+                            ]
+                            if is_real_subprocess_runner:
+                                enrich_cmd.extend([
+                                    "--founder-lookup",
+                                    "--founder-lookup-max",
+                                    "15",
+                                    "--founder-lookup-cache",
+                                    str(state_dir / "founder_lookup_cache.json"),
+                                ])
+                            enrich_ok = _exec_stage("tg_enrich_leads", enrich_cmd)
                         else:
                             enrich_ok = True
                         if not enrich_ok:
@@ -5734,6 +5837,31 @@ def _run_autonomous_replenish_locked(
                                                     encoding="utf-8",
                                                 )
                                                 wave_stamp_rows = allowed_final_rows
+                                            if (
+                                                is_real_subprocess_runner
+                                                and curated_jsonl.is_file()
+                                                and curated_jsonl.stat().st_size > 0
+                                            ):
+                                                audited_tmp = state_dir / f"raw_{wave_ts}.audited_tmp.jsonl"
+                                                audited_tmp.unlink(missing_ok=True)
+                                                audit_cmd = [
+                                                    py_bin,
+                                                    str(ROOT / "leadgen" / "tg_b2c_audit.py"),
+                                                    "--input",
+                                                    str(curated_jsonl),
+                                                    "--output",
+                                                    str(audited_tmp),
+                                                    "--quarantine",
+                                                    str(state_dir / "b2c_audit_quarantine.jsonl"),
+                                                ]
+                                                if _exec_stage("tg_b2c_audit", audit_cmd) and audited_tmp.is_file():
+                                                    before_audit_cnt = len(wave_stamp_rows)
+                                                    audited_rows = _read_jsonl_dicts(audited_tmp)
+                                                    b2c_audit_rejected += max(0, before_audit_cnt - len(audited_rows))
+                                                    audited_tmp.replace(curated_jsonl)
+                                                    wave_stamp_rows = audited_rows
+                                                else:
+                                                    audited_tmp.unlink(missing_ok=True)
                                             curated_v2_stamp_rows.extend(wave_stamp_rows)
                                         if curated_jsonl.is_file() and curated_jsonl.stat().st_size > 0:
                                             curated_jsonl.replace(final_jsonl)
@@ -5799,6 +5927,43 @@ def _run_autonomous_replenish_locked(
                     ingested_total += wave_ingested_now
                     if wave_stamp_rows:
                         _stamp_new_lead_v2_fields(conn, wave_stamp_rows)
+                    if is_real_subprocess_runner:
+                        if effective_groups:
+                            raw_by_g: dict[str, int] = {}
+                            if raw_jsonl.is_file():
+                                for rr in _read_jsonl_dicts(raw_jsonl):
+                                    g_name = str(rr.get("group") or "").strip().lstrip("@").lower()
+                                    if g_name and str(rr.get("source") or rr.get("lead_source") or "tg_groups") in ("tg_groups", "b2b_tg", ""):
+                                        raw_by_g[g_name] = raw_by_g.get(g_name, 0) + 1
+                            qual_by_g: dict[str, int] = {}
+                            for qr in wave_qualified_rows:
+                                g_name = str(qr.get("group") or "").strip().lstrip("@").lower()
+                                if g_name:
+                                    qual_by_g[g_name] = qual_by_g.get(g_name, 0) + 1
+                            app_by_g: dict[str, int] = {}
+                            for ar in wave_stamp_rows:
+                                g_name = str(ar.get("group") or "").strip().lstrip("@").lower()
+                                if g_name:
+                                    app_by_g[g_name] = app_by_g.get(g_name, 0) + 1
+                            record_group_run_outcomes(
+                                state_dir / "b2c_group_yield.json",
+                                scanned_groups=effective_groups,
+                                raw_by_group=raw_by_g,
+                                qualified_by_group=qual_by_g,
+                                approved_by_group=app_by_g,
+                            )
+                        mention_cands = extract_b2c_chat_mentions_from_rows(
+                            wave_qualified_rows,
+                            existing_groups=all_effective_groups,
+                        )
+                        if mention_cands:
+                            dynamic_b2c_groups_promoted += len(
+                                promote_discovered_b2c_chats(
+                                    state_dir,
+                                    candidates=mention_cands,
+                                    existing_groups=all_effective_groups,
+                                )
+                            )
                     b2b_camp = _find_campaign_by_name(conn, b2b_name) or _resolve_active_b2b_camp_fallback(conn)
                     pending_b2b = _count_pending(conn, b2b_camp["id"] if b2b_camp else None)
                     still_needs_b2b = b2b_active and pending_b2b < int(low_water_mark)
@@ -6023,6 +6188,9 @@ def _run_autonomous_replenish_locked(
         "trojan_demo_queue": trojan_queue_stats,
         "async_follower_graph_loaded": async_follower_graph_loaded,
         "private_dm_gate_rejected": private_dm_gate_rejected,
+        "b2c_news_founders_count": b2c_news_founders_count,
+        "b2c_audit_rejected": b2c_audit_rejected,
+        "dynamic_b2c_groups_promoted": dynamic_b2c_groups_promoted,
         "ro_sessions_count": len(ro_sessions),
         "cold_email_enabled": cold_email_enabled,
         "active_channels": active_channels,
