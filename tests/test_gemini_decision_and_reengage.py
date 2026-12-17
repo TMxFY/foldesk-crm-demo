@@ -412,7 +412,7 @@ def test_reengage_language_name_guard_and_tg_online_site_enrichment() -> None:
     assert site_kept[0]["verified_first_name"] == "Petko"
 
 
-def test_parse_status_text_tme_web_and_crm_live_profile_enrichment() -> None:
+def test_parse_status_text_tme_web_and_crm_live_profile_enrichment(tmp_path: Path) -> None:
     from datetime import datetime, timezone
 
     ref_now = datetime(2026, 12, 17, 15, 0, tzinfo=timezone.utc)
@@ -505,3 +505,56 @@ def test_parse_status_text_tme_web_and_crm_live_profile_enrichment() -> None:
         llm_fn=_retry_llm,
     )
     assert len(attempts) == 2 and retried.endswith("Want 3 demo reels?")
+
+    # 5. Sniper ICP parity drops Solo Founders & B2B autoposting before staging and purges violated pending rows
+    solo_row = {
+        "lead_id": 9101,
+        "username": "solo_rawmind",
+        "name": "Raw",
+        "company": "Rawmind",
+        "niche": "Web3 / Crypto",
+        "bio": "TG Group: Solo Founders | RAWMIND.XYZ",
+        "note": "TG Group: Solo Founders | RAWMIND.XYZ",
+        "url": "https://rawmind.xyz",
+    }
+    b2b_row = {
+        "lead_id": 9102,
+        "username": "krylovvk_test",
+        "name": "Vasiliy",
+        "company": "SMMplanner",
+        "niche": "SaaS / AI app",
+        "bio": "Сервис автопостинга в соцсети",
+        "note": "Сервис автопостинга в соцсети",
+        "url": "https://smmplanner.com",
+    }
+    assert reengage_b2c_super_personal._sniper_violation_for_row(solo_row)
+    assert reengage_b2c_super_personal._sniper_violation_for_row(b2b_row)
+    kept_icp, icp_st = reengage_b2c_super_personal.select_and_rank_reengage_finalists(
+        [solo_row, b2b_row],
+        use_decision2=False,
+    )
+    assert kept_icp == [] and icp_st["deterministic_rejected"] == 2
+
+    # Also verify stage_paused_reengage_campaigns purges pre-existing violated pending recipient
+    db_icp = connect(tmp_path / "icp_purge.db")
+    init_db(db_icp)
+    l_ok = create_lead(db_icp, name="Melissa Palmer", username="melissa_icp", company="OSEA Malibu", niche="E-com / D2C", url="https://oseamalibu.com", status="waiting")["id"]
+    l_bad = create_lead(db_icp, name="Raw", username="solo_rawmind_db", company="Rawmind", niche="Web3 / Crypto", url="https://rawmind.xyz", status="waiting")["id"]
+    pc = create_campaign(db_icp, name=reengage_b2c_super_personal.REENGAGE_CAMPAIGN_EN, daily_limit=15, steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}], status="paused", segment="whale", language="en")
+    now_s = utc_now()
+    db_icp.execute(
+        """
+        INSERT INTO campaign_recipients (campaign_id, lead_id, telegram_user_id, username, name, company, note, website, category, step1_text, current_step, status, created_at, updated_at)
+        VALUES (?, ?, 9911, 'solo_rawmind_db', 'Raw', 'Rawmind', 'TG Group: Solo Founders', 'https://rawmind.xyz', 'Web3 / Crypto', 'Hey! SoftUGC demo.', 0, 'pending', ?, ?)
+        """,
+        (int(pc["id"]), l_bad, now_s, now_s),
+    )
+    db_icp.commit()
+    staged_purge = reengage_b2c_super_personal.stage_paused_reengage_campaigns(
+        db_icp,
+        [{"lead_id": l_ok, "telegram_user_id": 9912, "username": "melissa_icp", "name": "Melissa Palmer", "verified_first_name": "Melissa", "company": "OSEA Malibu", "niche": "E-com / D2C", "url": "https://oseamalibu.com", "lang": "en", "bio": "Skincare brand", "step1_text": "Hey Melissa, OSEA Malibu looks awesome for SoftUGC. Want 3 demo reels?"}],
+    )
+    assert staged_purge["en"]["purged"] == 1
+    assert staged_purge["en"]["inserted"] == 1
+    assert staged_purge["en"]["preview_ok"] is True
+    assert staged_purge["en"]["forbidden_pattern_count"] == 0
