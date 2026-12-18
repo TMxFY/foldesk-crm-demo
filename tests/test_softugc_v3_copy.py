@@ -579,3 +579,129 @@ def test_v3_brand_sanitization_strips_at_handles_and_emojis_across_all_steps() -
     assert "@" not in build_v3_step2("en", brand="@junheeth")
     assert "@" not in build_v3_step3("en", brand="support@apergrex.ru")
 
+
+def test_v3_blocks_and_heals_parenthetical_bio_dumps_in_ru_and_en() -> None:
+    from leadgen.softugc_v3_copy import (
+        _sanitize_v3_brand,
+        has_v3_legacy_or_tag_violation,
+    )
+
+    ru_cases = [
+        (
+            {
+                "name": "",
+                "company": "Nikis Way baby shop",
+                "their_angle": "Ника Инст селлер ВБ Nikis Way baby shop",
+            },
+            "Привет! Посмотрели проект Nikis Way baby shop.",
+            "Привет! Посмотрели Nikis Way baby shop (Ника Инст селлер ВБ Nikis Way baby shop). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+        (
+            {
+                "name": "Артем",
+                "company": "Trendino",
+                "their_angle": "Основатель (авто монтаж и субтитры для рилсов)",
+            },
+            "Привет, Артем! Посмотрели проект Trendino.",
+            "Привет, Артем! Посмотрели Trendino (Основатель (авто монтаж и субтитры для рилсов)). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+        (
+            {
+                "name": "Эльвира",
+                "company": "LEACOSMETIC",
+                "their_angle": "Главный технолог и основатель бренда косметики LEACOSMETIC",
+            },
+            "Привет, Эльвира! Посмотрели проект LEACOSMETIC.",
+            "Привет, Эльвира! Посмотрели LEACOSMETIC (Главный технолог и основатель бренда косметики LEACOSMETIC). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+        (
+            {
+                "name": "Елена",
+                "company": "NAILBRAND",
+                "note": "Предприниматель. Магазины NAILBRAND и бренд Tint To Tin",
+                "their_angle": "Предприниматель. Магазины NAILBRAND и бренд Tint To Tin",
+            },
+            "Привет, Елена! Посмотрели проект NAILBRAND.",
+            "Привет, Елена! Посмотрели NAILBRAND (Предприниматель. Магазины NAILBRAND и бренд Tint To Tin). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+    ]
+    for lead_row, expected_prefix, bad_msg in ru_cases:
+        clean_msg = build_v3_fallback_step1(lead_row, lang="ru")
+        assert clean_msg.startswith(expected_prefix), f"Unexpected RU prefix: {clean_msg!r}"
+        assert "(" not in clean_msg.split(".", 1)[0]
+        assert validate_v3_step1(clean_msg, lang="ru", allow_tier1=False) == (True, "")
+        assert has_v3_legacy_or_tag_violation(clean_msg, step_order=1) == (False, "")
+        assert validate_v3_step1(bad_msg, lang="ru", allow_tier1=False)[0] is False
+        assert has_v3_legacy_or_tag_violation(bad_msg, step_order=1)[0] is True
+
+    en_lead = {"name": "", "company": "Esimplus", "their_angle": "For sure"}
+    clean_en = build_v3_fallback_step1(en_lead, lang="en")
+    assert clean_en.startswith("Hey, checked out what you're building at Esimplus.")
+    assert "(" not in clean_en.split(".", 1)[0]
+    assert validate_v3_step1(clean_en, lang="en") == (True, "")
+    assert has_v3_legacy_or_tag_violation(clean_en, step_order=1) == (False, "")
+
+    bad_en = (
+        "Hey, looked at Esimplus (For sure). At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo "
+        "on top of your funnel across our owned TikTok, Reels and Shorts network without shoots or clippers: "
+        "you pay for views, not videos. Would you be open to testing this as an extra acquisition layer?"
+    )
+    assert validate_v3_step1(bad_en, lang="en")[0] is False
+    assert has_v3_legacy_or_tag_violation(bad_en, step_order=1)[0] is True
+
+    dotted_bad = (
+        "Привет, Игорь! Посмотрели Along.ae (бизнес в Дубае). Мы в SoftUGC запускаем органический трафик "
+        "через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M просмотров в месяц. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
+    )
+    assert validate_v3_step1(dotted_bad, lang="ru", allow_tier1=False)[0] is False
+    assert has_v3_legacy_or_tag_violation(dotted_bad, step_order=1)[0] is True
+
+    # Valid parenthetical in sentence 2 must still pass
+    valid_s2_paren = (
+        "Привет, Игорь! Посмотрели проект Along.ae. Мы в SoftUGC запускаем органический трафик "
+        "через собственную сетку TikTok, Reels и Shorts (США/Европа), гарантируем от 2M Tier-1 просмотров в месяц. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
+    )
+    assert validate_v3_step1(valid_s2_paren, lang="ru", allow_tier1=True) == (True, "")
+    assert has_v3_legacy_or_tag_violation(valid_s2_paren, step_order=1) == (False, "")
+
+    # Brand sanitization strips parenthetical/pipe suffixes and rejects pure bio strings
+    assert _sanitize_v3_brand("Trendino (Основатель (авто монтаж))") == "Trendino"
+    assert _sanitize_v3_brand("NAILBRAND | Магазины косметики") == "NAILBRAND"
+    assert _sanitize_v3_brand("Основатель зообренда Mello") == ""
+    assert _sanitize_v3_brand("Делаю платья не для подиума, а для продаж") == ""
+    assert _sanitize_v3_brand("Nikis Way baby shop") == "Nikis Way baby shop"
+    assert _sanitize_v3_brand("Along.ae") == "Along.ae"
+    assert _sanitize_v3_brand("Welmi.ai / Gymtone.ai") == "Welmi.ai / Gymtone.ai"
+
+    # _render_step_text self-heals a dirty DB row with parenthetical bio dump
+    ru_meta = {"segment": "b2b", "language": "ru", "copy_profile": "softugc_v3_ru", "provider": "telegram"}
+    dirty_ru_rec = {
+        "id": 3408,
+        "name": "Елена",
+        "company": "NAILBRAND",
+        "step1_text": ru_cases[3][2],
+    }
+    healed_ru = _render_step_text(
+        {"template_text": "{first_touch}", "_campaign_meta": ru_meta},
+        0,
+        dirty_ru_rec,
+        campaign_name="Whales RU — TG",
+    )
+    assert healed_ru.startswith("Привет, Елена! Посмотрели проект NAILBRAND.")
+    assert "Предприниматель" not in healed_ru
+    assert "(" not in healed_ru.split(".", 1)[0]
+

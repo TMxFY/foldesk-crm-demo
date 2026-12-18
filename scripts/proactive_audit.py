@@ -2988,6 +2988,91 @@ def _run_self_test() -> int:
                     )
                     return 1
 
+                #     (n3) parenthetical bio/note dump after brand in pending RU/EN rows -> exit 1, then heal -> exit 0
+                v3_ru_camp_id = int(
+                    v2_conn.execute(
+                        """
+                        INSERT INTO campaigns (
+                            name, daily_limit, status, segment, language, copy_profile,
+                            exclude_from_airtable, created_at, updated_at
+                        ) VALUES ('SoftUGC v3 RU SelfTest', 40, 'running', 'b2b', 'ru', 'softugc_v3_ru', 0, ?, ?)
+                        """,
+                        (now, now),
+                    ).lastrowid
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, telegram_user_id, username, name, company,
+                        step1_text, step2_text, step3_text,
+                        current_step, status, created_at, updated_at
+                    ) VALUES (?, 9331, 'nailbrand_selftest', 'Елена', 'NAILBRAND',
+                              'Привет, Елена! Посмотрели NAILBRAND (Предприниматель. Магазины NAILBRAND и бренд Tint To Tin). Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. Готовы протестировать это как дополнительный канал привлечения?',
+                              'Поднимаю сообщение по органике для NAILBRAND. На живых кейсах уже дали XPLabs 8M просмотров за 90 дней.',
+                              'Последний короткий фоллоуап для NAILBRAND. Начать с разового теста: 500K просмотров за 30 дней за $1,500.',
+                              0, 'pending', ?, ?)
+                    """,
+                    (v3_ru_camp_id, now, now),
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, telegram_user_id, username, name, company,
+                        step1_text, step2_text, step3_text,
+                        current_step, status, created_at, updated_at
+                    ) VALUES (?, 9332, 'esimplus_selftest', '', 'Esimplus',
+                              'Hey, looked at Esimplus (For sure). At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your funnel across our owned TikTok, Reels and Shorts network without shoots or clippers: you pay for views, not videos. Would you be open to testing this as an extra acquisition layer?',
+                              'Bumping this with quick proof for Esimplus. Shall I send a screenshot of a live client dashboard showing Tier-1 reach?',
+                              'Closing the loop here for Esimplus. One-time Test tier: 500K guaranteed Tier-1 views over 30 days for $1,500.',
+                              0, 'pending', ?, ?)
+                    """,
+                    (v3_en_camp_id, now, now),
+                )
+                v2_conn.commit()
+                rc_v3_paren, err_v3_paren = _run_v2_db_audit()
+                if rc_v3_paren != 1 or "v3_copy_integrity" not in err_v3_paren:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed parenthetical bio dump in softugc_v3: rc={rc_v3_paren} err={err_v3_paren!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                healed_paren_n = _heal_v3_copy_integrity(v2_conn)
+                if healed_paren_n < 2:
+                    print(
+                        f"SELFTEST FAILED: _heal_v3_copy_integrity healed {healed_paren_n} parenthetical rows (expected >=2)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                healed_ru_s1 = str(
+                    v2_conn.execute(
+                        "SELECT step1_text FROM campaign_recipients WHERE username = 'nailbrand_selftest'"
+                    ).fetchone()[0]
+                )
+                healed_en_s1 = str(
+                    v2_conn.execute(
+                        "SELECT step1_text FROM campaign_recipients WHERE username = 'esimplus_selftest'"
+                    ).fetchone()[0]
+                )
+                if "Посмотрели проект NAILBRAND." not in healed_ru_s1 or "(" in healed_ru_s1.split(".")[0]:
+                    print(
+                        f"SELFTEST FAILED: RU parenthetical row healed improperly: {healed_ru_s1!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if "checked out what you're building at Esimplus." not in healed_en_s1 or "(" in healed_en_s1.split(".")[0]:
+                    print(
+                        f"SELFTEST FAILED: EN parenthetical row healed improperly: {healed_en_s1!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                rc_v3_paren_clean, err_v3_paren_clean = _run_v2_db_audit()
+                if rc_v3_paren_clean != 0:
+                    print(
+                        f"SELFTEST FAILED: clean v3 DB after parenthetical heal failed audit: rc={rc_v3_paren_clean} err={err_v3_paren_clean!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
                 # (o) Global company_domain stop leak negative case -> exit 1, then heal -> exit 0
                 from app.outreach import _ensure_global_channel_stops_table
                 _ensure_global_channel_stops_table(v2_conn)
