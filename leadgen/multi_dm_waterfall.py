@@ -36,6 +36,7 @@ try:
         email_of_text,
         linkedin_in_url,
         normalize_e164,
+        root_company_domain,
         x_profile_url,
     )
     from leadgen.treg_client import call_with_cost
@@ -47,6 +48,7 @@ except ImportError:  # pragma: no cover - direct script execution fallback
         email_of_text,
         linkedin_in_url,
         normalize_e164,
+        root_company_domain,
         x_profile_url,
     )
     from treg_client import call_with_cost  # type: ignore[no-redef]
@@ -55,13 +57,40 @@ EST_COST_APOLLO_SEARCH = 0.0
 EST_COST_BLITZ_SEARCH = 0.001
 EST_COST_SERPER_SEARCH = 0.001
 EST_COST_BLITZ_EMAIL = 0.001
+EST_COST_TREG_EMAIL_FIND = 0.00099
 EST_COST_FINDYMAIL = 0.0198
 EST_COST_APOLLO_BULK_ENRICH = 0.026
 EST_COST_MILLIONVERIFIER = 0.00178
 EST_COST_TREG_EMAIL_VERIFY = 0.00075
+EST_COST_FILTRAT_CATCHALL = 0.0009
 EST_COST_BOUNCEBAN = 0.004
 EST_COST_BLITZ_PHONE = 0.001
 EST_COST_HLR_VALIDATE = 0.0
+
+_WIRELESS_CARRIER_RE = re.compile(
+    r"\b(?:wireless|t-?mobile|at&t\s+mobility|cingular|sprint|us\s+cellular|cricket|"
+    r"metro\s*pcs|metro\s+by\s+t-?mobile|mint\s+mobile|visible|boost\s+mobile|"
+    r"rogers\s+wireless|bell\s+mobility|telus\s+mobility|vodafone|o2\b|three\b|ee\s+limited|"
+    r"orange|telefonica|telekom|mobilfunk|cellular)\b",
+    re.I,
+)
+_VOIP_OR_WIRELINE_CARRIER_RE = re.compile(
+    r"\b(?:voip|twilio|bandwidth|ringcentral|google\s+voice|comcast|charter|spectrum|"
+    r"cox\s+communications|centurylink|lumen|level\s*3|onvoy|sinch|telnyx|vonage|"
+    r"magicjack|textnow|textfree|peerless|inteliquent|landline|wireline)\b",
+    re.I,
+)
+
+
+def _email_matches_company_domain(email: str, company_domain: str) -> bool:
+    """Reject off-domain emails (e.g. fsastore.com matched to liveoptimum.co)."""
+    if not email or "@" not in email:
+        return False
+    clean_co = root_company_domain(company_domain)
+    if not clean_co:
+        return True
+    em_dom = root_company_domain(email.rsplit("@", 1)[-1])
+    return bool(em_dom and em_dom == clean_co)
 
 _ECONOMIC_BUYER_RE = re.compile(
     r"\b(?:co[\s\-]?founder|founder|ceo|chief\s+executive|owner|president|managing\s+partner)\b",
@@ -460,12 +489,31 @@ def verify_email_cascade(
         return "valid", round(spent, 6)
     if verdict in {"invalid", "undeliverable", "disposable", "bad"}:
         return "invalid", round(spent, 6)
-    if verdict == "risky":
-        return "risky", round(spent, 6)
-    if verdict not in {"catch_all", "catchall", "accept_all", "unknown", "unverified"}:
+    if verdict not in {"catch_all", "catchall", "accept_all", "unknown", "unverified", "risky"}:
         return "unknown", round(spent, 6)
 
-    # Call BounceBan ONLY on catch_all / unknown!
+    # Resolve catch-all / risky / unknown via non-BYOK Filtrat ($0.0009) first!
+    if (remaining_budget - spent) >= EST_COST_FILTRAT_CATCHALL - 1e-9:
+        st_f, payload_f, cost_f = _invoke_treg(
+            treg_fn,
+            "filtrat.people.email.verify.resolve_catchall",
+            method="POST",
+            data={"email": clean, "resolve_catchall": True},
+            est_cost_usd=EST_COST_FILTRAT_CATCHALL,
+        )
+        spent += cost_f
+        if st_f is not None and st_f < 400 and isinstance(payload_f, Mapping):
+            f_status = str(payload_f.get("status") or payload_f.get("result") or "").strip().lower()
+            ca_resolved = bool(payload_f.get("catchall_resolved"))
+            if f_status in {"verified", "valid", "deliverable", "ok"}:
+                return ("catchall_verified" if ca_resolved or verdict in {"catch_all", "catchall", "accept_all", "risky"} else "valid"), round(spent, 6)
+            if f_status in {"invalid", "undeliverable", "bounce", "bounced", "disposable"}:
+                return "invalid", round(spent, 6)
+
+    if verdict == "risky":
+        return "risky", round(spent, 6)
+
+    # Call BounceBan ONLY as fallback on remaining catch_all / unknown!
     if (remaining_budget - spent) >= EST_COST_BOUNCEBAN - 1e-9:
         st_bb, payload_bb, cost_bb = _invoke_treg(
             treg_fn,
@@ -580,7 +628,17 @@ def verify_lpr_phone_and_wa(
             if isinstance(net, Mapping):
                 carrier_name = str(net.get("name") or "").strip()
 
-    is_mobile = carrier_type == "MOBILE" and hlr_error in {"", "NONE"}
+    wireless_match = bool(
+        carrier_name
+        and _WIRELESS_CARRIER_RE.search(carrier_name)
+        and not _VOIP_OR_WIRELINE_CARRIER_RE.search(carrier_name)
+    )
+    is_mobile = hlr_error in {"", "NONE"} and (
+        carrier_type == "MOBILE"
+        or (carrier_type == "MOBILE_OR_LANDLINE" and wireless_match)
+    )
+    if is_mobile and carrier_type == "MOBILE_OR_LANDLINE":
+        carrier_type = "MOBILE_WIRELESS"
     if not is_mobile:
         rej_tag = carrier_type.lower() if carrier_type else "invalid"
         return (
@@ -809,7 +867,40 @@ def find_company_decision_makers(
             per_dm_costs[idx] += em_cost
             if st_em is not None and st_em < 400 and isinstance(em_payload, Mapping) and em_payload.get("found"):
                 cand_em = email_of_text(em_payload.get("email") or "")
-                if cand_em and _is_personal_or_exec_email(cand_em):
+                if cand_em and _is_personal_or_exec_email(cand_em) and _email_matches_company_domain(cand_em, clean_dom):
+                    dm["email"] = cand_em
+
+        # Email enrichment #1.5: routed treg.people.email.find ($0.00099-$0.01 strict domain match!)
+        if not dm.get("email") and (dm.get("linkedin") or (dm.get("first_name") and dm.get("last_name") and clean_dom)) and (cap - spent) >= EST_COST_TREG_EMAIL_FIND - 1e-9:
+            tf_data: dict[str, Any] = {}
+            if clean_dom:
+                tf_data["domain"] = clean_dom
+            if dm.get("linkedin"):
+                tf_data["linkedin_url"] = dm["linkedin"]
+            if dm.get("first_name"):
+                tf_data["first_name"] = dm["first_name"]
+            if dm.get("last_name"):
+                tf_data["last_name"] = dm["last_name"]
+            if dm.get("name"):
+                tf_data["full_name"] = dm["name"]
+            tf_max = min(0.01, max(0.001, cap - spent))
+            st_tf, tf_payload, tf_cost = _invoke_treg(
+                treg_fn,
+                "treg.people.email.find",
+                method="POST",
+                data=tf_data,
+                headers={
+                    "X-Treg-Route-Max-Cost": f"{tf_max:.4f}",
+                    "X-Treg-Route-Domain-Match": "strict",
+                },
+                est_cost_usd=EST_COST_TREG_EMAIL_FIND,
+            )
+            spent += tf_cost
+            per_dm_costs[idx] += tf_cost
+            if st_tf is not None and st_tf < 400 and isinstance(tf_payload, Mapping):
+                tf_out = tf_payload.get("output") if isinstance(tf_payload.get("output"), Mapping) else tf_payload
+                cand_em = email_of_text(tf_out.get("email") or tf_payload.get("email") or "")
+                if cand_em and _is_personal_or_exec_email(cand_em) and _email_matches_company_domain(cand_em, clean_dom):
                     dm["email"] = cand_em
 
         # Email enrichment #2: Findymail ($0.0198/success)
@@ -838,7 +929,7 @@ def find_company_decision_makers(
                 contact = fm_payload.get("contact")
                 if isinstance(contact, Mapping):
                     cand_em = email_of_text(contact.get("email") or "")
-                    if cand_em and _is_personal_or_exec_email(cand_em):
+                    if cand_em and _is_personal_or_exec_email(cand_em) and _email_matches_company_domain(cand_em, clean_dom):
                         dm["email"] = cand_em
 
         if not dm.get("email") and (dm.get("apollo_id") or dm.get("linkedin") or (dm.get("first_name") and clean_dom)):
@@ -876,7 +967,7 @@ def find_company_decision_makers(
                 if pos < len(matches) and isinstance(matches[pos], Mapping):
                     m = matches[pos]
                     cand_em = email_of_text(m.get("email") or "")
-                    if cand_em and _is_personal_or_exec_email(cand_em):
+                    if cand_em and _is_personal_or_exec_email(cand_em) and _email_matches_company_domain(cand_em, clean_dom):
                         dm["email"] = cand_em
                     if not dm.get("linkedin") and m.get("linkedin_url"):
                         dm["linkedin"] = linkedin_in_url(m["linkedin_url"])

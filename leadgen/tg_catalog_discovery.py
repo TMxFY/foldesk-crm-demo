@@ -349,6 +349,7 @@ _JUNK_HANDLE_RE = re.compile(
     r"pokergram|rumblearcade|quizwars|tonraids|bytelords|tradyfi|goldgame|"
     r"anonymous_numbers|ulurubet|ottersgames|podsgames|gatto_game|astrex_game|battleplanes|"
     r"uaejobsnow|emaratijob|glavnyi_rostov|privet_rostov|bullsbears|abilov_capital|"
+    r"eosnetwork|recaps_eos|edenmembers|recaps_ad_hoc|menajobs|"
     r"giveaway|airdrop|farmcoin|cryptofarm|hash2cash|footballlot|luckyknight|"
     r"rocketcase|mooncards|tonjiggle|hamster|gameru$)",
     re.IGNORECASE,
@@ -497,7 +498,7 @@ _CHAT_RED_FLAG_RE = re.compile(
     r"(?:crypto|free|vip)\s+signals?|сигналы?\s+крипт|раскрутка\s+счет|бинарные\s+опцион|"
     r"job[\s\-]*board|jobs?\s+(?:channel|group|chat|uae|dubai|remote)|vacanc(?:y|ies)|"
     r"hiring\s+only|ваканси(?:и|я|й)|работа\s+(?:в|удален|онлайн)|подработк\w*|resume\s+channel|"
-    r"uaejobs|jobs_uae|emaratijob"
+    r"uaejobs|jobs_uae|emaratijob|menajobs|\beos\s*network\b|eosnetworkfoundation|edenmembers"
     r")",
     re.IGNORECASE,
 )

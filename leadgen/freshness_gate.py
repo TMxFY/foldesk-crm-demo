@@ -128,7 +128,12 @@ def _extract_app_id(raw_app_id: str, *fallbacks: str) -> str:
 
 def _default_http_get(url: str, timeout: int = DEFAULT_HTTP_TIMEOUT_SEC) -> tuple[int | None, str]:
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "text/html,application/json,*/*"})
-    ctx = ssl.create_default_context()
+    try:
+        import certifi  # type: ignore
+
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200))

@@ -286,13 +286,13 @@ def test_canary10_spend_guard_and_vein_a_filters(tmp_path: Path) -> None:
 
     # Vein A excludes games, megacorps, and huge apps while keeping mid-market consumer apps.
     def fake_http(url: str):
-        if "top-grossing" in url:
+        if "top-grossing" in url or "topgrossingapplications" in url:
             return {
                 "feed": {
-                    "results": [
-                        {"id": "111", "genres": [{"name": "Games"}]},
-                        {"id": "222", "genres": [{"name": "Health & Fitness"}]},
-                        {"id": "333", "genres": [{"name": "Lifestyle"}]},
+                    "entry": [
+                        {"id": {"attributes": {"im:id": "111"}}, "category": {"attributes": {"label": "Games"}}},
+                        {"id": {"attributes": {"im:id": "222"}}, "category": {"attributes": {"label": "Health & Fitness"}}},
+                        {"id": {"attributes": {"im:id": "333"}}, "category": {"attributes": {"label": "Lifestyle"}}},
                     ]
                 }
             }

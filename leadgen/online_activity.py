@@ -290,7 +290,7 @@ def check_dm_online_activity(
     contacts = dm.get("contacts") if isinstance(dm.get("contacts"), Mapping) else {}
     email = str(contacts.get("email") or dm.get("work_email") or dm.get("email") or "").strip()
     email_status = str(contacts.get("email_verif_status") or dm.get("email_verif_status") or "").strip().lower()
-    email_verified = bool(email and email_status in {"valid", "catchall_verified_bb"})
+    email_verified = bool(email and email_status in {"valid", "catchall_verified", "catchall_verified_bb"})
     email_not_invalid = bool(email and email_status != "invalid")
 
     li_raw = str(contacts.get("linkedin") or dm.get("founder_linkedin") or dm.get("linkedin") or "").strip()
@@ -401,6 +401,7 @@ def check_dm_online_activity(
     return {
         "online_score": score,
         "tier": tier,
+        "online_tier": tier,
         "best_channel": best_channel,
         "score_breakdown": breakdown,
         "channel_ages_days": {

@@ -386,6 +386,67 @@ def test_multi_dm_waterfall_voip_rejected_and_wa_probe_live_and_serper_fallback(
     assert dms[1]["contacts"]["whatsapp_verif"]["wa_check_status"] == "rejected_voip"
 
 
+def test_us_wireless_mobile_or_landline_and_filtrat_catchall_and_domain_guard() -> None:
+    calls: list[str] = []
+
+    def fake_treg(endpoint: str, data: dict[str, Any] | None = None, query: dict[str, str] | None = None, **kw: Any):
+        calls.append(endpoint)
+        if endpoint == "apollo.people.search":
+            return (
+                200,
+                {
+                    "people": [
+                        {"id": "1", "name": "Alice Wong", "title": "CEO", "linkedin_url": "https://www.linkedin.com/in/alice-wong"},
+                        {"id": "2", "name": "Bob Reed", "title": "CMO", "linkedin_url": "https://www.linkedin.com/in/bob-reed"},
+                    ]
+                },
+                0.0,
+            )
+        if endpoint == "blitzapi.people.email.find":
+            if "alice" in (data or {}).get("person_linkedin_url", ""):
+                return 200, {"found": True, "email": "alice@wrongothercompany.com"}, 0.001
+            return 200, {"found": True, "email": "bob@petglow.com"}, 0.001
+        if endpoint == "treg.people.email.find":
+            return 200, {"output": {"email": "alice@petglow.com"}}, 0.001
+        if endpoint == "millionverifier.people.email.verify":
+            return 200, {"result": "catch_all"}, 0.00178
+        if endpoint == "filtrat.people.email.verify.resolve_catchall":
+            return 200, {"status": "verified", "catchall_resolved": True}, 0.0009
+        if endpoint == "blitzapi.people.phone.find":
+            if "alice" in (data or {}).get("person_linkedin_url", ""):
+                return 200, {"found": True, "phone": "+13105550111"}, 0.001
+            return 200, {"found": True, "phone": "+13105550122"}, 0.001
+        if endpoint == "hlrlookup.people.phone.validate":
+            num = (data or {}).get("telephone_number")
+            if num == "13105550111":
+                return 200, {"results": [{"error": "NONE", "telephone_number_type": "MOBILE_OR_LANDLINE", "original_network_details": {"name": "VERIZON WIRELESS-CA"}}]}, 0.0
+            return 200, {"results": [{"error": "NONE", "telephone_number_type": "MOBILE_OR_LANDLINE", "original_network_details": {"name": "COMCAST IP PHONE"}}]}, 0.0
+        return 404, None, 0.0
+
+    dms = mdm.find_company_decision_makers(
+        "PetGlow",
+        "try.petglow.com",
+        min_dms=2,
+        max_dms=2,
+        treg_fn=fake_treg,
+    )
+    assert len(dms) == 2
+    assert dms[0]["contacts"]["email"] == "alice@petglow.com"  # rejected off-domain, recovered via treg.people.email.find!
+    assert dms[0]["contacts"]["email_verif_status"] == "catchall_verified"
+    assert dms[0]["contacts"]["whatsapp_verif"]["is_mobile"] is True
+    assert dms[0]["contacts"]["whatsapp_verif"]["carrier_type"] == "MOBILE_WIRELESS"
+    assert dms[0]["contacts"]["whatsapp_verif"]["wa_usable"] is False  # never faked without live whatsmeow probe!
+    assert dms[1]["contacts"]["whatsapp_verif"]["is_mobile"] is False  # Comcast wireline/VoIP rejected!
+    assert "filtrat.people.email.verify.resolve_catchall" in calls
+    assert "treg.people.email.find" in calls
+    assert "apollo.people.bulk_enrich" not in calls
+
+    act = oa.check_dm_online_activity(dms[0], treg_fn=lambda *a, **k: (404, None, 0.0), allow_paid=False)
+    assert act["email_verified"] is True
+    assert act["online_tier"] == act["tier"] == "ACTIVE"
+    assert act["online_score"] == 45  # +30 catchall_verified + +15 HLR mobile!
+
+
 def test_online_activity_scoring_tiers_and_best_channel() -> None:
     paid_calls: list[str] = []
 

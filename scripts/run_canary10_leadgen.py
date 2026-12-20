@@ -35,15 +35,26 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from leadgen.budget_guard import parse_treg_balance_output
-from leadgen.lead_helpers import domain_of
+from leadgen.lead_helpers import domain_of, root_company_domain
 from leadgen.monid_client import is_megacorp_app
 from leadgen.treg_client import call_with_cost as treg_call_with_cost, treg_bin
 
 logger = logging.getLogger("run_canary10_leadgen")
 
 APPLE_RSS_URLS: tuple[str, ...] = (
-    "https://rss.marketingtools.apple.com/api/v2/us/apps/top-grossing/50/apps.json",
-    "https://rss.applemarketingtools.com/api/v2/us/apps/top-grossing/50/apps.json",
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6012/limit=25/json",  # Lifestyle
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6013/limit=25/json",  # Health & Fitness
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6007/limit=25/json",  # Productivity
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6006/limit=25/json",  # Reference (Bible/Faith)
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6017/limit=25/json",  # Education
+)
+_THIRD_PARTY_LANDER_DOMAINS: frozenset[str] = frozenset(
+    {
+        "gotoaisle.com", "ashbyprd.com", "ashbyhq.com", "greenhouse.io", "lever.co",
+        "linktr.ee", "beacons.ai", "typeform.com", "calendly.com", "bit.ly",
+        "shopify.com", "myshopify.com", "webflow.io", "notion.site", "carrd.co",
+        "wixsite.com", "squarespace.com", "stan.store",
+    }
 )
 APPLE_LOOKUP_URL = "https://itunes.apple.com/lookup"
 VEIN_A_ALLOWED_GENRES: frozenset[str] = frozenset(
@@ -104,7 +115,7 @@ _FORBIDDEN_OUT_PREFIXES = (Path("/opt/crmtg"),)
 _FORBIDDEN_OUT_PARTS = ("sessions",)
 _VERIFIED_VALID_STATUSES = frozenset({"valid", "deliverable", "ok"})
 _VERIFIED_BB_STATUSES = frozenset(
-    {"catchall_verified_bb", "catch_all_verified", "bb_verified", "catchall_valid"}
+    {"catchall_verified", "catchall_verified_bb", "catch_all_verified", "bb_verified", "catchall_valid"}
 )
 _ACTIVE_TIERS = frozenset({"HOT_ACTIVE", "ACTIVE", "HOT_7D", "ACTIVE_30D"})
 
@@ -188,6 +199,10 @@ class SpendGuard:
             return 0.0015
         if low.startswith("millionverifier."):
             return 0.0018
+        if low.startswith("filtrat."):
+            return 0.0009
+        if low.startswith("treg.people.email.find"):
+            return 0.001
         if low.startswith("bounceban."):
             return 0.004
         if low.startswith("findymail."):
@@ -241,10 +256,24 @@ class SpendGuard:
         return status, body, settled
 
 
+def _norm_candidate_domain(url_or_dom: str) -> str:
+    dom = root_company_domain(url_or_dom) or domain_of(url_or_dom)
+    clean = (dom or "").strip().lower().removeprefix("www.")
+    if not clean or clean in _THIRD_PARTY_LANDER_DOMAINS or any(
+        clean.endswith("." + d) for d in _THIRD_PARTY_LANDER_DOMAINS
+    ):
+        return ""
+    return clean
+
+
 def _is_excluded_megacorp(name: str, domain: str, *, genre: str = "", rating_count: int = 0) -> bool:
     if genre and genre not in VEIN_A_ALLOWED_GENRES:
         return True
     clean_dom = (domain or "").strip().lower().removeprefix("www.")
+    if clean_dom in _THIRD_PARTY_LANDER_DOMAINS or any(
+        clean_dom.endswith("." + d) for d in _THIRD_PARTY_LANDER_DOMAINS
+    ):
+        return True
     if clean_dom in _EXTRA_MEGACORP_DOMAINS or any(
         clean_dom.endswith("." + d) for d in _EXTRA_MEGACORP_DOMAINS
     ):
@@ -270,25 +299,39 @@ def discover_vein_a_apps(
     http_get_json_fn: Callable[[str], Any] = _http_get_json,
 ) -> list[dict[str, Any]]:
     """Vein A: Free US Top-Grossing iOS apps (Staia lookalikes), excluding games & megacorps."""
-    feed_data: Any = None
+    app_ids: list[str] = []
     for rss_url in APPLE_RSS_URLS:
         try:
             feed_data = http_get_json_fn(rss_url)
-            if isinstance(feed_data, dict):
-                break
         except Exception as exc:
             logger.warning("Apple RSS fetch failed (%s): %s", rss_url, exc)
-    results = (((feed_data or {}).get("feed") or {}).get("results") or []) if isinstance(feed_data, dict) else []
-    app_ids: list[str] = []
-    for item in results:
-        if not isinstance(item, dict):
             continue
-        genres = [str(g.get("name") or "") for g in (item.get("genres") or []) if isinstance(g, dict)]
-        if any(g.lower() == "games" for g in genres):
+        if not isinstance(feed_data, dict):
             continue
-        aid = str(item.get("id") or "").strip()
-        if aid.isdigit() and aid not in app_ids:
-            app_ids.append(aid)
+        feed = feed_data.get("feed") or {}
+        # Support both legacy iTunes RSS (`feed.entry`) and v2 (`feed.results`).
+        entries = feed.get("entry") or []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            cat_label = str(((entry.get("category") or {}).get("attributes") or {}).get("label") or "")
+            if cat_label.lower() == "games":
+                continue
+            aid = str(((entry.get("id") or {}).get("attributes") or {}).get("im:id") or "").strip()
+            if aid.isdigit() and aid not in app_ids:
+                app_ids.append(aid)
+        results = feed.get("results") or []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            genres = [str(g.get("name") or "") for g in (item.get("genres") or []) if isinstance(g, dict)]
+            if any(g.lower() == "games" for g in genres):
+                continue
+            aid = str(item.get("id") or "").strip()
+            if aid.isdigit() and aid not in app_ids:
+                app_ids.append(aid)
+        if not entries and results:
+            break
     if not app_ids:
         return []
 
@@ -310,7 +353,7 @@ def discover_vein_a_apps(
             name = str(row.get("trackName") or row.get("sellerName") or "").strip()
             seller_name = str(row.get("sellerName") or name).strip()
             seller_url = str(row.get("sellerUrl") or "").strip()
-            dom = domain_of(seller_url)
+            dom = _norm_candidate_domain(seller_url)
             rating_count = int(row.get("userRatingCount") or 0)
             if not dom or dom in seen_domains:
                 continue
@@ -392,7 +435,7 @@ def discover_vein_b_meta_ads(
             continue
         for ad in _extract_ad_rows(body):
             raw_url = _extract_url_from_ad(ad)
-            dom = domain_of(raw_url)
+            dom = _norm_candidate_domain(raw_url)
             if not dom or dom in seen_domains:
                 continue
             page_name = str(ad.get("page_name") or ad.get("advertiser_name") or ad.get("advertiser") or "").strip()
@@ -453,9 +496,9 @@ def _resolve_company_from_ats_url(
     except Exception:
         return company_name, ""
     for match in re.finditer(r'href=["\'](https?://[^"\'\s>]+)["\']', html or "", re.I):
-        dom = domain_of(match.group(1))
+        dom = _norm_candidate_domain(match.group(1))
         if dom and dom not in _ATS_HOSTS and not any(
-            bad in dom for bad in ("greenhouse.io", "lever.co", "ashbyhq.com", "schema.org", "w3.org", "sentry.io")
+            bad in dom for bad in ("greenhouse.io", "lever.co", "ashbyhq.com", "ashbyprd.com", "schema.org", "w3.org", "sentry.io")
         ):
             return company_name, dom
     return company_name, ""
@@ -558,7 +601,7 @@ def _format_dm_cell(dm: Mapping[str, Any] | None) -> str:
     role = str(dm.get("role") or dm.get("title") or "").strip() or "DM"
     act = dm.get("activity") if isinstance(dm.get("activity"), Mapping) else {}
     score = act.get("online_score", dm.get("online_score"))
-    tier = act.get("online_tier", dm.get("online_tier")) or "—"
+    tier = act.get("online_tier") or act.get("tier") or dm.get("online_tier") or "—"
     contacts = _extract_dm_contacts(dm)
     ch_parts: list[str] = []
     email = str(contacts.get("email") or dm.get("work_email") or dm.get("email") or "").strip()
@@ -713,6 +756,36 @@ def _run_tg_chat_hunter(
             )
         )
 
+    # Enrich top public candidates with FREE t.me web metadata so real subscriber counts rank AUTO_JOIN_RO!
+    try:
+        from leadgen import tg_web_client
+    except ImportError:
+        tg_web_client = None  # type: ignore[assignment]
+    if tg_web_client is not None and not dry_run_discovery:
+        probed = 0
+        for item in combined:
+            if probed >= 30:
+                break
+            if item.get("is_invite") or item.get("invite_code"):
+                continue
+            handle = str(item.get("handle") or "").strip().lstrip("@")
+            if not handle or (item.get("join_recommendation") == "SKIP" and int(item.get("chat_quality_score") or 0) == 0):
+                continue
+            try:
+                info = tg_web_client.probe_tme_handle_web(handle)
+            except Exception:
+                info = None
+            probed += 1
+            if isinstance(info, Mapping) and str(info.get("kind") or "").lower() not in {"", "missing", "bot", "user", "unknown"}:
+                item["title"] = item.get("title") or str(info.get("title") or "")
+                item["bio"] = item.get("bio") or str(info.get("bio") or "")
+                if info.get("subscribers"):
+                    item["subscribers"] = int(info.get("subscribers") or 0)
+                if info.get("kind"):
+                    item["kind"] = str(info.get("kind") or "")
+                rescored = tcd.score_tg_chat_candidate(item)
+                item.update(rescored)
+
     tcd.export_ranked_tg_chats_report(combined, out_json, out_md)
     return len(combined), str(out_json), str(out_md)
 
@@ -814,7 +887,8 @@ def run_canary10(
                 )
                 dm_copy["activity"] = activity
                 dm_copy["online_score"] = activity.get("online_score")
-                dm_copy["online_tier"] = activity.get("online_tier")
+                dm_tier = activity.get("online_tier") or activity.get("tier")
+                dm_copy["online_tier"] = dm_tier
                 dm_copy["best_channel"] = activity.get("best_channel")
                 enriched_dms.append(dm_copy)
 
@@ -828,7 +902,7 @@ def run_canary10(
                 elif is_bb:
                     funnel["catchall_bb_verified"] += 1
 
-                tier = str(activity.get("online_tier") or "").strip().upper()
+                tier = str(dm_tier or "").strip().upper()
                 score = _safe_float(activity.get("online_score"), 0.0)
                 if tier in _ACTIVE_TIERS or score >= 40:
                     funnel["active_online_dms"] += 1
