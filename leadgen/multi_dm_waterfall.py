@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+"""Role-diverse Multi-DM Decision-Maker Waterfall with verified Email & 5-step Phone/WA gate.
+
+Discovers 2-3 decision-makers per qualified company:
+  - DM #1: Economic Buyer (Founder, Co-Founder, CEO, Owner, President)
+  - DM #2: Operational Champion (CMO, Head of Growth, VP Marketing, Head of UA,
+           Growth Lead, Creative Strategist, Performance Marketing, Marketing Director;
+           or 2nd Co-Founder if <15 staff)
+  - DM #3 (optional): Next distinct Economic Buyer or Operational Champion
+
+Verified treg endpoint cascade:
+  - Identity: apollo.people.search ($0) -> blitzapi.people.waterfall-icp ($0.001)
+              -> blitzapi.people.employee-finder ($0.001) -> serper.web.search X-Ray ($0.001)
+  - Email:    site_contacts ($0) -> blitzapi.people.email.find ($0.001)
+              -> findymail.search.name / findymail.search.business-profile ($0.0198)
+              -> apollo.people.bulk_enrich ($0.026)
+  - Verify:   millionverifier.people.email.verify ($0.00178) / treg.people.email.verify ($0.00075)
+              -> bounceban.people.email.verify.waterfall ($0.004) ONLY on catch_all/unknown
+  - Phone/WA: blitzapi.people.phone.find ($0.001, ONLY verified LPRs!) -> toll-free reject
+              -> hlrlookup.people.phone.validate ($0 FREE, mobile-only!) -> optional wa_probe_fn
+              (NEVER scrapes footer wa.me support buttons; NEVER fakes is_on_whatsapp=True)
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import inspect
+import re
+from typing import Any
+from urllib.parse import unquote
+
+try:
+    from leadgen.lead_helpers import (
+        _is_disposable_or_bogus_email,
+        _is_personal_or_exec_email,
+        domain_of,
+        email_of_text,
+        linkedin_in_url,
+        normalize_e164,
+        x_profile_url,
+    )
+    from leadgen.treg_client import call_with_cost
+except ImportError:  # pragma: no cover - direct script execution fallback
+    from lead_helpers import (  # type: ignore[no-redef]
+        _is_disposable_or_bogus_email,
+        _is_personal_or_exec_email,
+        domain_of,
+        email_of_text,
+        linkedin_in_url,
+        normalize_e164,
+        x_profile_url,
+    )
+    from treg_client import call_with_cost  # type: ignore[no-redef]
+
+EST_COST_APOLLO_SEARCH = 0.0
+EST_COST_BLITZ_SEARCH = 0.001
+EST_COST_SERPER_SEARCH = 0.001
+EST_COST_BLITZ_EMAIL = 0.001
+EST_COST_FINDYMAIL = 0.0198
+EST_COST_APOLLO_BULK_ENRICH = 0.026
+EST_COST_MILLIONVERIFIER = 0.00178
+EST_COST_TREG_EMAIL_VERIFY = 0.00075
+EST_COST_BOUNCEBAN = 0.004
+EST_COST_BLITZ_PHONE = 0.001
+EST_COST_HLR_VALIDATE = 0.0
+
+_ECONOMIC_BUYER_RE = re.compile(
+    r"\b(?:co[\s\-]?founder|founder|ceo|chief\s+executive|owner|president|managing\s+partner)\b",
+    re.I,
+)
+_OPERATIONAL_CHAMPION_RE = re.compile(
+    r"\b(?:cmo|chief\s+marketing|head\s+of\s+growth|vp\s+(?:of\s+)?marketing|vp\s+(?:of\s+)?growth|"
+    r"head\s+of\s+ua|user\s+acquisition|growth\s+lead|head\s+of\s+marketing|creative\s+strategist|"
+    r"performance\s+marketing|paid\s+(?:social|acquisition|media)|marketing\s+director|"
+    r"growth\s+director|director\s+of\s+marketing|director\s+of\s+growth|head\s+of\s+brand|"
+    r"head\s+of\s+content|head\s+of\s+social|ecommerce\s+director|ecom\s+director)\b",
+    re.I,
+)
+_EXCLUDE_ROLE_RE = re.compile(
+    r"\b(?:assistant|executive\s+assistant|intern|internship|advisor|board\s+member|"
+    r"investor|recruiter|talent\s+acquisition|human\s+resources|\bhr\b|accountant|"
+    r"bookkeeper|customer\s+support|customer\s+service|helpdesk|receptionist)\b",
+    re.I,
+)
+
+_SUPPORT_OR_TOLLFREE_PREFIXES = (
+    "1800", "1822", "1833", "1844", "1855", "1866", "1877", "1888",
+    "44800", "44808", "44300", "44845", "44870",
+    "611800", "611300", "49800", "33800", "34900", "31800",
+    "971800", "966800", "7800",
+)
+
+_IG_URL_RE = re.compile(r"(?:https?://)?(?:www\.)?instagram\.com/([A-Za-z0-9._]{2,32})", re.I)
+_TG_HANDLE_RE = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z0-9_]{4,32})", re.I)
+
+
+def classify_dm_role(title: str) -> str:
+    """Classify a title into economic_buyer, operational_champion, or other."""
+    t = " ".join(str(title or "").split()).strip()
+    if not t:
+        return "other"
+    if _EXCLUDE_ROLE_RE.search(t):
+        return "other"
+    if _ECONOMIC_BUYER_RE.search(t):
+        return "economic_buyer"
+    if _OPERATIONAL_CHAMPION_RE.search(t):
+        return "operational_champion"
+    return "other"
+
+
+def is_toll_free_or_support_phone(phone_e164: str) -> bool:
+    """Return True for toll-free, repeating, sequential, or malformed phone numbers."""
+    norm = normalize_e164(phone_e164)
+    if not norm:
+        return True
+    digits = re.sub(r"\D", "", norm)
+    if not (7 <= len(digits) <= 15):
+        return True
+    if len(set(digits)) == 1 or digits.startswith("1234567"):
+        return True
+    return digits.startswith(_SUPPORT_OR_TOLLFREE_PREFIXES)
+
+
+def _clean_domain(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    host = domain_of(text)
+    if host:
+        return host
+    cleaned = re.sub(r"^https?://", "", text, flags=re.I)
+    cleaned = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    cleaned = cleaned.lower().removeprefix("www.").rstrip(".")
+    return cleaned if "." in cleaned else ""
+
+
+def _invoke_treg(
+    treg_fn: Callable[..., Any] | None,
+    endpoint: str,
+    *,
+    method: str = "POST",
+    data: dict[str, Any] | None = None,
+    query: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
+    est_cost_usd: float = 0.0,
+) -> tuple[int | None, dict[str, Any] | None, float]:
+    if treg_fn is None:
+        return call_with_cost(endpoint, method=method, data=data, query=query, headers=headers)
+    try:
+        sig = inspect.signature(treg_fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kw: dict[str, Any] = {}
+        if has_varkw or "method" in params:
+            kw["method"] = method
+        if (has_varkw or "data" in params) and data is not None:
+            kw["data"] = data
+        if (has_varkw or "query" in params) and query is not None:
+            kw["query"] = query
+        if (has_varkw or "headers" in params) and headers is not None:
+            kw["headers"] = headers
+        res = treg_fn(endpoint, **kw)
+    except Exception:
+        return None, None, 0.0
+    if isinstance(res, tuple):
+        if len(res) >= 3:
+            st = int(res[0]) if res[0] is not None else None
+            body = res[1] if isinstance(res[1], dict) else None
+            return st, body, max(0.0, float(res[2] or 0.0))
+        if len(res) == 2:
+            st = int(res[0]) if res[0] is not None else None
+            body = res[1] if isinstance(res[1], dict) else None
+            charged = est_cost_usd if (st is not None and st < 400 and body is not None) else 0.0
+            return st, body, charged
+    if isinstance(res, Mapping):
+        return 200, dict(res), est_cost_usd
+    return None, None, 0.0
+
+
+def _split_name(full_name: str, first_name: str = "", last_name: str = "") -> tuple[str, str, str]:
+    fn = str(first_name or "").strip()
+    ln = str(last_name or "").strip()
+    if "***" in ln or "*" in ln:
+        ln = ""
+    full = " ".join(str(full_name or "").split()).strip()
+    if not full:
+        full = " ".join(p for p in (fn, ln) if p).strip()
+    elif not fn:
+        parts = full.split()
+        fn = parts[0]
+        ln = " ".join(parts[1:]) if len(parts) > 1 else ""
+    return full, fn, ln
+
+
+def _clean_ig_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    m = _IG_URL_RE.search(raw)
+    if m:
+        handle = m.group(1).strip("._")
+        if handle and handle.lower() not in {"p", "reel", "reels", "explore", "stories"}:
+            return f"https://instagram.com/{handle}"
+    if "://" not in raw and "/" not in raw and re.fullmatch(r"@?[A-Za-z0-9._]{2,32}", raw):
+        return f"https://instagram.com/{raw.lstrip('@')}"
+    return ""
+
+
+def _clean_tg_handle(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    m = _TG_HANDLE_RE.search(raw)
+    if m:
+        return m.group(1)
+    bare = raw.lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9_]{4,32}", bare):
+        return bare
+    return ""
+
+
+def _normalize_person_candidate(raw: Mapping[str, Any], *, source: str) -> dict[str, Any] | None:
+    first = str(raw.get("first_name") or "").strip()
+    last = str(raw.get("last_name") or "").strip()
+    full_in = str(raw.get("full_name") or raw.get("name") or "").strip()
+    full, fn, ln = _split_name(full_in, first, last)
+
+    title = str(raw.get("title") or raw.get("job_title") or raw.get("role") or raw.get("headline") or "").strip()
+    if not title:
+        exps = raw.get("experiences")
+        if isinstance(exps, list):
+            for exp in exps:
+                if isinstance(exp, Mapping) and exp.get("job_is_current"):
+                    title = str(exp.get("job_title") or "").strip()
+                    if title:
+                        break
+    li = linkedin_in_url(raw.get("linkedin_url") or raw.get("linkedin") or raw.get("founder_linkedin") or "")
+    email = email_of_text(raw.get("email") or raw.get("work_email") or "")
+    if email and not _is_personal_or_exec_email(email):
+        email = ""
+    x_url = x_profile_url(raw)
+    tg = _clean_tg_handle(raw.get("tg") or raw.get("telegram") or raw.get("username") or "")
+    ig = _clean_ig_url(raw.get("ig") or raw.get("instagram") or raw.get("instagram_url") or "")
+
+    role_class = classify_dm_role(title)
+    if role_class == "other":
+        return None
+    if not (full or li or email):
+        return None
+    return {
+        "apollo_id": str(raw.get("id") or "").strip() if source == "apollo" else "",
+        "name": full,
+        "first_name": fn,
+        "last_name": ln,
+        "role": title,
+        "role_class": role_class,
+        "source": source,
+        "linkedin": li,
+        "email": email,
+        "x": x_url,
+        "tg": tg,
+        "ig": ig,
+    }
+
+
+def _dedup_key_for_candidate(cand: Mapping[str, Any]) -> str:
+    li = str(cand.get("linkedin") or "").lower().rstrip("/")
+    if li:
+        slug = unquote(li.rsplit("/in/", 1)[-1]).strip("/")
+        return f"li:{slug}"
+    em = str(cand.get("email") or "").lower().strip()
+    if em:
+        return f"em:{em}"
+    nm = re.sub(r"[^a-z0-9]+", "", str(cand.get("name") or "").lower())
+    if nm:
+        return f"nm:{nm}"
+    aid = str(cand.get("apollo_id") or "").strip()
+    return f"ap:{aid}" if aid else ""
+
+
+def _merge_candidate(existing: dict[str, Any], incoming: Mapping[str, Any]) -> None:
+    for field in ("apollo_id", "linkedin", "email", "x", "tg", "ig", "last_name", "first_name"):
+        if not existing.get(field) and incoming.get(field):
+            existing[field] = incoming[field]
+    if len(str(incoming.get("name") or "")) > len(str(existing.get("name") or "")):
+        existing["name"] = incoming["name"]
+    if existing.get("role_class") == "other" and incoming.get("role_class") != "other":
+        existing["role_class"] = incoming["role_class"]
+        existing["role"] = incoming["role"]
+
+
+def _add_candidate(pool: list[dict[str, Any]], idx_map: dict[str, int], cand: dict[str, Any] | None) -> None:
+    if not cand:
+        return
+    key = _dedup_key_for_candidate(cand)
+    if not key:
+        return
+    li_key = f"li:{unquote(cand['linkedin'].lower().rsplit('/in/', 1)[-1]).strip('/')}" if cand.get("linkedin") else ""
+    em_key = f"em:{cand['email'].lower()}" if cand.get("email") else ""
+    nm_key = f"nm:{re.sub(r'[^a-z0-9]+', '', cand.get('name', '').lower())}" if cand.get("name") else ""
+    for k in (key, li_key, em_key, nm_key):
+        if k and k in idx_map:
+            target = pool[idx_map[k]]
+            _merge_candidate(target, cand)
+            for mk in (key, li_key, em_key, nm_key):
+                if mk:
+                    idx_map[mk] = idx_map[k]
+            return
+    pos = len(pool)
+    pool.append(cand)
+    for k in (key, li_key, em_key, nm_key):
+        if k:
+            idx_map[k] = pos
+
+
+def _seed_from_site_contacts(
+    site_contacts: Mapping[str, Any] | None,
+    pool: list[dict[str, Any]],
+    idx_map: dict[str, int],
+) -> None:
+    if not isinstance(site_contacts, Mapping):
+        return
+    # Explicitly NEVER import site_contacts["whatsapp"] or site_contacts["phone"] (footer support buttons!)
+    if site_contacts.get("founder_name") or site_contacts.get("founder_linkedin"):
+        cand = _normalize_person_candidate(
+            {
+                "name": site_contacts.get("founder_name") or "",
+                "role": site_contacts.get("role") or "Founder",
+                "linkedin_url": site_contacts.get("founder_linkedin") or "",
+                "email": site_contacts.get("work_email") or "",
+                "founder_x": site_contacts.get("founder_x") or "",
+                "tg": site_contacts.get("username") or site_contacts.get("tg") or "",
+                "ig": site_contacts.get("ig") or site_contacts.get("instagram_url") or "",
+            },
+            source="site_contacts",
+        )
+        _add_candidate(pool, idx_map, cand)
+    for key in ("team", "decision_makers"):
+        team = site_contacts.get(key)
+        if isinstance(team, list):
+            for member in team:
+                if isinstance(member, Mapping):
+                    _add_candidate(pool, idx_map, _normalize_person_candidate(member, source="site_contacts"))
+
+
+def _parse_serper_xray_result(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    li = linkedin_in_url(item.get("link") or item.get("url") or "")
+    if not li:
+        return None
+    title_raw = str(item.get("title") or "").replace("| LinkedIn", "").strip()
+    snippet = str(item.get("snippet") or "").strip()
+    parts = [p.strip() for p in re.split(r"\s+[\-–—|]\s+", title_raw) if p.strip()]
+    name = parts[0] if parts else ""
+    role = " - ".join(parts[1:]) if len(parts) > 1 else ""
+    if classify_dm_role(role) == "other" and classify_dm_role(snippet) != "other":
+        m = re.search(
+            r"(co[\s\-]?founder|founder|ceo|owner|president|cmo|head\s+of\s+growth|"
+            r"vp\s+(?:of\s+)?marketing|head\s+of\s+ua|growth\s+lead|creative\s+strategist|"
+            r"performance\s+marketing|marketing\s+director)",
+            snippet,
+            re.I,
+        )
+        if m:
+            role = m.group(1)
+    if not name or not role:
+        return None
+    return _normalize_person_candidate({"name": name, "role": role, "linkedin_url": li}, source="serper_xray")
+
+
+def _select_role_diverse_dms(
+    pool: list[dict[str, Any]],
+    *,
+    max_dms: int,
+    headcount: int | None,
+) -> list[dict[str, Any]]:
+    def _quality(c: Mapping[str, Any]) -> tuple[int, int, int, int]:
+        return (
+            1 if c.get("linkedin") else 0,
+            1 if c.get("email") else 0,
+            1 if c.get("last_name") else 0,
+            1 if c.get("x") or c.get("tg") else 0,
+        )
+
+    buyers = sorted([c for c in pool if c.get("role_class") == "economic_buyer"], key=_quality, reverse=True)
+    champs = sorted([c for c in pool if c.get("role_class") == "operational_champion"], key=_quality, reverse=True)
+
+    selected: list[dict[str, Any]] = []
+    used_keys: set[str] = set()
+
+    def _pick(c: dict[str, Any]) -> None:
+        dk = _dedup_key_for_candidate(c)
+        if dk and dk not in used_keys and len(selected) < max_dms:
+            used_keys.add(dk)
+            selected.append(c)
+
+    if buyers:
+        _pick(buyers[0])
+    # Role-diverse pair: DM #2 prefers Operational Champion
+    if champs:
+        _pick(champs[0])
+    elif len(buyers) > 1 and (headcount is None or headcount < 15 or not champs):
+        _pick(buyers[1])
+
+    # Fill remaining slots (e.g. DM #3, or if DM #1 was missing)
+    remainder = (champs[1:] + buyers[1:]) if buyers else champs
+    for c in remainder:
+        if len(selected) >= max_dms:
+            break
+        _pick(c)
+    return selected
+
+
+def _normalize_mv_result(payload: Mapping[str, Any] | None) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    for box in (payload, payload.get("output") if isinstance(payload.get("output"), Mapping) else {}):
+        raw = str(box.get("result") or box.get("verdict") or box.get("status") or "").strip().lower()
+        if raw:
+            return raw
+    return ""
+
+
+def verify_email_cascade(
+    email: str,
+    *,
+    treg_fn: Callable[..., Any] | None = None,
+    remaining_budget: float = 0.05,
+) -> tuple[str, float]:
+    """Verify email via MillionVerifier (or treg fallback) + BounceBan ONLY on catch_all/unknown."""
+    clean = str(email or "").strip().lower()
+    if not clean or _is_disposable_or_bogus_email(clean):
+        return "invalid", 0.0
+
+    spent = 0.0
+    verdict = ""
+    if remaining_budget >= EST_COST_MILLIONVERIFIER - 1e-9:
+        st, payload, cost = _invoke_treg(
+            treg_fn,
+            "millionverifier.people.email.verify",
+            method="GET",
+            query={"email": clean, "timeout": "10"},
+            est_cost_usd=EST_COST_MILLIONVERIFIER,
+        )
+        spent += cost
+        if st is not None and st < 400:
+            verdict = _normalize_mv_result(payload)
+
+    if not verdict and (remaining_budget - spent) >= EST_COST_TREG_EMAIL_VERIFY - 1e-9:
+        st2, payload2, cost2 = _invoke_treg(
+            treg_fn,
+            "treg.people.email.verify",
+            method="POST",
+            data={"email": clean},
+            est_cost_usd=EST_COST_TREG_EMAIL_VERIFY,
+        )
+        spent += cost2
+        if st2 is not None and st2 < 400:
+            verdict = _normalize_mv_result(payload2)
+
+    if verdict in {"ok", "valid", "deliverable", "safe"}:
+        return "valid", round(spent, 6)
+    if verdict in {"invalid", "undeliverable", "disposable", "bad"}:
+        return "invalid", round(spent, 6)
+    if verdict == "risky":
+        return "risky", round(spent, 6)
+    if verdict not in {"catch_all", "catchall", "accept_all", "unknown", "unverified"}:
+        return "unknown", round(spent, 6)
+
+    # Call BounceBan ONLY on catch_all / unknown!
+    if (remaining_budget - spent) >= EST_COST_BOUNCEBAN - 1e-9:
+        st_bb, payload_bb, cost_bb = _invoke_treg(
+            treg_fn,
+            "bounceban.people.email.verify.waterfall",
+            method="GET",
+            query={"email": clean, "timeout": "80"},
+            est_cost_usd=EST_COST_BOUNCEBAN,
+        )
+        spent += cost_bb
+        if st_bb is not None and st_bb < 400 and isinstance(payload_bb, Mapping):
+            bb_res = str(payload_bb.get("result") or "").strip().lower()
+            try:
+                score = float(payload_bb.get("score")) if payload_bb.get("score") is not None else -1.0
+            except (TypeError, ValueError):
+                score = -1.0
+            if bb_res == "deliverable" or (score >= 80 and bb_res not in {"undeliverable", "invalid"}):
+                return "catchall_verified_bb", round(spent, 6)
+            if bb_res in {"undeliverable", "invalid"}:
+                return "invalid", round(spent, 6)
+            if bb_res == "risky":
+                return "risky", round(spent, 6)
+
+    if verdict in {"catch_all", "catchall", "accept_all"}:
+        return "risky", round(spent, 6)
+    return "unknown", round(spent, 6)
+
+
+def verify_lpr_phone_and_wa(
+    linkedin_url: str,
+    *,
+    role_class: str,
+    treg_fn: Callable[..., Any] | None = None,
+    wa_probe_fn: Callable[[str], Any] | None = None,
+    remaining_budget: float = 0.01,
+) -> tuple[str, str, dict[str, Any], float]:
+    """5-step anti-garbage personal phone & WhatsApp verification for qualified LPRs only.
+
+    Returns `(usable_phone_e164, whatsapp_url, whatsapp_verif, cost_usd)`.
+    """
+    empty_verif: dict[str, Any] = {
+        "phone_e164": "",
+        "carrier_type": "",
+        "carrier_name": "",
+        "is_mobile": False,
+        "is_support_rejected": False,
+        "wa_check_status": "not_checked",
+        "wa_usable": False,
+        "is_on_whatsapp": None,
+    }
+    # Step 1: ONLY for qualified LPRs (Founder/CMO/Growth) with LinkedIn URL
+    if role_class not in {"economic_buyer", "operational_champion"} or not linkedin_url:
+        return "", "", empty_verif, 0.0
+    if remaining_budget < EST_COST_BLITZ_PHONE - 1e-9:
+        empty_verif["wa_check_status"] = "skipped_budget"
+        return "", "", empty_verif, 0.0
+
+    st, payload, cost = _invoke_treg(
+        treg_fn,
+        "blitzapi.people.phone.find",
+        method="POST",
+        data={"person_linkedin_url": linkedin_url},
+        est_cost_usd=EST_COST_BLITZ_PHONE,
+    )
+    if st is None or st >= 400 or not isinstance(payload, Mapping) or not payload.get("found"):
+        empty_verif["wa_check_status"] = "not_found"
+        return "", "", empty_verif, round(cost, 6)
+
+    raw_phone = str(payload.get("phone") or "").strip()
+    phone_e164 = normalize_e164(raw_phone)
+    if not phone_e164:
+        empty_verif["wa_check_status"] = "rejected_invalid"
+        return "", "", empty_verif, round(cost, 6)
+
+    # Step 2: Reject toll-free / support-pattern numbers immediately
+    if is_toll_free_or_support_phone(phone_e164):
+        return (
+            "",
+            "",
+            {
+                "phone_e164": phone_e164,
+                "carrier_type": "TOLL_FREE_OR_SUPPORT",
+                "carrier_name": "",
+                "is_mobile": False,
+                "is_support_rejected": True,
+                "wa_check_status": "rejected_toll_free",
+                "wa_usable": False,
+                "is_on_whatsapp": False,
+            },
+            round(cost, 6),
+        )
+
+    # Step 3: FREE HLR validation — keep ONLY MOBILE carrier numbers
+    digits = re.sub(r"\D", "", phone_e164)
+    st_hlr, hlr_payload, hlr_cost = _invoke_treg(
+        treg_fn,
+        "hlrlookup.people.phone.validate",
+        method="POST",
+        data={"telephone_number": digits},
+        est_cost_usd=EST_COST_HLR_VALIDATE,
+    )
+    total_cost = round(cost + hlr_cost, 6)
+    carrier_type = ""
+    carrier_name = ""
+    hlr_error = ""
+    if st_hlr is not None and st_hlr < 400 and isinstance(hlr_payload, Mapping):
+        results = hlr_payload.get("results")
+        if isinstance(results, list) and results and isinstance(results[0], Mapping):
+            r0 = results[0]
+            hlr_error = str(r0.get("error") or "").strip().upper()
+            carrier_type = str(r0.get("telephone_number_type") or "").strip().upper()
+            net = r0.get("original_network_details")
+            if isinstance(net, Mapping):
+                carrier_name = str(net.get("name") or "").strip()
+
+    is_mobile = carrier_type == "MOBILE" and hlr_error in {"", "NONE"}
+    if not is_mobile:
+        rej_tag = carrier_type.lower() if carrier_type else "invalid"
+        return (
+            "",
+            "",
+            {
+                "phone_e164": phone_e164,
+                "carrier_type": carrier_type or "UNKNOWN",
+                "carrier_name": carrier_name,
+                "is_mobile": False,
+                "is_support_rejected": False,
+                "wa_check_status": f"rejected_{rej_tag}",
+                "wa_usable": False,
+                "is_on_whatsapp": None if not carrier_type else False,
+            },
+            total_cost,
+        )
+
+    # Step 4: Live WhatsApp probe ONLY when injected; NEVER fake is_on_whatsapp=True!
+    wa_check_status = "requires_vps_whatsmeow"
+    is_on_wa: bool | None = None
+    wa_usable = False
+    if wa_probe_fn is not None:
+        try:
+            probe_res = wa_probe_fn(phone_e164)
+        except Exception:
+            probe_res = None
+        if isinstance(probe_res, bool):
+            is_on_wa = probe_res
+            wa_check_status = "verified_on_whatsapp" if probe_res else "not_on_whatsapp"
+            wa_usable = probe_res
+        elif isinstance(probe_res, Mapping):
+            if probe_res.get("is_on_whatsapp") is True or probe_res.get("exists") is True:
+                is_on_wa = True
+                wa_check_status = str(probe_res.get("status") or "verified_on_whatsapp")
+                wa_usable = True
+            elif probe_res.get("is_on_whatsapp") is False or probe_res.get("exists") is False:
+                is_on_wa = False
+                wa_check_status = str(probe_res.get("status") or "not_on_whatsapp")
+                wa_usable = False
+            else:
+                wa_check_status = str(probe_res.get("status") or "pending_wa_probe")
+                wa_usable = False
+        else:
+            wa_check_status = "pending_wa_probe"
+
+    wa_url = f"https://wa.me/{digits}" if is_on_wa is not False else ""
+    verif = {
+        "phone_e164": phone_e164,
+        "carrier_type": carrier_type,
+        "carrier_name": carrier_name,
+        "is_mobile": True,
+        "is_support_rejected": False,
+        "wa_check_status": wa_check_status,
+        "wa_usable": wa_usable,
+        "is_on_whatsapp": is_on_wa,
+    }
+    return phone_e164, wa_url, verif, total_cost
+
+
+def find_company_decision_makers(
+    company: str,
+    domain: str = "",
+    *,
+    min_dms: int = 2,
+    max_dms: int = 3,
+    include_phones: bool = True,
+    verify_emails: bool = True,
+    budget_cap_usd: float = 0.15,
+    treg_fn: Callable[..., Any] | None = None,
+    wa_probe_fn: Callable[[str], Any] | None = None,
+    site_contacts: Mapping[str, Any] | None = None,
+    company_linkedin_url: str = "",
+    headcount: int | None = None,
+) -> list[dict[str, Any]]:
+    """Discover and verify a role-diverse set of 2-3 decision-makers for a company."""
+    clean_company = " ".join(str(company or "").split()).strip()
+    clean_dom = _clean_domain(domain)
+    target_min = max(1, int(min_dms))
+    target_max = max(target_min, int(max_dms))
+    cap = max(0.0, float(budget_cap_usd))
+    spent = 0.0
+
+    pool: list[dict[str, Any]] = []
+    idx_map: dict[str, int] = {}
+    _seed_from_site_contacts(site_contacts, pool, idx_map)
+    comp_li = str(company_linkedin_url or (site_contacts or {}).get("company_linkedin_url") or "").strip()
+    est_headcount = headcount
+
+    # Step 1: Apollo free people search ($0)
+    if clean_dom:
+        st_ap, ap_payload, ap_cost = _invoke_treg(
+            treg_fn,
+            "apollo.people.search",
+            method="POST",
+            data={
+                "q_organization_domains_list": [clean_dom],
+                "person_titles": [
+                    "Founder", "Co-Founder", "CEO", "Owner", "President",
+                    "CMO", "Head of Growth", "VP Marketing", "Head of UA",
+                    "Growth Lead", "Creative Strategist", "Performance Marketing",
+                    "Marketing Director",
+                ],
+                "per_page": 10,
+            },
+            est_cost_usd=EST_COST_APOLLO_SEARCH,
+        )
+        spent += ap_cost
+        if st_ap is not None and st_ap < 400 and isinstance(ap_payload, Mapping):
+            people = ap_payload.get("people") or (
+                ap_payload.get("output", {}).get("people") if isinstance(ap_payload.get("output"), Mapping) else []
+            )
+            if isinstance(people, list):
+                for p in people:
+                    if not isinstance(p, Mapping):
+                        continue
+                    org = p.get("organization")
+                    if est_headcount is None and isinstance(org, Mapping) and org.get("estimated_num_employees"):
+                        try:
+                            est_headcount = int(org["estimated_num_employees"])
+                        except (TypeError, ValueError):
+                            pass
+                    if not comp_li and isinstance(org, Mapping) and org.get("linkedin_url"):
+                        comp_li = str(org["linkedin_url"]).strip()
+                    _add_candidate(pool, idx_map, _normalize_person_candidate(p, source="apollo"))
+
+    # Step 2a: BlitzAPI waterfall-icp ($0.001/result)
+    def _has_diverse_pair() -> bool:
+        b = any(c.get("role_class") == "economic_buyer" for c in pool)
+        ch = any(c.get("role_class") == "operational_champion" for c in pool)
+        return len(pool) >= target_min and (b and ch if target_min >= 2 else True)
+
+    if comp_li and not _has_diverse_pair() and (cap - spent) >= EST_COST_BLITZ_SEARCH - 1e-9:
+        st_bz, bz_payload, bz_cost = _invoke_treg(
+            treg_fn,
+            "blitzapi.people.waterfall-icp",
+            method="POST",
+            data={
+                "company_linkedin_url": comp_li,
+                "cascade": [
+                    {"include_title": ["Founder", "Co-Founder", "CEO", "Owner", "President"]},
+                    {
+                        "include_title": [
+                            "CMO", "Head of Growth", "VP Marketing", "Head of UA",
+                            "Growth Lead", "Creative Strategist", "Performance Marketing",
+                            "Marketing Director",
+                        ]
+                    },
+                ],
+                "max_results": max(target_max + 2, 5),
+            },
+            est_cost_usd=EST_COST_BLITZ_SEARCH,
+        )
+        spent += bz_cost
+        if st_bz is not None and st_bz < 400 and isinstance(bz_payload, Mapping):
+            rows = bz_payload.get("results") or []
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, Mapping):
+                        _add_candidate(pool, idx_map, _normalize_person_candidate(row, source="blitzapi"))
+
+    # Step 2b: BlitzAPI employee-finder ($0.001/result)
+    if comp_li and len(pool) < target_min and (cap - spent) >= EST_COST_BLITZ_SEARCH - 1e-9:
+        st_ef, ef_payload, ef_cost = _invoke_treg(
+            treg_fn,
+            "blitzapi.people.employee-finder",
+            method="POST",
+            data={"company_linkedin_url": comp_li, "max_results": 10, "page": 1},
+            est_cost_usd=EST_COST_BLITZ_SEARCH,
+        )
+        spent += ef_cost
+        if st_ef is not None and st_ef < 400 and isinstance(ef_payload, Mapping):
+            rows = ef_payload.get("results") or []
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, Mapping):
+                        _add_candidate(pool, idx_map, _normalize_person_candidate(row, source="blitzapi"))
+
+    # Step 3: Serper LinkedIn X-Ray fallback if < min_dms found
+    if len(pool) < target_min and (clean_company or clean_dom) and (cap - spent) >= EST_COST_SERPER_SEARCH - 1e-9:
+        anchor = (
+            f'("{clean_company}" OR "{clean_dom}")'
+            if (clean_company and clean_dom)
+            else f'"{clean_company or clean_dom}"'
+        )
+        xray_q = (
+            f'site:linkedin.com/in {anchor} '
+            '(Founder OR "Co-Founder" OR CEO OR CMO OR "Head of Growth" OR "VP Marketing")'
+        )
+        st_sr, sr_payload, sr_cost = _invoke_treg(
+            treg_fn,
+            "serper.web.search",
+            method="POST",
+            data={"q": xray_q, "gl": "us", "hl": "en", "num": 10},
+            est_cost_usd=EST_COST_SERPER_SEARCH,
+        )
+        spent += sr_cost
+        if st_sr is not None and st_sr < 400 and isinstance(sr_payload, Mapping):
+            organic = sr_payload.get("organic") or []
+            if isinstance(organic, list):
+                for hit in organic:
+                    if isinstance(hit, Mapping):
+                        _add_candidate(pool, idx_map, _parse_serper_xray_result(hit))
+
+    selected = _select_role_diverse_dms(pool, max_dms=target_max, headcount=est_headcount)
+    if not selected:
+        return []
+
+    # Per-DM enrichment & verification (only for selected top max_dms!)
+    out_dms: list[dict[str, Any]] = []
+    # Track DMs still needing email after BlitzAPI for potential batched Apollo bulk_enrich
+    need_apollo_bulk: list[tuple[int, dict[str, Any]]] = []
+    per_dm_costs: list[float] = [0.0] * len(selected)
+
+    for idx, dm in enumerate(selected):
+        # Email enrichment #1: BlitzAPI ($0.001/success)
+        if not dm.get("email") and dm.get("linkedin") and (cap - spent) >= EST_COST_BLITZ_EMAIL - 1e-9:
+            st_em, em_payload, em_cost = _invoke_treg(
+                treg_fn,
+                "blitzapi.people.email.find",
+                method="POST",
+                data={"person_linkedin_url": dm["linkedin"]},
+                est_cost_usd=EST_COST_BLITZ_EMAIL,
+            )
+            spent += em_cost
+            per_dm_costs[idx] += em_cost
+            if st_em is not None and st_em < 400 and isinstance(em_payload, Mapping) and em_payload.get("found"):
+                cand_em = email_of_text(em_payload.get("email") or "")
+                if cand_em and _is_personal_or_exec_email(cand_em):
+                    dm["email"] = cand_em
+
+        # Email enrichment #2: Findymail ($0.0198/success)
+        if not dm.get("email") and (cap - spent) >= EST_COST_FINDYMAIL - 1e-9:
+            if dm.get("name") and clean_dom and dm.get("last_name"):
+                st_fm, fm_payload, fm_cost = _invoke_treg(
+                    treg_fn,
+                    "findymail.search.name",
+                    method="POST",
+                    data={"name": dm["name"], "domain": clean_dom},
+                    est_cost_usd=EST_COST_FINDYMAIL,
+                )
+            elif dm.get("linkedin"):
+                st_fm, fm_payload, fm_cost = _invoke_treg(
+                    treg_fn,
+                    "findymail.search.business-profile",
+                    method="POST",
+                    data={"linkedin_url": dm["linkedin"]},
+                    est_cost_usd=EST_COST_FINDYMAIL,
+                )
+            else:
+                st_fm, fm_payload, fm_cost = None, None, 0.0
+            spent += fm_cost
+            per_dm_costs[idx] += fm_cost
+            if st_fm is not None and st_fm < 400 and isinstance(fm_payload, Mapping):
+                contact = fm_payload.get("contact")
+                if isinstance(contact, Mapping):
+                    cand_em = email_of_text(contact.get("email") or "")
+                    if cand_em and _is_personal_or_exec_email(cand_em):
+                        dm["email"] = cand_em
+
+        if not dm.get("email") and (dm.get("apollo_id") or dm.get("linkedin") or (dm.get("first_name") and clean_dom)):
+            need_apollo_bulk.append((idx, dm))
+
+    # Email enrichment #3: Apollo bulk_enrich fallback (1 batched call!)
+    if need_apollo_bulk and (cap - spent) >= EST_COST_APOLLO_BULK_ENRICH - 1e-9:
+        details: list[dict[str, Any]] = []
+        for _idx, dm in need_apollo_bulk[:10]:
+            obj: dict[str, Any] = {}
+            if dm.get("apollo_id"):
+                obj["id"] = dm["apollo_id"]
+            if dm.get("linkedin"):
+                obj["linkedin_url"] = dm["linkedin"]
+            if dm.get("first_name"):
+                obj["first_name"] = dm["first_name"]
+            if dm.get("last_name"):
+                obj["last_name"] = dm["last_name"]
+            if clean_dom:
+                obj["domain"] = clean_dom
+            details.append(obj)
+        st_bk, bk_payload, bk_cost = _invoke_treg(
+            treg_fn,
+            "apollo.people.bulk_enrich",
+            method="POST",
+            data={"details": details},
+            est_cost_usd=EST_COST_APOLLO_BULK_ENRICH,
+        )
+        spent += bk_cost
+        split_cost = bk_cost / len(need_apollo_bulk[:10])
+        for pos, (dm_idx, dm) in enumerate(need_apollo_bulk[:10]):
+            per_dm_costs[dm_idx] += split_cost
+            if st_bk is not None and st_bk < 400 and isinstance(bk_payload, Mapping):
+                matches = bk_payload.get("matches") or []
+                if pos < len(matches) and isinstance(matches[pos], Mapping):
+                    m = matches[pos]
+                    cand_em = email_of_text(m.get("email") or "")
+                    if cand_em and _is_personal_or_exec_email(cand_em):
+                        dm["email"] = cand_em
+                    if not dm.get("linkedin") and m.get("linkedin_url"):
+                        dm["linkedin"] = linkedin_in_url(m["linkedin_url"])
+                    if not dm.get("x") and m.get("twitter_url"):
+                        dm["x"] = x_profile_url({"x_url": m["twitter_url"]})
+
+    # Verify emails + 5-step phone/WA per DM
+    for idx, dm in enumerate(selected):
+        email = str(dm.get("email") or "").strip().lower()
+        email_verif_status = "unknown" if email else ""
+        if email and verify_emails:
+            email_verif_status, ver_cost = verify_email_cascade(
+                email,
+                treg_fn=treg_fn,
+                remaining_budget=max(0.0, cap - spent),
+            )
+            spent += ver_cost
+            per_dm_costs[idx] += ver_cost
+
+        usable_phone = ""
+        wa_url = ""
+        wa_verif: dict[str, Any] = {
+            "phone_e164": "",
+            "carrier_type": "",
+            "carrier_name": "",
+            "is_mobile": False,
+            "is_support_rejected": False,
+            "wa_check_status": "skipped",
+            "wa_usable": False,
+            "is_on_whatsapp": None,
+        }
+        if include_phones:
+            usable_phone, wa_url, wa_verif, ph_cost = verify_lpr_phone_and_wa(
+                str(dm.get("linkedin") or ""),
+                role_class=str(dm.get("role_class") or "other"),
+                treg_fn=treg_fn,
+                wa_probe_fn=wa_probe_fn,
+                remaining_budget=max(0.0, cap - spent),
+            )
+            spent += ph_cost
+            per_dm_costs[idx] += ph_cost
+
+        contacts = {
+            "email": email,
+            "email_verif_status": email_verif_status,
+            "linkedin": str(dm.get("linkedin") or ""),
+            "x": str(dm.get("x") or ""),
+            "tg": str(dm.get("tg") or ""),
+            "ig": str(dm.get("ig") or ""),
+            "phone_e164": usable_phone,
+            "whatsapp_url": wa_url,
+            "whatsapp_verif": wa_verif,
+        }
+        channel_count = sum(
+            1
+            for active in (
+                bool(email and email_verif_status != "invalid"),
+                bool(contacts["linkedin"]),
+                bool(contacts["x"]),
+                bool(contacts["tg"]),
+                bool(contacts["ig"]),
+                bool(wa_verif.get("is_mobile") and not wa_verif.get("is_support_rejected")),
+            )
+            if active
+        )
+        out_dms.append(
+            {
+                "dm_slot": f"dm{idx + 1}",
+                "name": str(dm.get("name") or ""),
+                "first_name": str(dm.get("first_name") or ""),
+                "last_name": str(dm.get("last_name") or ""),
+                "role": str(dm.get("role") or ""),
+                "role_class": str(dm.get("role_class") or "other"),
+                "company": clean_company,
+                "domain": clean_dom,
+                "source": str(dm.get("source") or ""),
+                "contacts": contacts,
+                "channel_count": channel_count,
+                "cost_usd": round(per_dm_costs[idx], 6),
+            }
+        )
+
+    return out_dms
