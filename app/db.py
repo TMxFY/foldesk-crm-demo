@@ -1108,6 +1108,23 @@ def init_db(conn: sqlite3.Connection) -> None:
             action TEXT NOT NULL DEFAULT 'viewing',
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS companies (
+            domain TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            vertical TEXT NOT NULL DEFAULT '',
+            geo TEXT NOT NULL DEFAULT '',
+            freshness_passed INTEGER NOT NULL DEFAULT 0,
+            freshness_json TEXT NOT NULL DEFAULT '{}',
+            organic_gap_json TEXT NOT NULL DEFAULT '{}',
+            budget_proof TEXT NOT NULL DEFAULT '',
+            active_dm_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_companies_freshness
+            ON companies(freshness_passed, active_dm_count);
         """
     )
     _migrate(conn)
@@ -1216,6 +1233,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "leads", "language", "TEXT DEFAULT 'en'")
     _ensure_column(conn, "leads", "exclude_from_airtable", "INTEGER DEFAULT 0")
     _ensure_column(conn, "leads", "company_domain", "TEXT")
+    _ensure_column(conn, "leads", "dm_slot", "TEXT")
+    _ensure_column(conn, "leads", "email_verif_status", "TEXT")
+    _ensure_column(conn, "leads", "online_score", "INTEGER")
+    _ensure_column(conn, "leads", "online_tier", "TEXT")
+    _ensure_column(conn, "leads", "activity_json", "TEXT")
+    _ensure_column(conn, "leads", "contacts_json", "TEXT")
+    _ensure_column(conn, "leads", "best_channel", "TEXT")
+    _ensure_column(conn, "leads", "whatsapp_verif_json", "TEXT")
     _ensure_column(conn, "leads", "pool_usd", "INTEGER")
     _ensure_column(conn, "leads", "secondary_contact_json", "TEXT")
     _ensure_column(conn, "leads", "manual_action_url", "TEXT")
@@ -1382,6 +1407,27 @@ def _migrate(conn: sqlite3.Connection) -> None:
     _ensure_default_pipeline_stages(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS accounts_health ON accounts(health)")
     conn.execute("CREATE INDEX IF NOT EXISTS leads_folder ON leads(folder_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_company_domain ON leads(company_domain)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS companies (
+            domain TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            vertical TEXT NOT NULL DEFAULT '',
+            geo TEXT NOT NULL DEFAULT '',
+            freshness_passed INTEGER NOT NULL DEFAULT 0,
+            freshness_json TEXT NOT NULL DEFAULT '{}',
+            organic_gap_json TEXT NOT NULL DEFAULT '{}',
+            budget_proof TEXT NOT NULL DEFAULT '',
+            active_dm_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_companies_freshness ON companies(freshness_passed, active_dm_count)"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_dialogs_peer ON dialogs(peer_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_dialogs_lead ON dialogs(lead_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_dialogs_uname ON dialogs(username COLLATE NOCASE)")
@@ -3395,6 +3441,87 @@ def seed_default_media_snippets(conn: sqlite3.Connection) -> None:
             ),
         )
     conn.commit()
+
+
+def _normalize_company_domain(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        from urllib.parse import urlparse
+
+        host = (urlparse(text).hostname or "").strip().lower()
+    else:
+        host = text.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host.rstrip(".")
+
+
+def _serialize_json_text(val: Any) -> str:
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    raw = str(val or "").strip()
+    return raw if raw else "{}"
+
+
+def upsert_company(
+    conn: sqlite3.Connection,
+    company_row: dict[str, Any],
+    *,
+    commit: bool = True,
+) -> str:
+    """Idempotently upsert a company record into `companies` keyed by normalized domain."""
+    domain = _normalize_company_domain(company_row.get("domain"))
+    if not domain:
+        raise ValueError("company_row['domain'] must be a non-empty domain")
+    now = utc_now()
+    name = str(company_row.get("name") or "").strip()
+    vertical = str(company_row.get("vertical") or "").strip()
+    geo = str(company_row.get("geo") or "").strip()
+    freshness_passed = 1 if company_row.get("freshness_passed") else 0
+    freshness_json = _serialize_json_text(company_row.get("freshness_json"))
+    organic_gap_json = _serialize_json_text(company_row.get("organic_gap_json"))
+    budget_proof = str(company_row.get("budget_proof") or "").strip()
+    active_dm_count = max(0, int(safe_int(company_row.get("active_dm_count"), 0) or 0))
+    created_at = str(company_row.get("created_at") or "").strip() or now
+    updated_at = str(company_row.get("updated_at") or "").strip() or now
+    with locked_conn(conn):
+        conn.execute(
+            """
+            INSERT INTO companies (
+                domain, name, vertical, geo, freshness_passed, freshness_json,
+                organic_gap_json, budget_proof, active_dm_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(domain) DO UPDATE SET
+                name = excluded.name,
+                vertical = excluded.vertical,
+                geo = excluded.geo,
+                freshness_passed = excluded.freshness_passed,
+                freshness_json = excluded.freshness_json,
+                organic_gap_json = excluded.organic_gap_json,
+                budget_proof = excluded.budget_proof,
+                active_dm_count = excluded.active_dm_count,
+                created_at = COALESCE(NULLIF(companies.created_at, ''), excluded.created_at),
+                updated_at = excluded.updated_at
+            """,
+            (
+                domain,
+                name,
+                vertical,
+                geo,
+                freshness_passed,
+                freshness_json,
+                organic_gap_json,
+                budget_proof,
+                active_dm_count,
+                created_at,
+                updated_at,
+            ),
+        )
+        if commit:
+            conn.commit()
+    return domain
 
 
 

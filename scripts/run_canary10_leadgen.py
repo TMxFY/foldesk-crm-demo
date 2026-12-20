@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""Read-only Canary-10 Company-First leadgen runner (ZERO prod mutation, ZERO outreach).
+
+Runs the 4-layer SoftUGC v6.10 pipeline across 3 live US/Tier-1 veins:
+  - Vein A: Free Apple Top-Grossing Apps RSS + iTunes Lookup (Staia clones)
+  - Vein B: US D2C Pet / GLP-1-Adjacent Wellness / Hardware / Exam Prep Meta Ads
+  - Vein C: Public ATS UGC / Growth hiring via Serper (topping up pool diversity)
+
+Then executes:
+  freshness_gate -> multi_dm_waterfall (>=2 DMs, MV/BB verify, HLR phone check)
+  -> online_activity -> tg_catalog_discovery social chat/invite hunter
+  -> exports JSON + Russian Markdown reports under `--out-dir`.
+
+Strictly read-only against CRM prod DB and NEVER sends any Telegram/WA/Email messages.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from leadgen.budget_guard import parse_treg_balance_output
+from leadgen.lead_helpers import domain_of
+from leadgen.monid_client import is_megacorp_app
+from leadgen.treg_client import call_with_cost as treg_call_with_cost, treg_bin
+
+logger = logging.getLogger("run_canary10_leadgen")
+
+APPLE_RSS_URLS: tuple[str, ...] = (
+    "https://rss.marketingtools.apple.com/api/v2/us/apps/top-grossing/50/apps.json",
+    "https://rss.applemarketingtools.com/api/v2/us/apps/top-grossing/50/apps.json",
+)
+APPLE_LOOKUP_URL = "https://itunes.apple.com/lookup"
+VEIN_A_ALLOWED_GENRES: frozenset[str] = frozenset(
+    {
+        "Lifestyle",
+        "Health & Fitness",
+        "Productivity",
+        "Reference",
+        "Photo & Video",
+        "Education",
+    }
+)
+VEIN_B_META_QUERIES: tuple[str, ...] = (
+    "dog joint chews",
+    "menopause supplement",
+    "water filter TDS",
+    "collagen peptides",
+    "NCLEX prep",
+    "real estate exam prep",
+)
+VEIN_C_ATS_QUERIES: tuple[str, ...] = (
+    '(site:jobs.ashbyhq.com OR site:boards.greenhouse.io OR site:jobs.lever.co) "UGC" ("supplement" OR "app" OR "pet" OR "wellness")',
+    '(site:jobs.ashbyhq.com OR site:boards.greenhouse.io OR site:jobs.lever.co) "creator partnerships" ("consumer" OR "D2C" OR "health")',
+    '(site:jobs.ashbyhq.com OR site:boards.greenhouse.io OR site:jobs.lever.co) "paid social" "TikTok" ("wellness" OR "app" OR "skincare")',
+)
+_ATS_HOSTS: frozenset[str] = frozenset(
+    {"jobs.ashbyhq.com", "boards.greenhouse.io", "job-boards.greenhouse.io", "jobs.lever.co"}
+)
+_EXTRA_MEGACORP_DOMAINS: frozenset[str] = frozenset(
+    {
+        "amazon.com", "walmart.com", "target.com", "costco.com", "chewy.com",
+        "petco.com", "petsmart.com", "cvs.com", "walgreens.com", "sephora.com",
+        "ulta.com", "etsy.com", "ebay.com", "temu.com", "shein.com", "aliexpress.com",
+        "google.com", "apple.com", "microsoft.com", "meta.com", "facebook.com",
+        "instagram.com", "tiktok.com", "bytedance.com", "youtube.com", "netflix.com",
+        "spotify.com", "duolingo.com", "openai.com", "adobe.com", "salesforce.com",
+        "hubspot.com", "shopify.com", "stripe.com", "paypal.com", "uber.com",
+        "airbnb.com", "nike.com", "adidas.com", "pg.com", "nestle.com", "mars.com",
+        "unilever.com", "loreal.com", "pfizer.com", "abbvie.com", "lilly.com",
+        "novonordisk.com", "kaplan.com", "coursera.org", "pearson.com", "gnc.com",
+        "iherb.com", "vitacost.com", "hims.com", "ro.co",
+    }
+)
+_EXTRA_MEGACORP_NAMES_RE = re.compile(
+    r"\b(?:google|meta|facebook|instagram|bytedance|tiktok|microsoft|apple|netflix|"
+    r"spotify|duolingo|openai|anthropic|amazon|walmart|target|costco|chewy|petco|"
+    r"petsmart|cvs|walgreens|sephora|ulta|nestle|mars|unilever|loreal|pfizer|"
+    r"abbvie|eli\s+lilly|novo\s+nordisk|procter\s*&\s*gamble|johnson\s*&\s*johnson|"
+    r"kaplan|coursera|pearson|match\s+group|tinder|bumble|hinge|calm|headspace|"
+    r"noom|peloton|strava|canva|adobe|disney|warner|sony|electronic\s+arts|roblox)\b",
+    re.IGNORECASE,
+)
+_SUPPORT_LOCALPART_RE = re.compile(r"^(?:support|info|help|hello|contact|sales|admin|noreply|no-reply|privacy|legal)@", re.I)
+_HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+}
+_FORBIDDEN_OUT_PREFIXES = (Path("/opt/crmtg"),)
+_FORBIDDEN_OUT_PARTS = ("sessions",)
+_VERIFIED_VALID_STATUSES = frozenset({"valid", "deliverable", "ok"})
+_VERIFIED_BB_STATUSES = frozenset(
+    {"catchall_verified_bb", "catch_all_verified", "bb_verified", "catchall_valid"}
+)
+_ACTIVE_TIERS = frozenset({"HOT_ACTIVE", "ACTIVE", "HOT_7D", "ACTIVE_30D"})
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+        return num if num == num else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _md_cell(text: Any, limit: int = 160) -> str:
+    clean = re.sub(r"\s+", " ", str(text or "")).replace("|", "\\|").strip()
+    if len(clean) > limit:
+        return clean[: limit - 1].rstrip() + "…"
+    return clean or "—"
+
+
+def _validate_out_dir(out_dir: Path) -> Path:
+    resolved = out_dir.resolve()
+    for prefix in _FORBIDDEN_OUT_PREFIXES:
+        try:
+            resolved.relative_to(prefix.resolve())
+        except ValueError:
+            continue
+        raise ValueError(f"Refusing to write Canary-10 outputs inside prod path: {resolved}")
+    if resolved.name in _FORBIDDEN_OUT_PARTS or (resolved / "crm.db").exists():
+        raise ValueError(f"Refusing to write Canary-10 outputs inside prod/sessions dir: {resolved}")
+    return resolved
+
+
+def probe_treg_balance(*, timeout: int = 15, runner: Callable[..., Any] | None = None) -> float | None:
+    """Query live `treg balance` CLI without mutating any state."""
+    binary = treg_bin() or "treg"
+    exec_fn = runner or subprocess.run
+    try:
+        proc = exec_fn([binary, "balance"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    return parse_treg_balance_output(getattr(proc, "stdout", "") or "")
+
+
+@dataclass
+class SpendGuard:
+    """Hard running USD budget ceiling around `treg.call_with_cost`."""
+
+    max_budget_usd: float
+    spent_usd: float = 0.0
+    calls: int = 0
+    blocked_calls: int = 0
+    halted: bool = False
+    ledger: list[dict[str, Any]] = field(default_factory=list)
+    _underlying_call: Callable[..., tuple[int | None, dict[str, Any] | None, float]] = treg_call_with_cost
+
+    @property
+    def remaining_usd(self) -> float:
+        return max(0.0, round(self.max_budget_usd - self.spent_usd, 6))
+
+    def _estimate_cost(self, endpoint: str) -> float:
+        low = str(endpoint or "").strip().lower()
+        if low.startswith("apollo.people.search") or low.startswith("hlrlookup."):
+            return 0.0
+        if low.startswith("anyapi.x.search"):
+            return 0.0004
+        if low.startswith("treg.linkedin."):
+            return 0.001
+        if low.startswith("serper."):
+            return 0.001
+        if low.startswith("blitzapi."):
+            return 0.001
+        if low.startswith("treg.meta-ads.library.advertiser"):
+            return 0.0012
+        if low.startswith("treg.meta-ads.library.search"):
+            return 0.0015
+        if low.startswith("millionverifier."):
+            return 0.0018
+        if low.startswith("bounceban."):
+            return 0.004
+        if low.startswith("findymail."):
+            return 0.02
+        if low.startswith("apollo.people.bulk_enrich"):
+            return 0.026
+        return 0.005
+
+    def call_with_cost(
+        self,
+        endpoint: str,
+        *,
+        method: str | None = None,
+        data: dict[str, Any] | list[Any] | None = None,
+        query: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: int = 60,
+    ) -> tuple[int | None, dict[str, Any] | None, float]:
+        est = self._estimate_cost(endpoint)
+        if est > 0.0 and (self.halted or self.spent_usd + est > self.max_budget_usd + 1e-9):
+            self.blocked_calls += 1
+            if self.remaining_usd < 0.001:
+                self.halted = True
+            return None, None, 0.0
+        call_headers = dict(headers or {})
+        if est > 0.0 and endpoint.startswith("treg.") and "X-Treg-Route-Max-Cost" not in call_headers:
+            cap_hdr = min(0.05, max(0.001, self.remaining_usd))
+            call_headers["X-Treg-Route-Max-Cost"] = f"{cap_hdr:.4f}"
+        status, body, cost = self._underlying_call(
+            endpoint,
+            method=method,
+            data=data,
+            query=query,
+            headers=call_headers or None,
+            timeout=timeout,
+        )
+        settled = max(0.0, _safe_float(cost, 0.0))
+        self.calls += 1
+        self.spent_usd = round(self.spent_usd + settled, 6)
+        self.ledger.append(
+            {
+                "ts": _utc_now(),
+                "endpoint": endpoint,
+                "status": status,
+                "cost_usd": settled,
+                "total_spent_usd": self.spent_usd,
+            }
+        )
+        if self.spent_usd >= self.max_budget_usd - 1e-9:
+            self.halted = True
+        return status, body, settled
+
+
+def _is_excluded_megacorp(name: str, domain: str, *, genre: str = "", rating_count: int = 0) -> bool:
+    if genre and genre not in VEIN_A_ALLOWED_GENRES:
+        return True
+    clean_dom = (domain or "").strip().lower().removeprefix("www.")
+    if clean_dom in _EXTRA_MEGACORP_DOMAINS or any(
+        clean_dom.endswith("." + d) for d in _EXTRA_MEGACORP_DOMAINS
+    ):
+        return True
+    if _EXTRA_MEGACORP_NAMES_RE.search(f"{name} {clean_dom}"):
+        return True
+    if is_megacorp_app(developer=name, app_name=name, domain=clean_dom, rating_count=0):
+        return True
+    if rating_count and rating_count > 200_000:
+        return True
+    return False
+
+
+def _http_get_json(url: str, *, timeout: int = 12) -> Any:
+    resp = requests.get(url, headers=_HTTP_HEADERS, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def discover_vein_a_apps(
+    *,
+    max_candidates: int = 12,
+    http_get_json_fn: Callable[[str], Any] = _http_get_json,
+) -> list[dict[str, Any]]:
+    """Vein A: Free US Top-Grossing iOS apps (Staia lookalikes), excluding games & megacorps."""
+    feed_data: Any = None
+    for rss_url in APPLE_RSS_URLS:
+        try:
+            feed_data = http_get_json_fn(rss_url)
+            if isinstance(feed_data, dict):
+                break
+        except Exception as exc:
+            logger.warning("Apple RSS fetch failed (%s): %s", rss_url, exc)
+    results = (((feed_data or {}).get("feed") or {}).get("results") or []) if isinstance(feed_data, dict) else []
+    app_ids: list[str] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        genres = [str(g.get("name") or "") for g in (item.get("genres") or []) if isinstance(g, dict)]
+        if any(g.lower() == "games" for g in genres):
+            continue
+        aid = str(item.get("id") or "").strip()
+        if aid.isdigit() and aid not in app_ids:
+            app_ids.append(aid)
+    if not app_ids:
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    seen_domains: set[str] = set()
+    for start in range(0, len(app_ids), 50):
+        batch = ",".join(app_ids[start : start + 50])
+        try:
+            lookup = http_get_json_fn(f"{APPLE_LOOKUP_URL}?id={batch}&country=us")
+        except Exception as exc:
+            logger.warning("iTunes lookup failed: %s", exc)
+            continue
+        for row in (lookup or {}).get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            genre = str(row.get("primaryGenreName") or "").strip()
+            if genre not in VEIN_A_ALLOWED_GENRES:
+                continue
+            name = str(row.get("trackName") or row.get("sellerName") or "").strip()
+            seller_name = str(row.get("sellerName") or name).strip()
+            seller_url = str(row.get("sellerUrl") or "").strip()
+            dom = domain_of(seller_url)
+            rating_count = int(row.get("userRatingCount") or 0)
+            if not dom or dom in seen_domains:
+                continue
+            if rating_count < 150 or rating_count > 200_000:
+                continue
+            if _is_excluded_megacorp(f"{name} {seller_name}", dom, genre=genre, rating_count=rating_count):
+                continue
+            seen_domains.add(dom)
+            candidates.append(
+                {
+                    "vein": "A_app_store",
+                    "company_name": name,
+                    "developer": seller_name,
+                    "domain": dom,
+                    "vertical": genre,
+                    "geo": "US",
+                    "source": "apple_top_grossing_rss",
+                    "app_id": str(row.get("trackId") or ""),
+                    "page_id": "",
+                    "seed_signal": f"US Top-Grossing {genre} ({rating_count} ratings)",
+                }
+            )
+            if len(candidates) >= max_candidates:
+                return candidates
+    return candidates
+
+
+def _extract_ad_rows(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    for container in (payload, payload.get("output"), payload.get("raw"), payload.get("data")):
+        if isinstance(container, dict):
+            for key in ("ads", "results", "data", "items"):
+                val = container.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _extract_url_from_ad(ad: Mapping[str, Any]) -> str:
+    for key in ("link_url", "landing_url", "url", "website", "destination_url", "page_url"):
+        raw = str(ad.get(key) or "").strip()
+        if raw.startswith(("http://", "https://")) and domain_of(raw):
+            return raw
+    snap = ad.get("snapshot")
+    if isinstance(snap, Mapping):
+        for key in ("link_url", "cta_url"):
+            raw = str(snap.get(key) or "").strip()
+            if raw.startswith(("http://", "https://")) and domain_of(raw):
+                return raw
+        for card in snap.get("cards") or []:
+            if isinstance(card, Mapping):
+                raw = str(card.get("link_url") or "").strip()
+                if raw.startswith(("http://", "https://")) and domain_of(raw):
+                    return raw
+    return ""
+
+
+def discover_vein_b_meta_ads(
+    spend_guard: SpendGuard,
+    *,
+    queries: Iterable[str] = VEIN_B_META_QUERIES,
+    max_candidates: int = 12,
+    exclude_domains: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Vein B: US D2C Pet / Wellness / Hardware / Exam Prep via `treg.meta-ads.library.search`."""
+    candidates: list[dict[str, Any]] = []
+    seen_domains: set[str] = set(exclude_domains or set())
+    for query in queries:
+        if len(candidates) >= max_candidates or spend_guard.halted:
+            break
+        status, body, _cost = spend_guard.call_with_cost(
+            "treg.meta-ads.library.search",
+            method="POST",
+            data={"q": query, "country": "US"},
+            timeout=45,
+        )
+        if status is None or status >= 400 or not body:
+            continue
+        for ad in _extract_ad_rows(body):
+            raw_url = _extract_url_from_ad(ad)
+            dom = domain_of(raw_url)
+            if not dom or dom in seen_domains:
+                continue
+            page_name = str(ad.get("page_name") or ad.get("advertiser_name") or ad.get("advertiser") or "").strip()
+            if not page_name:
+                snap = ad.get("snapshot")
+                if isinstance(snap, Mapping):
+                    page_name = str(snap.get("page_name") or "").strip()
+            company_name = page_name or dom.split(".")[0].replace("-", " ").title()
+            if _is_excluded_megacorp(company_name, dom):
+                continue
+            page_id = str(ad.get("page_id") or ad.get("advertiser_id") or "").strip()
+            seen_domains.add(dom)
+            candidates.append(
+                {
+                    "vein": "B_meta_ads",
+                    "company_name": company_name,
+                    "developer": "",
+                    "domain": dom,
+                    "vertical": query,
+                    "geo": "US",
+                    "source": "meta_ads_library",
+                    "app_id": "",
+                    "page_id": page_id,
+                    "seed_signal": f"Active Meta Ad match for '{query}'",
+                }
+            )
+            if len(candidates) >= max_candidates:
+                break
+    return candidates
+
+
+def _resolve_company_from_ats_url(
+    ats_url: str,
+    title: str,
+    *,
+    http_get_fn: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
+    parsed = urlparse(ats_url)
+    host = (parsed.hostname or "").lower()
+    if host not in _ATS_HOSTS:
+        return "", ""
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return "", ""
+    slug = parts[0].strip().lower()
+    if slug in {"jobs", "embed", "api", "v1"}:
+        return "", ""
+    company_name = slug.replace("-", " ").replace("_", " ").title()
+    if " - " in title:
+        tail = title.split(" - ")[-1].strip()
+        if 2 <= len(tail) <= 40 and "greenhouse" not in tail.lower() and "lever" not in tail.lower() and "ashby" not in tail.lower():
+            company_name = tail
+    if http_get_fn is None:
+        return company_name, ""
+    board_url = f"https://{host}/{slug}"
+    try:
+        html = http_get_fn(board_url)
+    except Exception:
+        return company_name, ""
+    for match in re.finditer(r'href=["\'](https?://[^"\'\s>]+)["\']', html or "", re.I):
+        dom = domain_of(match.group(1))
+        if dom and dom not in _ATS_HOSTS and not any(
+            bad in dom for bad in ("greenhouse.io", "lever.co", "ashbyhq.com", "schema.org", "w3.org", "sentry.io")
+        ):
+            return company_name, dom
+    return company_name, ""
+
+
+def discover_vein_c_ats_hirers(
+    spend_guard: SpendGuard,
+    *,
+    queries: Iterable[str] = VEIN_C_ATS_QUERIES,
+    max_candidates: int = 8,
+    exclude_domains: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Vein C: Public ATS UGC/Growth hirers via `serper.web.search`."""
+    candidates: list[dict[str, Any]] = []
+    seen_domains: set[str] = set(exclude_domains or set())
+
+    def _fetch_text(url: str) -> str:
+        resp = requests.get(url, headers=_HTTP_HEADERS, timeout=8)
+        if resp.status_code >= 400:
+            return ""
+        return resp.text[:250_000]
+
+    for query in queries:
+        if len(candidates) >= max_candidates or spend_guard.halted:
+            break
+        status, body, _cost = spend_guard.call_with_cost(
+            "serper.web.search",
+            method="POST",
+            data={"q": query, "gl": "us", "hl": "en"},
+            timeout=30,
+        )
+        if status is None or status >= 400 or not body:
+            continue
+        organic = body.get("organic") or ((body.get("output") or {}).get("organic") if isinstance(body.get("output"), dict) else []) or []
+        for item in organic:
+            if not isinstance(item, dict):
+                continue
+            link = str(item.get("link") or "").strip()
+            title = str(item.get("title") or "").strip()
+            company_name, dom = _resolve_company_from_ats_url(link, title, http_get_fn=_fetch_text)
+            if not dom or dom in seen_domains:
+                continue
+            if _is_excluded_megacorp(company_name, dom):
+                continue
+            seen_domains.add(dom)
+            candidates.append(
+                {
+                    "vein": "C_ats_hiring",
+                    "company_name": company_name,
+                    "developer": "",
+                    "domain": dom,
+                    "vertical": "ATS UGC/Growth Hiring",
+                    "geo": "US",
+                    "source": "public_ats_serper",
+                    "app_id": "",
+                    "page_id": "",
+                    "seed_signal": f"Hiring: {title[:90]}",
+                }
+            )
+            if len(candidates) >= max_candidates:
+                break
+    return candidates
+
+
+def _interleave_veins(vein_lists: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    max_len = max((len(lst) for lst in vein_lists), default=0)
+    seen: set[str] = set()
+    for idx in range(max_len):
+        for lst in vein_lists:
+            if idx < len(lst):
+                item = lst[idx]
+                dom = str(item.get("domain") or "").lower()
+                if dom and dom not in seen:
+                    seen.add(dom)
+                    merged.append(item)
+    return merged
+
+
+def _extract_dm_contacts(dm: Mapping[str, Any]) -> dict[str, Any]:
+    contacts = dm.get("contacts")
+    return dict(contacts) if isinstance(contacts, Mapping) else {}
+
+
+def _is_verified_non_generic_email(email: str, status: str) -> tuple[bool, bool]:
+    if not email or _SUPPORT_LOCALPART_RE.match(email):
+        return False, False
+    st = str(status or "").strip().lower()
+    if st in _VERIFIED_VALID_STATUSES:
+        return True, False
+    if st in _VERIFIED_BB_STATUSES:
+        return False, True
+    return False, False
+
+
+def _format_dm_cell(dm: Mapping[str, Any] | None) -> str:
+    if not dm:
+        return "—"
+    name = str(dm.get("name") or "").strip() or "Unknown"
+    role = str(dm.get("role") or dm.get("title") or "").strip() or "DM"
+    act = dm.get("activity") if isinstance(dm.get("activity"), Mapping) else {}
+    score = act.get("online_score", dm.get("online_score"))
+    tier = act.get("online_tier", dm.get("online_tier")) or "—"
+    contacts = _extract_dm_contacts(dm)
+    ch_parts: list[str] = []
+    email = str(contacts.get("email") or dm.get("work_email") or dm.get("email") or "").strip()
+    email_st = str(contacts.get("email_verif_status") or dm.get("email_verif_status") or "").strip()
+    if email:
+        ch_parts.append(f"Email({email_st or 'unverified'})")
+    if contacts.get("linkedin") or dm.get("founder_linkedin"):
+        ch_parts.append("LI")
+    if contacts.get("x") or dm.get("founder_x"):
+        ch_parts.append("X")
+    if contacts.get("tg") or dm.get("username"):
+        ch_parts.append("TG")
+    if contacts.get("ig"):
+        ch_parts.append("IG")
+    if contacts.get("phone_e164"):
+        ch_parts.append("Phone")
+    online_str = f"{tier}" + (f" ({score})" if score is not None else "")
+    return _md_cell(f"{name} — {role} | {online_str} | {', '.join(ch_parts) or 'no channels'}", limit=220)
+
+
+def _format_phone_verdict(dms: list[dict[str, Any]]) -> str:
+    verdicts: list[str] = []
+    for dm in dms:
+        contacts = _extract_dm_contacts(dm)
+        wa = contacts.get("whatsapp_verif")
+        if not isinstance(wa, Mapping):
+            continue
+        phone = str(wa.get("phone_e164") or contacts.get("phone_e164") or "").strip()
+        if not phone:
+            continue
+        carrier = str(wa.get("carrier_type") or "unknown").strip()
+        if wa.get("is_support_rejected"):
+            verdicts.append(f"REJECT(support:{phone})")
+        elif wa.get("is_mobile") is True:
+            wa_st = str(wa.get("wa_check_status") or "pending_wa_probe").strip()
+            verdicts.append(f"MOBILE({wa_st})")
+        else:
+            verdicts.append(f"REJECT({carrier})")
+    return _md_cell("; ".join(verdicts) if verdicts else "no phone found", limit=160)
+
+
+def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
+    funnel = payload.get("funnel") or {}
+    companies = payload.get("companies") or []
+    bal_before = payload.get("balance_before_usd")
+    bal_after = payload.get("balance_after_usd")
+    bal_before_s = f"${bal_before:.4f}" if isinstance(bal_before, (int, float)) else "n/a"
+    bal_after_s = f"${bal_after:.4f}" if isinstance(bal_after, (int, float)) else "n/a"
+    tracked_s = f"${_safe_float(payload.get('tracked_spend_usd')):.4f}"
+    delta_val = payload.get("balance_delta_usd")
+    delta_s = f"${delta_val:.4f}" if isinstance(delta_val, (int, float)) else "n/a"
+
+    lines = [
+        "# Canary-10 Leadgen Report (Read-Only, Zero Outreach)",
+        "",
+        f"- **Timestamp (UTC):** `{payload.get('generated_at')}`",
+        f"- **Mode:** `{'dry-run-discovery' if payload.get('dry_run_discovery') else 'live-canary'}` | **Hard Budget Cap:** `${_safe_float(payload.get('max_budget_usd')):.2f}` | **Budget Halted:** `{payload.get('budget_halted')}`",
+        f"- **treg balance before:** `{bal_before_s}` | **treg balance after:** `{bal_after_s}` | **Delta:** `{delta_s}` | **Tracked spend:** `{tracked_s}`",
+        "",
+        "## Воронка (Funnel)",
+        "",
+        f"- `candidates_raw`: **{funnel.get('candidates_raw', 0)}**",
+        f"- `fresh_passed`: **{funnel.get('fresh_passed', 0)}**",
+        f"- `qualified_companies`: **{funnel.get('qualified_companies', 0)}**",
+        f"- `total_dms`: **{funnel.get('total_dms', 0)}**",
+        f"- `verified_emails`: **{funnel.get('verified_emails', 0)}**",
+        f"- `catchall_bb_verified`: **{funnel.get('catchall_bb_verified', 0)}**",
+        f"- `active_online_dms`: **{funnel.get('active_online_dms', 0)}**",
+        f"- `hlr_mobile_phones`: **{funnel.get('hlr_mobile_phones', 0)}**",
+        f"- `rejected_non_mobile_phones`: **{funnel.get('rejected_non_mobile_phones', 0)}**",
+        "",
+        "## Отобранные компании",
+        "",
+        "| # | Ниша / Компания | Бюджет и Свежесть | Organic Gap | DM #1 (Имя / Роль / Онлайн / Каналы) | DM #2 (Имя / Роль / Онлайн / Каналы) | Verified Mobile / WA вердикт | Cost USD |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    if not companies:
+        lines.append("| — | Нет компаний в текущем прогоне | — | — | — | — | — | $0.0000 |")
+    for idx, comp in enumerate(companies, 1):
+        dms = comp.get("decision_makers") or []
+        dm1 = dms[0] if len(dms) >= 1 else None
+        dm2 = dms[1] if len(dms) >= 2 else None
+        niche_cell = _md_cell(f"{comp.get('company_name')} ({comp.get('domain')}) — {comp.get('vertical')} [{comp.get('vein')}]", 180)
+        fresh = comp.get("freshness") or {}
+        budget_cell = _md_cell(fresh.get("budget_proof") or "; ".join(fresh.get("freshness_reasons") or []), 200)
+        gap_raw = fresh.get("organic_gap")
+        if isinstance(gap_raw, Mapping):
+            gap_cell = _md_cell(gap_raw.get("note") or gap_raw.get("organic_gap_note") or json.dumps(gap_raw, ensure_ascii=False), 180)
+        else:
+            gap_cell = _md_cell(gap_raw, 180)
+        cost_cell = f"${_safe_float(comp.get('cost_usd')):.4f}"
+        lines.append(
+            f"| {idx} | {niche_cell} | {budget_cell} | {gap_cell} | "
+            f"{_format_dm_cell(dm1)} | {_format_dm_cell(dm2)} | {_format_phone_verdict(dms)} | {cost_cell} |"
+        )
+    lines += [
+        "",
+        f"- **TG Chat Hunter report:** `{payload.get('tg_report_md', '')}` (total ranked: **{payload.get('tg_candidates_count', 0)}**)",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _run_tg_chat_hunter(
+    spend_guard: SpendGuard,
+    out_dir: Path,
+    *,
+    dry_run_discovery: bool,
+) -> tuple[int, str, str]:
+    from leadgen import tg_catalog_discovery as tcd
+
+    out_json = out_dir / "top_tg_chats.json"
+    out_md = out_dir / "top_tg_chats.md"
+    invite_queue = out_dir / "discovered_invite_chats.jsonl"
+    discovered: list[dict[str, Any]] = []
+    if not dry_run_discovery and not spend_guard.halted and spend_guard.remaining_usd >= 0.002:
+        try:
+            discovered = tcd.discover_high_signal_tg_chats_via_social(
+                treg_fn=spend_guard.call_with_cost,
+                max_queries=8,
+                budget_cap_usd=min(0.05, spend_guard.remaining_usd),
+                out_invite_queue=invite_queue,
+            ) or []
+        except Exception as exc:
+            logger.warning("TG social chat hunter failed: %s", exc)
+
+    combined: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for item in discovered:
+        if not isinstance(item, Mapping):
+            continue
+        scored = tcd.score_tg_chat_candidate(dict(item))
+        key = str(scored.get("url") or scored.get("invite_code") or scored.get("handle") or "").strip().lower()
+        if key and key in seen_keys:
+            continue
+        if key:
+            seen_keys.add(key)
+        combined.append(scored)
+
+    for handle in list(tcd.CURATED_CHANNEL_POOL)[:40]:
+        key = str(handle or "").strip().lstrip("@").lower()
+        if not key or key in seen_keys or f"https://t.me/{key}" in seen_keys:
+            continue
+        seen_keys.add(key)
+        combined.append(
+            tcd.score_tg_chat_candidate(
+                {
+                    "handle": handle,
+                    "url": f"https://t.me/{handle}",
+                    "source_platform": "curated_pool",
+                }
+            )
+        )
+
+    tcd.export_ranked_tg_chats_report(combined, out_json, out_md)
+    return len(combined), str(out_json), str(out_md)
+
+
+def run_canary10(
+    *,
+    target: int = 10,
+    max_budget_usd: float = 0.85,
+    out_dir: Path = Path("data/canary10"),
+    dry_run_discovery: bool = False,
+) -> dict[str, Any]:
+    out_path = _validate_out_dir(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    spend_guard = SpendGuard(max_budget_usd=max(0.0, float(max_budget_usd)))
+
+    balance_before = None if dry_run_discovery else probe_treg_balance()
+    if balance_before is not None and balance_before < 0.05 and not dry_run_discovery:
+        logger.warning("treg balance critically low ($%.4f); halting paid calls", balance_before)
+        spend_guard.halted = True
+
+    vein_a: list[dict[str, Any]] = []
+    vein_b: list[dict[str, Any]] = []
+    vein_c: list[dict[str, Any]] = []
+    if not dry_run_discovery:
+        vein_a = discover_vein_a_apps(max_candidates=12)
+        seen_a = {c["domain"] for c in vein_a}
+        vein_b = discover_vein_b_meta_ads(spend_guard, max_candidates=12, exclude_domains=seen_a)
+        seen_ab = seen_a | {c["domain"] for c in vein_b}
+        vein_c = discover_vein_c_ats_hirers(spend_guard, max_candidates=8, exclude_domains=seen_ab)
+
+    candidates = _interleave_veins([vein_a, vein_b, vein_c])
+
+    funnel: dict[str, int] = {
+        "candidates_raw": len(candidates),
+        "fresh_passed": 0,
+        "qualified_companies": 0,
+        "total_dms": 0,
+        "verified_emails": 0,
+        "catchall_bb_verified": 0,
+        "active_online_dms": 0,
+        "hlr_mobile_phones": 0,
+        "rejected_non_mobile_phones": 0,
+    }
+    qualified: list[dict[str, Any]] = []
+
+    if candidates and not dry_run_discovery:
+        from leadgen.freshness_gate import check_company_freshness
+        from leadgen.multi_dm_waterfall import find_company_decision_makers
+        from leadgen.online_activity import check_dm_online_activity
+
+        fresh_pool: list[dict[str, Any]] = []
+        for cand in candidates:
+            spent_before = spend_guard.spent_usd
+            fresh = check_company_freshness(
+                cand["company_name"],
+                cand["domain"],
+                source=cand["source"],
+                app_id=cand.get("app_id", ""),
+                page_id=cand.get("page_id", ""),
+                treg_fn=spend_guard.call_with_cost,
+                check_meta_ads=not spend_guard.halted,
+                check_social_gap=True,
+                budget_cap_usd=min(0.02, spend_guard.remaining_usd),
+            )
+            fresh_cost = round(max(_safe_float(fresh.get("cost_usd")), spend_guard.spent_usd - spent_before), 6)
+            if fresh.get("passed"):
+                funnel["fresh_passed"] += 1
+                fresh_pool.append({**cand, "freshness": fresh, "freshness_cost_usd": fresh_cost})
+
+        for cand in fresh_pool:
+            if len(qualified) >= target or spend_guard.halted:
+                break
+            slots_left = max(1, target - len(qualified))
+            # Reserve ~$0.05 for the TG chat hunter at the end.
+            enrich_pool = max(0.0, spend_guard.remaining_usd - 0.05)
+            per_company_cap = min(0.12, enrich_pool / slots_left) if enrich_pool > 0 else 0.0
+            if per_company_cap <= 0.0:
+                spend_guard.halted = True
+                break
+            spent_before_dm = spend_guard.spent_usd
+            dms = find_company_decision_makers(
+                cand["company_name"],
+                cand["domain"],
+                min_dms=2,
+                max_dms=3,
+                include_phones=True,
+                verify_emails=True,
+                budget_cap_usd=per_company_cap,
+                treg_fn=spend_guard.call_with_cost,
+            ) or []
+            enriched_dms: list[dict[str, Any]] = []
+            for dm in dms:
+                dm_copy = dict(dm)
+                activity = check_dm_online_activity(
+                    dm_copy,
+                    treg_fn=spend_guard.call_with_cost,
+                    allow_paid=not spend_guard.halted and spend_guard.remaining_usd >= 0.002,
+                    budget_cap_usd=min(0.02, spend_guard.remaining_usd),
+                )
+                dm_copy["activity"] = activity
+                dm_copy["online_score"] = activity.get("online_score")
+                dm_copy["online_tier"] = activity.get("online_tier")
+                dm_copy["best_channel"] = activity.get("best_channel")
+                enriched_dms.append(dm_copy)
+
+                funnel["total_dms"] += 1
+                contacts = _extract_dm_contacts(dm_copy)
+                email = str(contacts.get("email") or dm_copy.get("work_email") or dm_copy.get("email") or "").strip()
+                email_st = str(contacts.get("email_verif_status") or dm_copy.get("email_verif_status") or "").strip()
+                is_valid, is_bb = _is_verified_non_generic_email(email, email_st)
+                if is_valid:
+                    funnel["verified_emails"] += 1
+                elif is_bb:
+                    funnel["catchall_bb_verified"] += 1
+
+                tier = str(activity.get("online_tier") or "").strip().upper()
+                score = _safe_float(activity.get("online_score"), 0.0)
+                if tier in _ACTIVE_TIERS or score >= 40:
+                    funnel["active_online_dms"] += 1
+
+                wa = contacts.get("whatsapp_verif")
+                if isinstance(wa, Mapping):
+                    phone = str(wa.get("phone_e164") or contacts.get("phone_e164") or "").strip()
+                    if phone:
+                        if wa.get("is_mobile") is True and not wa.get("is_support_rejected"):
+                            funnel["hlr_mobile_phones"] += 1
+                        else:
+                            funnel["rejected_non_mobile_phones"] += 1
+
+            comp_cost = round(
+                _safe_float(cand.get("freshness_cost_usd")) + max(0.0, spend_guard.spent_usd - spent_before_dm),
+                6,
+            )
+            if len(enriched_dms) >= 2:
+                funnel["qualified_companies"] += 1
+                qualified.append(
+                    {
+                        "vein": cand["vein"],
+                        "company_name": cand["company_name"],
+                        "domain": cand["domain"],
+                        "vertical": cand["vertical"],
+                        "geo": cand["geo"],
+                        "source": cand["source"],
+                        "seed_signal": cand["seed_signal"],
+                        "freshness": cand["freshness"],
+                        "decision_makers": enriched_dms,
+                        "cost_usd": comp_cost,
+                    }
+                )
+
+    tg_count, tg_json, tg_md = _run_tg_chat_hunter(
+        spend_guard, out_path, dry_run_discovery=dry_run_discovery
+    )
+    balance_after = None if dry_run_discovery else probe_treg_balance()
+    balance_delta = (
+        round(balance_before - balance_after, 6)
+        if balance_before is not None and balance_after is not None
+        else None
+    )
+
+    payload: dict[str, Any] = {
+        "generated_at": _utc_now(),
+        "dry_run_discovery": dry_run_discovery,
+        "target": target,
+        "max_budget_usd": max_budget_usd,
+        "budget_halted": spend_guard.halted,
+        "balance_before_usd": balance_before,
+        "balance_after_usd": balance_after,
+        "balance_delta_usd": balance_delta,
+        "tracked_spend_usd": spend_guard.spent_usd,
+        "treg_calls": spend_guard.calls,
+        "treg_blocked_calls": spend_guard.blocked_calls,
+        "funnel": funnel,
+        "companies": qualified,
+        "tg_candidates_count": tg_count,
+        "tg_report_json": tg_json,
+        "tg_report_md": tg_md,
+        "spend_ledger": spend_guard.ledger,
+    }
+    json_path = out_path / "canary10_companies.json"
+    md_path = out_path / "canary10_report.md"
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(_render_canary10_markdown(payload), encoding="utf-8")
+    return payload
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Read-only Canary-10 Company-First leadgen runner")
+    parser.add_argument("--target", type=int, default=10, help="Target qualified companies (default: 10)")
+    parser.add_argument(
+        "--max-budget-usd",
+        type=float,
+        default=0.85,
+        help="Hard running USD spend cap for treg calls (default: 0.85)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("data/canary10"),
+        help="Output directory for JSON and Markdown reports (default: data/canary10)",
+    )
+    parser.add_argument(
+        "--dry-run-discovery",
+        action="store_true",
+        help="Offline smoke mode: zero live treg calls and zero spending",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    args = parse_args(argv)
+    payload = run_canary10(
+        target=max(1, args.target),
+        max_budget_usd=max(0.0, args.max_budget_usd),
+        out_dir=args.out_dir,
+        dry_run_discovery=bool(args.dry_run_discovery),
+    )
+    print(
+        json.dumps(
+            {
+                "qualified_companies": payload["funnel"]["qualified_companies"],
+                "candidates_raw": payload["funnel"]["candidates_raw"],
+                "fresh_passed": payload["funnel"]["fresh_passed"],
+                "tracked_spend_usd": payload["tracked_spend_usd"],
+                "balance_before_usd": payload["balance_before_usd"],
+                "balance_after_usd": payload["balance_after_usd"],
+                "budget_halted": payload["budget_halted"],
+                "out_dir": str(args.out_dir),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
