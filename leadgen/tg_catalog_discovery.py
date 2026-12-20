@@ -11,8 +11,10 @@ Deep module owning:
   missing handles, gambling/adult/scam/Fragment spam
 - Atomic, deduplicated persistence into `discovered_ad_spy_channels.txt`,
   `discovered_graph_seeds.txt`, `discovered_comment_channels.txt`, and `tg_catalog_state.json`
-- Safe, isolated RO public group joining (`MAX_RO_JOINS_PER_DAY = 10` per RO session via UTC-day ledger
+- Safe, isolated RO public group joining (`MAX_RO_JOINS_PER_DAY = 5` per RO session via UTC-day ledger
   `ro_join_ledger.json`) with automatic captcha/approval deferral to `manual_join_queue.jsonl`
+- Social chat/invite hunter (`discover_high_signal_tg_chats_via_social`) over X, Reddit, and web search
+- Quality scorer (`score_tg_chat_candidate`) and Russian Markdown/JSON report exporter (`export_ranked_tg_chats_report`)
 """
 from __future__ import annotations
 
@@ -67,9 +69,37 @@ except ImportError:
     except ImportError:
         treg_client = None  # type: ignore[assignment]
 
+try:
+    from leadgen.tg_channel_graph import extract_invite_links_from_text
+except ImportError:
+    try:
+        from tg_channel_graph import extract_invite_links_from_text  # type: ignore[no-redef]
+    except ImportError:
+        _FALLBACK_INVITE_RE = re.compile(
+            r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:\+|joinchat/)([A-Za-z0-9_-]{8,64})(?=[/?#\"'<>\s).,;:!\]}]|$)",
+            re.IGNORECASE,
+        )
+
+        def extract_invite_links_from_text(text: str) -> list[str]:  # type: ignore[misc]
+            if not text:
+                return []
+            found: list[str] = []
+            seen_codes: set[str] = set()
+            for match in _FALLBACK_INVITE_RE.finditer(text):
+                raw = match.group(0)
+                code = match.group(1).strip()
+                if not code or len(code) < 8 or code in seen_codes:
+                    continue
+                seen_codes.add(code)
+                if re.search(r"/joinchat/", raw, re.IGNORECASE):
+                    found.append(f"https://t.me/joinchat/{code}")
+                else:
+                    found.append(f"https://t.me/+{code}")
+            return found
+
 logger = logging.getLogger(__name__)
 
-MAX_RO_JOINS_PER_DAY = 10
+MAX_RO_JOINS_PER_DAY = 5
 
 # 74 curated EN/global handles (live-verified first) across Consumer AI, SaaS founders,
 # Mobile UA/ASO, E-com/D2C, Prop Trading, and Telegram Stars/TMA news & founder chats.
@@ -350,6 +380,183 @@ _DEFERRED_ERROR_TEXT_RE = re.compile(
     r"(?:invite\s*request\s*sent|request\s+to\s+join|approval\s+required|"
     r"chat\s*write\s*forbidden|user\s*banned\s*in\s*channel|"
     r"you\s+have\s+successfully\s+requested\s+to\s+join)",
+    re.IGNORECASE,
+)
+
+# High-signal social TG chat/invite hunter constants
+DEFAULT_INVITE_QUEUE_FILENAME = "discovered_invite_chats.jsonl"
+_SOCIAL_ENDPOINT_EST_COST_USD: dict[str, float] = {
+    "anyapi.x.search.posts": 0.00075,
+    "anyapi.reddit.search": 0.0012,
+    "serper.web.search": 0.001,
+    "crawl4ai.web.search": 0.00089,
+}
+
+SOCIAL_CHAT_SEARCH_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "endpoint": "anyapi.x.search.posts",
+        "platform": "x",
+        "cluster": "consumer_apps_aso",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/+" OR "t.me/joinchat" OR "t.me/") (RevenueCat OR Superwall OR ASO OR "subscription app") (chat OR group OR community) -airdrop -memecoin -casino -onlyfans',
+            "limit": 20,
+            "queryType": "Latest",
+        },
+    },
+    {
+        "endpoint": "anyapi.reddit.search",
+        "platform": "reddit",
+        "cluster": "consumer_apps_aso",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/" OR "telegram group" OR "telegram chat") (ASO OR RevenueCat OR "subscription app" OR "consumer app") NOT airdrop NOT casino NOT memecoin',
+            "sort": "new",
+            "timeframe": "year",
+        },
+    },
+    {
+        "endpoint": "anyapi.x.search.posts",
+        "platform": "x",
+        "cluster": "ecom_us_export",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/+" OR "t.me/") ("TikTok Shop" OR "Amazon FBA" OR "Shopify" OR "DTC" OR "D2C") (founders OR sellers OR group OR chat) -casino -onlyfans -airdrop',
+            "limit": 20,
+            "queryType": "Latest",
+        },
+    },
+    {
+        "endpoint": "anyapi.reddit.search",
+        "platform": "reddit",
+        "cluster": "ecom_us_export",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/" OR "telegram group") ("TikTok Shop" OR "Amazon FBA" OR "Shopify" OR "DTC") founders NOT casino NOT airdrop',
+            "sort": "new",
+            "timeframe": "year",
+        },
+    },
+    {
+        "endpoint": "anyapi.x.search.posts",
+        "platform": "x",
+        "cluster": "prop_fintech_compliant",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/+" OR "t.me/") ("prop firm" OR "prop trading" OR "perp dex" OR "crypto wallet") (founders OR CMO OR growth OR group) -memecoin -airdrop -casino -pump',
+            "limit": 20,
+            "queryType": "Latest",
+        },
+    },
+    {
+        "endpoint": "anyapi.reddit.search",
+        "platform": "reddit",
+        "cluster": "prop_fintech_compliant",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/" OR "telegram group") ("prop firm" OR "prop trading" OR "perp dex") (founders OR community OR chat) NOT airdrop NOT memecoin NOT casino',
+            "sort": "new",
+            "timeframe": "year",
+        },
+    },
+    {
+        "endpoint": "anyapi.x.search.posts",
+        "platform": "x",
+        "cluster": "consumer_apps_aso",
+        "method": "POST",
+        "data": {
+            "query": '("t.me/" OR "t.me/+") ("AI app" OR "mobile app" OR "TikTok UGC" OR "consumer app") (founders OR group OR chat) -airdrop -casino -nsfw',
+            "limit": 20,
+            "queryType": "Latest",
+        },
+    },
+    {
+        "endpoint": "serper.web.search",
+        "platform": "web",
+        "cluster": "consumer_apps_aso",
+        "method": "POST",
+        "data": {
+            "q": '"t.me/+" ("RevenueCat" OR "ASO" OR "TikTok Shop" OR "prop firm") (founders OR community OR chat) -airdrop -casino -memecoin -onlyfans',
+            "gl": "us",
+            "hl": "en",
+            "num": 10,
+        },
+    },
+)
+
+_CHAT_RED_FLAG_RE = re.compile(
+    r"(?:"
+    r"\bofm\b|onlyfans|only\s*fans|porn|porno|порно|xxx|nsfw|escort|эскорт|18\+|hentai|"
+    r"сливы?\s+(?:девушек|18\+|онлифанс)|"
+    r"casino|казино|slots|слоты|gambl\w*|гембл\w*|betting|sportsbook|ставки\s+на\s+спорт|"
+    r"1win|1xbet|mostbet|pin-?up|freespin\w*|фриспин\w*|roulette|рулетк\w*|"
+    r"memecoin\w*|meme[\s\-]*coin\w*|мемкоин\w*|shitcoin\w*|шиткойн\w*|"
+    r"pump\s*(?:&|and|/)?\s*dump|памп\s*и?\s*дамп|"
+    r"airdrop\w*|аирдроп\w*|giveaway\w*|розыгрыш\w*|гивэве\w*|"
+    r"tap[\s\-]*(?:to|2)[\s\-]*earn|hamster[\s\-]*kombat|wallet\s+drainer|drainer|carding|обнал|scam|"
+    r"(?:crypto|free|vip)\s+signals?|сигналы?\s+крипт|раскрутка\s+счет|бинарные\s+опцион|"
+    r"job[\s\-]*board|jobs?\s+(?:channel|group|chat|uae|dubai|remote)|vacanc(?:y|ies)|"
+    r"hiring\s+only|ваканси(?:и|я|й)|работа\s+(?:в|удален|онлайн)|подработк\w*|resume\s+channel|"
+    r"uaejobs|jobs_uae|emaratijob"
+    r")",
+    re.IGNORECASE,
+)
+
+_CORE_FOUNDER_KEYWORDS: tuple[str, ...] = (
+    "founder",
+    "founders",
+    "фаундер",
+    "основател",
+    "indie",
+    "saas",
+    "b2c",
+    "consumer",
+    "mobile app",
+    "subscription",
+    "paywall",
+    "growth",
+    "ugc",
+    "tiktok",
+    "creator",
+    "cmo",
+    "startup",
+    "bootstrapped",
+    "builder",
+    "mrr",
+    "arr",
+    "product",
+)
+
+_CLUSTER_HIGH_VALUE_KEYWORDS: tuple[str, ...] = (
+    "aso",
+    "revenuecat",
+    "superwall",
+    "adapty",
+    "app store",
+    "play store",
+    "tiktok shop",
+    "amazon fba",
+    "shopify",
+    "d2c",
+    "dtc",
+    "ecom",
+    "ecommerce",
+    "wellness",
+    "export",
+    "prop firm",
+    "prop trading",
+    "funded trader",
+    "perp dex",
+    "crypto wallet",
+    "self-custody",
+    "defi wallet",
+    "fintech",
+)
+
+_EN_EXPORT_SIGNAL_RE = re.compile(
+    r"(?:\b(?:us|usa|u\.s\.|english|global|export|dubai|uae|eu|uk|revenuecat|superwall|"
+    r"tiktok\s+shop|amazon\s+fba|shopify|dtc|d2c|prop\s+firm|prop\s+trading|perp\s+dex|"
+    r"founders?|community|growth|app|subscription|saas)\b)",
     re.IGNORECASE,
 )
 
@@ -1830,6 +2037,631 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
+
+
+def _extract_invite_code(url: str) -> str:
+    raw = str(url or "").strip()
+    m = re.search(
+        r"(?:t\.me|telegram\.me|telegram\.dog)/(?:\+|joinchat/)([A-Za-z0-9_-]{8,64})(?=[/?#\"'<>\s).,;:!\]}]|$)",
+        raw,
+        re.IGNORECASE,
+    )
+    return m.group(1) if m else ""
+
+
+def _parse_int_safe(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    digits = re.sub(r"[^\d]", "", str(val))
+    return int(digits) if digits else 0
+
+
+def _extract_payload_cost_usd(payload: Any, fallback_cost: float) -> float:
+    if isinstance(payload, Mapping):
+        for k in ("costUsd", "cost_usd"):
+            if payload.get(k) is not None:
+                try:
+                    c = float(payload[k])
+                    if c >= 0:
+                        return c
+                except (TypeError, ValueError):
+                    pass
+        meta = payload.get("_treg")
+        if isinstance(meta, Mapping) and meta.get("charged_micro") is not None:
+            try:
+                micro = int(meta["charged_micro"])
+                if micro >= 0:
+                    return round(micro / 1_000_000.0, 6)
+            except (TypeError, ValueError):
+                pass
+    return max(0.0, float(fallback_cost or 0.0))
+
+
+def _extract_social_records(payload: Any, platform: str) -> list[dict[str, str]]:
+    """Normalize X/Reddit/Serper/crawl4ai responses into [{text, source_url}]."""
+    if not isinstance(payload, Mapping):
+        text_fallback = "\n".join(_walk_payload_strings(payload))
+        return [{"text": text_fallback, "source_url": ""}] if text_fallback.strip() else []
+
+    # Unwrap treg envelopes: {output: {data: {...}}} or {result: {...}} or {data: {...}}
+    node: Mapping[str, Any] = payload
+    for key in ("result", "output"):
+        sub = node.get(key)
+        if isinstance(sub, Mapping):
+            node = sub
+    data_sub = node.get("data")
+    if isinstance(data_sub, Mapping):
+        inner = data_sub
+    else:
+        inner = node
+
+    records: list[dict[str, str]] = []
+    if platform == "x":
+        items = inner.get("items") or inner.get("tweets") or inner.get("results") or []
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, Mapping):
+                    continue
+                txt = str(it.get("text") or it.get("full_text") or it.get("snippet") or "").strip()
+                url = str(it.get("url") or "").strip()
+                if not url and it.get("authorUsername") and it.get("id"):
+                    url = f"https://x.com/{it['authorUsername']}/status/{it['id']}"
+                if txt:
+                    records.append({"text": txt, "source_url": url})
+    elif platform == "reddit":
+        posts = inner.get("posts") or inner.get("items") or inner.get("results") or []
+        if isinstance(posts, list):
+            for it in posts:
+                if not isinstance(it, Mapping):
+                    continue
+                title = str(it.get("title") or "").strip()
+                selftext = str(it.get("selftext") or it.get("body") or it.get("snippet") or "").strip()
+                ext_url = str(it.get("url") or "").strip()
+                permalink = str(it.get("permalink") or "").strip()
+                source_url = (
+                    f"https://www.reddit.com{permalink}"
+                    if permalink.startswith("/")
+                    else (permalink or ext_url)
+                )
+                txt = "\n".join(p for p in (title, selftext, ext_url) if p)
+                if txt:
+                    records.append({"text": txt, "source_url": source_url})
+    else:
+        organic = inner.get("organic") or inner.get("results") or inner.get("items") or []
+        if isinstance(organic, list):
+            for it in organic:
+                if not isinstance(it, Mapping):
+                    continue
+                title = str(it.get("title") or "").strip()
+                snippet = str(it.get("snippet") or it.get("description") or "").strip()
+                link = str(it.get("link") or it.get("url") or "").strip()
+                txt = "\n".join(p for p in (title, snippet, link) if p)
+                if txt:
+                    records.append({"text": txt, "source_url": link})
+
+    if not records:
+        text_fallback = "\n".join(_walk_payload_strings(payload))
+        if text_fallback.strip():
+            records.append({"text": text_fallback, "source_url": ""})
+    return records
+
+
+def _extract_tme_public_links_only(text: str) -> list[str]:
+    """Extract only explicit t.me/telegram.me/tgstat public handles (never bare X/Reddit @mentions)."""
+    if not text:
+        return []
+    found: list[str] = []
+    seen_low: set[str] = set()
+    for rx in (_TME_URL_RE, _TGSTAT_URL_RE):
+        for match in rx.finditer(text):
+            clean = _normalize_tg_handle(match.group(1))
+            if not clean or _is_bot_handle(clean):
+                continue
+            low = clean.lower()
+            if low in seen_low or _JUNK_HANDLE_RE.search(low):
+                continue
+            seen_low.add(low)
+            found.append(clean)
+    return found
+
+
+def score_tg_chat_candidate(chat: Mapping[str, Any]) -> dict[str, Any]:
+    """Score a Telegram chat/channel/invite candidate (0..100) and assign join_recommendation.
+
+    Recommendations:
+    - ``AUTO_JOIN_RO``: clean public group/chat scoring >= 55 within healthy size limits
+    - ``MANUAL_INVITE_REVIEW``: clean private invite link (``t.me/+...`` / ``joinchat/``),
+      or borderline public candidate (35..54)
+    - ``SKIP``: any red flag (OFM/casino/memecoin/airdrop/job-board/spam/bot), dead (<50),
+      giant swamp (>100k), or low-relevance public candidate
+    """
+    out = dict(chat or {})
+    raw_url = str(out.get("url") or "").strip()
+    raw_handle = str(out.get("handle") or "").strip()
+    invite_code = str(out.get("invite_code") or "").strip() or _extract_invite_code(raw_url) or _extract_invite_code(raw_handle)
+    is_invite = bool(out.get("is_invite") or invite_code)
+    clean_handle = "" if is_invite else _normalize_tg_handle(raw_handle or raw_url)
+
+    title = str(out.get("title") or "").strip()
+    bio = str(out.get("bio") or out.get("description") or "").strip()
+    snippet = str(out.get("snippet") or "").strip()
+    kind = str(out.get("kind") or "").strip().lower()
+    lang = str(out.get("lang") or "").strip().lower()
+    subscribers = _parse_int_safe(
+        out.get("subscribers")
+        if out.get("subscribers") is not None
+        else (out.get("members") if out.get("members") is not None else out.get("participants_count"))
+    )
+    has_comments = bool(
+        out.get("has_comments")
+        or out.get("comments_enabled")
+        or out.get("discussion_enabled")
+        or out.get("linked_chat_id")
+    )
+
+    if is_invite and not raw_url and invite_code:
+        raw_url = f"https://t.me/+{invite_code}"
+    elif clean_handle and not raw_url:
+        raw_url = f"https://t.me/{clean_handle}"
+
+    combined = " ".join(p for p in (clean_handle, title, bio, snippet, raw_url) if p).strip()
+    low_combined = combined.lower()
+    kw_haystack = low_combined.replace("_", " ").replace("-", " ")
+    reasons: list[str] = []
+
+    if clean_handle and (_is_bot_handle(clean_handle) or _JUNK_HANDLE_RE.search(clean_handle.lower())):
+        out.update(
+            {
+                "handle": clean_handle,
+                "url": raw_url,
+                "invite_code": invite_code,
+                "is_invite": is_invite,
+                "subscribers": subscribers,
+                "chat_quality_score": 0,
+                "join_recommendation": "SKIP",
+                "score_reasons": ["red_flag:junk_or_bot_handle"],
+            }
+        )
+        return out
+
+    rf_match = _CHAT_RED_FLAG_RE.search(combined) or _CHAT_RED_FLAG_RE.search(kw_haystack) or _JUNK_TEXT_RE.search(combined)
+    if rf_match:
+        out.update(
+            {
+                "handle": clean_handle,
+                "url": raw_url,
+                "invite_code": invite_code,
+                "is_invite": is_invite,
+                "subscribers": subscribers,
+                "chat_quality_score": 0,
+                "join_recommendation": "SKIP",
+                "score_reasons": [f"red_flag:{rf_match.group(0).strip().lower()}"],
+            }
+        )
+        return out
+
+    score = 0
+
+    core_hits = [kw for kw in _CORE_FOUNDER_KEYWORDS if kw in kw_haystack]
+    core_pts = min(24, len(core_hits) * 6)
+    if core_pts:
+        score += core_pts
+        reasons.append(f"core:{core_pts}({','.join(core_hits[:4])})")
+
+    cluster_hits = [kw for kw in _CLUSTER_HIGH_VALUE_KEYWORDS if kw in kw_haystack]
+    cluster_pts = min(21, len(cluster_hits) * 7)
+    if cluster_pts:
+        score += cluster_pts
+        reasons.append(f"cluster:{cluster_pts}({','.join(cluster_hits[:3])})")
+
+    is_chat_like = kind in {"group", "supergroup", "chat"} or _is_chat_channel(clean_handle, title, f"{bio} {snippet}")
+    if is_chat_like:
+        score += 5
+        reasons.append("chat_signal:+5")
+
+    size_hard_skip = False
+    if subscribers > 0:
+        if 150 <= subscribers <= 25_000:
+            score += 25
+            reasons.append(f"size_sweet_spot:+25({subscribers})")
+        elif 50 <= subscribers < 150:
+            score += 12
+            reasons.append(f"size_small:+12({subscribers})")
+        elif 25_001 <= subscribers <= 100_000:
+            score += 10
+            reasons.append(f"size_large:+10({subscribers})")
+        elif subscribers < 50:
+            score -= 15
+            size_hard_skip = True
+            reasons.append(f"size_dead:-15({subscribers})")
+        else:
+            score -= 20
+            size_hard_skip = True
+            reasons.append(f"size_giant_swamp:-20({subscribers})")
+    else:
+        score += 5
+        reasons.append("size_unknown:+5")
+
+    if has_comments or is_chat_like:
+        score += 15
+        reasons.append("discussion_or_comments:+15")
+
+    if lang.startswith("en") or _EN_EXPORT_SIGNAL_RE.search(kw_haystack):
+        score += 10
+        reasons.append("en_us_export:+10")
+
+    score = max(0, min(100, int(score)))
+
+    if is_invite:
+        recommendation = "MANUAL_INVITE_REVIEW"
+        reasons.append("invite_requires_manual_review")
+    elif size_hard_skip:
+        recommendation = "SKIP"
+        reasons.append("public_size_out_of_bounds")
+    elif score >= 55:
+        recommendation = "AUTO_JOIN_RO"
+    elif score >= 35:
+        recommendation = "MANUAL_INVITE_REVIEW"
+    else:
+        recommendation = "SKIP"
+
+    out.update(
+        {
+            "handle": clean_handle,
+            "url": raw_url,
+            "invite_code": invite_code,
+            "is_invite": is_invite,
+            "subscribers": subscribers,
+            "has_comments": has_comments,
+            "chat_quality_score": score,
+            "join_recommendation": recommendation,
+            "score_reasons": reasons,
+        }
+    )
+    return out
+
+
+def _persist_invite_queue_jsonl(queue_path: Path, new_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    with _STATE_LOCK:
+        existing_rows: list[dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        if queue_path.is_file():
+            try:
+                for line in queue_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    code = str(obj.get("invite_code") or _extract_invite_code(str(obj.get("url") or ""))).strip()
+                    if not code or code in seen_codes:
+                        continue
+                    seen_codes.add(code)
+                    existing_rows.append(obj)
+            except OSError:
+                pass
+
+        for item in new_rows:
+            code = str(item.get("invite_code") or _extract_invite_code(str(item.get("url") or ""))).strip()
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            existing_rows.append(
+                {
+                    "url": str(item.get("url") or f"https://t.me/+{code}"),
+                    "invite_code": code,
+                    "source_platform": str(item.get("source_platform") or ""),
+                    "source_url": str(item.get("source_url") or ""),
+                    "snippet": str(item.get("snippet") or "")[:400],
+                    "cluster": str(item.get("cluster") or ""),
+                    "discovered_at": str(item.get("discovered_at") or _utc_now_iso()),
+                    "chat_quality_score": int(item.get("chat_quality_score") or 0),
+                    "join_recommendation": str(item.get("join_recommendation") or "MANUAL_INVITE_REVIEW"),
+                }
+            )
+
+        if existing_rows:
+            content = "\n".join(json.dumps(r, ensure_ascii=False) for r in existing_rows) + "\n"
+            _atomic_write_text(queue_path, content)
+        return existing_rows
+
+
+def discover_high_signal_tg_chats_via_social(
+    *,
+    treg_fn: Callable[..., Any] | None = None,
+    max_queries: int = 8,
+    budget_cap_usd: float = 0.05,
+    out_invite_queue: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Mine X, Reddit, and web search for public & invite Telegram founder/growth chats.
+
+    Enforces `max_queries`, `budget_cap_usd`, and `BUDGET_PAID_ALLOWED`.
+    Clean private invite links (`t.me/+...` / `t.me/joinchat/...`) are persisted to
+    `discovered_invite_chats.jsonl` (or `out_invite_queue`) for manual review.
+    """
+    eff_max_queries = max(0, int(max_queries))
+    eff_budget_cap = max(0.0, float(budget_cap_usd))
+    if eff_max_queries == 0 or eff_budget_cap <= 0.0:
+        return []
+    if not _is_paid_search_allowed(True):
+        return []
+    if treg_fn is None and (treg_client is None or not treg_client.check_treg_ready()):
+        return []
+
+    invite_queue_path = (
+        Path(out_invite_queue)
+        if out_invite_queue is not None and str(out_invite_queue).strip()
+        else (_resolve_state_dir(None) / DEFAULT_INVITE_QUEUE_FILENAME)
+    )
+
+    spent_usd = 0.0
+    queries_run = 0
+    discovered: list[dict[str, Any]] = []
+    invite_rows_to_save: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    now_iso = _utc_now_iso()
+
+    for spec in SOCIAL_CHAT_SEARCH_SPECS:
+        if queries_run >= eff_max_queries:
+            break
+        endpoint = str(spec["endpoint"])
+        platform = str(spec["platform"])
+        cluster = str(spec["cluster"])
+        method = str(spec.get("method") or "POST")
+        data = dict(spec.get("data") or {})
+        est_cost = _SOCIAL_ENDPOINT_EST_COST_USD.get(endpoint, 0.001)
+
+        if spent_usd + est_cost > eff_budget_cap + 1e-12:
+            break
+
+        queries_run += 1
+        payload: Any = None
+        call_cost = est_cost
+        try:
+            if treg_fn is not None:
+                payload = _call_with_supported_kwargs(
+                    treg_fn,
+                    endpoint,
+                    method=method,
+                    data=data,
+                    timeout=20,
+                )
+                call_cost = _extract_payload_cost_usd(payload, est_cost)
+            else:
+                status, body, settled_cost = treg_client.call_with_cost(
+                    endpoint,
+                    method=method,
+                    data=data,
+                    timeout=20,
+                )
+                call_cost = settled_cost if settled_cost > 0 else est_cost
+                payload = body if (status is not None and status < 400) else None
+        except Exception as exc:
+            logger.debug("Social TG chat search failed (%s): %s", endpoint, exc)
+            spent_usd += est_cost
+            continue
+
+        spent_usd += call_cost
+        if not payload:
+            continue
+
+        records = _extract_social_records(payload, platform)
+        for rec in records:
+            text = rec.get("text") or ""
+            source_url = rec.get("source_url") or ""
+            snippet = " ".join(text.split())[:320]
+
+            for invite_url in extract_invite_links_from_text(text):
+                code = _extract_invite_code(invite_url)
+                if not code:
+                    continue
+                dedup_key = f"invite:{code}"
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                scored = score_tg_chat_candidate(
+                    {
+                        "url": invite_url,
+                        "invite_code": code,
+                        "is_invite": True,
+                        "source_platform": platform,
+                        "source_url": source_url,
+                        "snippet": snippet,
+                        "cluster": cluster,
+                        "discovered_at": now_iso,
+                    }
+                )
+                discovered.append(scored)
+                if scored["join_recommendation"] != "SKIP":
+                    invite_rows_to_save.append(scored)
+
+            for handle in _extract_tme_public_links_only(text):
+                dedup_key = f"handle:{handle.lower()}"
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                scored = score_tg_chat_candidate(
+                    {
+                        "handle": handle,
+                        "url": f"https://t.me/{handle}",
+                        "is_invite": False,
+                        "source_platform": platform,
+                        "source_url": source_url,
+                        "snippet": snippet,
+                        "cluster": cluster,
+                        "discovered_at": now_iso,
+                    }
+                )
+                discovered.append(scored)
+
+    if invite_rows_to_save:
+        _persist_invite_queue_jsonl(invite_queue_path, invite_rows_to_save)
+
+    discovered.sort(key=lambda r: (int(r.get("chat_quality_score") or 0), int(r.get("subscribers") or 0)), reverse=True)
+    return discovered
+
+
+def _md_cell(val: Any, max_len: int = 120) -> str:
+    txt = " ".join(str(val or "").replace("|", "/").split())
+    if len(txt) > max_len:
+        return txt[: max_len - 1].rstrip() + "…"
+    return txt
+
+
+def export_ranked_tg_chats_report(
+    candidates: Sequence[Mapping[str, Any]],
+    out_json_path: str | Path,
+    out_md_path: str | Path,
+) -> dict[str, Any]:
+    """Export scored Telegram chat candidates to structured JSON and 3-table Russian Markdown."""
+    json_path = Path(out_json_path)
+    md_path = Path(out_md_path)
+
+    best_by_key: dict[str, dict[str, Any]] = {}
+    for raw in candidates or ():
+        if not isinstance(raw, Mapping):
+            continue
+        scored = score_tg_chat_candidate(raw)
+        if scored.get("is_invite") and scored.get("invite_code"):
+            key = f"invite:{scored['invite_code']}"
+        elif scored.get("handle"):
+            key = f"handle:{str(scored['handle']).lower()}"
+        elif scored.get("url"):
+            key = f"url:{str(scored['url']).lower()}"
+        else:
+            continue
+        prev = best_by_key.get(key)
+        if prev is None or int(scored.get("chat_quality_score") or 0) > int(prev.get("chat_quality_score") or 0):
+            best_by_key[key] = scored
+
+    open_ro_chats: list[dict[str, Any]] = []
+    comment_channels: list[dict[str, Any]] = []
+    private_invites: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for row in best_by_key.values():
+        rec = str(row.get("join_recommendation") or "SKIP")
+        if rec == "SKIP":
+            skipped.append(row)
+            continue
+        if row.get("is_invite"):
+            private_invites.append(row)
+            continue
+        kind = str(row.get("kind") or "").strip().lower()
+        category = str(row.get("category") or row.get("source") or "").strip().lower()
+        is_explicit_group = kind in {"group", "supergroup", "chat"}
+        is_comment_channel = (
+            category == "comment_channel"
+            or kind == "channel"
+            or (bool(row.get("linked_chat_id")) and not is_explicit_group)
+            or (bool(row.get("has_comments") or row.get("comments_enabled")) and not is_explicit_group and not _is_chat_channel(str(row.get("handle") or ""), str(row.get("title") or ""), str(row.get("bio") or "")))
+        )
+        if is_comment_channel:
+            comment_channels.append(row)
+        elif rec == "AUTO_JOIN_RO":
+            open_ro_chats.append(row)
+        else:
+            comment_channels.append(row)
+
+    sort_key = lambda r: (int(r.get("chat_quality_score") or 0), int(r.get("subscribers") or 0))
+    open_ro_chats.sort(key=sort_key, reverse=True)
+    comment_channels.sort(key=sort_key, reverse=True)
+    private_invites.sort(key=sort_key, reverse=True)
+    skipped.sort(key=sort_key, reverse=True)
+
+    generated_at = _utc_now_iso()
+    report: dict[str, Any] = {
+        "generated_at": generated_at,
+        "max_ro_joins_per_day": MAX_RO_JOINS_PER_DAY,
+        "counts": {
+            "total_unique": len(best_by_key),
+            "open_ro_chats": len(open_ro_chats),
+            "comment_channels": len(comment_channels),
+            "private_invites": len(private_invites),
+            "skipped": len(skipped),
+        },
+        "open_ro_chats": open_ro_chats,
+        "comment_channels": comment_channels,
+        "private_invites": private_invites,
+        "skipped": skipped,
+        "json_path": str(json_path),
+        "md_path": str(md_path),
+    }
+
+    md_lines = [
+        "# Рейтинг Telegram-чатов и закрытых инвайтов (SoftUGC)",
+        "",
+        f"- Обновлено: `{generated_at}`",
+        f"- Лимит безопасного входа для изолированной RO-сессии: **`MAX_RO_JOINS_PER_DAY = {MAX_RO_JOINS_PER_DAY}`**",
+        f"- Уникальных кандидатов: **{len(best_by_key)}** (открытые RO: **{len(open_ro_chats)}**, каналы с комментариями: **{len(comment_channels)}**, приватные инвайты: **{len(private_invites)}**, отброшено: **{len(skipped)}**)",
+        "",
+        "## 1. Открытые чаты для изолированного RO-скрапера (AUTO_JOIN_RO)",
+        "",
+        "| Чат | Скоринг | Подписчики | Кластер | Источник | Описание / контекст |",
+        "| --- | ---: | ---: | --- | --- | --- |",
+    ]
+    if open_ro_chats:
+        for r in open_ro_chats:
+            label = f"[{_md_cell(r.get('handle') or r.get('url'), 40)}]({r.get('url')})"
+            md_lines.append(
+                f"| {label} | {int(r.get('chat_quality_score') or 0)} | {int(r.get('subscribers') or 0)} | "
+                f"{_md_cell(r.get('cluster') or '-', 30)} | {_md_cell(r.get('source_platform') or r.get('source') or '-', 20)} | "
+                f"{_md_cell(r.get('title') or r.get('bio') or r.get('snippet') or '-', 90)} |"
+            )
+    else:
+        md_lines.append("| _нет кандидатов_ | - | - | - | - | - |")
+
+    md_lines.extend(
+        [
+            "",
+            "## 2. Каналы с комментариями / discussion (сиды графа)",
+            "",
+            "| Канал | Скоринг | Подписчики | Рекомендация | Кластер | Описание / контекст |",
+            "| --- | ---: | ---: | --- | --- | --- |",
+        ]
+    )
+    if comment_channels:
+        for r in comment_channels:
+            label = f"[{_md_cell(r.get('handle') or r.get('url'), 40)}]({r.get('url')})"
+            md_lines.append(
+                f"| {label} | {int(r.get('chat_quality_score') or 0)} | {int(r.get('subscribers') or 0)} | "
+                f"{_md_cell(r.get('join_recommendation') or '-', 24)} | {_md_cell(r.get('cluster') or '-', 30)} | "
+                f"{_md_cell(r.get('title') or r.get('bio') or r.get('snippet') or '-', 90)} |"
+            )
+    else:
+        md_lines.append("| _нет кандидатов_ | - | - | - | - | - |")
+
+    md_lines.extend(
+        [
+            "",
+            "## 3. Полузакрытые и приватные инвайт-ссылки (MANUAL_INVITE_REVIEW)",
+            "",
+            "| Инвайт | Скоринг | Кластер | Источник | Ссылка на пост | Фрагмент |",
+            "| --- | ---: | --- | --- | --- | --- |",
+        ]
+    )
+    if private_invites:
+        for r in private_invites:
+            code = _md_cell(r.get("invite_code") or "invite", 28)
+            label = f"[{code}]({r.get('url')})"
+            src_url = str(r.get("source_url") or "").strip()
+            src_link = f"[пост]({src_url})" if src_url else "-"
+            md_lines.append(
+                f"| {label} | {int(r.get('chat_quality_score') or 0)} | {_md_cell(r.get('cluster') or '-', 30)} | "
+                f"{_md_cell(r.get('source_platform') or '-', 16)} | {src_link} | {_md_cell(r.get('snippet') or '-', 90)} |"
+            )
+    else:
+        md_lines.append("| _нет кандидатов_ | - | - | - | - | - |")
+
+    _atomic_write_json(json_path, report)
+    _atomic_write_text(md_path, "\n".join(md_lines) + "\n")
+    return report
 
 
 if __name__ == "__main__":
