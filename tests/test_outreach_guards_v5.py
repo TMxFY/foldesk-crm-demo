@@ -30,6 +30,7 @@ from leadgen import crm_mcp_push, followup_agent, tg_curate, tg_enrich_leads
 from leadgen.outreach_copy import (
     REVSHARE_OFFER_TEXT,
     SOFTUGC_PITCH_TEXT,
+    START_OFFER_TEXT,
     VLAD_STEP2_TEMPLATE,
     VLAD_STEP3_TEXT,
 )
@@ -478,7 +479,8 @@ def test_v5_guard3_auto_upgrades_creatoros_and_ceiling_on_the_fly_and_scrubs_fol
         assert "if your user growth has hit a ceiling" not in txt.lower()
         assert "plug-and-play growth arm" not in txt.lower()
         assert "SoftUGC" in txt
-        assert txt.endswith(REVSHARE_OFFER_TEXT)
+        assert txt.endswith(START_OFFER_TEXT)
+        assert REVSHARE_OFFER_TEXT not in txt
 
     gw_vac = RecordingGateway()
     res_vac = asyncio.run(run_campaign_batch(conn, vac_camp["id"], gateway=gw_vac, max_send=5))
@@ -719,7 +721,8 @@ def test_v5_guard4_migration_freezes_old_in_progress_consolidates_vse2_and_prese
     assert moved["status"] == "pending"
     assert moved["current_step"] == 0
     assert "SoftUGC" in moved["step1_text"]
-    assert moved["step1_text"].endswith(REVSHARE_OFFER_TEXT)
+    assert moved["step1_text"].endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in moved["step1_text"]
 
     # Duplicate @Existing_Clean was deleted from camp_auto
     dup_count = conn.execute(

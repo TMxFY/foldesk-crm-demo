@@ -101,8 +101,9 @@ def test_build_lead_payload_micro_ping_vs_full_mode():
     # Default mode (direct): Vlad's canonical 3-step sequence
     payload_full = build_lead_payload_from_sheet_row(sheet_row)
     assert "183.5M" in payload_full["step1_text"]
-    assert "We work on revshare or CPA and you only cover the production costs." in payload_full["step1_text"]
-    assert "Want to see 3 example reels for your brand, to check how it could work for you?" in payload_full["step1_text"]
+    assert "$2,000 2-month Start" in payload_full["step1_text"]
+    assert "only cover the production costs" not in payload_full["step1_text"].lower()
+    assert "example reels and live dashboard numbers" in payload_full["step1_text"]
     assert "500K-2M reach to your targeted audience (which equals highly qualified users)" in payload_full["step2_text"]
     assert payload_full["step3_text"] == "You’re doing me dirty mate... :((("
 

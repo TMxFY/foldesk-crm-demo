@@ -190,9 +190,10 @@ def test_gcc_mena_four_sequences_and_profiles() -> None:
     assert seq_ar_growth.step1_text != seq_ar_brand.step1_text
     for seq_ar in (seq_ar_growth, seq_ar_brand):
         assert seq_ar.step3_image_url is None
-        assert "revshare" in seq_ar.step1_text.lower()
-        assert "CPA" in seq_ar.step1_text
-        assert "3 فيديوهات تجريبية مجانية" in seq_ar.step1_text
+        assert "$2,000" in seq_ar.step1_text
+        assert "revshare" not in seq_ar.step1_text.lower()
+        assert "cpa" not in seq_ar.step1_text.lower()
+        assert "تكلفة الإنتاج فقط" not in seq_ar.step1_text
         for txt in (seq_ar.step1_text, seq_ar.step2_text, seq_ar.step3_text):
             assert legacy_brand.lower() not in txt.lower()
             assert not _CYRILLIC_RE.search(txt)
@@ -230,8 +231,10 @@ def test_gcc_mena_four_sequences_and_profiles() -> None:
     )
     assert seq_en_rev.language == "en"
     assert seq_en_rev.step3_image_url is None
-    assert "revshare" in seq_en_rev.step1_text.lower()
-    assert "cpa" in seq_en_rev.step1_text.lower()
+    assert "$2,000" in seq_en_rev.step1_text
+    assert "revshare" not in seq_en_rev.step1_text.lower()
+    assert "cpa" not in seq_en_rev.step1_text.lower()
+    assert "only cover production costs" not in seq_en_rev.step1_text.lower()
     assert seq_en_rev.step3_text != VLAD_STEP3_TEXT
     for txt in (seq_en_fix.step1_text, seq_en_fix.step2_text, seq_en_fix.step3_text, seq_en_rev.step1_text, seq_en_rev.step2_text, seq_en_rev.step3_text):
         assert legacy_brand.lower() not in txt.lower()
