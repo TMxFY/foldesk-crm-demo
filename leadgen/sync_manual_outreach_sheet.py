@@ -345,7 +345,13 @@ def _http_json(method: str, url: str, token: str, body: dict[str, Any] | None = 
 
 
 def check_social_freshness(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    """Zero-cost default stub when freshness_fn is not injected."""
+    """Delegate to online_activity.check_social_freshness_real when a fetcher is supplied."""
+    if kwargs.get("fetcher_fn") is not None or kwargs.get("profile_fetcher_fn") is not None:
+        try:
+            from leadgen.online_activity import check_social_freshness_real
+        except ImportError:  # pragma: no cover - direct script execution fallback
+            from online_activity import check_social_freshness_real  # type: ignore[no-redef]
+        return check_social_freshness_real(*args, **kwargs)
     return {"status": "unknown", "last_post_age_days": None}
 
 logger = logging.getLogger(__name__)

@@ -425,7 +425,8 @@ def test_prod_shape_replay_all_three_archetypes_under_production_runtime_flags(
         assert {s[0] for s in tg_sent} == {"data/sessions/live31.session"}
         b2b_texts = [s[2] for s in tg_sent if "PulseNote" in s[2] or SOFTUGC_PITCH_TEXT in s[2]]
         assert len(b2b_texts) == 1
-        assert b2b_texts[0].endswith(REVSHARE_OFFER_TEXT)
+        assert "$2,000 2-month Start" in b2b_texts[0]
+        assert REVSHARE_OFFER_TEXT not in b2b_texts[0]
     finally:
         conn.close()
 

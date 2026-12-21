@@ -16,9 +16,16 @@ SOFTUGC_PITCH_TEXT = (
     "of accounts we own. Works as a growth arm that runs itself: 183.5M views in 90 days, "
     "no shoots, traffic costs 13 to 40x less than standard clippers."
 )
+# DEPRECATED — kept exported only for backwards-compatible imports and stripping legacy drafts.
+# Active sequence builders MUST use START_OFFER_TEXT / WHALE_OFFER_TEXT (never revshare-only).
 REVSHARE_OFFER_TEXT = (
     "We work on revshare or CPA and you only cover the production costs. "
     "Want to see 3 example reels for your brand, to check how it could work for you?"
+)
+START_OFFER_TEXT = (
+    "We start with a $2,000 2-month Start (500K-2M+ organic views target, zero shoots) "
+    "before scaling to our Mo 3+ fixed + sales-share tier. "
+    "Open to seeing 2-3 niche example reels and live dashboard numbers for your brand?"
 )
 WHALE_PITCH_TEXT = (
     "We run SoftUGC: full-scale AI short-form mass production on our owned account network, "
@@ -769,8 +776,9 @@ _RU_PAIN = (
     "и дистрибуция коротких роликов завязаны на ручную работу."
 )
 _RU_OFFER = (
-    "Работаем по revshare или CPA, с вашей стороны только себестоимость продакшна. "
-    "Показать 3 примера рилсов под ваш бренд, чтобы прикинуть, как это сработает?"
+    "Стартуем с 2-месячного пакета Start за $2,000 (ориентир 500K-2M+ органических просмотров, без съёмок), "
+    "дальше переходим на Scale с фиксом и долей от продаж. "
+    "Показать 2-3 примера роликов из вашей ниши и живые цифры дашборда?"
 )
 
 
@@ -1764,15 +1772,15 @@ def _build_gcc_mena_steps(
                 f"تابعنا {target_ar}. الاعتماد على الإعلانات الممولة أو الحملات السريعة يرفع تكلفة الاستحواذ بسرعة ويوقف النمو بمجرد إيقاف الصرف.\n\n"
                 "عبر SoftUGC نشغّل توزيعاً يومياً لفيديوهات AI UGC قصيرة على شبكة حساباتنا المملوكة في TikTok و Instagram و Snapchat، "
                 "وحققنا 183.5M مشاهدة خلال 90 يوماً بتكلفة أقل بـ 13 إلى 40 مرة من الطرق التقليدية.\n\n"
-                f"نعمل بنظام revshare أو CPA وتغطون تكلفة الإنتاج فقط. هل نرسل لكم 3 فيديوهات تجريبية مجانية لـ {target_ar} لتروا النتائج عملياً؟"
+                f"نبدأ بباقة Start لمدة شهرين ($2,000، بهدف 500K-2M+ مشاهدة عضوية) قبل التوسع لباقة Scale (ثابت + نسبة من المبيعات). هل تودّون الاطلاع على 2-3 أمثلة من مجالك وأرقام لوحة النتائج لـ {target_ar}؟"
             )
             step2 = (
                 f"أهلاً مجدداً{greeting_name}، نقدر نوصل لـ 500K-2M مشاهدة شهرية مستهدفة لـ {target_ar} "
-                "عبر نظام revshare أو CPA بدون مخاطرة ميزانية إعلانات.\n\n"
-                "هل تودّون استلام 3 فيديوهات تجريبية مجانية مخصصة لمشروعكم اليوم؟"
+                "ضمن باقة Start لمدة شهرين ($2,000) قبل التوسع في المرحلة التالية.\n\n"
+                "هل يناسبكم استلام 2-3 أمثلة جاهزة من مجالك للاطلاع عليها اليوم؟"
             )
             step3 = (
-                f"تذكير سريع بخصوص {target_ar}: عرض 3 فيديوهات تجريبية مجانية بنظام revshare / CPA ما زال متاحاً متى ما أردتم التجربة."
+                f"تذكير سريع بخصوص {target_ar}: باقة Start لمدة شهرين ($2,000) متاحة متى ما أردتم اختبار التوزيع العضوي."
             )
             return step1, step2, step3
 
@@ -1782,15 +1790,15 @@ def _build_gcc_mena_steps(
             "بينما النشر من حساب واحد لا يكفي لصناعة زخم يومي.\n\n"
             "نحن ندير منظومة SoftUGC للتوزيع العضوي عبر فيديوهات AI UGC قصيرة وشبكة حساباتنا الخاصة على TikTok و Instagram و Snapchat، "
             "بإجمالي 183.5M مشاهدة خلال 90 يوماً وبدون تصوير.\n\n"
-            f"نعمل بنظام revshare أو CPA على النتائج مع تغطية تكلفة الإنتاج فقط. هل ترغبون في استلام 3 فيديوهات تجريبية مجانية لـ {target_ar}؟"
+            f"نبدأ بباقة Start لمدة شهرين ($2,000، بهدف 500K-2M+ مشاهدة عضوية) ثم ننتقل إلى باقة Scale (ثابت + نسبة من المبيعات). هل ترغبون في الاطلاع على 2-3 أمثلة من مجالكم وأرقام لوحة النتائج لـ {target_ar}؟"
         )
         step2 = (
             f"مرحباً مجدداً{greeting_name}، متابعة سريعة حول {target_ar}. "
-            "يمكننا تحقيق وصول عضوي بين 500K و 2M مشاهدة مستهدفة بنظام revshare أو CPA.\n\n"
-            "يسعدنا إرسال 3 فيديوهات تجريبية مجانية مخصصة لعلامتكم للاطلاع على الجودة، هل يناسبكم إرسالها هنا؟"
+            "يمكننا تحقيق وصول عضوي بين 500K و 2M مشاهدة مستهدفة ضمن باقة Start لمدة شهرين ($2,000).\n\n"
+            "يسعدنا إرسال 2-3 أمثلة جاهزة مخصصة لمجال علامتكم للاطلاع على الجودة، هل يناسبكم إرسالها هنا؟"
         )
         step3 = (
-            f"متابعة أخيرة بخصوص {target_ar}، يسعدنا مشاركة 3 فيديوهات تجريبية مجانية بنظام revshare / CPA متى ما كان الوقت مناسباً لفريقكم."
+            f"متابعة أخيرة بخصوص {target_ar}، يسعدنا مشاركة 2-3 أمثلة وأرقام لوحة النتائج متى ما كان الوقت مناسباً لفريقكم."
         )
         return step1, step2, step3
 
@@ -1837,14 +1845,14 @@ def _build_gcc_mena_steps(
             "while single-page posting rarely builds compounding user flow.\n\n"
             "We run SoftUGC: daily AI short-form distribution on our owned TikTok, Instagram, and Snapchat account network, "
             "delivering 183.5M views in 90 days at 13-40x lower cost than traditional clippers.\n\n"
-            f"We work on revshare or CPA where you only cover production costs. Want 3 free demo reels for {target_en}?"
+            f"We start with a $2,000 2-month Start (500K-2M+ organic views target) before scaling to a fixed + sales-share tier. Open to seeing 2-3 niche examples and live dashboard numbers for {target_en}?"
         )
         step2 = (
-            f"Bumping this for {target_en}: we can drive 500K-2M targeted GCC/global views on revshare or CPA without ad spend risk.\n\n"
-            "Want me to drop 3 free demo reels here so you can check the angle?"
+            f"Bumping this for {target_en}: we can drive 500K-2M targeted GCC/global views on our $2,000 2-month Start before moving to Scale.\n\n"
+            "Worth dropping 2-3 relevant examples here so you can check the angle?"
         )
         step3 = (
-            f"Last ping on {target_en} in case this got buried. Happy to send 3 free demo reels on revshare or CPA whenever you want to test."
+            f"Last ping on {target_en} in case this got buried. Happy to share 2-3 niche examples and dashboard numbers whenever short-form is a focus."
         )
         return step1, step2, step3
 
@@ -1854,16 +1862,16 @@ def _build_gcc_mena_steps(
         "and posting from one brand channel rarely delivers consistent daily discovery.\n\n"
         "We run SoftUGC: organic distribution via AI short-form video and our owned TikTok, Instagram, and Snapchat network, "
         "generating 183.5M views in 90 days with zero live shoots.\n\n"
-        "We partner on revshare or CPA with only production costs covered on your side. "
-        f"Would you like to see 3 free demo reels tailored for {target_en}?"
+        "We start with a $2,000 2-month Start (500K-2M+ organic views target) before moving to Mo 3+ fixed + sales share. "
+        f"Open to seeing 2-3 niche examples and live dashboard numbers for {target_en}?"
     )
     step2 = (
-        f"Following up briefly regarding {target_en}. We can generate 500K-2M targeted views across GCC and global audiences on revshare or CPA.\n\n"
-        f"Let me know if you'd like me to share 3 free demo reels for {target_en}."
+        f"Following up briefly regarding {target_en}. We can generate 500K-2M targeted views across GCC and global audiences on our $2,000 2-month Start.\n\n"
+        f"Let me know if you'd like me to share 2-3 example reels and dashboard numbers for {target_en}."
     )
     step3 = (
         f"Final follow-up for {target_en} in case my earlier message was missed. "
-        "Happy to share 3 free demo reels on revshare or CPA whenever the timing works."
+        "Happy to share 2-3 example reels and dashboard numbers whenever the timing works."
     )
     return step1, step2, step3
 
@@ -1919,7 +1927,7 @@ def first_touch(
             "Hey,\n\n"
             f"{pain_para}\n\n"
             f"{SOFTUGC_PITCH_TEXT}\n\n"
-            f"{REVSHARE_OFFER_TEXT}"
+            f"{START_OFFER_TEXT}"
         )
 
     lead_row = {
@@ -2119,7 +2127,9 @@ def upgrade_to_vlad_step1(
             )
         return sanitize_copy_text("\n\n".join(paragraphs))
 
-    if any(REVSHARE_OFFER_TEXT in p for p in paragraphs):
+    joined_non_whale = _strip_revshare_sentences("\n\n".join(paragraphs))
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", joined_non_whale) if p.strip()]
+    if any(START_OFFER_TEXT in p for p in paragraphs):
         return "\n\n".join(paragraphs)
 
     # Drop standalone short CTA paragraph at the end if present
@@ -2154,7 +2164,7 @@ def upgrade_to_vlad_step1(
             site=site,
         )
 
-    paragraphs.append(REVSHARE_OFFER_TEXT)
+    paragraphs.append(START_OFFER_TEXT)
     return "\n\n".join(paragraphs)
 
 
@@ -2422,21 +2432,21 @@ SOCIAL_MANUAL_BRIDGE_SYSTEM_PROMPT = (
 GCC_MENA_AR_SYSTEM_PROMPT = (
     "You write natural modern Gulf business Arabic (فصحى بيضاء خليجية) cold DMs for SoftUGC targeting GCC/MENA brands.\n"
     "Rules:\n"
-    "1. Natural Gulf business Arabic ONLY, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO legacy brand names (only SoftUGC).\n"
+    "1. Natural Gulf business Arabic ONLY, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO legacy brand names (only SoftUGC), NO guarantee/refund words.\n"
     "2. Mention SoftUGC, 183.5M views in 90 days across TikTok/Instagram/Snapchat owned accounts, zero live shoots.\n"
     "3. Respect the lead's offer_model: if 'fix_retainer' (clinics/D2C), pitch $1.5k 1st month / $1.2k monthly + CPA; "
-    "if 'revshare_cpa' (apps/crypto/infobiz), pitch revshare or CPA covering production costs only.\n"
-    "4. Always end with a clear offer for 3 free demo reels ('3 فيديوهات تجريبية مجانية').\n"
+    "otherwise pitch the $2,000 2-month Start (500K-2M+ organic views target) before Mo 3+ fixed + sales share (never revshare-only / production-costs-only).\n"
+    "4. End with a clean Interest CTA offering 2-3 example reels and live dashboard numbers.\n"
     "Return ONLY a valid JSON array: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"buyers\"}, ...]"
 )
 
 GCC_MENA_EN_SYSTEM_PROMPT = (
     "You write tailored GCC/MENA B2B cold DMs for SoftUGC in natural business English.\n"
     "Rules:\n"
-    "1. English only, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO legacy brand names (only SoftUGC).\n"
+    "1. English only, ZERO Cyrillic, NO em-dashes (— or –) or double hyphens (--), NO legacy brand names (only SoftUGC), NO guarantee/refund words.\n"
     "2. Mention SoftUGC, 183.5M views in 90 days across owned TikTok/Instagram/Snapchat accounts, zero shoots.\n"
-    "3. Respect offer_model ('fix_retainer': $1.5k 1st month / $1.2k/mo + CPA; 'revshare_cpa': revshare or CPA) and tone ('brand' vs 'growth').\n"
-    "4. Offer 3 free demo reels tailored for their brand.\n"
+    "3. Respect offer_model ('fix_retainer': $1.5k 1st month / $1.2k/mo + CPA; otherwise $2,000 2-month Start before Mo 3+ fixed + sales share, never revshare-only / production-costs-only) and tone ('brand' vs 'growth').\n"
+    "4. End with a clean Interest CTA offering 2-3 niche examples and live dashboard numbers.\n"
     "Return ONLY a valid JSON array: [{\"i\": 0, \"step1_text\": \"...\", \"audience\": \"buyers\"}, ...]"
 )
 
@@ -2596,7 +2606,7 @@ def _default_steps_for_profile(
             "Saw you're scaling creators and recruiting VAs for IG and X traffic. "
             "Hiring and warming manual accounts takes weeks, burns budget, and still hits shadowbans before steady volume kicks in.\n\n"
             f"{SOFTUGC_PITCH_TEXT}\n\n"
-            f"{REVSHARE_OFFER_TEXT}"
+            f"{START_OFFER_TEXT}"
         )
         s2 = VLAD_STEP2_TEMPLATE.format(audience=audience)
         s3 = render_whale_whatsapp_step3(brand) if prov == "whatsapp" else VLAD_STEP3_TEXT
@@ -2616,7 +2626,7 @@ def _default_steps_for_profile(
         return s1, s2, s3
 
     pain_para = _infer_subniche_pain(brand=brand, category=category, their_angle=niche, source=source)
-    s1 = f"Hey,\n\n{pain_para}\n\n{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
+    s1 = f"Hey,\n\n{pain_para}\n\n{SOFTUGC_PITCH_TEXT}\n\n{START_OFFER_TEXT}"
     s2 = VLAD_STEP2_TEMPLATE.format(audience=audience)
     s3 = render_whale_whatsapp_step3(brand) if prov == "whatsapp" else VLAD_STEP3_TEXT
     return s1, s2, s3
@@ -2707,7 +2717,15 @@ def build_outreach_sequence(
             ok_lang
             and not _PLACEHOLDER_RE.search(cand_s1)
             and not _GENERIC_OR_BAD_DRAFT_RE.search(cand_s1)
-            and (profile != "whale_mass" or not _REVSHARE_CPA_RE.search(cand_s1))
+            and (
+                profile not in ("whale_mass", "b2b_legacy", "ofm")
+                or not _REVSHARE_CPA_RE.search(cand_s1)
+            )
+            and (
+                profile not in ("gcc_mena_ar", "gcc_mena_en")
+                or _infer_gcc_offer_model(lead) == "fix_retainer"
+                or not _REVSHARE_CPA_RE.search(cand_s1)
+            )
             and (
                 profile != "whale_egobreak"
                 or (
@@ -3067,11 +3085,13 @@ def _validate_and_assemble_llm_step1(
                 and bool(pitch)
                 and "183.5" in pitch
                 and "softugc" in pitch.lower()
+                and not _REVSHARE_CPA_RE.search(pitch)
+                and not _REVSHARE_CPA_RE.search(pain)
                 and not _CYRILLIC_RE.search(pain + " " + pitch)
                 and not _PLACEHOLDER_RE.search(pain + " " + pitch)
             )
             if valid_legacy:
-                s1 = f"Hey,\n\n{pain}\n\n{pitch}\n\n{REVSHARE_OFFER_TEXT}"
+                s1 = f"Hey,\n\n{pain}\n\n{pitch}\n\n{START_OFFER_TEXT}"
                 return sanitize_copy_text(s1), aud, True
     else:
         raw_s1 = sanitize_copy_text(re.sub(r"\s*[—–]\s*", ", ", str(obj.get("step1_text") or obj.get("text") or "")))
@@ -3096,12 +3116,12 @@ def _validate_and_assemble_llm_step1(
             elif profile in ("gcc_mena_ar", "gcc_mena_en"):
                 expected_offer = _infer_gcc_offer_model(lead)
                 has_retainer_num = bool(re.search(r"(?:1[.,]5\s*k|1,?500|1[.,]2\s*k|1,?200)", raw_s1, re.I))
-                has_revshare = bool(_REVSHARE_CPA_RE.search(raw_s1))
-                offer_ok = has_retainer_num if expected_offer == "fix_retainer" else has_revshare
+                has_start_offer = bool(re.search(r"(?:2[.,]?000|\$2\s*k)", raw_s1, re.I)) and not _REVSHARE_CPA_RE.search(raw_s1)
+                offer_ok = has_retainer_num if expected_offer == "fix_retainer" else has_start_offer
                 demo_ok = (
-                    ("فيديوهات تجريبية" in raw_s1 or "تجريبية" in raw_s1)
+                    ("فيديوهات تجريبية" in raw_s1 or "تجريبية" in raw_s1 or "أمثلة" in raw_s1)
                     if profile == "gcc_mena_ar"
-                    else ("demo" in raw_s1.lower())
+                    else ("demo" in raw_s1.lower() or "example" in raw_s1.lower())
                 )
                 if offer_ok and demo_ok and "183.5" in raw_s1 and "softugc" in raw_s1.lower():
                     return raw_s1, aud, True
@@ -3337,7 +3357,7 @@ def build_ofm_vlad_copy_batch(rows: list[dict]) -> list[dict]:
         "Saw you're scaling creators and recruiting VAs for IG and X traffic. "
         "Hiring and warming manual accounts takes weeks, burns budget, and still hits shadowbans before steady volume kicks in.\n\n"
         f"{SOFTUGC_PITCH_TEXT}\n\n"
-        f"{REVSHARE_OFFER_TEXT}"
+        f"{START_OFFER_TEXT}"
     )
 
     sonnet_payloads: list[dict] = []
@@ -3415,7 +3435,8 @@ def build_ofm_vlad_copy_batch(rows: list[dict]) -> list[dict]:
         if (
             not s1
             or "SoftUGC" not in s1
-            or REVSHARE_OFFER_TEXT not in s1
+            or START_OFFER_TEXT not in s1
+            or _REVSHARE_CPA_RE.search(s1)
             or "Came across your project." in s1
         ):
             s1 = ofm_fallback_step1

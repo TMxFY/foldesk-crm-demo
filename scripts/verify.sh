@@ -1582,6 +1582,21 @@ if _tg_guards_wc.is_file():
             "Gate AA (Wave C) violation in app/tg_outreach_guards.py: missing evaluate_contact_requirement ($0 Paid Stars guard)"
         )
 
+_wa_gw_wc = root / "app" / "whatsapp_gateway.py"
+if _wa_gw_wc.is_file():
+    _wa_gw_src = _wa_gw_wc.read_text(encoding="utf-8")
+    for _wa_req in (
+        "is_us_cold_wa_blocked",
+        "check_wa_reply_ratio_breaker",
+        "WhatsAppProtocol463Error",
+        "has_forbidden_step1_link",
+        "whatsapp_number_cache",
+    ):
+        if _wa_req not in _wa_gw_src:
+            errors.append(
+                f"Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing required anti-ban/cache token '{_wa_req}'"
+            )
+
 if main_py_file.is_file():
     _main_wc_src = main_py_file.read_text(encoding="utf-8")
     _main_wave_c_updated = any(

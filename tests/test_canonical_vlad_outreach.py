@@ -34,6 +34,7 @@ from app.outreach import (
 from leadgen.outreach_copy import (
     REVSHARE_OFFER_TEXT,
     SOFTUGC_PITCH_TEXT,
+    START_OFFER_TEXT,
     VLAD_STEP2_TEMPLATE,
     VLAD_STEP3_TEXT,
     clean_brand_name,
@@ -47,7 +48,7 @@ from leadgen.outreach_copy import (
 
 
 def test_vlad_canonical_sequence_and_all_five_audiences():
-    # 1. Agency -> Vlad's exact agency pain + SoftUGC + revshare/CPA 3 demo reels
+    # 1. Agency -> Vlad's exact agency pain + SoftUGC + v6.10 Start offer (no revshare-only)
     s1_agency = first_touch(
         "Crypto Executives",
         "Executive search and BD advisory for Web3 teams",
@@ -55,7 +56,8 @@ def test_vlad_canonical_sequence_and_all_five_audiences():
     )
     assert s1_agency.startswith("Hey,\n\nSaw Crypto Executives. You're probably running into the same thing most agencies hit:")
     assert SOFTUGC_PITCH_TEXT in s1_agency
-    assert s1_agency.endswith(REVSHARE_OFFER_TEXT)
+    assert s1_agency.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in s1_agency
     assert "(generated)" not in s1_agency
     assert "—" not in s1_agency and "–" not in s1_agency
 
@@ -117,7 +119,8 @@ def test_clean_brand_name_and_upgrade_to_vlad_step1_guards():
     assert "SoftUGC" in upgraded
     assert "—" not in upgraded
     assert "no upfront risk" not in upgraded
-    assert upgraded.endswith(REVSHARE_OFFER_TEXT)
+    assert upgraded.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in upgraded
 
     # Compound ", and we work on revshare..." trims cleanly with a period (no dangling ", and")
     compound_draft = (
@@ -131,7 +134,8 @@ def test_clean_brand_name_and_upgrade_to_vlad_step1_guards():
     assert upgraded_compound.startswith("Hey,\n\nSaw Axonnic.")
     assert "standard clippers." in upgraded_compound
     assert "clippers, and" not in upgraded_compound
-    assert upgraded_compound.endswith(REVSHARE_OFFER_TEXT)
+    assert upgraded_compound.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in upgraded_compound
 
     pawl_draft = (
         "Hey,\n\nSaw pawl on your site. Small Mac utilities pick up a loyal user base fast.\n\n"
@@ -140,7 +144,8 @@ def test_clean_brand_name_and_upgrade_to_vlad_step1_guards():
     )
     upgraded_pawl = upgrade_to_vlad_step1(pawl_draft, company="7. pawl", category="SaaS")
     assert "We do revshare" not in upgraded_pawl
-    assert upgraded_pawl.endswith(REVSHARE_OFFER_TEXT)
+    assert upgraded_pawl.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in upgraded_pawl
     assert "(which equals highly qualified users)" in render_template(
         VLAD_STEP2_TEMPLATE,
         {"company": "7. pawl", "category": "SaaS", "their_angle": "Мини-таймер для фокуса с игровой механикой"},
@@ -166,7 +171,8 @@ def test_clean_brand_name_and_upgrade_to_vlad_step1_guards():
     assert "can't write" not in fixed_refusal
     assert "Cloudflare" not in fixed_refusal
     assert "Saw Monetor." in fixed_refusal
-    assert fixed_refusal.endswith(REVSHARE_OFFER_TEXT)
+    assert fixed_refusal.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in fixed_refusal
 
     assert is_offline_non_icp_contact(username="janmichalek", their_angle=refusal) is True
     assert is_offline_non_icp_contact(username="tgsoft_oleg", website="https://tgcenterapp.ru") is True
@@ -416,7 +422,8 @@ def test_apply_canonical_vlad_outreach_v4_migrates_existing_campaigns_without_un
     assert oe["status"] == "pending"
     assert oe["company"] == "OpenEden"
     assert oe["step1_text"].startswith("Hey,\n\nSaw OpenEden.")
-    assert oe["step1_text"].endswith(REVSHARE_OFFER_TEXT)
+    assert oe["step1_text"].endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in oe["step1_text"]
 
     # Campaign #4 steps upgraded to 24h + Kermit image, phantom Reific deleted, Adalat upgraded
     c4_steps = conn.execute("SELECT step_order, delay_hours, image_url FROM campaign_steps WHERE campaign_id = ? ORDER BY step_order", (c4,)).fetchall()
@@ -427,12 +434,15 @@ def test_apply_canonical_vlad_outreach_v4_migrates_existing_campaigns_without_un
     vac_steps = conn.execute("SELECT delay_hours, template_text FROM campaign_steps WHERE campaign_id = ? ORDER BY step_order", (cvac,)).fetchall()
     assert [(r[0], r[1]) for r in vac_steps] == [(0, "{first_touch}"), (24, "{followup_1}"), (72, "{followup_2}")]
 
-    # Greeting "Hey Alex," normalizes to "Hey," even when REVSHARE_OFFER_TEXT is already present
+    # Greeting "Hey Alex," normalizes to "Hey," and legacy REVSHARE_OFFER_TEXT upgrades to START_OFFER_TEXT
     already_offered = (
         "Hey Alex,\n\nSawAcme. Scaling outbound is tough.\n\n"
         f"{SOFTUGC_PITCH_TEXT}\n\n{REVSHARE_OFFER_TEXT}"
     )
-    assert upgrade_to_vlad_step1(already_offered, company="Acme", category="SaaS").startswith("Hey,\n\n")
+    upgraded_already = upgrade_to_vlad_step1(already_offered, company="Acme", category="SaaS")
+    assert upgraded_already.startswith("Hey,\n\n")
+    assert upgraded_already.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in upgraded_already
 
 
 def test_ingest_discovered_leads_skips_phantom_email_only_from_campaign_recipients(tmp_path, monkeypatch):
@@ -546,7 +556,8 @@ def test_generate_vlad_sonnet_batch_calls_claude_sonnet_5_and_enforces_vlad_form
     s1 = out[0]["step1_text"]
     assert s1.startswith("Hey,\n\nSaw ReScreen.")
     assert "SoftUGC" in s1 and "183.5M views in 90 days" in s1
-    assert s1.endswith(REVSHARE_OFFER_TEXT)
+    assert s1.endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in s1
     assert "(generated)" not in s1
     assert "—" not in s1 and "–" not in s1
     assert out[0]["audience"] == "users"

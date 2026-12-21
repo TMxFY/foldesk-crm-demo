@@ -108,14 +108,43 @@ def root_company_domain(url_or_domain: str) -> str:
     return ".".join(parts)
 
 
-def find_company_decision_maker(company: str, domain: str = "") -> dict[str, str]:
-    """Zero-cost stub replacing paid LinkedIn/Treg decision-maker lookup."""
-    return {}
+def find_company_decision_maker(company: str, domain: str = "") -> dict[str, Any]:
+    """Discover role-diverse decision-makers via multi_dm_waterfall when treg is enabled and ready."""
+    import os
+
+    if os.getenv("TREG_ENRICH", "1").strip().lower() in {"0", "false", "no"}:
+        return {}
+    try:
+        from leadgen.multi_dm_waterfall import find_company_decision_makers
+        from leadgen.treg_client import check_treg_ready
+    except ImportError:  # pragma: no cover - direct script execution fallback
+        from multi_dm_waterfall import find_company_decision_makers  # type: ignore[no-redef]
+        from treg_client import check_treg_ready  # type: ignore[no-redef]
+    if not check_treg_ready():
+        return {}
+    dms = find_company_decision_makers(company, domain, min_dms=2)
+    if not dms:
+        return {}
+    primary = dms[0]
+    contacts = primary.get("contacts") or {}
+    return {
+        "name": str(primary.get("name") or ""),
+        "founder_name": str(primary.get("name") or ""),
+        "role": str(primary.get("role") or ""),
+        "founder_linkedin": str(contacts.get("linkedin") or ""),
+        "founder_x": str(contacts.get("x") or ""),
+        "username": str(contacts.get("tg") or "").lstrip("@"),
+        "work_email": str(contacts.get("email") or ""),
+        "email_verif_status": str(contacts.get("email_verif_status") or ""),
+        "phone": str(contacts.get("phone_e164") or ""),
+        "whatsapp": str(contacts.get("whatsapp_url") or ""),
+        "decision_makers": dms,
+    }
 
 
 GOOD = {
     "CEX / биржа", "Проп трейдинг", "Медиа / контент", "DeFi / DEX",
-    "Токен / мемкоин", "Gaming / AI", "SaaS / AI app", "E-com / D2C", "Платёжки / финтех",
+    "Gaming / AI", "SaaS / AI app", "E-com / D2C", "Платёжки / финтех",
 }
 SELL_ROLES = {"Founder", "Marketing"}
 

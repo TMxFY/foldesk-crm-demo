@@ -433,12 +433,21 @@ def test_non_admin_roles_can_add_manage_and_delete_accounts_without_proxy_leak(t
         "User-Agent": "Mozilla/5.0",
     }
 
-    wa_blocked = client.post(
+    wa_start = client.post(
         "/api/accounts/start",
         json={"phone": "+7908819595", "provider": "whatsapp", "proxy_url": proxy_secret_url},
         headers=vlad_hdrs,
     )
-    assert wa_blocked.status_code == 400
+    assert wa_start.status_code == 200, wa_start.text
+    wa_start_data = wa_start.json()
+    assert "supersecretpass" not in str(wa_start_data.get("proxy_url") or "")
+    assert "***" in str(wa_start_data.get("proxy_url") or "")
+    wa_id_1 = int(wa_start_data["id"])
+    r_del_wa = client.delete(f"/api/accounts/{wa_id_1}", headers=vlad_hdrs)
+    assert r_del_wa.status_code == 200, r_del_wa.text
+    assert r_del_wa.json()["deleted"] is True
+    assert r_del_wa.json()["id"] == wa_id_1
+    assert any(f"wa_{wa_id_1}" in p for p in wa_gateway.cleared_paths)
 
     tg_start_1 = client.post(
         "/api/accounts/start",
