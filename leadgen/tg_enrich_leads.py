@@ -625,7 +625,7 @@ def apply_vlad_sonnet_or_fallback(rows: list[dict]) -> list[dict]:
             need_idx.append(idx)
             need_payloads.append(
                 {
-                    "company": r.get("project") or r.get("company") or r.get("name") or "",
+                    "company": r.get("project") or r.get("company") or "",
                     "name": r.get("name") or "",
                     "website": r.get("project_url") or r.get("website") or "",
                     "category": r.get("category") or "",

@@ -2013,6 +2013,85 @@ if _qa_json_ad.is_file():
     elif _qa_items_ad is not None:
         errors.append("Gate AD violation in app/softugc_qa_dataset.json: root must be a JSON array")
 
+# Gate AE: SoftUGC v3 person-name-in-brand-slot guard (anti-regression for "для Дмитрий Мирошников")
+_v3_copy_ae = root / "leadgen" / "softugc_v3_copy.py"
+if _v3_copy_ae.is_file():
+    _v3_src_ae = _v3_copy_ae.read_text(encoding="utf-8")
+    try:
+        _v3_tree_ae = ast.parse(_v3_src_ae, filename=str(_v3_copy_ae))
+    except SyntaxError:
+        _v3_tree_ae = None
+    _v3_fns_ae = {
+        _n.name: _n
+        for _n in (_v3_tree_ae.body if _v3_tree_ae is not None else [])
+        if isinstance(_n, ast.FunctionDef)
+    }
+    for _fn_req_ae, _callee_req_ae in (
+        ("is_person_name_not_brand", None),
+        ("has_v3_person_name_in_brand_slot", "is_person_name_not_brand"),
+        ("_sanitize_v3_brand", "is_person_name_not_brand"),
+        ("has_v3_legacy_or_tag_violation", "has_v3_person_name_in_brand_slot"),
+    ):
+        _fnode_ae = _v3_fns_ae.get(_fn_req_ae)
+        if _fnode_ae is None:
+            errors.append(f"Gate AE violation in leadgen/softugc_v3_copy.py: missing function '{_fn_req_ae}'")
+        elif _callee_req_ae is not None:
+            _called_ae = any(
+                isinstance(_sub, ast.Call)
+                and isinstance(_sub.func, ast.Name)
+                and _sub.func.id == _callee_req_ae
+                for _sub in ast.walk(_fnode_ae)
+            )
+            if not _called_ae:
+                errors.append(
+                    f"Gate AE violation in leadgen/softugc_v3_copy.py: {_fn_req_ae}() must call {_callee_req_ae}()"
+                )
+    try:
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from leadgen.softugc_v3_copy import (
+            _brand_from_host as _bh_ae,
+            build_v3_step2 as _b2_ae,
+            build_v3_step3 as _b3_ae,
+            has_v3_legacy_or_tag_violation as _chk_ae,
+            is_person_name_not_brand as _ip_ae,
+        )
+        for _st_ae, _fn_ae in ((2, _b2_ae), (3, _b3_ae)):
+            _out_ru_ae = _fn_ae("ru", brand="Дмитрий Мирошников", lead_name="Дмитрий (Дмитрий Мирошников)")
+            if "Дмитрий" in _out_ru_ae or "Мирошников" in _out_ru_ae or "для вашего проекта" not in _out_ru_ae:
+                errors.append(
+                    f"Gate AE runtime violation: build_v3_step{_st_ae}('ru') leaked person name or missed fallback: {_out_ru_ae[:120]!r}"
+                )
+            _out_en_ae = _fn_ae("en", brand="John Smith", lead_name="John Smith")
+            if "John Smith" in _out_en_ae:
+                errors.append(
+                    f"Gate AE runtime violation: build_v3_step{_st_ae}('en') leaked person name: {_out_en_ae[:120]!r}"
+                )
+        for _bad_name_ae in (
+            "Дмитрий",
+            "Sergey",
+            "Дмитрий Мирошников",
+            "Дмитрий (Founder)",
+            "Ivan Петров",
+            "Сидоров А.В.",
+            "Дмитрий, CEO",
+        ):
+            if not _ip_ae(_bad_name_ae):
+                errors.append(f"Gate AE runtime violation: is_person_name_not_brand missed {_bad_name_ae!r}")
+        for _ok_brand_ae in ("Золотое Яблоко", "ИП Мирошников", "ООО Иванов", "Svetik App", "Junheeth"):
+            if _ip_ae(_ok_brand_ae, lead_name=_ok_brand_ae):
+                errors.append(f"Gate AE runtime violation: is_person_name_not_brand false-positived {_ok_brand_ae!r}")
+        if _bh_ae("app.foo.co.uk") != "Foo" or _bh_ae("blog.svetik-app.ru") != "Svetik App" or _bh_ae("v2.0.ru") != "":
+            errors.append("Gate AE runtime violation: _brand_from_host failed multi-level TLD / subdomain / version guard")
+        if not _chk_ae("Поднимаю сообщение по органике для Дмитрий Мирошников. Тест.", step_order=2, lead_name="Дмитрий Мирошников")[0]:
+            errors.append("Gate AE runtime violation: has_v3_legacy_or_tag_violation failed to catch RU person name in Step 2")
+        if not _chk_ae("Последний короткий фоллоуап для Дмитрий Мирошников. Тест.", step_order=3, lead_name="Дмитрий Мирошников")[0]:
+            errors.append("Gate AE runtime violation: has_v3_legacy_or_tag_violation failed to catch RU person name in Step 3")
+        if not _chk_ae("Bumping this with quick proof for Ivan Петров. Test.", step_order=2, lead_name="Ivan Petrov")[0]:
+            errors.append("Gate AE runtime violation: has_v3_legacy_or_tag_violation failed to catch mixed-script person name in Step 2")
+    except Exception as _ae_exc:
+        errors.append(f"Gate AE runtime check failed: {_ae_exc}")
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)

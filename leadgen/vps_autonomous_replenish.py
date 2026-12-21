@@ -3637,11 +3637,14 @@ def _insert_direct_segment_lead(
                     if (raw_s1 and validate_v3_step1(raw_s1, lang=v3_lang, allow_tier1=allow_t1)[0])
                     else seq.step1_text
                 )
+                _row_lead_name = str(row.get("live_tg_name") or row.get("name") or "")
                 step2 = (
                     raw_s2
                     if (
                         raw_s2
-                        and not has_v3_legacy_or_tag_violation(raw_s2, step_order=2)[0]
+                        and not has_v3_legacy_or_tag_violation(
+                            raw_s2, step_order=2, lead_name=_row_lead_name
+                        )[0]
                         and check_copy_language(raw_s2, v3_lang)[0]
                     )
                     else seq.step2_text
@@ -3650,7 +3653,9 @@ def _insert_direct_segment_lead(
                     raw_s3
                     if (
                         raw_s3
-                        and not has_v3_legacy_or_tag_violation(raw_s3, step_order=3)[0]
+                        and not has_v3_legacy_or_tag_violation(
+                            raw_s3, step_order=3, lead_name=_row_lead_name
+                        )[0]
                         and check_copy_language(raw_s3, v3_lang)[0]
                     )
                     else seq.step3_text

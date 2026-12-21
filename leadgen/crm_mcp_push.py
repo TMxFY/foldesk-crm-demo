@@ -56,6 +56,7 @@ try:
         micro_ping_first_touch,
         upgrade_to_vlad_step1,
     )
+    from softugc_v3_copy import is_person_name_not_brand as _is_person_name_not_brand
     from supply_side import (
         NON_BUYER_ROLES,
         has_insufficient_product_info,
@@ -92,6 +93,7 @@ except ImportError:
         is_supply_side,
         pick_best_product_url,
     )
+    from leadgen.softugc_v3_copy import is_person_name_not_brand as _is_person_name_not_brand
 try:
     from language_router import is_gcc_mena_lead
 except ImportError:
@@ -464,6 +466,7 @@ def build_lead_payload_from_sheet_row(
         site=site,
     )
 
+    safe_sheet_comp = clean_comp or ("" if _is_person_name_not_brand(raw_name) else raw_name)
     if (
         mode != "micro_ping"
         and not _is_vacancy_source_or_cat(lead_source, category)
@@ -471,7 +474,7 @@ def build_lead_payload_from_sheet_row(
         and _should_auto_sonnet()
     ):
         tmp_rec: dict[str, Any] = {
-            "company": clean_comp or raw_name,
+            "company": safe_sheet_comp,
             "name": raw_name,
             "website": site,
             "category": category,
@@ -485,7 +488,7 @@ def build_lead_payload_from_sheet_row(
             if tmp_rec.get("audience"):
                 audience = str(tmp_rec["audience"])
             followups = (
-                str(tmp_rec.get("followup_1") or followup_one(clean_comp or raw_name, their_angle, audience=audience, category=category, site=site)),
+                str(tmp_rec.get("followup_1") or followup_one(safe_sheet_comp, their_angle, audience=audience, category=category, site=site)),
                 VLAD_STEP3_TEXT,
             )
 
@@ -501,12 +504,12 @@ def build_lead_payload_from_sheet_row(
     if followups is not None:
         f1, f2 = followups
     else:
-        f1 = followup_one(clean_comp or raw_name, their_angle, audience=audience, category=category, site=site)
-        f2 = followup_two(clean_comp or raw_name)
+        f1 = followup_one(safe_sheet_comp, their_angle, audience=audience, category=category, site=site)
+        f2 = followup_two(safe_sheet_comp)
 
     ping_text = micro_ping_first_touch(
         name=personal_first,
-        company=clean_comp or raw_name,
+        company=safe_sheet_comp,
         category=category,
         site=site,
         angle=their_angle,
@@ -539,7 +542,7 @@ def build_lead_payload_from_sheet_row(
     return {
         "username": contact_info["username"] or None,
         "name": raw_name or clean_comp or contact_info["username"] or None,
-        "company": clean_comp or raw_name or None,
+        "company": clean_comp or (None if _is_person_name_not_brand(raw_name) else (raw_name or None)),
         "phone": contact_info["phone"] or None,
         "email": contact_info["email"] or None,
         "website": site or None,
@@ -570,13 +573,15 @@ def build_lead_payload_from_dict(
         or record.get("display_name")
         or ""
     ).strip()
-    raw_company = str(
+    _raw_comp_explicit = str(
         record.get("company")
         or record.get("project")
         or record.get("product")
-        or record.get("name")
         or ""
     ).strip()
+    raw_company = _raw_comp_explicit or (
+        "" if _is_person_name_not_brand(raw_name, lead_name=raw_name) else raw_name
+    )
     site = pick_best_product_url(record)
     category = str(record.get("category") or record.get("niche") or "SaaS").strip()
     their_angle = str(
@@ -678,9 +683,12 @@ def build_lead_payload_from_dict(
         "app_stores",
         "d2c_whatsapp",
     }
+    safe_dict_comp = clean_comp or (
+        "" if _is_person_name_not_brand(raw_company, lead_name=raw_name) else raw_company
+    )
     full_pitch = _ensure_full_case_pitch(
         raw_first_touch,
-        company=clean_comp or raw_company,
+        company=safe_dict_comp,
         name=raw_name,
         site=site,
         category=category,
@@ -689,14 +697,14 @@ def build_lead_payload_from_dict(
         segment="whale" if is_whale_pitch else rec_seg,
         copy_profile="whale_mass" if is_whale_pitch else str(record.get("copy_profile") or "").strip(),
     )
-    f1_default = followup_one(clean_comp or raw_company, their_angle, audience=audience, category=category, site=site)
-    f2_default = followup_two(clean_comp or raw_company)
+    f1_default = followup_one(safe_dict_comp, their_angle, audience=audience, category=category, site=site)
+    f2_default = followup_two(safe_dict_comp)
     f1 = str(record.get("followup_1") or record.get("step2_text") or f1_default).strip()
     f2 = str(record.get("followup_2") or record.get("step3_text") or f2_default).strip()
 
     ping_text = micro_ping_first_touch(
         name=personal_first or raw_name,
-        company=clean_comp or raw_company,
+        company=safe_dict_comp,
         category=category,
         site=site,
         angle=their_angle,
@@ -720,8 +728,8 @@ def build_lead_payload_from_dict(
 
     payload_out = {
         "username": contact_info["username"] or None,
-        "name": raw_name or clean_comp or raw_company or contact_info["username"] or None,
-        "company": clean_comp or raw_company or None,
+        "name": raw_name or safe_dict_comp or contact_info["username"] or None,
+        "company": safe_dict_comp or None,
         "phone": phone or None,
         "email": contact_info["email"] or None,
         "website": site or None,

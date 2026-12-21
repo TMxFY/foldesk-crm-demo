@@ -1624,7 +1624,7 @@ def audit_wave_c_hygiene(
 
 
 def _audit_v3_copy_integrity(conn: sqlite3.Connection) -> dict:
-    """Ensure unsent steps in running/paused SoftUGC v3 campaigns never hold legacy v2 copy or @tag/email leaks."""
+    """Ensure unsent steps in running/paused SoftUGC v3 campaigns never hold legacy v2 copy, @tag/email leaks, or person names in brand slots."""
     from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
 
     cols = _table_columns(conn, "campaigns")
@@ -1633,7 +1633,7 @@ def _audit_v3_copy_integrity(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
         """
         SELECT cr.id, cr.campaign_id, c.name AS campaign_name, c.copy_profile,
-               cr.company, cr.username, cr.status, cr.current_step,
+               cr.name, cr.company, cr.username, cr.status, cr.current_step,
                cr.step1_text, cr.step2_text, cr.step3_text
         FROM campaign_recipients cr
         JOIN campaigns c ON c.id = cr.campaign_id
@@ -1647,6 +1647,7 @@ def _audit_v3_copy_integrity(conn: sqlite3.Connection) -> dict:
         c_name = str(row["campaign_name"] or "")
         if "[qa" in c_name.lower() or "qa тест" in c_name.lower() or "тест своих" in c_name.lower():
             continue
+        lead_name_s = str(row["name"] or "")
         cur_step = int(row["current_step"] or 0)
         checks: list[tuple[int, object]] = []
         if cur_step == 0:
@@ -1656,7 +1657,9 @@ def _audit_v3_copy_integrity(conn: sqlite3.Connection) -> dict:
         if cur_step <= 2:
             checks.append((3, row["step3_text"]))
         for step_order, txt in checks:
-            bad, reason = has_v3_legacy_or_tag_violation(str(txt or ""), step_order=step_order)
+            bad, reason = has_v3_legacy_or_tag_violation(
+                str(txt or ""), step_order=step_order, lead_name=lead_name_s
+            )
             if bad:
                 violations.append(
                     {
@@ -1676,9 +1679,13 @@ def _audit_v3_copy_integrity(conn: sqlite3.Connection) -> dict:
 
 
 def _heal_v3_copy_integrity(conn: sqlite3.Connection) -> int:
-    """Replace dirty unsent steps in SoftUGC v3 campaigns with clean v3 copy, preserving already-sent steps."""
+    """Replace dirty unsent steps (and person-name company values) in SoftUGC v3 campaigns with clean v3 copy, preserving already-sent steps."""
     from leadgen.outreach_copy import build_outreach_sequence
-    from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+    from leadgen.softugc_v3_copy import (
+        _clean_brand_for_copy,
+        has_v3_legacy_or_tag_violation,
+        is_person_name_not_brand,
+    )
 
     cols = _table_columns(conn, "campaigns")
     if "copy_profile" not in cols:
@@ -1702,25 +1709,28 @@ def _heal_v3_copy_integrity(conn: sqlite3.Connection) -> int:
             continue
         prof = str(row["copy_profile"] or "").strip().lower()
         v3_lang = "ru" if prof == "softugc_v3_ru" else "en"
+        lead_name_s = str(row["name"] or "")
         cur_step = int(row["current_step"] or 0)
         s1 = str(row["step1_text"] or "")
         s2 = str(row["step2_text"] or "")
         s3 = str(row["step3_text"] or "")
-        bad1 = cur_step == 0 and has_v3_legacy_or_tag_violation(s1, step_order=1)[0]
-        bad2 = cur_step <= 1 and has_v3_legacy_or_tag_violation(s2, step_order=2)[0]
-        bad3 = cur_step <= 2 and has_v3_legacy_or_tag_violation(s3, step_order=3)[0]
-        if not (bad1 or bad2 or bad3):
+        bad1 = cur_step == 0 and has_v3_legacy_or_tag_violation(s1, step_order=1, lead_name=lead_name_s)[0]
+        bad2 = cur_step <= 1 and has_v3_legacy_or_tag_violation(s2, step_order=2, lead_name=lead_name_s)[0]
+        bad3 = cur_step <= 2 and has_v3_legacy_or_tag_violation(s3, step_order=3, lead_name=lead_name_s)[0]
+        bad_comp = cur_step <= 2 and is_person_name_not_brand(row["company"], lead_name=lead_name_s)
+        if not (bad1 or bad2 or bad3 or bad_comp):
             continue
+        lead_payload = {
+            "name": row["name"] or "",
+            "company": row["company"] or "",
+            "website": row["website"] or "",
+            "category": row["category"] or "",
+            "their_angle": row["their_angle"] or "",
+            "our_angle": row["our_angle"] or "",
+            "note": row["note"] or "",
+        }
         seq = build_outreach_sequence(
-            {
-                "name": row["name"] or "",
-                "company": row["company"] or "",
-                "website": row["website"] or "",
-                "category": row["category"] or "",
-                "their_angle": row["their_angle"] or "",
-                "our_angle": row["our_angle"] or "",
-                "note": row["note"] or "",
-            },
+            lead_payload,
             copy_profile=prof,
             segment=str(row["segment"] or "b2b"),
             language=v3_lang,
@@ -1736,7 +1746,12 @@ def _heal_v3_copy_integrity(conn: sqlite3.Connection) -> int:
         if bad3:
             updates.append("step3_text = ?")
             params.append(seq.step3_text)
+        if bad_comp:
+            updates.append("company = ?")
+            params.append(_clean_brand_for_copy(lead_payload) or None)
         if updates:
+            updates.append("updated_at = ?")
+            params.append(datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"))
             params.append(int(row["id"]))
             conn.execute(
                 f"UPDATE campaign_recipients SET {', '.join(updates)} WHERE id = ?",
@@ -2984,6 +2999,148 @@ def _run_self_test() -> int:
                 if rc_v3_clean != 0:
                     print(
                         f"SELFTEST FAILED: clean v3 DB failed audit: rc={rc_v3_clean} err={err_v3_clean!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                #     (n3) person name injected into RU v3 follow-up brand slot (like #2602 Дмитрий Мирошников) -> exit 1, then heal
+                v3_ru_camp_id = int(
+                    v2_conn.execute(
+                        """
+                        INSERT INTO campaigns (
+                            name, daily_limit, status, segment, language, copy_profile,
+                            exclude_from_airtable, created_at, updated_at
+                        ) VALUES ('SoftUGC v3 RU SelfTest', 40, 'running', 'b2b', 'ru', 'softugc_v3_ru', 1, ?, ?)
+                        """,
+                        (now, now),
+                    ).lastrowid
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, telegram_user_id, username, name, company, note,
+                        step1_text, step2_text, step3_text,
+                        current_step, status, created_at, updated_at
+                    ) VALUES (?, 9331, 'kissblessing_selftest', 'Дмитрий (Дмитрий Мирошников)', 'Дмитрий Мирошников',
+                              'Заебал zoom? Попробуй svetik-app.ru ⚡⚡⚡',
+                              'Привет! Увидел Svetik App. Готовы протестировать органический трафик как дополнительный канал привлечения?',
+                              'Поднимаю сообщение по органике для Дмитрий Мирошников. Сразу уточню: это не боты.',
+                              'Последний короткий фоллоуап для Дмитрий Мирошников. Можно начать с разового теста: 500K за $1,500.',
+                              1, 'in_progress', ?, ?)
+                    """,
+                    (v3_ru_camp_id, now, now),
+                )
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, telegram_user_id, username, name, company, note,
+                        step1_text, step2_text, step3_text,
+                        current_step, status, created_at, updated_at
+                    ) VALUES (?, 9332, 'nosite_person_selftest', 'Иван Петров', 'Иван Петров', '',
+                              'Привет, Иван! Изучили ваш продукт. Готовы протестировать органический трафик как дополнительный канал привлечения?',
+                              'Поднимаю сообщение по органике для Иван Петров. Сразу уточню: это не боты.',
+                              'Последний короткий фоллоуап для Иван Петров. Можно начать с разового теста: 500K за $1,500.',
+                              1, 'in_progress', ?, ?)
+                    """,
+                    (v3_ru_camp_id, now, now),
+                )
+                v2_conn.commit()
+                # Also verify non-mutation of step=3 in_progress, completed, replied & anti-FP real brands
+                v2_conn.execute(
+                    """
+                    INSERT INTO campaign_recipients (
+                        campaign_id, telegram_user_id, username, name, company, note,
+                        step1_text, step2_text, step3_text,
+                        current_step, status, created_at, updated_at
+                    ) VALUES (?, 9333, 'step3_done_selftest', 'Дмитрий Мирошников', 'Дмитрий Мирошников', '',
+                              'Привет, Дмитрий! Изучили ваш продукт.', 'Поднимаю сообщение по органике для вашего проекта.', 'Последний короткий фоллоуап для вашего проекта.', 3, 'in_progress', ?, ?),
+                             (?, 9334, 'completed_selftest', 'Иван Петров', 'Иван Петров', '',
+                              'Привет, Иван! Изучили ваш продукт.', 'Поднимаю сообщение по органике для Иван Петров.', 'Последний короткий фоллоуап для вашего проекта.', 2, 'completed', ?, ?),
+                             (?, 9335, 'replied_selftest', 'Анна Бозина', 'Анна Бозина', '',
+                              'Привет, Анна! Изучили ваш продукт.', 'Поднимаю сообщение по органике для Анна Бозина.', 'Последний короткий фоллоуап для вашего проекта.', 1, 'replied', ?, ?),
+                             (?, 9336, 'goldapple_selftest', 'Олег', 'Золотое Яблоко', '',
+                              'Привет, Олег! Посмотрели Золотое Яблоко.',
+                              'Поднимаю сообщение по органике для Золотое Яблоко. Сразу уточню.',
+                              'Последний короткий фоллоуап для Золотое Яблоко. Тест.', 1, 'in_progress', ?, ?),
+                             (?, 9337, 'ip_selftest', 'Дмитрий', 'ИП Мирошников', '',
+                              'Привет, Дмитрий! Посмотрели ИП Мирошников.',
+                              'Поднимаю сообщение по органике для ИП Мирошников. Сразу уточню.',
+                              'Последний короткий фоллоуап для ИП Мирошников. Тест.', 1, 'in_progress', ?, ?)
+                    """,
+                    (
+                        v3_ru_camp_id, now, now,
+                        v3_ru_camp_id, now, now,
+                        v3_ru_camp_id, now, now,
+                        v3_ru_camp_id, now, now,
+                        v3_ru_camp_id, now, now,
+                    ),
+                )
+                v2_conn.commit()
+                rc_v3_person, err_v3_person = _run_v2_db_audit()
+                if rc_v3_person != 1 or "v3_copy_integrity" not in err_v3_person:
+                    print(
+                        f"SELFTEST FAILED: _audit_local_db missed person name in RU v3 follow-up brand slot: rc={rc_v3_person} err={err_v3_person!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                healed_person_n = _heal_v3_copy_integrity(v2_conn)
+                if healed_person_n != 2:
+                    print(
+                        f"SELFTEST FAILED: _heal_v3_copy_integrity healed {healed_person_n} person-name rows (expected exactly 2)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                for uname_keep, expected_comp in (
+                    ("step3_done_selftest", "Дмитрий Мирошников"),
+                    ("completed_selftest", "Иван Петров"),
+                    ("replied_selftest", "Анна Бозина"),
+                    ("goldapple_selftest", "Золотое Яблоко"),
+                    ("ip_selftest", "ИП Мирошников"),
+                ):
+                    row_k = v2_conn.execute(
+                        "SELECT company FROM campaign_recipients WHERE username = ?", (uname_keep,)
+                    ).fetchone()
+                    if row_k is None or row_k["company"] != expected_comp:
+                        print(
+                            f"SELFTEST FAILED: unexpected mutation on {uname_keep}: got {dict(row_k) if row_k else None!r}, expected company={expected_comp!r}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                row_svetik = v2_conn.execute(
+                    "SELECT company, step2_text, step3_text FROM campaign_recipients WHERE username = 'kissblessing_selftest'"
+                ).fetchone()
+                if (
+                    row_svetik is None
+                    or row_svetik["company"] != "Svetik App"
+                    or "для Svetik App" not in str(row_svetik["step2_text"] or "")
+                    or "для Svetik App" not in str(row_svetik["step3_text"] or "")
+                    or "Дмитрий" in str(row_svetik["step2_text"] or "")
+                    or "Мирошников" in str(row_svetik["step3_text"] or "")
+                ):
+                    print(
+                        f"SELFTEST FAILED: kissblessing_selftest did not heal to 'Svetik App': {dict(row_svetik) if row_svetik else None!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                row_nosite = v2_conn.execute(
+                    "SELECT company, step2_text, step3_text FROM campaign_recipients WHERE username = 'nosite_person_selftest'"
+                ).fetchone()
+                if (
+                    row_nosite is None
+                    or row_nosite["company"] is not None
+                    or "для вашего проекта" not in str(row_nosite["step2_text"] or "")
+                    or "для вашего проекта" not in str(row_nosite["step3_text"] or "")
+                    or "Иван Петров" in str(row_nosite["step2_text"] or "")
+                ):
+                    print(
+                        f"SELFTEST FAILED: nosite_person_selftest did not heal to 'для вашего проекта': {dict(row_nosite) if row_nosite else None!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                rc_v3_person_clean, err_v3_person_clean = _run_v2_db_audit()
+                if rc_v3_person_clean != 0:
+                    print(
+                        f"SELFTEST FAILED: healed RU v3 person-name DB failed audit: rc={rc_v3_person_clean} err={err_v3_person_clean!r}",
                         file=sys.stderr,
                     )
                     return 1

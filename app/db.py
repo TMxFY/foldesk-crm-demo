@@ -1913,7 +1913,7 @@ def apply_canonical_vlad_outreach_v4(conn: sqlite3.Connection) -> dict:
                 category=cat,
                 their_angle=angle,
             )
-            new_comp = clean_brand_name(comp, site=site, their_angle=angle) or comp or None
+            new_comp = clean_brand_name(comp, site=site, their_angle=angle, lead_name=name) or None
             conn.execute(
                 """
                 UPDATE campaign_recipients

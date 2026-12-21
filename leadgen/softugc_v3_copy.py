@@ -27,10 +27,14 @@ import json
 import logging
 import re
 from typing import Any, Literal
+import unicodedata
 import urllib.error
 
 try:
     from leadgen.greeting_names import (
+        LATIN_TO_CYRILLIC_FIRST_NAMES,
+        _KNOWN_HUMAN_FIRST_NAMES,
+        _NON_PERSON_TOKENS,
         has_latin_name_in_ru_greeting,
         has_non_person_greeting_name,
         resolve_greeting_first_name,
@@ -40,6 +44,9 @@ try:
     from leadgen.relay_route import chat_with_model
 except ImportError:
     from greeting_names import (  # type: ignore[no-redef]
+        LATIN_TO_CYRILLIC_FIRST_NAMES,
+        _KNOWN_HUMAN_FIRST_NAMES,
+        _NON_PERSON_TOKENS,
         has_latin_name_in_ru_greeting,
         has_non_person_greeting_name,
         resolve_greeting_first_name,
@@ -294,7 +301,8 @@ def _check_v3_language(text: str, lang: Literal["ru", "en"]) -> tuple[bool, str]
 
 
 _GENERIC_COMPANY_NAMES_RE = re.compile(
-    r"^(?:главная|о\s+компании|о\s+нас|контакты|каталог|home|index|welcome|about|catalog)$",
+    r"^(?:главная|о\s+компании|о\s+нас|контакты|каталог|home|index|welcome|about|catalog|"
+    r"your\s+(?:brand|product|team|funnel|company|project)|вашего\s+проекта|ваших\s+клиентских\s+проектов)$",
     re.I,
 )
 _AGENCY_EXCLUDE_SAAS_RE = re.compile(
@@ -475,8 +483,337 @@ def _clean_v3_detail_snippet(raw: str, *, lang: Literal["ru", "en"], brand: str)
     return s
 
 
-def has_v3_legacy_or_tag_violation(text: str, *, step_order: int = 1) -> tuple[bool, str]:
-    """Detect legacy v2 copy, legacy brand, @tags, emails, URLs, or bot commands in SoftUGC v3 text."""
+_BRAND_ORG_MARKER_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-яЁё0-9])(?:"
+    r"app|apps|ai|io|vc|lab|labs|studio|studios|agency|media|tech|soft|cloud|pay|finance|"
+    r"crypto|defi|dao|protocol|network|games|gaming|digital|ventures|capital|global|pro|"
+    r"crm|saas|ecom|store|shop|club|hub|design|auto|retail|box|bridge|scale|inc|llc|ltd|"
+    r"corp|gmbh|plc|bv|group|team|bot|bots|production|productions|marketing|consulting|"
+    r"advisory|partners|holdings|solutions|systems|services|service|clinic|school|academy|"
+    r"exchange|wallet|cars|motors|travel|beauty|health|fitness|food|coffee|records|"
+    r"music|films|video|reels|"
+    r"ип|ооо|оао|зао|пао|ао|нко|"
+    r"школа|бренд|студия|агентство|бюро|сервис|платформа|компания|группа|маркет|отдел|"
+    r"клиника|завод|производство|онлайн|академия|клуб|сообщество|магазин|проект|канал|"
+    r"блог|продакшн|продакшен|маркетинг|реклама|контент|дизайн|логистика|карго|финансы|"
+    r"недвижимость|мебель|косметика|одежда|доставка|ремонт|трейд|авто|консалтинг|"
+    r"партнер|партнёр|менеджмент|инвест|капитал|холдинг"
+    r")(?![A-Za-zА-Яа-яЁё0-9])",
+    re.I,
+)
+
+_CYRILLIC_HUMAN_FIRST_NAMES: frozenset[str] = frozenset(
+    {
+        "александр", "александра", "алексей", "алина", "алиса", "алёна", "алена",
+        "анастасия", "анатолий", "андрей", "анна", "антон", "арина", "артём", "артем",
+        "артур", "богдан", "борис", "вадим", "валентин", "валентина", "валерий",
+        "валерия", "ваня", "варвара", "василий", "вася", "вера", "вероника", "вика",
+        "виктор", "виктория", "виталий", "влад", "владимир", "владислав", "вова",
+        "всеволод", "вячеслав", "галина", "гена", "геннадий", "георгий", "герман",
+        "глеб", "гоша", "григорий", "гриша", "давид", "даниил", "данил", "данила",
+        "дарина", "дарья", "даша", "денис", "диана", "дима", "дмитрий", "евгений",
+        "евгения", "ева", "егор", "екатерина", "елена", "женя", "захар", "злата",
+        "иван", "игорь", "илья", "инга", "инна", "ира", "ирина", "карина", "катя",
+        "кира", "кирилл", "коля", "константин", "костя", "кристина", "ксения", "лада",
+        "лариса", "лев", "лёва", "лева", "леонид", "лера", "лёша", "леша", "лида",
+        "лидия", "лиза", "люба", "любовь", "людмила", "майя", "макс", "максим",
+        "маргарита", "марина", "мария", "марк", "матвей", "маша", "милана", "михаил",
+        "миша", "надежда", "настя", "наталия", "наталья", "никита", "николай", "нина",
+        "оксана", "олег", "ольга", "оля", "павел", "паша", "пётр", "петр", "петя",
+        "полина", "регина", "рита", "роман", "рома", "ростислав", "руслан", "савелий",
+        "саша", "света", "светлана", "семён", "семен", "сергей", "серёжа", "сережа",
+        "слава", "снежана", "соня", "софия", "софья", "станислав", "стас", "степан",
+        "тамара", "таня", "татьяна", "тёма", "тема", "тима", "тимофей", "тимур",
+        "толя", "ульяна", "фёдор", "федор", "федя", "филипп", "элина", "юлия", "юля",
+        "юрий", "ярослав", "яна",
+    }
+)
+
+_KNOWN_HUMAN_FIRST_NAMES_ALL: frozenset[str] = (
+    frozenset(_KNOWN_HUMAN_FIRST_NAMES)
+    | frozenset(k.casefold() for k in LATIN_TO_CYRILLIC_FIRST_NAMES.keys())
+    | frozenset(v.casefold() for v in LATIN_TO_CYRILLIC_FIRST_NAMES.values())
+    | _CYRILLIC_HUMAN_FIRST_NAMES
+)
+
+_SURNAME_SUFFIXES_LATIN: tuple[str, ...] = (
+    "ova", "ina", "eva", "skaya", "sky", "ski", "vich", "chuk", "yuk",
+    "son", "sen", "mann", "berg", "stein", "smith", "jones", "brown", "miller",
+    "wilson", "moore", "taylor", "anderson", "thomas", "jackson", "white", "harris",
+    "martin", "thompson", "garcia", "martinez", "robinson", "clark", "rodriguez",
+    "lewis", "lee", "walker", "hall", "allen", "young", "king", "wright", "scott",
+    "green", "baker", "adams", "nelson", "carter", "mitchell", "perez", "roberts",
+)
+
+# Note: intentionally excludes ambiguous common-noun suffix "ко" (e.g. "Золотое Яблоко").
+_SURNAME_SUFFIXES_CYRILLIC: tuple[str, ...] = (
+    "ов", "ова", "ев", "ева", "ёв", "ёва", "ин", "ина", "ын", "ына",
+    "ский", "ская", "цкий", "цкая", "енко", "чук", "юк", "ич", "вич",
+    "дзе", "швили", "янц", "езе", "гезе",
+)
+
+_GENERIC_FOLLOWUP_BRAND_SLOTS: frozenset[str] = frozenset(
+    {
+        "вашего проекта",
+        "ваших клиентских проектов",
+        "your team",
+        "your funnel",
+        "your brand",
+        "your product",
+    }
+)
+
+_FOLLOWUP_BRAND_SLOT_PATTERNS: dict[int, tuple[re.Pattern[str], ...]] = {
+    2: (
+        re.compile(r"(?:^|\n)\s*Поднимаю сообщение по органике для\s+([^.!?\n]{1,64}?)(?=[.!?\n]|$)", re.I),
+        re.compile(r"(?:^|\n)\s*Bumping this with quick proof for\s+([^.!?\n]{1,64}?)(?=[.!?\n]|$)", re.I),
+    ),
+    3: (
+        re.compile(r"(?:^|\n)\s*Последний короткий фоллоуап для\s+([^.!?\n]{1,64}?)(?=[.!?\n]|$)", re.I),
+        re.compile(r"(?:^|\n)\s*Closing the loop here for\s+([^.!?\n]{1,64}?)(?=[.!?\n]|$)", re.I),
+    ),
+}
+
+_SKIP_BRAND_HOSTS: frozenset[str] = frozenset(
+    {
+        "t.me", "telegram.me", "telegram.org", "vk.com", "vk.cc", "zoom.us",
+        "google.com", "youtube.com", "youtu.be", "instagram.com", "tiktok.com",
+        "x.com", "twitter.com", "linkedin.com", "facebook.com", "fb.com",
+        "github.com", "gitlab.com", "linktr.ee", "linktree.com", "bit.ly",
+        "tinyurl.com", "notion.so", "notion.site", "docs.google.com",
+        "drive.google.com", "wa.me", "whatsapp.com", "vc.ru", "habr.com",
+        "dzen.ru", "tenchat.ru", "discord.gg", "discord.com", "apple.com",
+        "play.google.com", "apps.apple.com", "calendly.com", "cal.com",
+        "luma.com", "lu.ma", "medium.com", "substack.com", "reddit.com",
+        "gmail.com", "mail.ru", "yandex.ru", "yandex.com", "mail.yandex.ru",
+        "outlook.com", "icloud.com", "yahoo.com", "proton.me", "protonmail.com",
+        "jitsi.org", "teams.microsoft.com", "microsoft.com", "stripe.com",
+        "wildberries.ru", "ozon.ru", "avito.ru", "tilda.cc", "tilda.ws",
+        "chatgpt.com", "openai.com", "figma.com", "canva.com", "miro.com",
+        "example.com", "example.org", "example.net", "airtable.com",
+        "dropbox.com", "loom.com", "typeform.com", "shopify.com", "webflow.io",
+        "webflow.com", "wix.com", "wordpress.com", "hubspot.com",
+        "salesforce.com", "slack.com",
+    }
+)
+
+_BRAND_SUBDOMAIN_PREFIXES: frozenset[str] = frozenset(
+    {
+        "www", "app", "get", "try", "use", "go", "my", "hey", "docs", "join",
+        "blog", "lk", "beta", "api", "support", "mail", "promo", "teams",
+        "cdn", "status", "portal", "shop", "store", "admin", "dev", "staging",
+        "m", "lp",
+    }
+)
+
+_TWO_LEVEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+        "com.ua", "org.ua", "in.ua", "com.br", "co.nz", "co.za", "co.jp",
+        "co.kr", "co.in", "com.tr", "com.mx", "com.sg", "com.hk", "org.ru",
+        "net.ru", "com.ru", "msk.ru", "spb.ru", "pp.ru", "co.il", "com.pl",
+    }
+)
+
+_SLUG_UPPER_TOKENS: frozenset[str] = frozenset(
+    {"ai", "io", "ui", "ux", "db", "os", "sdk", "api", "crm", "ugc"}
+)
+
+_DOMAIN_IN_TEXT_RE = re.compile(
+    r"(?<![@\w./-])(?:https?://)?(?:www\.)?("
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    r"\.(?:ru|su|рф|by|kz|uz|io|ai|com|app|co|net|org|dev|so|me|xyz|cc|gg|tv|pro|"
+    r"cloud|tech|store|shop|online|site|club|agency|studio|vc|ly|be|ma|eu|uk|de|fr|"
+    r"es|it|nl|pl|ua|in|us|ca|au)"
+    r")(?![\w.-])",
+    re.I,
+)
+
+_PAREN_SEGMENT_RE = re.compile(r"\(([^()]{1,64})\)")
+_HONORIFIC_PREFIX_RE = re.compile(r"^(?:dr|mr|mrs|ms|prof)\.?\s+", re.I)
+_TRAILING_ROLE_SEG_RE = re.compile(
+    r"\s*[,/|]\s*(?:(?:co-?)?founder|ceo|cto|cmo|coo|cfo|cro|head|owner|creator|"
+    r"growth|marketing|sales|manager|director|partner|builder|author|"
+    r"фаундер|основатель|директор|менеджер|продюсер|маркетолог|разработчик|"
+    r"предприниматель|эксперт|автор)(?:\s+of\b.*)?$",
+    re.I,
+)
+_INITIAL_TOK_RE = re.compile(r"^[A-Za-zА-Яа-яЁё]\.(?:[A-Za-zА-Яа-яЁё]\.?)?$")
+_ALPHA_TOK_RE = re.compile(r"^[A-Za-zА-Яа-яЁё]+(?:[-'’][A-Za-zА-Яа-яЁё]+)*\.?$")
+
+
+def _strip_accents(text: str) -> str:
+    out: list[str] = []
+    for ch in str(text or ""):
+        low = ch.casefold()
+        if low in ("ё", "й"):
+            out.append(low)
+            continue
+        decomp = unicodedata.normalize("NFD", low)
+        for d in decomp:
+            if unicodedata.category(d) != "Mn":
+                out.append(d)
+    return "".join(out)
+
+
+def _norm_person_cmp(text: str) -> str:
+    return re.sub(r"[^a-zа-яё0-9]+", "", _strip_accents(text))
+
+
+def _has_internal_camelcase(tok: str) -> bool:
+    for i in range(1, len(tok)):
+        if tok[i - 1].islower() and tok[i].isupper():
+            return True
+    if re.search(r"[A-ZА-ЯЁ]{2,}[a-zа-яё]", tok):
+        return True
+    return False
+
+
+def _matches_lead_name_norm(cand: str, lead_name: str) -> bool:
+    if not lead_name:
+        return False
+    cand_norm = _norm_person_cmp(cand)
+    if not cand_norm:
+        return False
+    lead_raw = fix_utf8_mojibake(str(lead_name or "")).strip()
+    lead_outer = _PAREN_SEGMENT_RE.sub(" ", lead_raw).strip()
+    lead_inners = [m.group(1).strip() for m in _PAREN_SEGMENT_RE.finditer(lead_raw)]
+    lead_norms = {
+        _norm_person_cmp(part)
+        for part in (lead_raw, lead_outer, *lead_inners)
+        if _norm_person_cmp(part)
+    }
+    return cand_norm in lead_norms
+
+
+def _token_looks_like_surname(tok_low: str, *, allow_weak_latin_cyr: bool = False) -> bool:
+    if len(tok_low) >= 3 and tok_low.endswith(_SURNAME_SUFFIXES_CYRILLIC):
+        return True
+    if len(tok_low) >= 4 and tok_low.endswith(_SURNAME_SUFFIXES_LATIN):
+        return True
+    if allow_weak_latin_cyr and len(tok_low) >= 4 and tok_low.endswith(("ov", "ev", "in", "yi")):
+        return True
+    return False
+
+
+def is_person_name_not_brand(raw: str | None, *, lead_name: str = "") -> bool:
+    """Return True when raw looks like a human personal name rather than a brand/project."""
+    s = " ".join(fix_utf8_mojibake(str(raw or "")).strip().split())
+    if not s:
+        return False
+    if _BRAND_ORG_MARKER_RE.search(s):
+        return False
+
+    # Handle parenthetical format such as "Дмитрий (Дмитрий Мирошников)", "Дмитрий (Founder)", "John (Founder)".
+    paren_match = _PAREN_SEGMENT_RE.search(s)
+    if paren_match:
+        outer = " ".join(_PAREN_SEGMENT_RE.sub(" ", s).strip().split())
+        inner = " ".join(paren_match.group(1).strip().split())
+        if inner and is_person_name_not_brand(inner, lead_name=lead_name):
+            return True
+        if outer and is_person_name_not_brand(outer, lead_name=lead_name):
+            return True
+        if outer and inner:
+            outer_low = _strip_accents(outer).rstrip(".")
+            inner_low = _strip_accents(inner)
+            if outer_low in _KNOWN_HUMAN_FIRST_NAMES_ALL and inner_low.startswith(outer_low):
+                return True
+        return False
+
+    # Strip leading honorific ("Dr. John Smith") and trailing role suffix ("Дмитрий, CEO", "Дмитрий Мирошников / CEO").
+    s_role_clean = _TRAILING_ROLE_SEG_RE.sub("", s).strip(" ,/|")
+    if s_role_clean and s_role_clean != s:
+        return is_person_name_not_brand(s_role_clean, lead_name=lead_name)
+    s_no_hon = _HONORIFIC_PREFIX_RE.sub("", s).strip()
+    if s_no_hon and s_no_hon != s:
+        if is_person_name_not_brand(s_no_hon, lead_name=lead_name):
+            return True
+
+    if any(ch in s for ch in ("@", "/", "_", "&", "+", ":", "|", ",")) or re.search(r"\d", s):
+        return False
+
+    tokens = [t for t in s.split(" ") if t]
+    if not (1 <= len(tokens) <= 3):
+        return False
+
+    folded_tokens: list[str] = []
+    has_initial = False
+    for tok in tokens:
+        if _has_internal_camelcase(tok):
+            return False
+        if _INITIAL_TOK_RE.fullmatch(tok):
+            has_initial = True
+            folded_tokens.append(_strip_accents(tok).rstrip("."))
+            continue
+        if "." in tok:
+            if not (tok.endswith(".") and tok.count(".") == 1 and len(tok[:-1]) == 1 and tok[0].isalpha()):
+                return False
+            has_initial = True
+        tok_folded = _strip_accents(tok)
+        if not _ALPHA_TOK_RE.fullmatch(tok_folded):
+            return False
+        folded_tokens.append(tok_folded.rstrip("."))
+
+    # Single-word candidate: ONLY reject if it is a known human first name (never reject unknown brand slugs like "Junheeth", "Mellow", "Apergrex").
+    if len(tokens) == 1:
+        tok_low = folded_tokens[0]
+        if tok_low in _KNOWN_HUMAN_FIRST_NAMES_ALL and tok_low not in _NON_PERSON_TOKENS:
+            return True
+        return False
+
+    # Use lead_name match only when mixed-script or parenthetical personal format is present,
+    # so 2-word brand-only leads (e.g. name=company="Золотое Яблоко" / "Red Bull") never false-positive.
+    has_cyr_tok = any(bool(re.search(r"[А-Яа-яЁё]", t)) for t in tokens)
+    has_lat_tok = any(bool(re.search(r"[A-Za-z]", t)) for t in tokens)
+    if (
+        (has_cyr_tok and has_lat_tok or "(" in str(lead_name or ""))
+        and _matches_lead_name_norm(s, lead_name)
+    ):
+        return True
+
+    first_low = folded_tokens[0]
+    last_low = folded_tokens[-1]
+    if first_low in _KNOWN_HUMAN_FIRST_NAMES_ALL or last_low in _KNOWN_HUMAN_FIRST_NAMES_ALL:
+        return True
+    if any(_token_looks_like_surname(t, allow_weak_latin_cyr=has_initial) for t in folded_tokens):
+        # Single-word surname suffix only triggers on 2-3 token sequences; guard against generic words when paired with non-person tokens.
+        if has_initial or any(t not in _NON_PERSON_TOKENS for t in folded_tokens):
+            return True
+    if has_initial and any(len(t) >= 3 for t in folded_tokens):
+        return True
+    return False
+
+
+def has_v3_person_name_in_brand_slot(
+    text: str,
+    *,
+    step_order: int = 2,
+    lead_name: str = "",
+) -> tuple[bool, str]:
+    """Detect a personal name mistakenly injected into SoftUGC v3 Step 2/3 'для <brand>' / 'for <brand>' slot."""
+    if step_order not in (2, 3):
+        return False, ""
+    s = str(text or "")
+    for pat in _FOLLOWUP_BRAND_SLOT_PATTERNS.get(step_order, ()):
+        m = pat.search(s)
+        if not m:
+            continue
+        slot = " ".join(m.group(1).strip().strip(" ,;:").split())
+        if not slot or slot.casefold() in _GENERIC_FOLLOWUP_BRAND_SLOTS:
+            continue
+        if is_person_name_not_brand(slot, lead_name=lead_name):
+            return True, f"person name in follow-up brand slot ({slot!r})"
+    return False, ""
+
+
+def has_v3_legacy_or_tag_violation(
+    text: str,
+    *,
+    step_order: int = 1,
+    lead_name: str = "",
+) -> tuple[bool, str]:
+    """Detect legacy v2 copy, legacy brand, @tags, emails, URLs, bot commands, or person-name brand leaks in SoftUGC v3 text."""
     s = str(text or "").strip()
     if not s:
         return False, ""
@@ -494,11 +831,17 @@ def has_v3_legacy_or_tag_violation(text: str, *, step_order: int = 1) -> tuple[b
         return True, "3 free/demo reels offer is banned in SoftUGC v3"
     if _LEGACY_3_DEMO_RE.search(s):
         return True, "legacy 3 demo reels offer is banned in SoftUGC v3"
+    if step_order in (2, 3):
+        bad_person, person_reason = has_v3_person_name_in_brand_slot(
+            s, step_order=step_order, lead_name=lead_name
+        )
+        if bad_person:
+            return True, person_reason
     return False, ""
 
 
-def _sanitize_v3_brand(raw: str | None) -> str:
-    """Clean brand/display names so @handles, links, bot commands, and emojis never leak into v3 copy."""
+def _sanitize_v3_brand(raw: str | None, *, lead_name: str = "") -> str:
+    """Clean brand/display names so @handles, links, bot commands, emojis, and person names never leak into v3 copy."""
     raw_s = fix_utf8_mojibake(str(raw or "")).strip()
     raw_low = raw_s.lower()
     if not raw_s or raw_s.startswith("@") or "://" in raw_s or raw_low.startswith("www."):
@@ -511,32 +854,138 @@ def _sanitize_v3_brand(raw: str | None) -> str:
         return ""
     if _URL_IN_COPY_RE.search(cand):
         return ""
+    if is_person_name_not_brand(cand, lead_name=lead_name):
+        return ""
     return cand
+
+
+def _normalize_domain_host(raw: str) -> str:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://", "", s)
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
+    s = s.removeprefix("www.").strip(".")
+    return s
+
+
+def _humanize_domain_root(root: str) -> str:
+    r = str(root or "").strip(" -_.")
+    if len(r) < 2:
+        return ""
+    if "-" in r or "_" in r:
+        parts = [p for p in re.split(r"[-_]+", r) if p]
+        if not parts:
+            return ""
+        out = [
+            p.upper() if p.lower() in _SLUG_UPPER_TOKENS else (p.capitalize() if p.islower() else p)
+            for p in parts
+        ]
+        return " ".join(out)
+    return r.capitalize() if r.islower() else r
+
+
+def _brand_from_host(host: str, *, dead_host: str = "", lead_name: str = "") -> str:
+    dom = _normalize_domain_host(host)
+    if not dom or "." not in dom:
+        return ""
+    if dead_host and (dom == dead_host or dom.endswith("." + dead_host)):
+        return ""
+    if dom in _SKIP_BRAND_HOSTS or any(dom.endswith("." + h) for h in _SKIP_BRAND_HOSTS):
+        return ""
+    parts = [p for p in dom.split(".") if p]
+    if len(parts) < 2:
+        return ""
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_LEVEL_PUBLIC_SUFFIXES:
+        base_parts = parts[:-2]
+    else:
+        base_parts = parts[:-1]
+    if not base_parts:
+        return ""
+    while len(base_parts) >= 2 and base_parts[0] in _BRAND_SUBDOMAIN_PREFIXES:
+        base_parts = base_parts[1:]
+    root = base_parts[0] if base_parts else ""
+    if not root or re.fullmatch(r"v\d+(?:\.\d+)*", root, re.I):
+        return ""
+    if sum(1 for ch in root if ch.isalpha()) < 2:
+        return ""
+    cand = _humanize_domain_root(root)
+    if not cand:
+        return ""
+    return _sanitize_v3_brand(cand, lead_name=lead_name)
+
+
+def _brand_from_domain_or_text(
+    *,
+    domains: tuple[str, ...],
+    texts: tuple[str, ...],
+    dead_host: str = "",
+    lead_name: str = "",
+) -> str:
+    for raw_dom in domains:
+        cand = _brand_from_host(raw_dom, dead_host=dead_host, lead_name=lead_name)
+        if cand:
+            return cand
+    for raw_txt in texts:
+        cleaned = fix_utf8_mojibake(str(raw_txt or ""))
+        if not cleaned:
+            continue
+        cleaned = _DOSSIER_EMAIL_STRIP_RE.sub(" ", cleaned)
+        cleaned = _DOSSIER_HANDLE_STRIP_RE.sub(" ", cleaned)
+        for m in _DOMAIN_IN_TEXT_RE.finditer(cleaned):
+            cand = _brand_from_host(m.group(1), dead_host=dead_host, lead_name=lead_name)
+            if cand:
+                return cand
+    return ""
 
 
 def _clean_brand_for_copy(lead: Mapping[str, Any], dossier: Mapping[str, Any] | None = None) -> str:
     d = dossier or (lead.get("dossier") if isinstance(lead.get("dossier"), Mapping) else {}) or {}
     site = d.get("site") if isinstance(d.get("site"), Mapping) else {}
     app_store = d.get("app_store") if isinstance(d.get("app_store"), Mapping) else {}
-    dead_raw = str(lead.get("dead_website") or "").strip().lower()
-    dead_host = re.sub(r"^https?://(?:www\.)?", "", dead_raw).split("/", 1)[0]
+    dead_host = _normalize_domain_host(str(lead.get("dead_website") or ""))
+    is_dead_rescued = str(lead.get("live_site_status") or "") == "dead_rescued"
+    lead_name = fix_utf8_mojibake(
+        str(
+            lead.get("live_tg_name")
+            or lead.get("name")
+            or lead.get("first_name")
+            or ""
+        )
+    ).strip()
 
-    for raw in (lead.get("company"), app_store.get("app_name")):
+    for raw in (lead.get("company"), lead.get("project"), app_store.get("app_name")):
         raw_s = fix_utf8_mojibake(str(raw or "")).strip()
         if not raw_s or raw_s.startswith("@"):
             continue
-        cand = _sanitize_v3_brand(raw_s)
+        cand = _sanitize_v3_brand(raw_s, lead_name=lead_name)
         cand_low = cand.lower()
         if not cand:
             continue
         if dead_host and (cand_low == dead_host or dead_host in cand_low):
             continue
         return cand
-    dom = str(site.get("domain") or "").strip()
-    if dom and (not dead_host or dom.lower() != dead_host):
-        root = dom.split(".")[0]
-        if len(root) >= 2:
-            return root.capitalize() if root.islower() else root
+
+    if not is_dead_rescued:
+        dom_cand = _brand_from_domain_or_text(
+            domains=(
+                str(site.get("domain") or ""),
+                str(lead.get("website") or ""),
+                str(lead.get("url") or ""),
+                str(lead.get("project_url") or ""),
+                str(lead.get("company_domain") or ""),
+            ),
+            texts=(
+                str(lead.get("note") or ""),
+                str(lead.get("their_angle") or ""),
+                str(lead.get("bio") or ""),
+                str(lead.get("live_tg_bio") or ""),
+            ),
+            dead_host=dead_host,
+            lead_name=lead_name,
+        )
+        if dom_cand:
+            return dom_cand
     return ""
 
 
@@ -1017,9 +1466,10 @@ def build_v3_step2(
     *,
     brand: str = "",
     buyer_type: str = "buyer",
+    lead_name: str = "",
 ) -> str:
     """SoftUGC v3 Step 2 (+72h): address skepticism + real cases + live dashboard."""
-    clean_brand = _sanitize_v3_brand(brand)
+    clean_brand = _sanitize_v3_brand(brand, lead_name=lead_name)
     is_agency = str(buyer_type or "").strip().lower() == "agency"
     if lang == "ru":
         target = f"для {clean_brand}" if clean_brand else ("под ваши клиентские проекты" if is_agency else "для вашего проекта")
@@ -1046,10 +1496,11 @@ def build_v3_step3(
     *,
     brand: str = "",
     buyer_type: str = "buyer",
+    lead_name: str = "",
 ) -> str:
     """SoftUGC v3 Step 3 (+96h after Step 2): proportional refund guarantee + 500K/30d/$1,500 Test tier."""
     del buyer_type
-    clean_brand = _sanitize_v3_brand(brand)
+    clean_brand = _sanitize_v3_brand(brand, lead_name=lead_name)
     if lang == "ru":
         target = f"для {clean_brand}" if clean_brand else "для вашего проекта"
         return sanitize_v3_copy_text(
@@ -1257,8 +1708,16 @@ def generate_v3_sequence_for_lead(
         attempts = 0
         fallback_reason = ""
 
-    step2_text = build_v3_step2(lang, brand=brand, buyer_type=buyer_type)
-    step3_text = build_v3_step3(lang, brand=brand, buyer_type=buyer_type)
+    lead_name_s = fix_utf8_mojibake(
+        str(
+            lead.get("live_tg_name")
+            or lead.get("name")
+            or lead.get("first_name")
+            or ""
+        )
+    ).strip()
+    step2_text = build_v3_step2(lang, brand=brand, buyer_type=buyer_type, lead_name=lead_name_s)
+    step3_text = build_v3_step3(lang, brand=brand, buyer_type=buyer_type, lead_name=lead_name_s)
     return {
         "language": lang,
         "copy_profile": "softugc_v3_ru" if lang == "ru" else "softugc_v3",

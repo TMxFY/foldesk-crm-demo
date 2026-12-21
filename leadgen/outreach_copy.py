@@ -405,6 +405,12 @@ def _brand_from_site(site: str, their_angle: str = "", *, allow_ru_tlds: bool = 
     host = (urlparse(s if "://" in s else f"https://{s}").hostname or "").lower().removeprefix("www.")
     if not host or (not allow_ru_tlds and host.endswith((".ru", ".su", ".рф", ".xn--p1ai"))):
         return ""
+    try:
+        from leadgen.softugc_v3_copy import _SKIP_BRAND_HOSTS
+    except ImportError:
+        from softugc_v3_copy import _SKIP_BRAND_HOSTS  # type: ignore[no-redef]
+    if host in _SKIP_BRAND_HOSTS or any(host.endswith("." + h) for h in _SKIP_BRAND_HOSTS):
+        return ""
     parts = [p for p in host.split(".") if p]
     if not parts:
         return ""
@@ -473,6 +479,7 @@ def clean_brand_name(
     *,
     allow_cyrillic: bool = False,
     allow_arabic: bool = False,
+    lead_name: str = "",
 ) -> str:
     """Extract a clean product/brand name (Latin only by default, or Cyrillic/Arabic when enabled)."""
     raw = (raw_name or "").strip()
@@ -496,7 +503,18 @@ def clean_brand_name(
     # Strip " — subtitle" or " - subtitle" if brand precedes description
     raw = re.split(r"\s+[—–:]\s+|\s+-\s+", raw, maxsplit=1)[0].strip()
 
-    if raw.startswith("@") or "_" in raw or len(raw) > 36 or person_checker(raw):
+    try:
+        from leadgen.softugc_v3_copy import is_person_name_not_brand as _is_person_name_not_brand
+    except ImportError:
+        from softugc_v3_copy import is_person_name_not_brand as _is_person_name_not_brand  # type: ignore[no-redef]
+
+    if (
+        raw.startswith("@")
+        or "_" in raw
+        or len(raw) > 36
+        or person_checker(raw)
+        or _is_person_name_not_brand(raw, lead_name=lead_name)
+    ):
         raw = ""
 
     if raw and not _ARABIC_RE.search(raw) and raw == raw.lower() and " " not in raw:
@@ -2187,7 +2205,8 @@ def followup_one(
     )
     if not has_v2:
         if russian:
-            name = _product(product, True)
+            clean_ru = clean_brand_name(product, site=site, their_angle=niche, allow_cyrillic=True)
+            name = clean_ru or "вашего проекта"
             return f"Рассказать, как мы можем получить это для {name}?"
         aud = (audience or "").strip().lower()
         if aud not in VALID_AUDIENCES:
@@ -2240,7 +2259,8 @@ def followup_two(
     )
     if not has_v2:
         if russian:
-            name = _product(product, True)
+            clean_ru = clean_brand_name(product, site=site, their_angle=niche, allow_cyrillic=True)
+            name = clean_ru or "вашего проекта"
             return f"Интересно органическое продвижение {name}?"
         return VLAD_STEP3_TEXT
 
@@ -2508,6 +2528,7 @@ def _default_steps_for_profile(
             from leadgen.softugc_v3_copy import (
                 _clean_brand_for_copy,
                 _infer_buyer_type,
+                _sanitize_v3_brand,
                 build_v3_fallback_step1,
                 build_v3_step2,
                 build_v3_step3,
@@ -2516,6 +2537,7 @@ def _default_steps_for_profile(
             from softugc_v3_copy import (  # type: ignore[no-redef]
                 _clean_brand_for_copy,
                 _infer_buyer_type,
+                _sanitize_v3_brand,
                 build_v3_fallback_step1,
                 build_v3_step2,
                 build_v3_step3,
@@ -2526,11 +2548,12 @@ def _default_steps_for_profile(
             lead_ctx["company"] = brand
         if first_name and not lead_ctx.get("name"):
             lead_ctx["name"] = first_name
+        lead_name_s = str(lead_ctx.get("name") or "").strip()
         buyer_t = str(lead.get("buyer_type") or "").strip().lower() or _infer_buyer_type(lead_ctx)
-        v3_brand = _clean_brand_for_copy(lead_ctx) or brand
+        v3_brand = _clean_brand_for_copy(lead_ctx) or _sanitize_v3_brand(brand, lead_name=lead_name_s)
         s1 = build_v3_fallback_step1(lead_ctx, lang=v3_lang)
-        s2 = build_v3_step2(v3_lang, brand=v3_brand, buyer_type=buyer_t)
-        s3 = build_v3_step3(v3_lang, brand=v3_brand, buyer_type=buyer_t)
+        s2 = build_v3_step2(v3_lang, brand=v3_brand, buyer_type=buyer_t, lead_name=lead_name_s)
+        s3 = build_v3_step3(v3_lang, brand=v3_brand, buyer_type=buyer_t, lead_name=lead_name_s)
         return s1, s2, s3
     if profile == "gcc_mena_ar":
         return _build_gcc_mena_steps(lang="ar", brand=brand, first_name=first_name, lead=lead)

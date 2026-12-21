@@ -48,6 +48,11 @@ try:
 except ImportError:
     import tg_web_client  # type: ignore
 
+try:
+    from leadgen.softugc_v3_copy import is_person_name_not_brand as _is_person_name_not_brand
+except ImportError:
+    from softugc_v3_copy import is_person_name_not_brand as _is_person_name_not_brand  # type: ignore
+
 _ORIG_TG_WEB_CLIENT = tg_web_client
 
 DEFAULT_SESSION = (
@@ -992,7 +997,7 @@ async def scan_ad_channels(
                         "username": resolved_username,
                         "telegram_username": resolved_username,
                         "name": resolved_name or resolved_company or resolved_username,
-                        "company": resolved_company or resolved_name,
+                        "company": resolved_company or ("" if _is_person_name_not_brand(resolved_name) else resolved_name),
                         "site": site,
                         "project_url": site,
                         "bio": resolved_bio or text[:240],
