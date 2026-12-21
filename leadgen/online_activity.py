@@ -238,6 +238,7 @@ def _pick_best_channel(
     tg_status: str,
     tg_age: float | None,
     wa_usable: bool,
+    hlr_mobile: bool = False,
 ) -> str:
     fresh_social: list[tuple[float, str]] = []
     if tg_status in {"online", "recently"}:
@@ -255,6 +256,10 @@ def _pick_best_channel(
     if fresh_social:
         fresh_social.sort(key=lambda pair: pair[0])
         return fresh_social[0][1]
+    if wa_usable:
+        return "whatsapp"
+    if hlr_mobile:
+        return "phone_call"
     if email_verified:
         return "email"
     older_social: list[tuple[float, str]] = []
@@ -265,8 +270,6 @@ def _pick_best_channel(
     if older_social:
         older_social.sort(key=lambda pair: pair[0])
         return older_social[0][1]
-    if wa_usable:
-        return "whatsapp"
     if email_present_not_invalid:
         return "email"
     return ""
@@ -397,6 +400,7 @@ def check_dm_online_activity(
         tg_status=tg_status,
         tg_age=tg_age,
         wa_usable=wa_usable,
+        hlr_mobile=hlr_mobile,
     )
     return {
         "online_score": score,

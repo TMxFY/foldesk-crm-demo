@@ -674,6 +674,8 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
         f"- `active_online_dms`: **{funnel.get('active_online_dms', 0)}**",
         f"- `hlr_mobile_phones`: **{funnel.get('hlr_mobile_phones', 0)}**",
         f"- `rejected_non_mobile_phones`: **{funnel.get('rejected_non_mobile_phones', 0)}**",
+        f"- `tg_phone_hits`: **{funnel.get('tg_phone_hits', 0)}** | `ig_x_handles_found`: **{funnel.get('ig_x_handles_found', 0)}**",
+        f"- **Pipeline Mode:** `{payload.get('mode', 'phone-first')}`",
         "",
         "## Отобранные компании",
         "",
@@ -798,7 +800,11 @@ def run_canary10(
     max_budget_usd: float = 0.85,
     out_dir: Path = Path("data/canary10"),
     dry_run_discovery: bool = False,
+    mode: str = "phone-first",
+    tg_phone_probe: bool = False,
 ) -> dict[str, Any]:
+    norm_mode = "balanced" if str(mode or "").strip().lower() == "balanced" else "phone-first"
+    phone_first = norm_mode == "phone-first"
     out_path = _validate_out_dir(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     spend_guard = SpendGuard(max_budget_usd=max(0.0, float(max_budget_usd)))
@@ -830,6 +836,8 @@ def run_canary10(
         "active_online_dms": 0,
         "hlr_mobile_phones": 0,
         "rejected_non_mobile_phones": 0,
+        "tg_phone_hits": 0,
+        "ig_x_handles_found": 0,
     }
     qualified: list[dict[str, Any]] = []
 
@@ -868,13 +876,22 @@ def run_canary10(
                 spend_guard.halted = True
                 break
             spent_before_dm = spend_guard.spent_usd
+            probe_cb = None
+            if tg_phone_probe:
+                from leadgen.tg_phone_probe import probe_phones_in_telegram
+
+                probe_cb = probe_phones_in_telegram
             dms = find_company_decision_makers(
                 cand["company_name"],
                 cand["domain"],
                 min_dms=2,
                 max_dms=3,
                 include_phones=True,
-                verify_emails=True,
+                verify_emails=not phone_first,
+                phone_first=phone_first,
+                allow_apollo_bulk_enrich=False,
+                discover_socials=True,
+                tg_probe_fn=probe_cb,
                 budget_cap_usd=per_company_cap,
                 treg_fn=spend_guard.call_with_cost,
             ) or []
@@ -917,6 +934,11 @@ def run_canary10(
                             funnel["hlr_mobile_phones"] += 1
                         else:
                             funnel["rejected_non_mobile_phones"] += 1
+                tg_probe = contacts.get("tg_probe")
+                if isinstance(tg_probe, Mapping) and tg_probe.get("found"):
+                    funnel["tg_phone_hits"] += 1
+                if contacts.get("ig") or contacts.get("x"):
+                    funnel["ig_x_handles_found"] += 1
 
             comp_cost = round(
                 _safe_float(cand.get("freshness_cost_usd")) + max(0.0, spend_guard.spent_usd - spent_before_dm),
@@ -952,6 +974,7 @@ def run_canary10(
     payload: dict[str, Any] = {
         "generated_at": _utc_now(),
         "dry_run_discovery": dry_run_discovery,
+        "mode": norm_mode,
         "target": target,
         "max_budget_usd": max_budget_usd,
         "budget_halted": spend_guard.halted,
@@ -995,6 +1018,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Offline smoke mode: zero live treg calls and zero spending",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("phone-first", "balanced"),
+        default="phone-first",
+        help="Enrichment mode: phone-first (default, skips paid email/Apollo bulk) or balanced",
+    )
+    parser.add_argument(
+        "--tg-phone-probe",
+        action="store_true",
+        help="Reverse-probe HLR-verified mobiles in Telegram via isolated scraper_sessions/phone_checker_*.session",
+    )
     return parser.parse_args(argv)
 
 
@@ -1006,6 +1040,8 @@ def main(argv: list[str] | None = None) -> int:
         max_budget_usd=max(0.0, args.max_budget_usd),
         out_dir=args.out_dir,
         dry_run_discovery=bool(args.dry_run_discovery),
+        mode=str(args.mode),
+        tg_phone_probe=bool(args.tg_phone_probe),
     )
     print(
         json.dumps(

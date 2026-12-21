@@ -65,7 +65,10 @@ EST_COST_TREG_EMAIL_VERIFY = 0.00075
 EST_COST_FILTRAT_CATCHALL = 0.0009
 EST_COST_BOUNCEBAN = 0.004
 EST_COST_BLITZ_PHONE = 0.001
+EST_COST_TREG_PHONE_FIND = 0.001
+TREG_PHONE_ROUTE_MAX_COST = 0.015
 EST_COST_HLR_VALIDATE = 0.0
+EST_COST_HLR_NETWORK = 0.003304
 
 _WIRELESS_CARRIER_RE = re.compile(
     r"\b(?:wireless|t-?mobile|at&t\s+mobility|cingular|sprint|us\s+cellular|cricket|"
@@ -556,51 +559,171 @@ def verify_email_cascade(
     return "unknown", round(spent, 6)
 
 
+def _extract_phone_from_payload(payload: Mapping[str, Any] | None) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    containers: list[Mapping[str, Any]] = []
+    out = payload.get("output")
+    if isinstance(out, Mapping):
+        containers.append(out)
+    containers.append(payload)
+    for box in containers:
+        for key in ("phone", "mobile", "phone_number", "mobile_phone", "direct_phone"):
+            val = box.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        phones = box.get("phones")
+        if isinstance(phones, list):
+            for entry in phones:
+                if isinstance(entry, str) and entry.strip():
+                    return entry.strip()
+                if isinstance(entry, Mapping):
+                    for pk in ("number", "phone", "e164", "sanitized_number"):
+                        pval = str(entry.get(pk) or "").strip()
+                        if pval:
+                            return pval
+    return ""
+
+
+def _discover_founder_ig_x(
+    dm: Mapping[str, Any],
+    company: str,
+    domain: str,
+    *,
+    treg_fn: Callable[..., Any] | None = None,
+    remaining_budget: float = 0.01,
+) -> tuple[str, str, float]:
+    """Find personal X / Instagram handles for a DM via 1 cheap Serper query ($0.001)."""
+    if (dm.get("x") and dm.get("ig")) or remaining_budget < EST_COST_SERPER_SEARCH - 1e-9:
+        return str(dm.get("x") or ""), str(dm.get("ig") or ""), 0.0
+    name = " ".join(str(dm.get("name") or "").split()).strip()
+    if not name or not (dm.get("last_name") or " " in name) or not (company or domain):
+        return str(dm.get("x") or ""), str(dm.get("ig") or ""), 0.0
+    anchor = company or domain
+    q = f'"{name}" "{anchor}" (site:x.com OR site:twitter.com OR site:instagram.com)'
+    st, payload, cost = _invoke_treg(
+        treg_fn,
+        "serper.web.search",
+        method="POST",
+        data={"q": q, "gl": "us", "hl": "en", "num": 6},
+        est_cost_usd=EST_COST_SERPER_SEARCH,
+    )
+    found_x = str(dm.get("x") or "")
+    found_ig = str(dm.get("ig") or "")
+    if st is not None and st < 400 and isinstance(payload, Mapping):
+        organic = payload.get("organic") or []
+        if isinstance(organic, list):
+            for hit in organic:
+                if not isinstance(hit, Mapping):
+                    continue
+                link = str(hit.get("link") or "").strip()
+                if not link:
+                    continue
+                if not found_x and ("x.com/" in link.lower() or "twitter.com/" in link.lower()):
+                    cand_x = x_profile_url({"x_url": link})
+                    if cand_x and "/status/" not in link.lower():
+                        found_x = cand_x
+                if not found_ig and "instagram.com/" in link.lower():
+                    low_l = link.lower()
+                    if any(seg in low_l for seg in ("/p/", "/reel/", "/reels/", "/explore/", "/stories/")):
+                        continue
+                    cand_ig = _clean_ig_url(link)
+                    if cand_ig:
+                        found_ig = cand_ig
+    return found_x, found_ig, round(cost, 6)
+
+
 def verify_lpr_phone_and_wa(
     linkedin_url: str,
     *,
     role_class: str,
     treg_fn: Callable[..., Any] | None = None,
     wa_probe_fn: Callable[[str], Any] | None = None,
-    remaining_budget: float = 0.01,
+    remaining_budget: float = 0.02,
+    full_name: str = "",
+    first_name: str = "",
+    last_name: str = "",
+    domain: str = "",
+    email: str = "",
+    route_max_cost: float = TREG_PHONE_ROUTE_MAX_COST,
 ) -> tuple[str, str, dict[str, Any], float]:
     """5-step anti-garbage personal phone & WhatsApp verification for qualified LPRs only.
 
+    Phone discovery uses the routed `treg.people.phone.find` (26 providers, capped via
+    `X-Treg-Route-Max-Cost: 0.015`) with fallback to `blitzapi.people.phone.find`.
+    US `MOBILE_OR_LANDLINE` numbers run `hlrlookup.people.phone.network` ($0.0033 MNP)
+    to resolve live current carrier when ambiguous or ported.
     Returns `(usable_phone_e164, whatsapp_url, whatsapp_verif, cost_usd)`.
     """
     empty_verif: dict[str, Any] = {
         "phone_e164": "",
         "carrier_type": "",
         "carrier_name": "",
+        "current_carrier_name": "",
+        "is_ported": None,
+        "hlr_mnp_checked": False,
         "is_mobile": False,
         "is_support_rejected": False,
         "wa_check_status": "not_checked",
         "wa_usable": False,
         "is_on_whatsapp": None,
     }
-    # Step 1: ONLY for qualified LPRs (Founder/CMO/Growth) with LinkedIn URL
-    if role_class not in {"economic_buyer", "operational_champion"} or not linkedin_url:
+    has_identity = bool(linkedin_url or (domain and first_name and last_name) or (domain and full_name) or email)
+    # Step 1: ONLY for qualified LPRs (Founder/CMO/Growth) with clean identity fields
+    if role_class not in {"economic_buyer", "operational_champion"} or not has_identity:
         return "", "", empty_verif, 0.0
     if remaining_budget < EST_COST_BLITZ_PHONE - 1e-9:
         empty_verif["wa_check_status"] = "skipped_budget"
         return "", "", empty_verif, 0.0
 
+    # Build strict non-empty identity dict (avoid 422 invalid_identity on treg router).
+    id_body: dict[str, str] = {}
+    if linkedin_url:
+        id_body["linkedin_url"] = linkedin_url
+    if domain:
+        id_body["domain"] = domain
+    if first_name:
+        id_body["first_name"] = first_name
+    if last_name:
+        id_body["last_name"] = last_name
+    if full_name:
+        id_body["full_name"] = full_name
+    if email:
+        id_body["email"] = email
+
+    eff_cap = min(float(route_max_cost), max(EST_COST_TREG_PHONE_FIND, remaining_budget))
     st, payload, cost = _invoke_treg(
         treg_fn,
-        "blitzapi.people.phone.find",
+        "treg.people.phone.find",
         method="POST",
-        data={"person_linkedin_url": linkedin_url},
-        est_cost_usd=EST_COST_BLITZ_PHONE,
+        data=id_body,
+        headers={"X-Treg-Route-Max-Cost": f"{eff_cap:.4f}"},
+        est_cost_usd=EST_COST_TREG_PHONE_FIND,
     )
-    if st is None or st >= 400 or not isinstance(payload, Mapping) or not payload.get("found"):
-        empty_verif["wa_check_status"] = "not_found"
-        return "", "", empty_verif, round(cost, 6)
+    raw_phone = _extract_phone_from_payload(payload) if (st is not None and st < 400) else ""
+    total_spent = cost
 
-    raw_phone = str(payload.get("phone") or "").strip()
+    # Backwards-compatible fallback to direct blitzapi if router returned 404/unsupported
+    if not raw_phone and linkedin_url and (st is None or st in {404, 405, 501}) and (remaining_budget - total_spent) >= EST_COST_BLITZ_PHONE - 1e-9:
+        st_bz, bz_payload, bz_cost = _invoke_treg(
+            treg_fn,
+            "blitzapi.people.phone.find",
+            method="POST",
+            data={"person_linkedin_url": linkedin_url},
+            est_cost_usd=EST_COST_BLITZ_PHONE,
+        )
+        total_spent += bz_cost
+        if st_bz is not None and st_bz < 400 and isinstance(bz_payload, Mapping) and bz_payload.get("found"):
+            raw_phone = _extract_phone_from_payload(bz_payload)
+
+    if not raw_phone:
+        empty_verif["wa_check_status"] = "not_found"
+        return "", "", empty_verif, round(total_spent, 6)
+
     phone_e164 = normalize_e164(raw_phone)
     if not phone_e164:
         empty_verif["wa_check_status"] = "rejected_invalid"
-        return "", "", empty_verif, round(cost, 6)
+        return "", "", empty_verif, round(total_spent, 6)
 
     # Step 2: Reject toll-free / support-pattern numbers immediately
     if is_toll_free_or_support_phone(phone_e164):
@@ -611,16 +734,19 @@ def verify_lpr_phone_and_wa(
                 "phone_e164": phone_e164,
                 "carrier_type": "TOLL_FREE_OR_SUPPORT",
                 "carrier_name": "",
+                "current_carrier_name": "",
+                "is_ported": None,
+                "hlr_mnp_checked": False,
                 "is_mobile": False,
                 "is_support_rejected": True,
                 "wa_check_status": "rejected_toll_free",
                 "wa_usable": False,
                 "is_on_whatsapp": False,
             },
-            round(cost, 6),
+            round(total_spent, 6),
         )
 
-    # Step 3: FREE HLR validation — keep ONLY MOBILE carrier numbers
+    # Step 3a: FREE HLR validation
     digits = re.sub(r"\D", "", phone_e164)
     st_hlr, hlr_payload, hlr_cost = _invoke_treg(
         treg_fn,
@@ -629,9 +755,12 @@ def verify_lpr_phone_and_wa(
         data={"telephone_number": digits},
         est_cost_usd=EST_COST_HLR_VALIDATE,
     )
-    total_cost = round(cost + hlr_cost, 6)
+    total_cost = round(total_spent + hlr_cost, 6)
     carrier_type = ""
     carrier_name = ""
+    current_carrier_name = ""
+    is_ported: bool | None = None
+    hlr_mnp_checked = False
     hlr_error = ""
     if st_hlr is not None and st_hlr < 400 and isinstance(hlr_payload, Mapping):
         results = hlr_payload.get("results")
@@ -643,10 +772,55 @@ def verify_lpr_phone_and_wa(
             if isinstance(net, Mapping):
                 carrier_name = str(net.get("name") or "").strip()
 
+    # Step 3b: Live MNP lookup (`hlrlookup.people.phone.network`, $0.0033) for ambiguous US/NANP numbers
+    eff_carrier = carrier_name
+    need_mnp = (
+        hlr_error in {"", "NONE"}
+        and carrier_type == "MOBILE_OR_LANDLINE"
+        and (digits.startswith("1") or not carrier_name)
+    )
+    if need_mnp and (remaining_budget - total_cost) >= EST_COST_HLR_NETWORK - 1e-9:
+        st_mnp, mnp_payload, mnp_cost = _invoke_treg(
+            treg_fn,
+            "hlrlookup.people.phone.network",
+            method="POST",
+            data={
+                "telephone_number": digits,
+                "save_to_cache": "PRIVATE",
+                "cache_days_global": 0,
+                "cache_days_private": 0,
+            },
+            est_cost_usd=EST_COST_HLR_NETWORK,
+        )
+        total_cost = round(total_cost + mnp_cost, 6)
+        if st_mnp is not None and st_mnp < 400 and isinstance(mnp_payload, Mapping):
+            mnp_results = mnp_payload.get("results")
+            if isinstance(mnp_results, list) and mnp_results and isinstance(mnp_results[0], Mapping):
+                m0 = mnp_results[0]
+                mnp_err = str(m0.get("error") or "").strip().upper()
+                if mnp_err in {"", "NONE"}:
+                    hlr_mnp_checked = True
+                    ported_raw = m0.get("is_ported")
+                    if isinstance(ported_raw, bool):
+                        is_ported = ported_raw
+                    elif isinstance(ported_raw, str) and ported_raw.strip().upper() in {"YES", "TRUE", "1"}:
+                        is_ported = True
+                    elif isinstance(ported_raw, str) and ported_raw.strip().upper() in {"NO", "FALSE", "0"}:
+                        is_ported = False
+                    curr_net = m0.get("current_network_details")
+                    if isinstance(curr_net, Mapping) and curr_net.get("name"):
+                        current_carrier_name = str(curr_net["name"]).strip()
+                        eff_carrier = current_carrier_name
+                    elif not carrier_name:
+                        orig_net = m0.get("original_network_details")
+                        if isinstance(orig_net, Mapping) and orig_net.get("name"):
+                            carrier_name = str(orig_net["name"]).strip()
+                            eff_carrier = carrier_name
+
     wireless_match = bool(
-        carrier_name
-        and _WIRELESS_CARRIER_RE.search(carrier_name)
-        and not _VOIP_OR_WIRELINE_CARRIER_RE.search(carrier_name)
+        eff_carrier
+        and _WIRELESS_CARRIER_RE.search(eff_carrier)
+        and not _VOIP_OR_WIRELINE_CARRIER_RE.search(eff_carrier)
     )
     is_mobile = hlr_error in {"", "NONE"} and (
         carrier_type == "MOBILE"
@@ -663,6 +837,9 @@ def verify_lpr_phone_and_wa(
                 "phone_e164": phone_e164,
                 "carrier_type": carrier_type or "UNKNOWN",
                 "carrier_name": carrier_name,
+                "current_carrier_name": current_carrier_name,
+                "is_ported": is_ported,
+                "hlr_mnp_checked": hlr_mnp_checked,
                 "is_mobile": False,
                 "is_support_rejected": False,
                 "wa_check_status": f"rejected_{rej_tag}",
@@ -705,6 +882,9 @@ def verify_lpr_phone_and_wa(
         "phone_e164": phone_e164,
         "carrier_type": carrier_type,
         "carrier_name": carrier_name,
+        "current_carrier_name": current_carrier_name or carrier_name,
+        "is_ported": is_ported,
+        "hlr_mnp_checked": hlr_mnp_checked,
         "is_mobile": True,
         "is_support_rejected": False,
         "wa_check_status": wa_check_status,
@@ -721,7 +901,11 @@ def find_company_decision_makers(
     min_dms: int = 2,
     max_dms: int = 3,
     include_phones: bool = True,
-    verify_emails: bool = True,
+    verify_emails: bool | None = None,
+    phone_first: bool = True,
+    allow_apollo_bulk_enrich: bool = False,
+    discover_socials: bool = True,
+    tg_probe_fn: Callable[[list[str]], dict[str, Any]] | None = None,
     budget_cap_usd: float = 0.15,
     treg_fn: Callable[..., Any] | None = None,
     wa_probe_fn: Callable[[str], Any] | None = None,
@@ -729,7 +913,14 @@ def find_company_decision_makers(
     company_linkedin_url: str = "",
     headcount: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover and verify a role-diverse set of 2-3 decision-makers for a company."""
+    """Discover and verify a role-diverse set of 2-3 decision-makers for a company.
+
+    In `phone_first=True` (default): skips paid email enrichment/verification and
+    expensive `apollo.people.bulk_enrich`, spending budget on personal mobile
+    discovery (`treg.people.phone.find` capped at $0.015) + HLR MNP + founder
+    IG/X handles + optional isolated Telegram reverse-phone probe.
+    """
+    eff_verify_emails = (not phone_first) if verify_emails is None else bool(verify_emails)
     clean_company = " ".join(str(company or "").split()).strip()
     clean_dom = _clean_domain(domain)
     target_min = max(1, int(min_dms))
@@ -878,6 +1069,8 @@ def find_company_decision_makers(
     per_dm_costs: list[float] = [0.0] * len(selected)
 
     for idx, dm in enumerate(selected):
+        if phone_first:
+            continue
         # Email enrichment #1: BlitzAPI ($0.001/success)
         if not dm.get("email") and dm.get("linkedin") and (cap - spent) >= EST_COST_BLITZ_EMAIL - 1e-9:
             st_em, em_payload, em_cost = _invoke_treg(
@@ -959,11 +1152,11 @@ def find_company_decision_makers(
         if not dm.get("email") and (dm.get("apollo_id") or dm.get("linkedin") or (dm.get("first_name") and clean_dom)):
             need_apollo_bulk.append((idx, dm))
 
-    # Email enrichment #3: Apollo bulk_enrich fallback (reserve $0.015 for MV/Filtrat/HLR verification!)
+    # Email enrichment #3: Apollo bulk_enrich fallback (disabled by default — opt-in only!)
     _apollo_reserve = 0.015
     _max_apollo_batch = min(10, len(need_apollo_bulk))
     _est_apollo_cost = EST_COST_APOLLO_BULK_ENRICH * max(1, _max_apollo_batch)
-    if need_apollo_bulk and (cap - spent - _apollo_reserve) >= _est_apollo_cost - 1e-9:
+    if allow_apollo_bulk_enrich and not phone_first and need_apollo_bulk and (cap - spent - _apollo_reserve) >= _est_apollo_cost - 1e-9:
         details: list[dict[str, Any]] = []
         for _idx, dm in need_apollo_bulk[:10]:
             obj: dict[str, Any] = {}
@@ -1001,11 +1194,11 @@ def find_company_decision_makers(
                     if not dm.get("x") and m.get("twitter_url"):
                         dm["x"] = x_profile_url({"x_url": m["twitter_url"]})
 
-    # Verify emails + 5-step phone/WA per DM
+    # Phone-First verification & social discovery per DM
     for idx, dm in enumerate(selected):
         email = str(dm.get("email") or "").strip().lower()
         email_verif_status = "unknown" if email else ""
-        if email and verify_emails:
+        if email and eff_verify_emails:
             email_verif_status, ver_cost = verify_email_cascade(
                 email,
                 treg_fn=treg_fn,
@@ -1020,6 +1213,9 @@ def find_company_decision_makers(
             "phone_e164": "",
             "carrier_type": "",
             "carrier_name": "",
+            "current_carrier_name": "",
+            "is_ported": None,
+            "hlr_mnp_checked": False,
             "is_mobile": False,
             "is_support_rejected": False,
             "wa_check_status": "skipped",
@@ -1033,9 +1229,29 @@ def find_company_decision_makers(
                 treg_fn=treg_fn,
                 wa_probe_fn=wa_probe_fn,
                 remaining_budget=max(0.0, cap - spent),
+                full_name=str(dm.get("name") or ""),
+                first_name=str(dm.get("first_name") or ""),
+                last_name=str(dm.get("last_name") or ""),
+                domain=clean_dom,
+                email=email,
             )
             spent += ph_cost
             per_dm_costs[idx] += ph_cost
+
+        if discover_socials and not (dm.get("x") and dm.get("ig")) and (cap - spent) >= EST_COST_SERPER_SEARCH - 1e-9:
+            fx, fig, soc_cost = _discover_founder_ig_x(
+                dm,
+                clean_company,
+                clean_dom,
+                treg_fn=treg_fn,
+                remaining_budget=max(0.0, cap - spent),
+            )
+            if fx and not dm.get("x"):
+                dm["x"] = fx
+            if fig and not dm.get("ig"):
+                dm["ig"] = fig
+            spent += soc_cost
+            per_dm_costs[idx] += soc_cost
 
         contacts = {
             "email": email,
@@ -1076,5 +1292,27 @@ def find_company_decision_makers(
                 "cost_usd": round(per_dm_costs[idx], 6),
             }
         )
+
+    # Optional reverse Telegram phone probe via strictly isolated phone_checker_*.session
+    if tg_probe_fn is not None:
+        mobile_phones = [
+            d["contacts"]["phone_e164"]
+            for d in out_dms
+            if d["contacts"].get("phone_e164") and d["contacts"]["whatsapp_verif"].get("is_mobile")
+        ]
+        if mobile_phones:
+            try:
+                tg_map = tg_probe_fn(mobile_phones) or {}
+            except Exception:
+                tg_map = {}
+            if isinstance(tg_map, Mapping):
+                for d in out_dms:
+                    ph = d["contacts"].get("phone_e164") or ""
+                    hit = tg_map.get(ph)
+                    if isinstance(hit, Mapping) and hit.get("found"):
+                        d["contacts"]["tg_probe"] = dict(hit)
+                        if hit.get("tg_username") and not d["contacts"].get("tg"):
+                            d["contacts"]["tg"] = f"@{str(hit['tg_username']).lstrip('@')}"
+                            d["channel_count"] = int(d.get("channel_count") or 0) + 1
 
     return out_dms

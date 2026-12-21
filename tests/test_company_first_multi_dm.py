@@ -294,6 +294,9 @@ def test_multi_dm_waterfall_role_diverse_catchall_bb_and_5step_wa() -> None:
         "lumiskin.com",
         min_dms=2,
         max_dms=3,
+        phone_first=False,
+        allow_apollo_bulk_enrich=True,
+        discover_socials=False,
         site_contacts={"whatsapp": "https://wa.me/18889990000", "phone": "+18889990000", "founder_x": "https://x.com/elenavance"},
         treg_fn=fake_treg,
         wa_probe_fn=None,  # No live probe -> MUST NOT fake is_on_whatsapp=True!
@@ -428,6 +431,9 @@ def test_us_wireless_mobile_or_landline_and_filtrat_catchall_and_domain_guard() 
         "try.petglow.com",
         min_dms=2,
         max_dms=2,
+        phone_first=False,
+        verify_emails=True,
+        discover_socials=False,
         treg_fn=fake_treg,
     )
     assert len(dms) == 2
@@ -502,7 +508,7 @@ def test_online_activity_scoring_tiers_and_best_channel() -> None:
     )
     assert active["online_score"] == 45
     assert active["tier"] == "ACTIVE"
-    assert active["best_channel"] == "email"
+    assert active["best_channel"] == "phone_call"
 
     ghost = oa.check_dm_online_activity(
         {
