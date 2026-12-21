@@ -2850,31 +2850,108 @@ def _filter_existing_crm_leads(
     conn: sqlite3.Connection,
     rows: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], int]:
-    """Drop rows whose username, non-platform root domain, or phone already exists in CRM leads before paid waterfall."""
+    """Drop rows matching existing CRM leads, dialogs, or global_channel_stops before paid waterfall."""
     if not rows:
         return [], 0
     existing_users: set[str] = set()
     existing_domains: set[str] = set()
     existing_phones: set[str] = set()
-    for db_row in conn.execute("SELECT username, url, company_domain, phone FROM leads").fetchall():
-        u = str(db_row["username"] or "").strip().lstrip("@").lower()
-        if u:
-            existing_users.add(u)
-        for dom_cand in (db_row["url"], db_row["company_domain"]):
-            dom = _extract_root_domain(dom_cand)
+    stopped_users: set[str] = set()
+    stopped_domains: set[str] = set()
+    stopped_phones: set[str] = set()
+    stopped_emails: set[str] = set()
+
+    _dnc_lead_statuses = frozenset(
+        {"won", "talking", "call_scheduled", "call_booked", "on_hold", "disqualified"}
+    )
+    _dnc_airtable_statuses = frozenset(
+        {"signed", "in conversation", "call scheduled", "on hold"}
+    )
+
+    if _table_exists_safe(conn, "leads"):
+        lead_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+        sel_parts = [
+            "username",
+            "url",
+            "company_domain" if "company_domain" in lead_cols else "NULL AS company_domain",
+            "phone",
+            "email" if "email" in lead_cols else "NULL AS email",
+            "status" if "status" in lead_cols else "NULL AS status",
+            "airtable_status" if "airtable_status" in lead_cols else "NULL AS airtable_status",
+            "do_not_contact" if "do_not_contact" in lead_cols else "0 AS do_not_contact",
+        ]
+        for db_row in conn.execute(f"SELECT {', '.join(sel_parts)} FROM leads").fetchall():
+            u = str(db_row["username"] or "").strip().lstrip("@").lower()
+            if u:
+                existing_users.add(u)
+            row_doms: list[str] = []
+            for dom_cand in (db_row["url"], db_row["company_domain"]):
+                dom = _extract_root_domain(dom_cand)
+                if dom and dom not in _GENERIC_PLATFORM_DOMAINS:
+                    existing_domains.add(dom)
+                    row_doms.append(dom)
+            ph = _normalize_phone_digits(db_row["phone"])
+            if ph:
+                existing_phones.add(ph)
+            st = str(db_row["status"] or "").strip().lower()
+            at = str(db_row["airtable_status"] or "").strip().lower()
+            is_dnc = (
+                int(db_row["do_not_contact"] or 0) == 1
+                or st in _dnc_lead_statuses
+                or at in _dnc_airtable_statuses
+            )
+            if is_dnc:
+                if u:
+                    stopped_users.add(u)
+                if ph:
+                    stopped_phones.add(ph)
+                em = str(db_row["email"] or "").strip().lower()
+                if em:
+                    stopped_emails.add(em)
+                for d in row_doms:
+                    stopped_domains.add(d)
+
+    if _table_exists_safe(conn, "campaign_recipients"):
+        for rec_row in conn.execute("SELECT username, website FROM campaign_recipients").fetchall():
+            u = str(rec_row["username"] or "").strip().lstrip("@").lower()
+            if u:
+                existing_users.add(u)
+            dom = _extract_root_domain(rec_row["website"])
             if dom and dom not in _GENERIC_PLATFORM_DOMAINS:
                 existing_domains.add(dom)
-        ph = _normalize_phone_digits(db_row["phone"])
-        if ph:
-            existing_phones.add(ph)
 
-    for rec_row in conn.execute("SELECT username, website FROM campaign_recipients").fetchall():
-        u = str(rec_row["username"] or "").strip().lstrip("@").lower()
-        if u:
-            existing_users.add(u)
-        dom = _extract_root_domain(rec_row["website"])
-        if dom and dom not in _GENERIC_PLATFORM_DOMAINS:
-            existing_domains.add(dom)
+    if _table_exists_safe(conn, "dialogs"):
+        dlg_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(dialogs)").fetchall()}
+        d_phone = "phone" if "phone" in dlg_cols else "NULL AS phone"
+        for dlg_row in conn.execute(f"SELECT username, {d_phone} FROM dialogs").fetchall():
+            u = str(dlg_row["username"] or "").strip().lstrip("@").lower()
+            if u:
+                existing_users.add(u)
+            ph = _normalize_phone_digits(dlg_row["phone"])
+            if ph:
+                existing_phones.add(ph)
+
+    if _table_exists_safe(conn, "global_channel_stops"):
+        gcs_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(global_channel_stops)").fetchall()}
+        g_dom = "company_domain" if "company_domain" in gcs_cols else "NULL AS company_domain"
+        for g_row in conn.execute(
+            f"SELECT username, phone, email, {g_dom} FROM global_channel_stops"
+        ).fetchall():
+            u = str(g_row["username"] or "").strip().lstrip("@").lower()
+            if u:
+                stopped_users.add(u)
+            ph = _normalize_phone_digits(g_row["phone"])
+            if ph:
+                stopped_phones.add(ph)
+            em = str(g_row["email"] or "").strip().lower()
+            if em:
+                stopped_emails.add(em)
+            dom = _extract_root_domain(g_row["company_domain"])
+            if dom and dom not in _GENERIC_PLATFORM_DOMAINS:
+                stopped_domains.add(dom)
+
+    all_blocked_users = existing_users | stopped_users
+    all_blocked_phones = existing_phones | stopped_phones
 
     kept: list[dict[str, Any]] = []
     dropped = 0
@@ -2886,16 +2963,23 @@ def _filter_existing_crm_leads(
             item.get("username") or item.get("telegram_username") or item.get("tg_username") or ""
         ).strip().lstrip("@").lower()
         has_real_u = bool(raw_u and _is_real_personal_tg_handle(raw_u))
-        if raw_u and raw_u in existing_users:
+        if raw_u and raw_u in all_blocked_users:
             dropped += 1
             continue
         ph = _normalize_phone_digits(item.get("phone"))
-        if ph and ph in existing_phones:
+        if ph and ph in all_blocked_phones:
+            dropped += 1
+            continue
+        em = str(item.get("work_email") or item.get("email") or "").strip().lower()
+        if em and em in stopped_emails:
             dropped += 1
             continue
         dom = _extract_root_domain(
             item.get("project_url") or item.get("website") or item.get("site") or item.get("domain")
         )
+        if dom and dom not in _GENERIC_PLATFORM_DOMAINS and dom in stopped_domains:
+            dropped += 1
+            continue
         if dom and dom not in _GENERIC_PLATFORM_DOMAINS and dom in existing_domains and not has_real_u:
             dropped += 1
             continue
@@ -3604,6 +3688,21 @@ def _insert_direct_segment_lead(
     enrolled = False
     cid = int(campaign["id"])
     if enroll_in_campaign:
+        from app.outreach import _check_recipient_global_stop_or_dnc
+
+        stop_rec = {
+            **dict(row),
+            "lead_id": lid,
+            "username": username or None,
+            "phone": phone,
+            "website": str(row.get("project_url") or row.get("url") or "").strip() or None,
+            "company_domain": str(row.get("company_domain") or "").strip() or None,
+            "email": str(row.get("work_email") or row.get("email") or "").strip() or None,
+        }
+        is_stopped, _stop_reason = _check_recipient_global_stop_or_dnc(conn, stop_rec)
+        if is_stopped:
+            conn.commit()
+            return lid, False
         dup_rec = conn.execute(
             """
             SELECT id FROM campaign_recipients
