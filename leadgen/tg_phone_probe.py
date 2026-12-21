@@ -14,7 +14,8 @@ Security & Anti-Ban Invariants:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -25,10 +26,12 @@ import tempfile
 import threading
 import time
 from typing import Any
+import unicodedata
 
 logger = logging.getLogger(__name__)
 
 CACHE_TTL_SEC = 14 * 86400
+CACHE_SCHEMA_VERSION = 2
 DEFAULT_MAX_BATCH = 10
 _CACHE_LOCK = threading.RLock()
 _PHONE_CHECKER_NAME_RE = re.compile(r"^phone_checker_[A-Za-z0-9_-]+\.session$", re.I)
@@ -138,6 +141,108 @@ def _run_coro_sync(coro: Any) -> Any:
     return box[0] if box else {}
 
 
+def _classify_tg_user_status(status_obj: Any, now_epoch: float) -> tuple[str, bool]:
+    """Return `(last_seen_bucket, is_active_14d)` from a Telethon `UserStatus*` object."""
+    if status_obj is None:
+        return "long_time_ago", False
+    cls_name = type(status_obj).__name__
+    if cls_name == "UserStatusOnline":
+        return "online", True
+    if cls_name == "UserStatusRecently":
+        return "recently", True
+    if cls_name == "UserStatusLastWeek":
+        return "last_week", True
+    if cls_name == "UserStatusLastMonth":
+        return "last_month", False
+    if cls_name == "UserStatusOffline":
+        was_online = getattr(status_obj, "was_online", None)
+        ts: float | None = None
+        if isinstance(was_online, datetime):
+            dt = was_online if was_online.tzinfo is not None else was_online.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+        elif isinstance(was_online, (int, float)) and not isinstance(was_online, bool):
+            ts = float(was_online)
+        if ts is not None:
+            age_sec = max(0.0, now_epoch - ts)
+            days = int(age_sec // 86400)
+            return f"offline_{days}d", age_sec <= 14 * 86400
+        return "long_time_ago", False
+    return "long_time_ago", False
+
+
+def _norm_ascii_tokens(text: str) -> list[str]:
+    norm = unicodedata.normalize("NFKD", str(text or ""))
+    ascii_txt = norm.encode("ascii", "ignore").decode("ascii").lower()
+    return [t for t in re.split(r"[^a-z0-9]+", ascii_txt) if t]
+
+
+def _token_matches(dm_tok: str, tg_tok: str) -> bool:
+    if not dm_tok or not tg_tok:
+        return False
+    if dm_tok == tg_tok:
+        return True
+    if len(dm_tok) >= 4 and len(tg_tok) >= 4 and (tg_tok.startswith(dm_tok[:4]) or dm_tok.startswith(tg_tok[:4])):
+        return True
+    return False
+
+
+def evaluate_tg_probe_match(probe_res: Mapping[str, Any], dm_name: str) -> dict[str, Any]:
+    """Gate Telegram phone-probe hits on BOTH live recency (`<=14d`) AND owner name match."""
+    enriched = dict(probe_res)
+    found = bool(enriched.get("found"))
+    if not found:
+        enriched.update(
+            {
+                "tg_name_match": False,
+                "is_active_14d": False,
+                "tg_usable": False,
+                "tg_reject_reason": "not_on_telegram",
+            }
+        )
+        return enriched
+
+    is_active_14d = bool(enriched.get("is_active_14d"))
+    dm_tokens = [t for t in _norm_ascii_tokens(dm_name) if len(t) >= 2]
+    first_tok = dm_tokens[0] if dm_tokens else ""
+    last_tok = dm_tokens[-1] if len(dm_tokens) >= 2 and len(dm_tokens[-1]) >= 3 else ""
+
+    tg_name_tokens = _norm_ascii_tokens(
+        f"{enriched.get('tg_first_name') or ''} {enriched.get('tg_last_name') or ''}"
+    )
+    tg_uname_raw = str(enriched.get("tg_username") or "").strip().lstrip("@").lower()
+    tg_uname_alnum = re.sub(r"[^a-z0-9]+", "", tg_uname_raw)
+
+    name_match = False
+    if first_tok or last_tok:
+        for ttok in tg_name_tokens:
+            if (first_tok and _token_matches(first_tok, ttok)) or (last_tok and _token_matches(last_tok, ttok)):
+                name_match = True
+                break
+        if not name_match and tg_uname_alnum:
+            if (len(last_tok) >= 4 and last_tok in tg_uname_alnum) or (
+                len(first_tok) >= 4 and first_tok in tg_uname_alnum
+            ):
+                name_match = True
+
+    tg_usable = bool(found and is_active_14d and name_match)
+    if tg_usable:
+        reject_reason = ""
+    elif not name_match:
+        reject_reason = "owner_name_mismatch"
+    else:
+        reject_reason = "stale_last_seen"
+
+    enriched.update(
+        {
+            "tg_name_match": name_match,
+            "is_active_14d": is_active_14d,
+            "tg_usable": tg_usable,
+            "tg_reject_reason": reject_reason,
+        }
+    )
+    return enriched
+
+
 async def _telethon_import_and_cleanup(
     session_path: Path,
     phones: list[str],
@@ -157,6 +262,7 @@ async def _telethon_import_and_cleanup(
         if not await client.is_user_authorized():
             logger.warning("Isolated phone checker session not authorized: %s", session_path.name)
             return {}
+        now_epoch = time.time()
         for idx, phone in enumerate(phones):
             cid = int(time.time() * 1000) % 1_000_000_000 + idx
             contact = InputPhoneContact(client_id=cid, phone=phone, first_name="Check", last_name=str(idx))
@@ -169,12 +275,20 @@ async def _telethon_import_and_cleanup(
             if users:
                 u = users[0]
                 uname = str(getattr(u, "username", "") or "").strip().lstrip("@")
+                tg_first = str(getattr(u, "first_name", "") or "").strip()
+                tg_last = str(getattr(u, "last_name", "") or "").strip()
+                bucket, active_14d = _classify_tg_user_status(getattr(u, "status", None), now_epoch)
                 results[phone] = {
                     "found": True,
                     "tg_username": uname,
                     "tg_id": int(getattr(u, "id", 0)) or None,
+                    "tg_first_name": tg_first,
+                    "tg_last_name": tg_last,
+                    "tg_last_seen_bucket": bucket,
+                    "is_active_14d": active_14d,
                     "is_premium": bool(getattr(u, "premium", False)),
                     "status": "found_with_username" if uname else "found_no_username",
+                    "cache_schema_v": CACHE_SCHEMA_VERSION,
                 }
                 try:
                     await client(DeleteContactsRequest(id=[u]))
@@ -185,8 +299,13 @@ async def _telethon_import_and_cleanup(
                     "found": False,
                     "tg_username": "",
                     "tg_id": None,
+                    "tg_first_name": "",
+                    "tg_last_name": "",
+                    "tg_last_seen_bucket": "",
+                    "is_active_14d": False,
                     "is_premium": False,
                     "status": "not_on_telegram",
+                    "cache_schema_v": CACHE_SCHEMA_VERSION,
                 }
             if idx + 1 < len(phones):
                 await asyncio.sleep(random.uniform(1.5, 3.0))
@@ -241,15 +360,22 @@ def probe_phones_in_telegram(
             if isinstance(entry, dict):
                 try:
                     cached_at = float(entry.get("cached_at") or 0.0)
+                    schema_v = int(entry.get("cache_schema_v") or 0)
                 except (TypeError, ValueError):
                     cached_at = 0.0
-                if now_epoch - cached_at < CACHE_TTL_SEC:
+                    schema_v = 0
+                if schema_v >= CACHE_SCHEMA_VERSION and (now_epoch - cached_at < CACHE_TTL_SEC):
                     output[ph] = {
                         "found": bool(entry.get("found")),
                         "tg_username": str(entry.get("tg_username") or ""),
                         "tg_id": entry.get("tg_id"),
+                        "tg_first_name": str(entry.get("tg_first_name") or ""),
+                        "tg_last_name": str(entry.get("tg_last_name") or ""),
+                        "tg_last_seen_bucket": str(entry.get("tg_last_seen_bucket") or ""),
+                        "is_active_14d": bool(entry.get("is_active_14d")),
                         "is_premium": bool(entry.get("is_premium")),
                         "status": str(entry.get("status") or "cached"),
+                        "cache_schema_v": schema_v,
                         "cached": True,
                     }
                     continue
@@ -292,8 +418,13 @@ def probe_phones_in_telegram(
                     "found": bool(res.get("found")),
                     "tg_username": str(res.get("tg_username") or "").strip().lstrip("@"),
                     "tg_id": res.get("tg_id"),
+                    "tg_first_name": str(res.get("tg_first_name") or "").strip(),
+                    "tg_last_name": str(res.get("tg_last_name") or "").strip(),
+                    "tg_last_seen_bucket": str(res.get("tg_last_seen_bucket") or "").strip(),
+                    "is_active_14d": bool(res.get("is_active_14d")),
                     "is_premium": bool(res.get("is_premium")),
                     "status": str(res.get("status") or ("found" if res.get("found") else "not_on_telegram")),
+                    "cache_schema_v": CACHE_SCHEMA_VERSION,
                 }
                 output[norm] = {**rec, "cached": False}
                 cache_data[norm] = {**rec, "cached_at": now_epoch}

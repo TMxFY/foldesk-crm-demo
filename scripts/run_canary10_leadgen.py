@@ -246,6 +246,10 @@ class SpendGuard:
             return 0.0033
         if low.startswith("treg.people.phone.find"):
             return 0.005
+        if low.startswith("trestleiq.people.contact.verify"):
+            return 0.03
+        if low.startswith("trestleiq.people.phone.verify"):
+            return 0.015
         if low.startswith("anyapi.x.search"):
             return 0.0004
         if low.startswith("treg.linkedin."):
@@ -528,6 +532,137 @@ def discover_vein_b_meta_ads(
     return candidates
 
 
+UK_APPLE_RSS_URLS: tuple[str, ...] = (
+    "https://itunes.apple.com/gb/rss/topgrossingapplications/genre=6012/limit=30/json",  # Lifestyle
+    "https://itunes.apple.com/gb/rss/topgrossingapplications/genre=6013/limit=30/json",  # Health & Fitness
+    "https://itunes.apple.com/gb/rss/topgrossingapplications/genre=6007/limit=30/json",  # Productivity
+    "https://itunes.apple.com/gb/rss/topgrossingapplications/genre=6017/limit=30/json",  # Education
+)
+UK_META_QUERIES: tuple[str, ...] = (
+    "dog joint chews",
+    "menopause supplement",
+    "collagen peptides",
+    "habit tracker app",
+)
+
+
+def discover_vein_d_intl_to_us(
+    spend_guard: SpendGuard,
+    *,
+    max_candidates: int = 12,
+    exclude_domains: set[str] | None = None,
+    http_get_json_fn: Callable[[str], Any] = _http_get_json,
+) -> list[dict[str, Any]]:
+    """Track 2 (Vein D): UK/EU English consumer apps & D2C brands (high WA/TG reach)."""
+    candidates: list[dict[str, Any]] = []
+    seen_domains: set[str] = set(exclude_domains or set())
+
+    app_ids: list[str] = []
+    for rss_url in UK_APPLE_RSS_URLS:
+        try:
+            feed_data = http_get_json_fn(rss_url)
+        except Exception as exc:
+            logger.warning("UK Apple RSS fetch failed (%s): %s", rss_url, exc)
+            continue
+        if not isinstance(feed_data, dict):
+            continue
+        entries = (feed_data.get("feed") or {}).get("entry") or []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            cat_label = str(((entry.get("category") or {}).get("attributes") or {}).get("label") or "")
+            if cat_label.lower() == "games":
+                continue
+            aid = str(((entry.get("id") or {}).get("attributes") or {}).get("im:id") or "").strip()
+            if aid.isdigit() and aid not in app_ids:
+                app_ids.append(aid)
+
+    app_cap = max(1, (max_candidates * 2) // 3)
+    for start in range(0, len(app_ids), 50):
+        if len(candidates) >= app_cap:
+            break
+        batch = ",".join(app_ids[start : start + 50])
+        try:
+            lookup = http_get_json_fn(f"{APPLE_LOOKUP_URL}?id={batch}&country=gb")
+        except Exception as exc:
+            logger.warning("UK iTunes lookup failed: %s", exc)
+            continue
+        for row in (lookup or {}).get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            genre = str(row.get("primaryGenreName") or "").strip()
+            if genre not in VEIN_A_ALLOWED_GENRES:
+                continue
+            name = str(row.get("trackName") or row.get("sellerName") or "").strip()
+            seller_name = str(row.get("sellerName") or name).strip()
+            dom = _norm_candidate_domain(str(row.get("sellerUrl") or "").strip())
+            rating_count = int(row.get("userRatingCount") or 0)
+            if not dom or dom in seen_domains or rating_count < 100 or rating_count > 200_000:
+                continue
+            if _is_excluded_megacorp(f"{name} {seller_name}", dom, genre=genre, rating_count=rating_count):
+                continue
+            seen_domains.add(dom)
+            candidates.append(
+                {
+                    "vein": "D_intl_to_us_app",
+                    "company_name": name,
+                    "developer": seller_name,
+                    "domain": dom,
+                    "vertical": genre,
+                    "geo": "GB/EU",
+                    "source": "apple_top_grossing_gb",
+                    "app_id": str(row.get("trackId") or ""),
+                    "page_id": "",
+                    "seed_signal": f"UK Top-Grossing {genre} ({rating_count} ratings)",
+                }
+            )
+            if len(candidates) >= app_cap:
+                break
+
+    for query in UK_META_QUERIES:
+        if len(candidates) >= max_candidates or spend_guard.halted:
+            break
+        status, body, _cost = spend_guard.call_with_cost(
+            "treg.meta-ads.library.search",
+            method="POST",
+            data={"q": query, "country": "GB"},
+            timeout=45,
+        )
+        if status is None or status >= 400 or not body:
+            continue
+        for ad in _extract_ad_rows(body):
+            raw_url = _extract_url_from_ad(ad)
+            dom = _norm_candidate_domain(raw_url)
+            if not dom or dom in seen_domains:
+                continue
+            page_name = str(ad.get("page_name") or ad.get("advertiser_name") or ad.get("advertiser") or "").strip()
+            if not page_name:
+                snap = ad.get("snapshot")
+                if isinstance(snap, Mapping):
+                    page_name = str(snap.get("page_name") or "").strip()
+            company_name = page_name or dom.split(".")[0].replace("-", " ").title()
+            if _is_excluded_megacorp(company_name, dom):
+                continue
+            seen_domains.add(dom)
+            candidates.append(
+                {
+                    "vein": "D_intl_to_us_meta",
+                    "company_name": company_name,
+                    "developer": "",
+                    "domain": dom,
+                    "vertical": query,
+                    "geo": "GB/EU",
+                    "source": "meta_ads_library_gb",
+                    "app_id": "",
+                    "page_id": str(ad.get("page_id") or ad.get("advertiser_id") or "").strip(),
+                    "seed_signal": f"Active UK Meta Ad match for '{query}'",
+                }
+            )
+            if len(candidates) >= max_candidates:
+                break
+    return candidates
+
+
 def _resolve_company_from_ats_url(
     ats_url: str,
     title: str,
@@ -713,6 +848,7 @@ _CONTACTS_CSV_FIELDS: tuple[str, ...] = (
     "domain",
     "vein",
     "vertical",
+    "track",
     "budget_proof",
     "organic_gap",
     "dm_name",
@@ -724,15 +860,38 @@ _CONTACTS_CSV_FIELDS: tuple[str, ...] = (
     "phone_e164",
     "phone_is_mobile",
     "phone_carrier",
+    "trestle_name_match",
+    "trestle_activity_score",
+    "trestle_grade",
+    "trestle_line_type",
     "wa_status",
     "tg_username",
     "tg_probe_status",
+    "tg_last_seen",
+    "tg_first_name",
+    "tg_name_match",
+    "tg_usable",
+    "tg_reject_reason",
     "ig_handle",
     "x_handle",
     "linkedin_url",
     "email",
     "email_status",
 )
+
+
+def _classify_dm_track(contacts: Mapping[str, Any]) -> str:
+    wa = contacts.get("whatsapp_verif") if isinstance(contacts.get("whatsapp_verif"), Mapping) else {}
+    tg_probe = contacts.get("tg_probe") if isinstance(contacts.get("tg_probe"), Mapping) else {}
+    phone = str(contacts.get("phone_e164") or wa.get("phone_e164") or "").strip()
+    is_mob = wa.get("is_mobile") is True and not wa.get("is_support_rejected")
+    if tg_probe.get("tg_usable") is True:
+        return "track_2_intl_wa_tg"
+    if phone and is_mob:
+        if phone.startswith("+1"):
+            return "track_1_us_imessage_call"
+        return "track_2_intl_wa_tg"
+    return ""
 
 
 def _extract_contact_row(comp: Mapping[str, Any], dm: Mapping[str, Any]) -> dict[str, Any]:
@@ -750,6 +909,7 @@ def _extract_contact_row(comp: Mapping[str, Any], dm: Mapping[str, Any]) -> dict
         "domain": str(comp.get("domain") or "").strip(),
         "vein": str(comp.get("vein") or "").strip(),
         "vertical": str(comp.get("vertical") or "").strip(),
+        "track": _classify_dm_track(contacts),
         "budget_proof": _dm_budget_proof_text(comp),
         "organic_gap": _dm_organic_gap_text(comp),
         "dm_name": str(dm.get("name") or "").strip(),
@@ -761,9 +921,18 @@ def _extract_contact_row(comp: Mapping[str, Any], dm: Mapping[str, Any]) -> dict
         "phone_e164": phone_e164,
         "phone_is_mobile": "" if is_mobile == "" else str(bool(is_mobile)),
         "phone_carrier": carrier,
+        "trestle_name_match": "" if wa.get("trestle_name_match") is None else str(bool(wa.get("trestle_name_match"))),
+        "trestle_activity_score": "" if wa.get("trestle_activity_score") is None else str(wa.get("trestle_activity_score")),
+        "trestle_grade": str(wa.get("trestle_grade") or "").strip(),
+        "trestle_line_type": str(wa.get("trestle_line_type") or "").strip(),
         "wa_status": str(wa.get("wa_check_status") or "").strip(),
         "tg_username": _dm_tg_username(dm, contacts),
         "tg_probe_status": str(tg_probe.get("status") or "").strip(),
+        "tg_last_seen": str(tg_probe.get("tg_last_seen_bucket") or "").strip(),
+        "tg_first_name": str(tg_probe.get("tg_first_name") or "").strip(),
+        "tg_name_match": "" if tg_probe.get("tg_name_match") is None else str(bool(tg_probe.get("tg_name_match"))),
+        "tg_usable": "" if tg_probe.get("tg_usable") is None else str(bool(tg_probe.get("tg_usable"))),
+        "tg_reject_reason": str(tg_probe.get("tg_reject_reason") or "").strip(),
         "ig_handle": str(contacts.get("ig") or "").strip(),
         "x_handle": str(contacts.get("x") or dm.get("founder_x") or "").strip(),
         "linkedin_url": str(contacts.get("linkedin") or dm.get("founder_linkedin") or "").strip(),
@@ -845,7 +1014,8 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
         f"- `active_online_dms`: **{funnel.get('active_online_dms', 0)}**",
         f"- `hlr_mobile_phones`: **{funnel.get('hlr_mobile_phones', 0)}**",
         f"- `rejected_non_mobile_phones`: **{funnel.get('rejected_non_mobile_phones', 0)}**",
-        f"- `tg_phone_hits`: **{funnel.get('tg_phone_hits', 0)}** | `ig_x_handles_found`: **{funnel.get('ig_x_handles_found', 0)}**",
+        f"- `tg_phone_hits`: **{funnel.get('tg_phone_hits', 0)}** | `tg_usable_hits`: **{funnel.get('tg_usable_hits', 0)}** | `tg_rejected_stale_or_mismatch`: **{funnel.get('tg_rejected_stale_or_mismatch', 0)}**",
+        f"- `trestle_verified_mobiles`: **{funnel.get('trestle_verified_mobiles', 0)}** | `trestle_rejected_mismatch`: **{funnel.get('trestle_rejected_mismatch', 0)}** | `ig_x_handles_found`: **{funnel.get('ig_x_handles_found', 0)}**",
         f"- **Pipeline Mode:** `{payload.get('mode', 'phone-first')}` | **Contacts CSV:** `{payload.get('contacts_csv', '')}`",
         "",
         "## Отобранные компании",
@@ -871,8 +1041,8 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
         "",
         "## Все найденные контакты ЛПР (Mobile / TG / IG / X)",
         "",
-        "| Компания | Domain | DM | Роль | Mobile (E.164) | Carrier / MNP | TG | IG | X | LinkedIn | Organic Gap |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| Track | Компания | Domain | DM | Роль | Mobile (E.164) | Trestle / Carrier | TG (<=14д + имя) | IG | X | LinkedIn | Organic Gap |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     contact_rows: list[dict[str, Any]] = []
     for comp in list(companies) + list(partial_hits):
@@ -882,19 +1052,23 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
             row = _extract_contact_row(comp, dm)
             if (
                 (row["phone_e164"] and row["phone_is_mobile"] == "True")
-                or row["tg_username"]
+                or row["tg_usable"] == "True"
                 or row["ig_handle"]
                 or row["x_handle"]
             ):
                 contact_rows.append(row)
     if not contact_rows:
-        lines.append("| — | — | Нет найденных мобильных / TG / IG / X контактов | — | — | — | — | — | — | — | — |")
+        lines.append("| — | — | — | Нет найденных мобильных / TG / IG / X контактов | — | — | — | — | — | — | — | — |")
     for row in contact_rows:
         mob = row["phone_e164"] if row["phone_is_mobile"] == "True" else "—"
+        tc = row["phone_carrier"]
+        if row["trestle_name_match"] == "True":
+            tc = f"Trestle(match, score={row['trestle_activity_score']}, grade={row['trestle_grade']})"
+        tg_disp = f"{row['tg_username']} ({row['tg_last_seen']})" if row["tg_usable"] == "True" else "—"
         lines.append(
-            f"| {_md_cell(row['company_name'], 60)} | {_md_cell(row['domain'], 40)} | {_md_cell(row['dm_name'], 60)} | "
-            f"{_md_cell(row['dm_role'], 60)} | {_md_cell(mob, 24)} | {_md_cell(row['phone_carrier'], 60)} | "
-            f"{_md_cell(row['tg_username'], 40)} | {_md_cell(row['ig_handle'], 80)} | {_md_cell(row['x_handle'], 80)} | "
+            f"| {_md_cell(row['track'], 26)} | {_md_cell(row['company_name'], 60)} | {_md_cell(row['domain'], 40)} | {_md_cell(row['dm_name'], 60)} | "
+            f"{_md_cell(row['dm_role'], 60)} | {_md_cell(mob, 24)} | {_md_cell(tc, 60)} | "
+            f"{_md_cell(tg_disp, 50)} | {_md_cell(row['ig_handle'], 80)} | {_md_cell(row['x_handle'], 80)} | "
             f"{_md_cell(row['linkedin_url'], 90)} | {_md_cell(row['organic_gap'], 120)} |"
         )
     lines += [
@@ -1031,6 +1205,8 @@ def run_canary10(
     skip_tg_hunter: bool = False,
     from_companies_json: Path | None = None,
     phone_route_max_cost: float = 0.015,
+    verify_owner_trestle: bool = False,
+    dual_track: bool = False,
 ) -> dict[str, Any]:
     norm_mode = "balanced" if str(mode or "").strip().lower() == "balanced" else "phone-first"
     phone_first = norm_mode == "phone-first"
@@ -1047,24 +1223,36 @@ def run_canary10(
     vein_a: list[dict[str, Any]] = []
     vein_b: list[dict[str, Any]] = []
     vein_c: list[dict[str, Any]] = []
+    vein_d: list[dict[str, Any]] = []
     if replay_mode and from_companies_json is not None:
         candidates = _load_replay_candidates(from_companies_json)
     else:
         if not dry_run_discovery and not spend_guard.halted:
-            vein_a = discover_vein_a_apps(max_candidates=max(12, target))
-            seen_a = {c["domain"] for c in vein_a}
-            vein_b = discover_vein_b_meta_ads(
-                spend_guard, max_candidates=max(12, target), exclude_domains=seen_a
-            )
-            seen_ab = seen_a | {c["domain"] for c in vein_b}
-            vein_c = discover_vein_c_ats_hirers(
-                spend_guard, max_candidates=max(8, target // 2), exclude_domains=seen_ab
-            )
+            if dual_track:
+                vein_a = discover_vein_a_apps(max_candidates=max(8, target // 2))
+                seen_a = {c["domain"] for c in vein_a}
+                vein_b = discover_vein_b_meta_ads(
+                    spend_guard, max_candidates=max(8, target // 2), exclude_domains=seen_a
+                )
+                seen_ab = seen_a | {c["domain"] for c in vein_b}
+                vein_d = discover_vein_d_intl_to_us(
+                    spend_guard, max_candidates=max(8, target), exclude_domains=seen_ab
+                )
+            else:
+                vein_a = discover_vein_a_apps(max_candidates=max(12, target))
+                seen_a = {c["domain"] for c in vein_a}
+                vein_b = discover_vein_b_meta_ads(
+                    spend_guard, max_candidates=max(12, target), exclude_domains=seen_a
+                )
+                seen_ab = seen_a | {c["domain"] for c in vein_b}
+                vein_c = discover_vein_c_ats_hirers(
+                    spend_guard, max_candidates=max(8, target // 2), exclude_domains=seen_ab
+                )
             if balance_before is not None:
                 spend_guard.sync_live_balance(
                     balance_before, probe_treg_balance(), safety_cushion_usd=0.15
                 )
-        candidates = _interleave_veins([vein_a, vein_b, vein_c])
+        candidates = _interleave_veins([vein_a, vein_b, vein_d] if dual_track else [vein_a, vein_b, vein_c])
 
     funnel: dict[str, int] = {
         "candidates_raw": len(candidates),
@@ -1075,8 +1263,12 @@ def run_canary10(
         "catchall_bb_verified": 0,
         "active_online_dms": 0,
         "hlr_mobile_phones": 0,
+        "trestle_verified_mobiles": 0,
+        "trestle_rejected_mismatch": 0,
         "rejected_non_mobile_phones": 0,
         "tg_phone_hits": 0,
+        "tg_usable_hits": 0,
+        "tg_rejected_stale_or_mismatch": 0,
         "ig_x_handles_found": 0,
     }
     qualified: list[dict[str, Any]] = []
@@ -1188,6 +1380,7 @@ def run_canary10(
                     budget_cap_usd=per_company_cap,
                     treg_fn=spend_guard.call_with_cost,
                     phone_route_max_cost=phone_route_max_cost,
+                    verify_owner_trestle=verify_owner_trestle,
                 ) or []
                 enriched_dms = []
                 for dm in dms:
@@ -1231,11 +1424,19 @@ def run_canary10(
                         if wa.get("is_mobile") is True and not wa.get("is_support_rejected"):
                             funnel["hlr_mobile_phones"] += 1
                             has_verified_mobile = True
+                            if wa.get("trestle_checked") and wa.get("trestle_name_match") is True:
+                                funnel["trestle_verified_mobiles"] += 1
                         else:
                             funnel["rejected_non_mobile_phones"] += 1
+                            if wa.get("trestle_checked"):
+                                funnel["trestle_rejected_mismatch"] += 1
                 tg_probe = contacts.get("tg_probe")
                 if isinstance(tg_probe, Mapping) and tg_probe.get("found"):
                     funnel["tg_phone_hits"] += 1
+                    if tg_probe.get("tg_usable") is True:
+                        funnel["tg_usable_hits"] += 1
+                    else:
+                        funnel["tg_rejected_stale_or_mismatch"] += 1
                 if contacts.get("ig") or contacts.get("x"):
                     funnel["ig_x_handles_found"] += 1
 
@@ -1355,6 +1556,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.015,
         help="Max X-Treg-Route-Max-Cost USD for treg.people.phone.find (default: 0.015)",
     )
+    parser.add_argument(
+        "--verify-owner-trestle",
+        action="store_true",
+        help="Verify +1 phone ownership, live Mobile line_type, and activity_score via TrestleIQ ($0.03)",
+    )
+    parser.add_argument(
+        "--dual-track",
+        action="store_true",
+        help="Interleave Track 1 (US iMessage/call) with Track 2 (UK/EU-to-US WA/TG)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1371,6 +1582,8 @@ def main(argv: list[str] | None = None) -> int:
         skip_tg_hunter=bool(args.skip_tg_hunter),
         from_companies_json=args.from_companies_json,
         phone_route_max_cost=max(0.001, float(args.phone_route_max_cost)),
+        verify_owner_trestle=bool(args.verify_owner_trestle),
+        dual_track=bool(args.dual_track),
     )
     print(
         json.dumps(
@@ -1379,7 +1592,11 @@ def main(argv: list[str] | None = None) -> int:
                 "candidates_raw": payload["funnel"]["candidates_raw"],
                 "fresh_passed": payload["funnel"]["fresh_passed"],
                 "hlr_mobile_phones": payload["funnel"]["hlr_mobile_phones"],
+                "trestle_verified_mobiles": payload["funnel"]["trestle_verified_mobiles"],
+                "trestle_rejected_mismatch": payload["funnel"]["trestle_rejected_mismatch"],
                 "tg_phone_hits": payload["funnel"]["tg_phone_hits"],
+                "tg_usable_hits": payload["funnel"]["tg_usable_hits"],
+                "tg_rejected_stale_or_mismatch": payload["funnel"]["tg_rejected_stale_or_mismatch"],
                 "ig_x_handles_found": payload["funnel"]["ig_x_handles_found"],
                 "tracked_spend_usd": payload["tracked_spend_usd"],
                 "balance_before_usd": payload["balance_before_usd"],

@@ -121,6 +121,10 @@ def test_phone_first_skips_apollo_and_paid_emails_and_caps_phone_router() -> Non
             "found": True,
             "tg_username": "maya_patel",
             "tg_id": 987654321,
+            "tg_first_name": "Maya",
+            "tg_last_name": "Patel",
+            "tg_last_seen_bucket": "recently",
+            "is_active_14d": True,
             "is_premium": True,
             "status": "found_with_username",
         }
@@ -552,3 +556,179 @@ def test_apollo_first_name_stubs_trigger_serper_xray_and_ig_x_omits_bad_num(
     preserved_dm = res["partial_phone_hits"][0]["decision_makers"][0]
     assert preserved_dm["contacts"]["phone_e164"] == "+491705805952"
     assert preserved_dm["contacts"]["x"] == "https://x.com/lukadremelj"
+
+
+def test_tg_probe_rejects_stale_and_name_mismatch_and_accepts_recent_match(tmp_path: Path) -> None:
+    class UserStatusLastMonth:
+        pass
+
+    class UserStatusEmpty:
+        pass
+
+    class UserStatusRecently:
+        pass
+
+    class UserStatusOffline:
+        def __init__(self, ts: float) -> None:
+            self.was_online = ts
+
+    now = 1_700_000_000.0
+    assert tg_phone_probe._classify_tg_user_status(UserStatusLastMonth(), now) == ("last_month", False)
+    assert tg_phone_probe._classify_tg_user_status(UserStatusEmpty(), now) == ("long_time_ago", False)
+    assert tg_phone_probe._classify_tg_user_status(UserStatusRecently(), now) == ("recently", True)
+    assert tg_phone_probe._classify_tg_user_status(UserStatusOffline(now - 5 * 86400), now) == ("offline_5d", True)
+    assert tg_phone_probe._classify_tg_user_status(UserStatusOffline(now - 30 * 86400), now) == ("offline_30d", False)
+
+    stale = tg_phone_probe.evaluate_tg_probe_match(
+        {"found": True, "tg_first_name": "Joshua", "tg_last_name": "Savinson", "tg_username": "jsavinson", "is_active_14d": False},
+        "Josh Savinson",
+    )
+    assert stale["tg_name_match"] is True
+    assert stale["tg_usable"] is False
+    assert stale["tg_reject_reason"] == "stale_last_seen"
+
+    mismatch = tg_phone_probe.evaluate_tg_probe_match(
+        {"found": True, "tg_first_name": "Viktor", "tg_last_name": "Ivanov", "tg_username": "vik99", "is_active_14d": True},
+        "Josh Savinson",
+    )
+    assert mismatch["tg_name_match"] is False
+    assert mismatch["tg_usable"] is False
+    assert mismatch["tg_reject_reason"] == "owner_name_mismatch"
+
+    good_hit = tg_phone_probe.evaluate_tg_probe_match(
+        {"found": True, "tg_first_name": "Joshua", "tg_last_name": "S", "tg_username": "jsavinson", "is_active_14d": True, "tg_last_seen_bucket": "recently"},
+        "Josh Savinson",
+    )
+    assert good_hit["tg_name_match"] is True
+    assert good_hit["tg_usable"] is True
+    assert good_hit["tg_reject_reason"] == ""
+
+    # Legacy cache entry without cache_schema_v >= 2 must be re-probed!
+    import json
+
+    sess = tmp_path / "data" / "scraper_sessions" / "phone_checker_1.session"
+    sess.parent.mkdir(parents=True)
+    sess.write_bytes(b"")
+    cache_file = tmp_path / "cache.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "+447787180423": {
+                    "found": True,
+                    "tg_username": "jsavinson",
+                    "tg_id": 123,
+                    "is_premium": False,
+                    "status": "found_with_username",
+                    "cached_at": now,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[list[str]] = []
+    res = tg_phone_probe.probe_phones_in_telegram(
+        ["+447787180423"],
+        session_path=sess,
+        cache_path=cache_file,
+        client_fn=lambda batch: (
+            calls.append(batch)
+            or {
+                "+447787180423": {
+                    "found": True,
+                    "tg_username": "jsavinson",
+                    "tg_id": 123,
+                    "tg_first_name": "Josh",
+                    "tg_last_name": "Savinson",
+                    "tg_last_seen_bucket": "recently",
+                    "is_active_14d": True,
+                }
+            }
+        ),
+        now_ts=now + 60,
+    )
+    assert len(calls) == 1
+    assert res["+447787180423"]["cache_schema_v"] == tg_phone_probe.CACHE_SCHEMA_VERSION
+    assert res["+447787180423"]["is_active_14d"] is True
+
+
+def test_trestle_owner_match_rejects_recycled_and_accepts_verizon_mobile() -> None:
+    assert budget_guard.normalize_billing_provider("trestleiq.people.contact.verify") == "treg"
+
+    def make_fake_treg(phone_info: dict[str, Any]):
+        seen: list[str] = []
+
+        def fake_treg(endpoint: str, **kw: Any):
+            seen.append(endpoint)
+            if endpoint == "treg.people.phone.find":
+                return 200, {"output": {"phone": "+14079252402"}}, 0.005
+            if endpoint == "hlrlookup.people.phone.validate":
+                return (
+                    200,
+                    {"results": [{"error": "NONE", "telephone_number_type": "MOBILE_OR_LANDLINE", "original_network_details": {"name": "VERIZON"}}]},
+                    0.0,
+                )
+            if endpoint == "trestleiq.people.contact.verify":
+                assert kw.get("query") == {"name": "Ari Rezaei", "phone": "+14079252402"}
+                return 200, {"phone": phone_info}, 0.03
+            raise AssertionError(f"Unexpected endpoint (MNP should be skipped when Trestle runs): {endpoint}")
+
+        return fake_treg, seen
+
+    ok_fn, ok_seen = make_fake_treg(
+        {"is_valid": True, "name_match": True, "line_type": "Mobile", "activity_score": 90, "contact_grade": "A"}
+    )
+    ph, _wa, verif, _cost = mdm.verify_lpr_phone_and_wa(
+        "https://linkedin.com/in/ari",
+        role_class="economic_buyer",
+        full_name="Ari Rezaei",
+        first_name="Ari",
+        last_name="Rezaei",
+        domain="bootcamp.com",
+        remaining_budget=0.10,
+        treg_fn=ok_fn,
+        verify_owner_trestle=True,
+    )
+    assert ph == "+14079252402"
+    assert verif["is_mobile"] is True
+    assert verif["trestle_name_match"] is True
+    assert verif["trestle_activity_score"] == 90.0
+    assert "hlrlookup.people.phone.network" not in ok_seen
+
+    bad_fn, _ = make_fake_treg(
+        {"is_valid": True, "name_match": False, "line_type": "Mobile", "activity_score": 85, "contact_grade": "D"}
+    )
+    ph2, _wa2, v2, _ = mdm.verify_lpr_phone_and_wa(
+        "https://linkedin.com/in/ari",
+        role_class="economic_buyer",
+        full_name="Ari Rezaei",
+        domain="bootcamp.com",
+        remaining_budget=0.10,
+        treg_fn=bad_fn,
+        verify_owner_trestle=True,
+    )
+    assert ph2 == "" and v2["is_mobile"] is False and v2["wa_check_status"] == "rejected_trestle_owner_mismatch"
+
+    land_fn, _ = make_fake_treg(
+        {"is_valid": True, "name_match": True, "line_type": "Landline", "activity_score": 85, "contact_grade": "B"}
+    )
+    ph3, _wa3, v3, _ = mdm.verify_lpr_phone_and_wa(
+        "https://linkedin.com/in/ari",
+        role_class="economic_buyer",
+        full_name="Ari Rezaei",
+        domain="bootcamp.com",
+        remaining_budget=0.10,
+        treg_fn=land_fn,
+        verify_owner_trestle=True,
+    )
+    assert ph3 == "" and v3["is_mobile"] is False and v3["wa_check_status"] == "rejected_trestle_non_mobile"
+
+
+def test_clean_ig_rejects_popular_and_serper_blocks_lookalike_companies() -> None:
+    assert mdm._clean_ig_url("https://www.instagram.com/popular") == ""
+    assert mdm._clean_ig_url("https://instagram.com/about/") == ""
+    assert mdm._clean_ig_url("https://instagram.com/real_founder") == "https://instagram.com/real_founder"
+    assert mdm._short_company_anchor("Calorie Counter - MyNetDiary", "mynetdiary.com") == "MyNetDiary"
+    assert mdm._role_matches_company_strict("Founder & Owner, Sleep Cycle Center", "Texas clinic", "Sleep Cycle", "sleepcycle.com") is False
+    assert mdm._role_matches_company_strict("Co-founder, Sweat Pants Agency", "Creative agency", "Sweat", "sweat.com") is False
+    assert mdm._role_matches_company_strict("Founder of Advocare Care Management", "Pediatric care", "AdvoCare", "advocare.com") is False
+    assert mdm._role_matches_company_strict("CEO at Sleep Cycle", "Leading sleepcycle.com app", "Sleep Cycle", "sleepcycle.com") is True

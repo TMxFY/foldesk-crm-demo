@@ -69,6 +69,23 @@ EST_COST_TREG_PHONE_FIND = 0.001
 TREG_PHONE_ROUTE_MAX_COST = 0.015
 EST_COST_HLR_VALIDATE = 0.0
 EST_COST_HLR_NETWORK = 0.003304
+EST_COST_TRESTLE_CONTACT_VERIFY = 0.03
+EST_COST_TRESTLE_PHONE_VERIFY = 0.015
+
+_BANNED_IG_HANDLES: frozenset[str] = frozenset(
+    {
+        "p", "reel", "reels", "explore", "stories", "popular", "about",
+        "accounts", "directory", "legal", "tv", "tags", "locations",
+        "developer", "privacy", "terms", "help", "press", "web", "direct",
+    }
+)
+_LOOKALIKE_ORG_NOISE_RE = re.compile(
+    r"\b(?:center|clinic|hospital|care\s+management|agency|pants|restaurant|cafe|"
+    r"bakery|realty|mortgage|insurance|plumbing|roofing|dental|church|school|"
+    r"university|college|consulting|staffing|recruiting|her\.ceo|runlayer|wildfang)\b",
+    re.I,
+)
+_COMPANY_LI_URL_RE = re.compile(r"(?:https?://)?(?:[a-z]+\.)?linkedin\.com/company/([A-Za-z0-9._-]+)", re.I)
 
 _WIRELESS_CARRIER_RE = re.compile(
     r"\b(?:wireless|t-?mobile|at&t\s+mobility|cingular|sprint|us\s+cellular|cricket|"
@@ -230,10 +247,12 @@ def _clean_ig_url(value: Any) -> str:
     m = _IG_URL_RE.search(raw)
     if m:
         handle = m.group(1).strip("._")
-        if handle and handle.lower() not in {"p", "reel", "reels", "explore", "stories"}:
+        if handle and handle.lower() not in _BANNED_IG_HANDLES:
             return f"https://instagram.com/{handle}"
     if "://" not in raw and "/" not in raw and re.fullmatch(r"@?[A-Za-z0-9._]{2,32}", raw):
-        return f"https://instagram.com/{raw.lstrip('@')}"
+        clean_h = raw.lstrip("@").strip("._")
+        if clean_h and clean_h.lower() not in _BANNED_IG_HANDLES:
+            return f"https://instagram.com/{clean_h}"
     return ""
 
 
@@ -421,8 +440,78 @@ def _is_reachable_dm(c: Mapping[str, Any]) -> bool:
 
 def _short_company_anchor(company: str, domain: str) -> str:
     clean = " ".join(str(company or "").split()).strip()
-    short = clean.split(":", 1)[0].split(" - ", 1)[0].strip()
-    return short or clean or domain
+    clean_dom = _clean_domain(domain)
+    dom_stem = re.sub(r"[^a-z0-9]+", "", clean_dom.split(".", 1)[0].lower()) if clean_dom else ""
+    parts = [p.strip() for p in re.split(r"\s*(?::|\s[-–—|]\s)\s*", clean) if p.strip()]
+    if dom_stem and len(dom_stem) >= 4:
+        for seg in parts:
+            seg_alnum = re.sub(r"[^a-z0-9]+", "", seg.lower())
+            if dom_stem in seg_alnum:
+                return seg
+    if parts:
+        return parts[0]
+    return clean or clean_dom
+
+
+def _extract_company_linkedin_from_serper(
+    payload: Mapping[str, Any] | None,
+    anchor_company: str,
+    domain: str,
+) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    organic = payload.get("organic") or []
+    if not isinstance(organic, list):
+        return ""
+    clean_dom = _clean_domain(domain)
+    dom_stem = re.sub(r"[^a-z0-9]+", "", clean_dom.split(".", 1)[0].lower()) if clean_dom else ""
+    co_tok = re.sub(r"[^a-z0-9]+", " ", anchor_company.lower()).strip()
+    for hit in organic:
+        if not isinstance(hit, Mapping):
+            continue
+        link = str(hit.get("link") or "").strip()
+        m = _COMPANY_LI_URL_RE.search(link)
+        if not m:
+            continue
+        slug = m.group(1).strip("/").lower()
+        slug_alnum = re.sub(r"[^a-z0-9]+", "", slug)
+        blob = f"{hit.get('title') or ''} {hit.get('snippet') or ''}".lower()
+        blob_alnum = re.sub(r"[^a-z0-9]+", "", blob)
+        if (clean_dom and clean_dom in blob) or (
+            dom_stem and len(dom_stem) >= 3 and (dom_stem in slug_alnum or dom_stem in blob_alnum)
+        ) or (co_tok and len(co_tok) >= 4 and co_tok in blob):
+            return f"https://www.linkedin.com/company/{m.group(1).strip('/')}"
+    return ""
+
+
+def _role_matches_company_strict(role: str, snippet: str, anchor_company: str, domain: str) -> bool:
+    """Reject lookalike companies like `Sleep Cycle Center` or `Sweat Pants Agency`."""
+    clean_dom = _clean_domain(domain)
+    dom_stem = clean_dom.split(".", 1)[0].lower() if clean_dom else ""
+    co_tok = re.sub(r"[^a-z0-9]+", " ", anchor_company.lower()).strip()
+    role_snip_low = f"{role or ''} {snippet or ''}".lower()
+    if clean_dom and clean_dom in role_snip_low:
+        return True
+    role_match = bool(
+        (dom_stem and len(dom_stem) >= 3 and dom_stem in role_snip_low)
+        or (co_tok and len(co_tok) >= 3 and co_tok in role_snip_low)
+    )
+    if not role_match:
+        return False
+    # Check org tail after `at`/`@`/`of` (or full role string) for lookalike brand collisions.
+    anchor_low = anchor_company.lower()
+    m_org = re.search(r"(?:\bat\b|@|\bof\b|,)\s*([^|;\n]{2,80})", str(role or ""), re.I)
+    org_text = (m_org.group(1) if m_org else str(role or "")).strip()
+    noise_match = _LOOKALIKE_ORG_NOISE_RE.search(org_text)
+    if noise_match and noise_match.group(0).lower() not in anchor_low:
+        return False
+    # For short single-word brands (<=6 chars, e.g. `her`, `sweat`, `jope`), require full domain
+    # or exact word match in role/snippet not paired with a different domain/brand.
+    if co_tok and " " not in co_tok and len(co_tok) <= 6:
+        if dom_stem and len(dom_stem) >= 4 and dom_stem in role_snip_low:
+            return bool(re.search(rf"\b{re.escape(dom_stem)}\b", role_snip_low))
+        return bool(re.search(rf"\b{re.escape(co_tok)}\b", role_snip_low))
+    return True
 
 
 def _select_role_diverse_dms(
@@ -669,6 +758,7 @@ def verify_lpr_phone_and_wa(
     domain: str = "",
     email: str = "",
     route_max_cost: float = TREG_PHONE_ROUTE_MAX_COST,
+    verify_owner_trestle: bool = False,
 ) -> tuple[str, str, dict[str, Any], float]:
     """5-step anti-garbage personal phone & WhatsApp verification for qualified LPRs only.
 
@@ -797,10 +887,81 @@ def verify_lpr_phone_and_wa(
             if isinstance(net, Mapping):
                 carrier_name = str(net.get("name") or "").strip()
 
-    # Step 3b: Live MNP lookup (`hlrlookup.people.phone.network`, $0.0033) for ambiguous US/NANP numbers
+    # Step 3b: Owner + live line-type verification via TrestleIQ ($0.03) for +1 numbers when enabled
     eff_carrier = carrier_name
+    trestle_checked = False
+    trestle_name_match: bool | None = None
+    trestle_line_type = ""
+    trestle_activity_score: float | None = None
+    trestle_grade = ""
+    has_full_person_name = bool(full_name and (" " in full_name.strip() or (first_name and last_name)))
+    use_trestle = bool(
+        verify_owner_trestle
+        and digits.startswith("1")
+        and has_full_person_name
+        and (remaining_budget - total_cost) >= EST_COST_TRESTLE_CONTACT_VERIFY - 1e-9
+    )
+    if use_trestle:
+        st_tr, tr_payload, tr_cost = _invoke_treg(
+            treg_fn,
+            "trestleiq.people.contact.verify",
+            method="GET",
+            query={"name": full_name.strip(), "phone": phone_e164},
+            est_cost_usd=EST_COST_TRESTLE_CONTACT_VERIFY,
+        )
+        total_cost = round(total_cost + tr_cost, 6)
+        if st_tr is not None and st_tr < 400 and isinstance(tr_payload, Mapping):
+            pinfo = tr_payload.get("phone")
+            if isinstance(pinfo, Mapping):
+                trestle_checked = True
+                t_valid = pinfo.get("is_valid")
+                t_match = pinfo.get("name_match")
+                trestle_name_match = t_match if isinstance(t_match, bool) else None
+                trestle_line_type = str(pinfo.get("line_type") or "").strip()
+                raw_score = pinfo.get("activity_score")
+                if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+                    trestle_activity_score = float(raw_score)
+                trestle_grade = str(pinfo.get("contact_grade") or "").strip()
+
+                trestle_rej = ""
+                if t_valid is False:
+                    trestle_rej = "rejected_trestle_invalid"
+                elif t_match is not True:
+                    trestle_rej = "rejected_trestle_owner_mismatch"
+                elif trestle_line_type.lower() != "mobile":
+                    trestle_rej = "rejected_trestle_non_mobile"
+                elif trestle_activity_score is not None and trestle_activity_score < 60:
+                    trestle_rej = "rejected_trestle_low_activity"
+                if trestle_rej:
+                    return (
+                        "",
+                        "",
+                        {
+                            "phone_e164": phone_e164,
+                            "carrier_type": trestle_line_type.upper() or carrier_type or "UNKNOWN",
+                            "carrier_name": carrier_name,
+                            "current_carrier_name": current_carrier_name or carrier_name,
+                            "is_ported": is_ported,
+                            "hlr_mnp_checked": hlr_mnp_checked,
+                            "trestle_checked": True,
+                            "trestle_name_match": trestle_name_match,
+                            "trestle_line_type": trestle_line_type,
+                            "trestle_activity_score": trestle_activity_score,
+                            "trestle_grade": trestle_grade,
+                            "is_mobile": False,
+                            "is_support_rejected": False,
+                            "wa_check_status": trestle_rej,
+                            "wa_usable": False,
+                            "is_on_whatsapp": None,
+                        },
+                        total_cost,
+                    )
+                carrier_type = "MOBILE_TRESTLE_VERIFIED"
+
+    # Step 3c: Live MNP lookup (`hlrlookup.people.phone.network`, $0.0033) if Trestle did not already resolve +1
     need_mnp = (
-        hlr_error in {"", "NONE"}
+        not trestle_checked
+        and hlr_error in {"", "NONE"}
         and carrier_type == "MOBILE_OR_LANDLINE"
         and (digits.startswith("1") or not carrier_name)
     )
@@ -847,12 +1008,15 @@ def verify_lpr_phone_and_wa(
         and _WIRELESS_CARRIER_RE.search(eff_carrier)
         and not _VOIP_OR_WIRELINE_CARRIER_RE.search(eff_carrier)
     )
-    is_mobile = hlr_error in {"", "NONE"} and (
-        carrier_type == "MOBILE"
-        or (carrier_type == "MOBILE_OR_LANDLINE" and wireless_match)
-    )
-    if is_mobile and carrier_type == "MOBILE_OR_LANDLINE":
-        carrier_type = "MOBILE_WIRELESS"
+    if trestle_checked and carrier_type == "MOBILE_TRESTLE_VERIFIED":
+        is_mobile = True
+    else:
+        is_mobile = hlr_error in {"", "NONE"} and (
+            carrier_type == "MOBILE"
+            or (carrier_type == "MOBILE_OR_LANDLINE" and wireless_match)
+        )
+        if is_mobile and carrier_type == "MOBILE_OR_LANDLINE":
+            carrier_type = "MOBILE_WIRELESS"
     if not is_mobile:
         rej_tag = carrier_type.lower() if carrier_type else "invalid"
         return (
@@ -865,6 +1029,11 @@ def verify_lpr_phone_and_wa(
                 "current_carrier_name": current_carrier_name,
                 "is_ported": is_ported,
                 "hlr_mnp_checked": hlr_mnp_checked,
+                "trestle_checked": trestle_checked,
+                "trestle_name_match": trestle_name_match,
+                "trestle_line_type": trestle_line_type,
+                "trestle_activity_score": trestle_activity_score,
+                "trestle_grade": trestle_grade,
                 "is_mobile": False,
                 "is_support_rejected": False,
                 "wa_check_status": f"rejected_{rej_tag}",
@@ -910,6 +1079,11 @@ def verify_lpr_phone_and_wa(
         "current_carrier_name": current_carrier_name or carrier_name,
         "is_ported": is_ported,
         "hlr_mnp_checked": hlr_mnp_checked,
+        "trestle_checked": trestle_checked,
+        "trestle_name_match": trestle_name_match,
+        "trestle_line_type": trestle_line_type,
+        "trestle_activity_score": trestle_activity_score,
+        "trestle_grade": trestle_grade,
         "is_mobile": True,
         "is_support_rejected": False,
         "wa_check_status": wa_check_status,
@@ -938,6 +1112,7 @@ def find_company_decision_makers(
     company_linkedin_url: str = "",
     headcount: int | None = None,
     phone_route_max_cost: float = TREG_PHONE_ROUTE_MAX_COST,
+    verify_owner_trestle: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover and verify a role-diverse set of 2-3 decision-makers for a company.
 
@@ -1004,6 +1179,25 @@ def find_company_decision_makers(
         ch = any(c.get("role_class") == "operational_champion" for c in reachable)
         return len(reachable) >= target_min and (b and ch if target_min >= 2 else True)
 
+    # Step 1.5: Official company LinkedIn page lookup ($0.001) to avoid lookalike X-ray noise
+    anchor_company = _short_company_anchor(clean_company, clean_dom)
+    if (
+        not comp_li
+        and clean_dom
+        and sum(1 for c in pool if _is_reachable_dm(c)) < target_min
+        and (cap - spent) >= (EST_COST_SERPER_SEARCH + EST_COST_BLITZ_SEARCH) - 1e-9
+    ):
+        st_co, co_payload, co_cost = _invoke_treg(
+            treg_fn,
+            "serper.web.search",
+            method="POST",
+            data={"q": f'site:linkedin.com/company "{clean_dom}"', "gl": "us", "hl": "en"},
+            est_cost_usd=EST_COST_SERPER_SEARCH,
+        )
+        spent += co_cost
+        if st_co is not None and st_co < 400 and isinstance(co_payload, Mapping):
+            comp_li = _extract_company_linkedin_from_serper(co_payload, anchor_company, clean_dom)
+
     if comp_li and not _has_diverse_pair() and (cap - spent) >= EST_COST_BLITZ_SEARCH - 1e-9:
         st_bz, bz_payload, bz_cost = _invoke_treg(
             treg_fn,
@@ -1050,14 +1244,15 @@ def find_company_decision_makers(
                     if isinstance(row, Mapping):
                         _add_candidate(pool, idx_map, _normalize_person_candidate(row, source="blitzapi"))
 
-    # Step 3: Serper LinkedIn X-Ray fallback if < min_dms reachable DMs found
+    # Step 3: Strict Serper LinkedIn X-Ray fallback if < min_dms reachable DMs found
     if sum(1 for c in pool if _is_reachable_dm(c)) < target_min and (clean_company or clean_dom) and (cap - spent) >= EST_COST_SERPER_SEARCH - 1e-9:
-        anchor_company = _short_company_anchor(clean_company, clean_dom)
-        anchor = (
-            f'("{anchor_company}" OR "{clean_dom}")'
-            if (anchor_company and clean_dom)
-            else f'"{anchor_company or clean_dom}"'
-        )
+        dom_stem = clean_dom.split(".", 1)[0].lower() if clean_dom else ""
+        if clean_dom and (" " not in anchor_company or len(anchor_company) <= 8):
+            anchor = f'("{clean_dom}" OR ("{anchor_company}" "{dom_stem}"))'
+        elif anchor_company and clean_dom:
+            anchor = f'("{anchor_company}" OR "{clean_dom}")'
+        else:
+            anchor = f'"{anchor_company or clean_dom}"'
         xray_q = (
             f'site:linkedin.com/in {anchor} '
             '(Founder OR "Co-Founder" OR CEO OR CMO OR "Head of Growth" OR "VP Marketing")'
@@ -1073,18 +1268,17 @@ def find_company_decision_makers(
         if st_sr is not None and st_sr < 400 and isinstance(sr_payload, Mapping):
             organic = sr_payload.get("organic") or []
             if isinstance(organic, list):
-                co_tok = re.sub(r"[^a-z0-9]+", " ", anchor_company.lower()).strip()
-                dom_stem = clean_dom.split(".", 1)[0].lower() if clean_dom else ""
                 for hit in organic:
                     if not isinstance(hit, Mapping):
                         continue
                     cand = _parse_serper_xray_result(hit)
                     if not cand:
                         continue
-                    role_snip_low = f"{cand.get('role') or ''} {hit.get('snippet') or ''}".lower()
-                    if (co_tok or dom_stem) and not (
-                        (dom_stem and len(dom_stem) >= 3 and dom_stem in role_snip_low)
-                        or (co_tok and len(co_tok) >= 3 and co_tok in role_snip_low)
+                    if not _role_matches_company_strict(
+                        str(cand.get("role") or ""),
+                        str(hit.get("snippet") or ""),
+                        anchor_company,
+                        clean_dom,
                     ):
                         continue
                     _add_candidate(pool, idx_map, cand)
@@ -1266,6 +1460,7 @@ def find_company_decision_makers(
                 domain=clean_dom,
                 email=email,
                 route_max_cost=phone_route_max_cost,
+                verify_owner_trestle=verify_owner_trestle,
             )
             spent += ph_cost
             per_dm_costs[idx] += ph_cost
@@ -1338,13 +1533,22 @@ def find_company_decision_makers(
             except Exception:
                 tg_map = {}
             if isinstance(tg_map, Mapping):
+                try:
+                    from leadgen.tg_phone_probe import evaluate_tg_probe_match
+                except ImportError:
+                    from tg_phone_probe import evaluate_tg_probe_match  # type: ignore[no-redef]
                 for d in out_dms:
                     ph = d["contacts"].get("phone_e164") or ""
                     hit = tg_map.get(ph)
-                    if isinstance(hit, Mapping) and hit.get("found"):
-                        d["contacts"]["tg_probe"] = dict(hit)
-                        if hit.get("tg_username") and not d["contacts"].get("tg"):
-                            d["contacts"]["tg"] = f"@{str(hit['tg_username']).lstrip('@')}"
+                    if isinstance(hit, Mapping):
+                        enriched_hit = evaluate_tg_probe_match(hit, d.get("name") or "")
+                        d["contacts"]["tg_probe"] = enriched_hit
+                        if enriched_hit.get("tg_usable") is True and not d["contacts"].get("tg"):
+                            uname = str(enriched_hit.get("tg_username") or "").strip().lstrip("@")
+                            if uname:
+                                d["contacts"]["tg"] = f"@{uname}"
+                            elif enriched_hit.get("tg_id"):
+                                d["contacts"]["tg"] = f"tg_id:{enriched_hit['tg_id']}"
                             d["channel_count"] = int(d.get("channel_count") or 0) + 1
 
     return out_dms

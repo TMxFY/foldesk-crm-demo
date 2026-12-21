@@ -56,6 +56,7 @@ TREG_SUB_ENDPOINT_PREFIXES: tuple[str, ...] = (
     "quickenrich.",
     "trykitt.",
     "leadocean.",
+    "trestleiq.",
 )
 _TREG_BARE_SUBPROVIDERS: frozenset[str] = frozenset(
     prefix.rstrip(".") for prefix in TREG_SUB_ENDPOINT_PREFIXES
