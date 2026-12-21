@@ -91,11 +91,14 @@ class _MockTGClient:
     def __init__(self, messages_by_target: dict[str, object]) -> None:
         self.messages_by_target = messages_by_target
         self.checked_targets: list[str] = []
+        self.raw_checked_targets: list[str] = []
 
     async def get_messages(self, target_entity, limit: int = 1):
-        key = str(target_entity).strip().lstrip("@").lower()
+        raw_key = str(target_entity)
+        key = raw_key.strip().lstrip("@").lower()
+        self.raw_checked_targets.append(raw_key)
         self.checked_targets.append(key)
-        val = self.messages_by_target.get(key, [])
+        val = self.messages_by_target.get(raw_key, self.messages_by_target.get(key, []))
         if isinstance(val, Exception):
             raise val
         return val
@@ -106,6 +109,22 @@ class _HistoryAwareGateway(FakeGateway):
         super().__init__()
         self.client = client
         self.sent_messages: list[tuple] = []
+
+    async def fetch_messages(self, session_path: str, peer_id, limit: int = 50) -> list:
+        key = str(peer_id).strip().lstrip("@").lower()
+        raw = self.client.messages_by_target.get(str(peer_id), self.client.messages_by_target.get(key))
+        if isinstance(raw, list):
+            return [
+                {
+                    "telegram_message_id": int(m.get("id") or idx + 1),
+                    "direction": "out" if m.get("out", True) else "in",
+                    "text": str(m.get("text") or ""),
+                    "sent_at": str(m.get("date") or utc_now()),
+                }
+                for idx, m in enumerate(raw)
+                if isinstance(m, dict)
+            ]
+        return await super().fetch_messages(session_path, peer_id, limit=limit)
 
     async def send_message(self, session_path, peer_target, text, reply_to=None, **kwargs):
         self.sent_messages.append((session_path, peer_target, text))
@@ -322,5 +341,186 @@ def test_live_prior_tg_history_guard_blocks_step1_and_allows_empty_or_reengage(
         assert rec_re["status"] == "completed"
         rec_to = as_dict(conn.execute("SELECT status FROM campaign_recipients WHERE id = ?", (r_timeout,)).fetchone())
         assert rec_to["status"] == "pending"
+    finally:
+        conn.close()
+
+
+def test_prior_history_username_fallback_on_peer_user_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    conn = connect(tmp_path / "prior_tg_fallback.db")
+    init_db(conn)
+    _ensure_global_channel_stops_table(conn)
+    lead_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    if "do_not_contact" not in lead_cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN do_not_contact INTEGER NOT NULL DEFAULT 0")
+    try:
+        acc_id = _seed_account(conn, phone="+905341112301", username="fb_sender")
+        camp = create_campaign(
+            conn,
+            name="Whales EN Fallback — TG",
+            account_ids=[acc_id],
+            daily_limit=20,
+            status="running",
+            segment="whale",
+            language="en",
+            copy_profile="whale_mass",
+            steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
+        )
+        r_clean, _l_clean = _seed_recipient(
+            conn, camp["id"], username="fb_clean_founder", company="CleanFB", website="https://cleanfb.io"
+        )
+        r_hist, l_hist = _seed_recipient(
+            conn, camp["id"], username="fb_hist_founder", company="HistFB", website="https://histfb.io"
+        )
+        conn.execute("UPDATE campaign_recipients SET telegram_user_id = 700111 WHERE id = ?", (r_clean,))
+        conn.execute("UPDATE leads SET telegram_user_id = 700111 WHERE id = ?", (_l_clean,))
+        conn.execute("UPDATE campaign_recipients SET telegram_user_id = 700222 WHERE id = ?", (r_hist,))
+        conn.execute("UPDATE leads SET telegram_user_id = 700222 WHERE id = ?", (l_hist,))
+        conn.commit()
+
+        mock_client = _MockTGClient(
+            {
+                "700111": ValueError("Could not find the input entity for PeerUser(user_id=700111)"),
+                "@fb_clean_founder": [],
+                "700222": ValueError("Could not find the input entity for PeerUser(user_id=700222)"),
+                "@fb_hist_founder": [{"id": 55, "text": "We talked last year", "out": True}],
+            }
+        )
+        gw = _HistoryAwareGateway(mock_client)
+
+        res = asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=10))
+        assert res["sent"] == 1
+        sent_targets = {str(p) for _, p, _ in gw.sent_messages}
+        assert sent_targets == {"700111"}
+        assert "@fb_clean_founder" in mock_client.raw_checked_targets
+        assert "@fb_hist_founder" in mock_client.raw_checked_targets
+
+        rec_clean = as_dict(conn.execute("SELECT status FROM campaign_recipients WHERE id = ?", (r_clean,)).fetchone())
+        assert rec_clean["status"] == "completed"
+        rec_hist = as_dict(conn.execute("SELECT status, error_text FROM campaign_recipients WHERE id = ?", (r_hist,)).fetchone())
+        assert rec_hist["status"] == "failed"
+        assert rec_hist["error_text"] == "global_stop:telegram:prior_tg_history"
+        assert conn.execute("SELECT COUNT(*) FROM global_channel_stops WHERE lead_id = ?", (l_hist,)).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_followup_step2_allows_clean_cold_and_blocks_old_history_or_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("CRMTG_FORCE_NO_JITTER", "1")
+    conn = connect(tmp_path / "prior_tg_followup.db")
+    init_db(conn)
+    _ensure_global_channel_stops_table(conn)
+    lead_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    if "do_not_contact" not in lead_cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN do_not_contact INTEGER NOT NULL DEFAULT 0")
+    try:
+        acc_id = _seed_account(conn, phone="+905341112302", username="fu_sender")
+        camp = create_campaign(
+            conn,
+            name="Whales EN FollowUp — TG",
+            account_ids=[acc_id],
+            daily_limit=20,
+            status="running",
+            segment="whale",
+            language="en",
+            copy_profile="whale_mass",
+            steps=[
+                {"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"},
+                {"step_order": 2, "delay_hours": 0, "template_text": "{step2_text}"},
+            ],
+        )
+        now_dt = datetime.now(timezone.utc)
+        step1_iso = (now_dt - timedelta(days=4)).replace(microsecond=0).isoformat().replace("+00:00", "")
+        old_iso = (now_dt - timedelta(days=18)).replace(microsecond=0).isoformat().replace("+00:00", "")
+
+        def _seed_step1_sent(username: str, peer_id: int, company: str, website: str) -> tuple[int, int]:
+            rec_id, lid = _seed_recipient(conn, camp["id"], username=username, company=company, website=website)
+            conn.execute(
+                """
+                UPDATE campaign_recipients
+                SET current_step = 1, status = 'in_progress', assigned_account_id = ?, sent_account_id = ?,
+                    telegram_user_id = ?, last_sent_at = ?, step2_text = ?
+                WHERE id = ?
+                """,
+                (acc_id, acc_id, peer_id, step1_iso, f"Quick follow-up for {company} on SoftUGC.", rec_id),
+            )
+            conn.execute("UPDATE leads SET telegram_user_id = ?, status = 'waiting' WHERE id = ?", (peer_id, lid))
+            cur_d = conn.execute(
+                """
+                INSERT INTO dialogs (account_id, peer_type, peer_id, username, title, provider, is_group, unread_count, last_message_at, last_from_peer, lead_id, created_at, updated_at)
+                VALUES (?, 'user', ?, ?, ?, 'telegram', 0, 0, ?, 0, ?, ?, ?)
+                """,
+                (acc_id, peer_id, username, username, step1_iso, lid, step1_iso, step1_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO messages (dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at)
+                VALUES (?, 10, 'out', 'Step 1 pitch', ?, ?, ?)
+                """,
+                (int(cur_d.lastrowid), step1_iso, step1_iso, step1_iso),
+            )
+            conn.commit()
+            return rec_id, lid
+
+        r_ok, _l_ok = _seed_step1_sent("fu_clean_cold", 800111, "CleanFU", "https://cleanfu.io")
+        r_old, l_old = _seed_step1_sent("fu_old_history", 800222, "OldFU", "https://oldfu.io")
+        r_rep, l_rep = _seed_step1_sent("fu_replied_in_tg", 800333, "RepFU", "https://repfu.io")
+
+        mock_client = _MockTGClient(
+            {
+                "800111": [{"id": 10, "out": True, "date": step1_iso, "text": "Step 1 pitch"}],
+                "800222": [
+                    {"id": 10, "out": True, "date": step1_iso, "text": "Step 1 pitch"},
+                    {"id": 5, "out": True, "date": old_iso, "text": "Old conversation"},
+                ],
+                "800333": [
+                    {"id": 11, "out": False, "date": now_dt.isoformat(), "text": "Sure, tell me more"},
+                    {"id": 10, "out": True, "date": step1_iso, "text": "Step 1 pitch"},
+                ],
+            }
+        )
+        gw = _HistoryAwareGateway(mock_client)
+
+        res = asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=10))
+        assert res["sent"] == 1
+        assert [str(p) for _, p, _ in gw.sent_messages] == ["800111"]
+
+        assert as_dict(conn.execute("SELECT status, current_step FROM campaign_recipients WHERE id = ?", (r_ok,)).fetchone()) == {
+            "status": "completed",
+            "current_step": 2,
+        }
+        rr_old = as_dict(
+            conn.execute("SELECT status, error_text FROM campaign_recipients WHERE id = ?", (r_old,)).fetchone()
+        )
+        assert rr_old["status"] == "failed"
+        assert rr_old["error_text"] == "global_stop:telegram:prior_tg_history"
+        assert int(conn.execute("SELECT do_not_contact FROM leads WHERE id = ?", (l_old,)).fetchone()[0]) == 1
+        assert conn.execute("SELECT COUNT(*) FROM global_channel_stops WHERE lead_id = ?", (l_old,)).fetchone()[0] == 1
+
+        rr_rep = as_dict(
+            conn.execute("SELECT status, error_text FROM campaign_recipients WHERE id = ?", (r_rep,)).fetchone()
+        )
+        assert rr_rep["status"] == "replied"
+        assert l_rep > 0
+
+        # Direct unit check that _tg_check_prior_chat_history itself blocks incoming reply (out=False)
+        from app.outreach import _tg_check_prior_chat_history
+
+        has_prior_reply, reply_reason = asyncio.run(
+            _tg_check_prior_chat_history(
+                mock_client,
+                "800333",
+                expected_outreach_steps=1,
+                first_outreach_at_iso=step1_iso,
+            )
+        )
+        assert has_prior_reply is True
+        assert reply_reason == "prior_tg_history"
     finally:
         conn.close()

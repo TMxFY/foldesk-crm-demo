@@ -6377,18 +6377,61 @@ async def _resolve_telethon_client_for_prewarm(gateway, session_path: str):
     return None
 
 
+def _to_utc_aware(val: Any) -> datetime | None:
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+    if isinstance(val, str) and val.strip():
+        parsed = _parse_iso_dt(val.strip())
+        if parsed is not None:
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    return None
+
+
 async def _tg_check_prior_chat_history(
-    client, target_entity: Any, *, timeout_sec: float = 5.0
+    client,
+    target_entity: Any,
+    *,
+    fallback_username: str | None = None,
+    expected_outreach_steps: int = 0,
+    first_outreach_at_iso: str | None = None,
+    allow_older_outreach: bool = False,
+    timeout_sec: float = 5.0,
 ) -> tuple[bool, str]:
-    """Return (has_prior, reason) by checking whether Telegram already has messages with target_entity."""
+    """Return (has_prior, reason) by inspecting live Telegram chat history before Step 1 or follow-ups."""
     if client is None or not hasattr(client, "get_messages"):
         return False, ""
+
+    lim = 1 if expected_outreach_steps <= 0 else max(10, int(expected_outreach_steps) + 3)
+    clean_fallback_u = str(fallback_username or "").strip().lstrip("@")
+
+    async def _fetch(ent: Any, count: int):
+        raw_call = client.get_messages(ent, limit=count)
+        return await asyncio.wait_for(raw_call, timeout=timeout_sec) if asyncio.iscoroutine(raw_call) else raw_call
+
+    _missing_user_tokens = (
+        "no user has",
+        "username not occupied",
+        "usernamenotoccupied",
+        "username invalid",
+        "usernameinvalid",
+        "nobody is using this username",
+    )
+
     try:
-        raw_call = client.get_messages(target_entity, limit=1)
-        msgs = await asyncio.wait_for(raw_call, timeout=timeout_sec) if asyncio.iscoroutine(raw_call) else raw_call
-        if msgs and len(msgs) > 0:
-            return True, "prior_tg_history"
-        return False, ""
+        try:
+            msgs = await _fetch(target_entity, lim)
+        except Exception as first_exc:
+            first_low = str(first_exc or "").casefold()
+            if any(tok in first_low for tok in _missing_user_tokens):
+                return False, ""
+            if (
+                clean_fallback_u
+                and ("could not find the input entity" in first_low or "peeruser" in first_low)
+                and str(target_entity).strip().lstrip("@").lower() != clean_fallback_u.lower()
+            ):
+                msgs = await _fetch(f"@{clean_fallback_u}", lim)
+            else:
+                raise
     except (asyncio.TimeoutError, TimeoutError) as exc:
         logger.warning(
             "prior TG history check timed out after %.2fs for %s: %s",
@@ -6398,12 +6441,37 @@ async def _tg_check_prior_chat_history(
         )
         return False, "check_timeout"
     except Exception as exc:
+        exc_low = str(exc or "").casefold()
+        if any(tok in exc_low for tok in _missing_user_tokens):
+            return False, ""
         logger.warning(
             "prior TG history check failed for %s: %s",
             target_entity,
             exc,
         )
         return False, "check_timeout"
+
+    msg_list = list(msgs) if msgs else []
+    if expected_outreach_steps <= 0:
+        if (not allow_older_outreach) and len(msg_list) > 0:
+            return True, "prior_tg_history"
+        return False, ""
+
+    first_dt = _to_utc_aware(first_outreach_at_iso)
+    cutoff_dt = (first_dt - timedelta(minutes=10)) if first_dt is not None else None
+    for m in msg_list:
+        raw_out = m.get("out") if isinstance(m, Mapping) else getattr(m, "out", None)
+        if raw_out is False:
+            return True, "prior_tg_history"
+        if not allow_older_outreach:
+            raw_date = m.get("date") if isinstance(m, Mapping) else getattr(m, "date", None)
+            msg_dt = _to_utc_aware(raw_date)
+            if cutoff_dt is not None and msg_dt is not None and msg_dt < cutoff_dt:
+                return True, "prior_tg_history"
+
+    if (not allow_older_outreach) and len(msg_list) > int(expected_outreach_steps):
+        return True, "prior_tg_history"
+    return False, ""
 
 
 _CLOUD_BACKUP_BG_TASK: asyncio.Task | None = None
@@ -9619,11 +9687,35 @@ async def run_campaign_batch(
                                     if (_is_synthetic_peer_id(dialog["peer_id"]) and rec.get("username"))
                                     else dialog["peer_id"]
                                 )
-                                if next_step_order == 1:
-                                    target_entity = peer_target
+                                target_entity = peer_target
+                                _rec_extra_hist = _extract_extra_fields(rec)
+                                _rec_allow_reengage = (
+                                    str(_rec_extra_hist.get("allow_reengage_unread") or "").strip().lower()
+                                    in ("1", "true", "yes")
+                                )
+                                should_prewarm = next_step_order == 1
+                                should_check_prior = (step_idx >= 1) or (not _rec_allow_reengage)
+                                first_outreach_at_iso: str | None = None
+                                if step_idx >= 1:
+                                    if dialog and dialog.get("id") is not None and _table_exists_outreach(conn, "messages"):
+                                        first_row = conn.execute(
+                                            """
+                                            SELECT MIN(sent_at) AS first_sent
+                                            FROM messages
+                                            WHERE dialog_id = ? AND direction = 'out' AND deleted_at IS NULL
+                                            """,
+                                            (dialog["id"],),
+                                        ).fetchone()
+                                        if first_row and first_row["first_sent"]:
+                                            first_outreach_at_iso = str(first_row["first_sent"])
+                                    if not first_outreach_at_iso:
+                                        first_outreach_at_iso = str(
+                                            rec.get("created_at") or rec.get("last_sent_at") or ""
+                                        ).strip() or None
+
+                                if should_check_prior or should_prewarm:
                                     prior_history_has = False
                                     prior_history_reason = ""
-                                    should_check_prior = not _allow_reengage_flag
 
                                     async def _do_prior_check_and_prewarm() -> tuple[bool, str]:
                                         client = await _resolve_telethon_client_for_prewarm(
@@ -9633,25 +9725,36 @@ async def run_campaign_batch(
                                             return False, ""
                                         if should_check_prior:
                                             has_prior, p_reason = await _tg_check_prior_chat_history(
-                                                client, target_entity, timeout_sec=5.0
+                                                client,
+                                                target_entity,
+                                                fallback_username=rec.get("username"),
+                                                expected_outreach_steps=step_idx,
+                                                first_outreach_at_iso=first_outreach_at_iso,
+                                                allow_older_outreach=_rec_allow_reengage,
+                                                timeout_sec=5.0,
                                             )
                                             if has_prior or p_reason == "check_timeout":
                                                 return has_prior, p_reason
-                                        await prewarm_recipient_stories(client, target_entity)
+                                        if should_prewarm:
+                                            await prewarm_recipient_stories(client, target_entity)
                                         return False, ""
 
+                                    guard_timeout = (
+                                        (PREWARM_STORIES_TIMEOUT_SEC if should_prewarm else 0.0)
+                                        + (5.0 if should_check_prior else 0.0)
+                                    )
                                     try:
                                         lock_fn = getattr(active_gw, "_session_lock", None)
                                         if callable(lock_fn):
                                             async with lock_fn(session_path):
                                                 prior_history_has, prior_history_reason = await asyncio.wait_for(
                                                     _do_prior_check_and_prewarm(),
-                                                    timeout=PREWARM_STORIES_TIMEOUT_SEC + (5.0 if should_check_prior else 0.0),
+                                                    timeout=guard_timeout,
                                                 )
                                         else:
                                             prior_history_has, prior_history_reason = await asyncio.wait_for(
                                                 _do_prior_check_and_prewarm(),
-                                                timeout=PREWARM_STORIES_TIMEOUT_SEC + (5.0 if should_check_prior else 0.0),
+                                                timeout=guard_timeout,
                                             )
                                     except (asyncio.TimeoutError, TimeoutError):
                                         logger.warning(
