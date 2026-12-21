@@ -6377,6 +6377,35 @@ async def _resolve_telethon_client_for_prewarm(gateway, session_path: str):
     return None
 
 
+async def _tg_check_prior_chat_history(
+    client, target_entity: Any, *, timeout_sec: float = 5.0
+) -> tuple[bool, str]:
+    """Return (has_prior, reason) by checking whether Telegram already has messages with target_entity."""
+    if client is None or not hasattr(client, "get_messages"):
+        return False, ""
+    try:
+        raw_call = client.get_messages(target_entity, limit=1)
+        msgs = await asyncio.wait_for(raw_call, timeout=timeout_sec) if asyncio.iscoroutine(raw_call) else raw_call
+        if msgs and len(msgs) > 0:
+            return True, "prior_tg_history"
+        return False, ""
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        logger.warning(
+            "prior TG history check timed out after %.2fs for %s: %s",
+            timeout_sec,
+            target_entity,
+            exc,
+        )
+        return False, "check_timeout"
+    except Exception as exc:
+        logger.warning(
+            "prior TG history check failed for %s: %s",
+            target_entity,
+            exc,
+        )
+        return False, "check_timeout"
+
+
 _CLOUD_BACKUP_BG_TASK: asyncio.Task | None = None
 _CLOUD_BACKUP_RERUN: bool = False
 
@@ -6709,6 +6738,9 @@ _GLOBAL_STOP_DNC_LEAD_STATUSES = frozenset(
     {
         "lost",
         "won",
+        "talking",
+        "on_hold",
+        "disqualified",
         "dnc",
         "unsubscribed",
         "bounced",
@@ -6720,7 +6752,16 @@ _GLOBAL_STOP_DNC_LEAD_STATUSES = frozenset(
     }
 )
 _GLOBAL_STOP_DNC_AIRTABLE_STATUSES = frozenset(
-    {"cancelled", "lost", "do not contact", "dnc"}
+    {
+        "cancelled",
+        "lost",
+        "do not contact",
+        "dnc",
+        "signed",
+        "in conversation",
+        "call scheduled",
+        "on hold",
+    }
 )
 _GLOBAL_STOP_EVENT_TYPES = frozenset(
     {"global_reply_stop", "email_unsubscribe", "email_bounce", "dnc", "call_booked"}
@@ -6742,6 +6783,8 @@ def _check_recipient_global_stop_or_dnc(
     if conn is None or not isinstance(rec, Mapping):
         return False, ""
 
+    if safe_int(rec.get("do_not_contact"), 0) == 1:
+        return True, "lead_do_not_contact"
     raw_lead_status = str(rec.get("lead_status") or "").strip().lower()
     if raw_lead_status in _GLOBAL_STOP_DNC_LEAD_STATUSES:
         return True, f"lead_status:{raw_lead_status}"
@@ -6781,13 +6824,14 @@ def _check_recipient_global_stop_or_dnc(
         .lower()
     )
 
+    raw_domain = _normalize_stop_domain(
+        rec.get("company_domain") or extra_obj.get("company_domain"),
+        raw_email,
+        rec.get("website") or rec.get("url") or extra_obj.get("website"),
+    )
+
     if _table_exists_outreach(conn, "global_channel_stops"):
         gcs_cols = _table_columns_set(conn, "global_channel_stops")
-        raw_domain = _normalize_stop_domain(
-            rec.get("company_domain") or extra_obj.get("company_domain"),
-            raw_email,
-            rec.get("website") or rec.get("url") or extra_obj.get("website"),
-        )
         raw_linkedin = _normalize_stop_linkedin_url(
             rec.get("linkedin_url")
             or rec.get("manual_action_url")
@@ -6864,6 +6908,9 @@ def _check_recipient_global_stop_or_dnc(
             return True, f"lead_event:{ev['event_type']}"
 
     if _table_exists_outreach(conn, "leads"):
+        lcols = _table_columns_set(conn, "leads")
+        at_sel = ", airtable_status" if "airtable_status" in lcols else ", NULL AS airtable_status"
+        dnc_sel = ", do_not_contact" if "do_not_contact" in lcols else ", 0 AS do_not_contact"
         l_clauses: list[str] = []
         l_params: list[Any] = []
         if lead_id is not None:
@@ -6881,13 +6928,13 @@ def _check_recipient_global_stop_or_dnc(
             )
             l_params.append(norm_phone_digits)
         if l_clauses:
-            lcols = _table_columns_set(conn, "leads")
-            at_sel = ", airtable_status" if "airtable_status" in lcols else ", NULL AS airtable_status"
             lrows = conn.execute(
-                f"SELECT id, status{at_sel} FROM leads WHERE {' OR '.join(l_clauses)} LIMIT 5",
+                f"SELECT id, status{at_sel}{dnc_sel} FROM leads WHERE {' OR '.join(l_clauses)} LIMIT 5",
                 l_params,
             ).fetchall()
             for lrow in lrows:
+                if safe_int(lrow["do_not_contact"], 0) == 1:
+                    return True, "lead_do_not_contact"
                 st = str(lrow["status"] or "").strip().lower()
                 if st in _GLOBAL_STOP_DNC_LEAD_STATUSES:
                     return True, f"lead_status:{st}"
@@ -6902,6 +6949,25 @@ def _check_recipient_global_stop_or_dnc(
                     ).fetchone()
                     if ev is not None:
                         return True, f"lead_event:{ev['event_type']}"
+        if raw_domain and "company_domain" in lcols:
+            dom_conds = ["lower(COALESCE(status, '')) IN ('won', 'talking', 'call_booked', 'call_scheduled', 'on_hold', 'disqualified')"]
+            if "do_not_contact" in lcols:
+                dom_conds.append("COALESCE(do_not_contact, 0) = 1")
+            if "airtable_status" in lcols:
+                dom_conds.append("lower(COALESCE(airtable_status, '')) IN ('signed', 'in conversation', 'call scheduled', 'on hold')")
+            drow = conn.execute(
+                f"SELECT id, status{at_sel}{dnc_sel} FROM leads WHERE lower(COALESCE(company_domain, '')) = ? AND ({' OR '.join(dom_conds)}) LIMIT 1",
+                (raw_domain,),
+            ).fetchone()
+            if drow is not None:
+                if safe_int(drow["do_not_contact"], 0) == 1:
+                    return True, f"company_domain_dnc:{raw_domain}"
+                dst = str(drow["status"] or "").strip().lower()
+                if dst in _GLOBAL_STOP_DNC_LEAD_STATUSES:
+                    return True, f"company_domain_status:{dst}:{raw_domain}"
+                dat = str(drow["airtable_status"] or "").strip().lower()
+                if dat in _GLOBAL_STOP_DNC_AIRTABLE_STATUSES:
+                    return True, f"company_domain_airtable:{dat}:{raw_domain}"
     return False, ""
 
 
@@ -9555,40 +9621,128 @@ async def run_campaign_batch(
                                 )
                                 if next_step_order == 1:
                                     target_entity = peer_target
+                                    prior_history_has = False
+                                    prior_history_reason = ""
+                                    should_check_prior = not _allow_reengage_flag
 
-                                    async def _do_bounded_prewarm() -> None:
+                                    async def _do_prior_check_and_prewarm() -> tuple[bool, str]:
                                         client = await _resolve_telethon_client_for_prewarm(
                                             active_gw, session_path
                                         )
-                                        if client is not None:
-                                            await prewarm_recipient_stories(client, target_entity)
+                                        if client is None:
+                                            return False, ""
+                                        if should_check_prior:
+                                            has_prior, p_reason = await _tg_check_prior_chat_history(
+                                                client, target_entity, timeout_sec=5.0
+                                            )
+                                            if has_prior or p_reason == "check_timeout":
+                                                return has_prior, p_reason
+                                        await prewarm_recipient_stories(client, target_entity)
+                                        return False, ""
 
                                     try:
                                         lock_fn = getattr(active_gw, "_session_lock", None)
                                         if callable(lock_fn):
                                             async with lock_fn(session_path):
-                                                await asyncio.wait_for(
-                                                    _do_bounded_prewarm(),
-                                                    timeout=PREWARM_STORIES_TIMEOUT_SEC,
+                                                prior_history_has, prior_history_reason = await asyncio.wait_for(
+                                                    _do_prior_check_and_prewarm(),
+                                                    timeout=PREWARM_STORIES_TIMEOUT_SEC + (5.0 if should_check_prior else 0.0),
                                                 )
                                         else:
-                                            await asyncio.wait_for(
-                                                _do_bounded_prewarm(),
-                                                timeout=PREWARM_STORIES_TIMEOUT_SEC,
+                                            prior_history_has, prior_history_reason = await asyncio.wait_for(
+                                                _do_prior_check_and_prewarm(),
+                                                timeout=PREWARM_STORIES_TIMEOUT_SEC + (5.0 if should_check_prior else 0.0),
                                             )
                                     except (asyncio.TimeoutError, TimeoutError):
                                         logger.warning(
-                                            "prewarm_recipient_stories timed out after %.2fs for %s on %s",
-                                            PREWARM_STORIES_TIMEOUT_SEC,
+                                            "prior check/prewarm timed out for %s on %s",
                                             target_entity,
                                             session_path,
                                         )
+                                        if should_check_prior:
+                                            prior_history_reason = "check_timeout"
                                     except Exception as pre_exc:
                                         logger.debug(
                                             "prewarm_recipient_stories skipped for %s: %s",
                                             target_entity,
                                             pre_exc,
                                         )
+
+                                    if prior_history_has:
+                                        if slot_reserved:
+                                            _release_account_send_slot(
+                                                conn, chosen_account_id, today_iso=today_loop_iso
+                                            )
+                                            slot_reserved = False
+                                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                                        conn.execute(
+                                            """
+                                            UPDATE campaign_recipients
+                                            SET status = 'failed',
+                                                error_text = 'global_stop:telegram:prior_tg_history',
+                                                updated_at = ?
+                                            WHERE id = ?
+                                            """,
+                                            (now, rec["id"]),
+                                        )
+                                        if rec_lead_id is not None and _table_exists_outreach(conn, "leads"):
+                                            lcols_hist = _table_columns_set(conn, "leads")
+                                            if "do_not_contact" in lcols_hist:
+                                                conn.execute(
+                                                    "UPDATE leads SET do_not_contact = 1, updated_at = ? WHERE id = ?",
+                                                    (now, rec_lead_id),
+                                                )
+                                        _ensure_global_channel_stops_table(conn)
+                                        hist_dom = _normalize_stop_domain(
+                                            rec.get("company_domain"),
+                                            rec.get("email"),
+                                            rec.get("website") or rec.get("url"),
+                                        )
+                                        dup_stop = None
+                                        stop_chk_clauses: list[str] = []
+                                        stop_chk_params: list[Any] = []
+                                        if rec_lead_id is not None:
+                                            stop_chk_clauses.append("lead_id = ?")
+                                            stop_chk_params.append(rec_lead_id)
+                                        if clean_rec_uname:
+                                            stop_chk_clauses.append("lower(trim(COALESCE(username, ''), '@')) = ?")
+                                            stop_chk_params.append(clean_rec_uname)
+                                        if hist_dom:
+                                            stop_chk_clauses.append("lower(COALESCE(company_domain, '')) = ?")
+                                            stop_chk_params.append(hist_dom)
+                                        if stop_chk_clauses:
+                                            dup_stop = conn.execute(
+                                                f"SELECT id FROM global_channel_stops WHERE reason = 'prior_tg_history' AND ({' OR '.join(stop_chk_clauses)}) LIMIT 1",
+                                                stop_chk_params,
+                                            ).fetchone()
+                                        if dup_stop is None:
+                                            conn.execute(
+                                                """
+                                                INSERT INTO global_channel_stops (
+                                                    lead_id, email, username, phone, x_handle,
+                                                    company_domain, linkedin_url, source_channel, reason, created_at
+                                                ) VALUES (?, NULL, ?, ?, NULL, ?, NULL, 'telegram', 'prior_tg_history', ?)
+                                                """,
+                                                (
+                                                    rec_lead_id,
+                                                    clean_rec_uname or None,
+                                                    clean_rec_phone or None,
+                                                    hist_dom or None,
+                                                    now,
+                                                ),
+                                            )
+                                        conn.commit()
+                                        replied_skipped = True
+                                        break
+                                    if prior_history_reason == "check_timeout":
+                                        if slot_reserved:
+                                            _release_account_send_slot(
+                                                conn, chosen_account_id, today_iso=today_loop_iso
+                                            )
+                                            slot_reserved = False
+                                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                                        replied_skipped = True
+                                        break
                                 try:
                                     sent = await _tg_send_with_timeout_retry(
                                         lambda: _tg_send_with_username_fallback(
