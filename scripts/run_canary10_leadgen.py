@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping
+import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -42,11 +44,13 @@ from leadgen.treg_client import call_with_cost as treg_call_with_cost, treg_bin
 logger = logging.getLogger("run_canary10_leadgen")
 
 APPLE_RSS_URLS: tuple[str, ...] = (
-    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6012/limit=25/json",  # Lifestyle
-    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6013/limit=25/json",  # Health & Fitness
-    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6007/limit=25/json",  # Productivity
-    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6006/limit=25/json",  # Reference (Bible/Faith)
-    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6017/limit=25/json",  # Education
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6012/limit=50/json",  # Lifestyle
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6013/limit=50/json",  # Health & Fitness
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6007/limit=50/json",  # Productivity
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6006/limit=50/json",  # Reference (Bible/Faith)
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6017/limit=50/json",  # Education
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6008/limit=50/json",  # Photo & Video
+    "https://itunes.apple.com/us/rss/topgrossingapplications/genre=6015/limit=50/json",  # Finance
 )
 _THIRD_PARTY_LANDER_DOMAINS: frozenset[str] = frozenset(
     {
@@ -65,6 +69,7 @@ VEIN_A_ALLOWED_GENRES: frozenset[str] = frozenset(
         "Reference",
         "Photo & Video",
         "Education",
+        "Finance",
     }
 )
 VEIN_B_META_QUERIES: tuple[str, ...] = (
@@ -74,6 +79,16 @@ VEIN_B_META_QUERIES: tuple[str, ...] = (
     "collagen peptides",
     "NCLEX prep",
     "real estate exam prep",
+    "pet insurance",
+    "bible prayer app",
+    "screen time blocker app",
+    "red light therapy mask",
+    "cold plunge tub",
+    "keepsake memory book",
+    "gut health probiotic",
+    "hair growth serum",
+    "creatine gummies",
+    "sleep tracking app",
 )
 VEIN_C_ATS_QUERIES: tuple[str, ...] = (
     '(site:jobs.ashbyhq.com OR site:boards.greenhouse.io OR site:jobs.lever.co) "UGC" ("supplement" OR "app" OR "pet" OR "wellness")',
@@ -177,16 +192,60 @@ class SpendGuard:
     blocked_calls: int = 0
     halted: bool = False
     ledger: list[dict[str, Any]] = field(default_factory=list)
+    real_balance_checks: list[dict[str, Any]] = field(default_factory=list)
     _underlying_call: Callable[..., tuple[int | None, dict[str, Any] | None, float]] = treg_call_with_cost
 
     @property
     def remaining_usd(self) -> float:
         return max(0.0, round(self.max_budget_usd - self.spent_usd, 6))
 
+    def sync_live_balance(
+        self,
+        balance_before_usd: float | None,
+        live_balance_usd: float | None,
+        *,
+        safety_cushion_usd: float = 0.15,
+    ) -> float | None:
+        if (
+            balance_before_usd is None
+            or live_balance_usd is None
+            or isinstance(balance_before_usd, bool)
+            or isinstance(live_balance_usd, bool)
+            or not math.isfinite(float(balance_before_usd))
+            or not math.isfinite(float(live_balance_usd))
+        ):
+            return None
+        real_delta = max(0.0, round(float(balance_before_usd) - float(live_balance_usd), 6))
+        self.spent_usd = max(self.spent_usd, real_delta)
+        cushion = min(max(0.0, float(safety_cushion_usd)), round(self.max_budget_usd * 0.2, 6))
+        if real_delta >= self.max_budget_usd - cushion - 1e-9:
+            self.halted = True
+            logger.warning(
+                "Real-balance stop triggered: before=$%.4f live=$%.4f delta=$%.4f cap=$%.4f (cushion=$%.4f)",
+                float(balance_before_usd),
+                float(live_balance_usd),
+                real_delta,
+                self.max_budget_usd,
+                cushion,
+            )
+        self.real_balance_checks.append(
+            {
+                "ts": _utc_now(),
+                "live_balance_usd": round(float(live_balance_usd), 6),
+                "real_delta_usd": real_delta,
+                "halted": self.halted,
+            }
+        )
+        return real_delta
+
     def _estimate_cost(self, endpoint: str) -> float:
         low = str(endpoint or "").strip().lower()
-        if low.startswith("apollo.people.search") or low.startswith("hlrlookup."):
+        if low.startswith("apollo.people.search") or low.startswith("hlrlookup.people.phone.validate"):
             return 0.0
+        if low.startswith("hlrlookup.people.phone.network"):
+            return 0.0033
+        if low.startswith("treg.people.phone.find"):
+            return 0.005
         if low.startswith("anyapi.x.search"):
             return 0.0004
         if low.startswith("treg.linkedin."):
@@ -596,6 +655,27 @@ def _is_verified_non_generic_email(email: str, status: str) -> tuple[bool, bool]
     return False, False
 
 
+def _dm_tg_username(dm: Mapping[str, Any], contacts: Mapping[str, Any]) -> str:
+    tg_probe = contacts.get("tg_probe") if isinstance(contacts.get("tg_probe"), Mapping) else {}
+    raw = str(contacts.get("tg") or tg_probe.get("tg_username") or dm.get("username") or "").strip()
+    if not raw:
+        return ""
+    return raw if raw.startswith("@") else f"@{raw}"
+
+
+def _dm_organic_gap_text(comp: Mapping[str, Any]) -> str:
+    fresh = comp.get("freshness") or {}
+    gap_raw = fresh.get("organic_gap")
+    if isinstance(gap_raw, Mapping):
+        return str(gap_raw.get("note") or gap_raw.get("organic_gap_note") or "").strip()
+    return str(gap_raw or "").strip()
+
+
+def _dm_budget_proof_text(comp: Mapping[str, Any]) -> str:
+    fresh = comp.get("freshness") or {}
+    return str(fresh.get("budget_proof") or "; ".join(fresh.get("freshness_reasons") or [])).strip()
+
+
 def _format_dm_cell(dm: Mapping[str, Any] | None) -> str:
     if not dm:
         return "—"
@@ -606,22 +686,111 @@ def _format_dm_cell(dm: Mapping[str, Any] | None) -> str:
     tier = act.get("online_tier") or act.get("tier") or dm.get("online_tier") or "—"
     contacts = _extract_dm_contacts(dm)
     ch_parts: list[str] = []
+    phone_e164 = str(contacts.get("phone_e164") or "").strip()
+    if phone_e164:
+        ch_parts.append(f"Phone:{phone_e164}")
+    tg_user = _dm_tg_username(dm, contacts)
+    if tg_user:
+        ch_parts.append(f"TG:{tg_user}")
+    ig_val = str(contacts.get("ig") or "").strip()
+    if ig_val:
+        ch_parts.append(f"IG:{ig_val}")
+    x_val = str(contacts.get("x") or dm.get("founder_x") or "").strip()
+    if x_val:
+        ch_parts.append(f"X:{x_val}")
     email = str(contacts.get("email") or dm.get("work_email") or dm.get("email") or "").strip()
     email_st = str(contacts.get("email_verif_status") or dm.get("email_verif_status") or "").strip()
     if email:
         ch_parts.append(f"Email({email_st or 'unverified'})")
     if contacts.get("linkedin") or dm.get("founder_linkedin"):
         ch_parts.append("LI")
-    if contacts.get("x") or dm.get("founder_x"):
-        ch_parts.append("X")
-    if contacts.get("tg") or dm.get("username"):
-        ch_parts.append("TG")
-    if contacts.get("ig"):
-        ch_parts.append("IG")
-    if contacts.get("phone_e164"):
-        ch_parts.append("Phone")
     online_str = f"{tier}" + (f" ({score})" if score is not None else "")
-    return _md_cell(f"{name} — {role} | {online_str} | {', '.join(ch_parts) or 'no channels'}", limit=220)
+    return _md_cell(f"{name} — {role} | {online_str} | {', '.join(ch_parts) or 'no channels'}", limit=360)
+
+
+_CONTACTS_CSV_FIELDS: tuple[str, ...] = (
+    "company_name",
+    "domain",
+    "vein",
+    "vertical",
+    "budget_proof",
+    "organic_gap",
+    "dm_name",
+    "dm_role",
+    "role_class",
+    "online_tier",
+    "online_score",
+    "best_channel",
+    "phone_e164",
+    "phone_is_mobile",
+    "phone_carrier",
+    "wa_status",
+    "tg_username",
+    "tg_probe_status",
+    "ig_handle",
+    "x_handle",
+    "linkedin_url",
+    "email",
+    "email_status",
+)
+
+
+def _extract_contact_row(comp: Mapping[str, Any], dm: Mapping[str, Any]) -> dict[str, Any]:
+    contacts = _extract_dm_contacts(dm)
+    wa = contacts.get("whatsapp_verif") if isinstance(contacts.get("whatsapp_verif"), Mapping) else {}
+    tg_probe = contacts.get("tg_probe") if isinstance(contacts.get("tg_probe"), Mapping) else {}
+    act = dm.get("activity") if isinstance(dm.get("activity"), Mapping) else {}
+    phone_e164 = str(contacts.get("phone_e164") or wa.get("phone_e164") or "").strip()
+    carrier = str(wa.get("current_carrier_name") or wa.get("carrier_name") or "").strip()
+    is_mobile = wa.get("is_mobile") if wa else ""
+    if wa.get("is_support_rejected"):
+        is_mobile = False
+    return {
+        "company_name": str(comp.get("company_name") or "").strip(),
+        "domain": str(comp.get("domain") or "").strip(),
+        "vein": str(comp.get("vein") or "").strip(),
+        "vertical": str(comp.get("vertical") or "").strip(),
+        "budget_proof": _dm_budget_proof_text(comp),
+        "organic_gap": _dm_organic_gap_text(comp),
+        "dm_name": str(dm.get("name") or "").strip(),
+        "dm_role": str(dm.get("role") or dm.get("title") or "").strip(),
+        "role_class": str(dm.get("role_class") or "").strip(),
+        "online_tier": str(act.get("online_tier") or act.get("tier") or dm.get("online_tier") or "").strip(),
+        "online_score": act.get("online_score", dm.get("online_score", "")),
+        "best_channel": str(act.get("best_channel") or dm.get("best_channel") or "").strip(),
+        "phone_e164": phone_e164,
+        "phone_is_mobile": "" if is_mobile == "" else str(bool(is_mobile)),
+        "phone_carrier": carrier,
+        "wa_status": str(wa.get("wa_check_status") or "").strip(),
+        "tg_username": _dm_tg_username(dm, contacts),
+        "tg_probe_status": str(tg_probe.get("status") or "").strip(),
+        "ig_handle": str(contacts.get("ig") or "").strip(),
+        "x_handle": str(contacts.get("x") or dm.get("founder_x") or "").strip(),
+        "linkedin_url": str(contacts.get("linkedin") or dm.get("founder_linkedin") or "").strip(),
+        "email": str(contacts.get("email") or dm.get("work_email") or dm.get("email") or "").strip(),
+        "email_status": str(contacts.get("email_verif_status") or dm.get("email_verif_status") or "").strip(),
+    }
+
+
+def _write_contacts_csv(
+    csv_path: Path,
+    companies: list[dict[str, Any]],
+    partial_hits: list[dict[str, Any]] | None = None,
+) -> int:
+    rows: list[dict[str, Any]] = []
+    for comp in companies:
+        for dm in comp.get("decision_makers") or []:
+            if isinstance(dm, Mapping):
+                rows.append(_extract_contact_row(comp, dm))
+    for comp in partial_hits or []:
+        for dm in comp.get("decision_makers") or []:
+            if isinstance(dm, Mapping):
+                rows.append(_extract_contact_row(comp, dm))
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_CONTACTS_CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return len(rows)
 
 
 def _format_phone_verdict(dms: list[dict[str, Any]]) -> str:
@@ -648,6 +817,7 @@ def _format_phone_verdict(dms: list[dict[str, Any]]) -> str:
 def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
     funnel = payload.get("funnel") or {}
     companies = payload.get("companies") or []
+    partial_hits = payload.get("partial_phone_hits") or []
     bal_before = payload.get("balance_before_usd")
     bal_after = payload.get("balance_after_usd")
     bal_before_s = f"${bal_before:.4f}" if isinstance(bal_before, (int, float)) else "n/a"
@@ -655,13 +825,14 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
     tracked_s = f"${_safe_float(payload.get('tracked_spend_usd')):.4f}"
     delta_val = payload.get("balance_delta_usd")
     delta_s = f"${delta_val:.4f}" if isinstance(delta_val, (int, float)) else "n/a"
+    real_checks = payload.get("real_balance_checks") or []
 
     lines = [
         "# Canary-10 Leadgen Report (Read-Only, Zero Outreach)",
         "",
         f"- **Timestamp (UTC):** `{payload.get('generated_at')}`",
         f"- **Mode:** `{'dry-run-discovery' if payload.get('dry_run_discovery') else 'live-canary'}` | **Hard Budget Cap:** `${_safe_float(payload.get('max_budget_usd')):.2f}` | **Budget Halted:** `{payload.get('budget_halted')}`",
-        f"- **treg balance before:** `{bal_before_s}` | **treg balance after:** `{bal_after_s}` | **Delta:** `{delta_s}` | **Tracked spend:** `{tracked_s}`",
+        f"- **treg balance before:** `{bal_before_s}` | **treg balance after:** `{bal_after_s}` | **Delta:** `{delta_s}` | **Tracked spend:** `{tracked_s}` | **Live balance checkpoints:** `{len(real_checks)}`",
         "",
         "## Воронка (Funnel)",
         "",
@@ -675,7 +846,7 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
         f"- `hlr_mobile_phones`: **{funnel.get('hlr_mobile_phones', 0)}**",
         f"- `rejected_non_mobile_phones`: **{funnel.get('rejected_non_mobile_phones', 0)}**",
         f"- `tg_phone_hits`: **{funnel.get('tg_phone_hits', 0)}** | `ig_x_handles_found`: **{funnel.get('ig_x_handles_found', 0)}**",
-        f"- **Pipeline Mode:** `{payload.get('mode', 'phone-first')}`",
+        f"- **Pipeline Mode:** `{payload.get('mode', 'phone-first')}` | **Contacts CSV:** `{payload.get('contacts_csv', '')}`",
         "",
         "## Отобранные компании",
         "",
@@ -689,17 +860,42 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
         dm1 = dms[0] if len(dms) >= 1 else None
         dm2 = dms[1] if len(dms) >= 2 else None
         niche_cell = _md_cell(f"{comp.get('company_name')} ({comp.get('domain')}) — {comp.get('vertical')} [{comp.get('vein')}]", 180)
-        fresh = comp.get("freshness") or {}
-        budget_cell = _md_cell(fresh.get("budget_proof") or "; ".join(fresh.get("freshness_reasons") or []), 200)
-        gap_raw = fresh.get("organic_gap")
-        if isinstance(gap_raw, Mapping):
-            gap_cell = _md_cell(gap_raw.get("note") or gap_raw.get("organic_gap_note") or "—", 180)
-        else:
-            gap_cell = _md_cell(gap_raw, 180)
+        budget_cell = _md_cell(_dm_budget_proof_text(comp), 200)
+        gap_cell = _md_cell(_dm_organic_gap_text(comp), 180)
         cost_cell = f"${_safe_float(comp.get('cost_usd')):.4f}"
         lines.append(
             f"| {idx} | {niche_cell} | {budget_cell} | {gap_cell} | "
             f"{_format_dm_cell(dm1)} | {_format_dm_cell(dm2)} | {_format_phone_verdict(dms)} | {cost_cell} |"
+        )
+    lines += [
+        "",
+        "## Все найденные контакты ЛПР (Mobile / TG / IG / X)",
+        "",
+        "| Компания | Domain | DM | Роль | Mobile (E.164) | Carrier / MNP | TG | IG | X | LinkedIn | Organic Gap |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    contact_rows: list[dict[str, Any]] = []
+    for comp in list(companies) + list(partial_hits):
+        for dm in comp.get("decision_makers") or []:
+            if not isinstance(dm, Mapping):
+                continue
+            row = _extract_contact_row(comp, dm)
+            if (
+                (row["phone_e164"] and row["phone_is_mobile"] == "True")
+                or row["tg_username"]
+                or row["ig_handle"]
+                or row["x_handle"]
+            ):
+                contact_rows.append(row)
+    if not contact_rows:
+        lines.append("| — | — | Нет найденных мобильных / TG / IG / X контактов | — | — | — | — | — | — | — | — |")
+    for row in contact_rows:
+        mob = row["phone_e164"] if row["phone_is_mobile"] == "True" else "—"
+        lines.append(
+            f"| {_md_cell(row['company_name'], 60)} | {_md_cell(row['domain'], 40)} | {_md_cell(row['dm_name'], 60)} | "
+            f"{_md_cell(row['dm_role'], 60)} | {_md_cell(mob, 24)} | {_md_cell(row['phone_carrier'], 60)} | "
+            f"{_md_cell(row['tg_username'], 40)} | {_md_cell(row['ig_handle'], 80)} | {_md_cell(row['x_handle'], 80)} | "
+            f"{_md_cell(row['linkedin_url'], 90)} | {_md_cell(row['organic_gap'], 120)} |"
         )
     lines += [
         "",
@@ -802,6 +998,7 @@ def run_canary10(
     dry_run_discovery: bool = False,
     mode: str = "phone-first",
     tg_phone_probe: bool = False,
+    skip_tg_hunter: bool = False,
 ) -> dict[str, Any]:
     norm_mode = "balanced" if str(mode or "").strip().lower() == "balanced" else "phone-first"
     phone_first = norm_mode == "phone-first"
@@ -817,12 +1014,20 @@ def run_canary10(
     vein_a: list[dict[str, Any]] = []
     vein_b: list[dict[str, Any]] = []
     vein_c: list[dict[str, Any]] = []
-    if not dry_run_discovery:
-        vein_a = discover_vein_a_apps(max_candidates=12)
+    if not dry_run_discovery and not spend_guard.halted:
+        vein_a = discover_vein_a_apps(max_candidates=max(12, target))
         seen_a = {c["domain"] for c in vein_a}
-        vein_b = discover_vein_b_meta_ads(spend_guard, max_candidates=12, exclude_domains=seen_a)
+        vein_b = discover_vein_b_meta_ads(
+            spend_guard, max_candidates=max(12, target), exclude_domains=seen_a
+        )
         seen_ab = seen_a | {c["domain"] for c in vein_b}
-        vein_c = discover_vein_c_ats_hirers(spend_guard, max_candidates=8, exclude_domains=seen_ab)
+        vein_c = discover_vein_c_ats_hirers(
+            spend_guard, max_candidates=max(8, target // 2), exclude_domains=seen_ab
+        )
+        if balance_before is not None:
+            spend_guard.sync_live_balance(
+                balance_before, probe_treg_balance(), safety_cushion_usd=0.15
+            )
 
     candidates = _interleave_veins([vein_a, vein_b, vein_c])
 
@@ -840,14 +1045,35 @@ def run_canary10(
         "ig_x_handles_found": 0,
     }
     qualified: list[dict[str, Any]] = []
+    partial_phone_hits: list[dict[str, Any]] = []
 
-    if candidates and not dry_run_discovery:
+    if candidates and not dry_run_discovery and not spend_guard.halted:
         from leadgen.freshness_gate import check_company_freshness
         from leadgen.multi_dm_waterfall import find_company_decision_makers
         from leadgen.online_activity import check_dm_online_activity
 
-        fresh_pool: list[dict[str, Any]] = []
+        probe_cb = None
+        if tg_phone_probe:
+            from leadgen.tg_phone_probe import probe_phones_in_telegram
+
+            probe_cb = probe_phones_in_telegram
+
+        processed_candidates = 0
         for cand in candidates:
+            if len(qualified) >= target or spend_guard.halted:
+                break
+            if (
+                processed_candidates > 0
+                and processed_candidates % 3 == 0
+                and balance_before is not None
+            ):
+                spend_guard.sync_live_balance(
+                    balance_before, probe_treg_balance(), safety_cushion_usd=0.15
+                )
+                if spend_guard.halted:
+                    break
+            processed_candidates += 1
+
             spent_before = spend_guard.spent_usd
             fresh = check_company_freshness(
                 cand["company_name"],
@@ -861,26 +1087,20 @@ def run_canary10(
                 budget_cap_usd=min(0.02, spend_guard.remaining_usd),
             )
             fresh_cost = round(max(_safe_float(fresh.get("cost_usd")), spend_guard.spent_usd - spent_before), 6)
-            if fresh.get("passed"):
-                funnel["fresh_passed"] += 1
-                fresh_pool.append({**cand, "freshness": fresh, "freshness_cost_usd": fresh_cost})
+            if not fresh.get("passed"):
+                continue
+            funnel["fresh_passed"] += 1
 
-        for cand in fresh_pool:
-            if len(qualified) >= target or spend_guard.halted:
-                break
             slots_left = max(1, target - len(qualified))
-            # Reserve ~$0.05 for the TG chat hunter at the end.
-            enrich_pool = max(0.0, spend_guard.remaining_usd - 0.05)
-            per_company_cap = min(0.12, enrich_pool / slots_left) if enrich_pool > 0 else 0.0
-            if per_company_cap <= 0.0:
+            reserve_end = 0.0 if skip_tg_hunter else 0.05
+            enrich_pool = max(0.0, spend_guard.remaining_usd - reserve_end)
+            max_per_co = 0.06 if phone_first else 0.12
+            per_company_cap = min(max_per_co, enrich_pool / slots_left) if enrich_pool > 0 else 0.0
+            if per_company_cap <= 0.002:
                 spend_guard.halted = True
                 break
-            spent_before_dm = spend_guard.spent_usd
-            probe_cb = None
-            if tg_phone_probe:
-                from leadgen.tg_phone_probe import probe_phones_in_telegram
 
-                probe_cb = probe_phones_in_telegram
+            spent_before_dm = spend_guard.spent_usd
             dms = find_company_decision_makers(
                 cand["company_name"],
                 cand["domain"],
@@ -896,6 +1116,7 @@ def run_canary10(
                 treg_fn=spend_guard.call_with_cost,
             ) or []
             enriched_dms: list[dict[str, Any]] = []
+            has_verified_mobile = False
             for dm in dms:
                 dm_copy = dict(dm)
                 activity = check_dm_online_activity(
@@ -932,6 +1153,7 @@ def run_canary10(
                     if phone:
                         if wa.get("is_mobile") is True and not wa.get("is_support_rejected"):
                             funnel["hlr_mobile_phones"] += 1
+                            has_verified_mobile = True
                         else:
                             funnel["rejected_non_mobile_phones"] += 1
                 tg_probe = contacts.get("tg_probe")
@@ -941,35 +1163,42 @@ def run_canary10(
                     funnel["ig_x_handles_found"] += 1
 
             comp_cost = round(
-                _safe_float(cand.get("freshness_cost_usd")) + max(0.0, spend_guard.spent_usd - spent_before_dm),
+                fresh_cost + max(0.0, spend_guard.spent_usd - spent_before_dm),
                 6,
             )
+            record = {
+                "vein": cand["vein"],
+                "company_name": cand["company_name"],
+                "domain": cand["domain"],
+                "vertical": cand["vertical"],
+                "geo": cand["geo"],
+                "source": cand["source"],
+                "seed_signal": cand["seed_signal"],
+                "freshness": fresh,
+                "decision_makers": enriched_dms,
+                "cost_usd": comp_cost,
+            }
             if len(enriched_dms) >= 2:
                 funnel["qualified_companies"] += 1
-                qualified.append(
-                    {
-                        "vein": cand["vein"],
-                        "company_name": cand["company_name"],
-                        "domain": cand["domain"],
-                        "vertical": cand["vertical"],
-                        "geo": cand["geo"],
-                        "source": cand["source"],
-                        "seed_signal": cand["seed_signal"],
-                        "freshness": cand["freshness"],
-                        "decision_makers": enriched_dms,
-                        "cost_usd": comp_cost,
-                    }
-                )
+                qualified.append(record)
+            elif enriched_dms and has_verified_mobile:
+                partial_phone_hits.append(record)
 
-    tg_count, tg_json, tg_md = _run_tg_chat_hunter(
-        spend_guard, out_path, dry_run_discovery=dry_run_discovery
-    )
+    if skip_tg_hunter:
+        tg_count, tg_json, tg_md = 0, "", ""
+    else:
+        tg_count, tg_json, tg_md = _run_tg_chat_hunter(
+            spend_guard, out_path, dry_run_discovery=dry_run_discovery
+        )
     balance_after = None if dry_run_discovery else probe_treg_balance()
     balance_delta = (
         round(balance_before - balance_after, 6)
         if balance_before is not None and balance_after is not None
         else None
     )
+
+    csv_path = out_path / "phone_first_contacts.csv"
+    _write_contacts_csv(csv_path, qualified, partial_phone_hits)
 
     payload: dict[str, Any] = {
         "generated_at": _utc_now(),
@@ -984,8 +1213,11 @@ def run_canary10(
         "tracked_spend_usd": spend_guard.spent_usd,
         "treg_calls": spend_guard.calls,
         "treg_blocked_calls": spend_guard.blocked_calls,
+        "real_balance_checks": spend_guard.real_balance_checks,
         "funnel": funnel,
         "companies": qualified,
+        "partial_phone_hits": partial_phone_hits,
+        "contacts_csv": str(csv_path),
         "tg_candidates_count": tg_count,
         "tg_report_json": tg_json,
         "tg_report_md": tg_md,
@@ -1029,6 +1261,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Reverse-probe HLR-verified mobiles in Telegram via isolated scraper_sessions/phone_checker_*.session",
     )
+    parser.add_argument(
+        "--skip-tg-hunter",
+        action="store_true",
+        help="Skip social TG chat/invite hunter step at end of run",
+    )
     return parser.parse_args(argv)
 
 
@@ -1042,6 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_run_discovery=bool(args.dry_run_discovery),
         mode=str(args.mode),
         tg_phone_probe=bool(args.tg_phone_probe),
+        skip_tg_hunter=bool(args.skip_tg_hunter),
     )
     print(
         json.dumps(
@@ -1049,10 +1287,15 @@ def main(argv: list[str] | None = None) -> int:
                 "qualified_companies": payload["funnel"]["qualified_companies"],
                 "candidates_raw": payload["funnel"]["candidates_raw"],
                 "fresh_passed": payload["funnel"]["fresh_passed"],
+                "hlr_mobile_phones": payload["funnel"]["hlr_mobile_phones"],
+                "tg_phone_hits": payload["funnel"]["tg_phone_hits"],
+                "ig_x_handles_found": payload["funnel"]["ig_x_handles_found"],
                 "tracked_spend_usd": payload["tracked_spend_usd"],
                 "balance_before_usd": payload["balance_before_usd"],
                 "balance_after_usd": payload["balance_after_usd"],
+                "balance_delta_usd": payload["balance_delta_usd"],
                 "budget_halted": payload["budget_halted"],
+                "contacts_csv": payload["contacts_csv"],
                 "out_dir": str(args.out_dir),
             },
             ensure_ascii=False,

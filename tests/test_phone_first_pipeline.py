@@ -253,3 +253,117 @@ def test_budget_guard_supports_leadocean_and_canary_phone_first_dry_run(tmp_path
     assert (out_dir / "canary10_report.md").is_file()
     md = (out_dir / "canary10_report.md").read_text(encoding="utf-8")
     assert "phone-first" in md and "tg_phone_hits" in md
+
+
+def test_live_balance_checkpoint_halts_before_budget_cap_and_writes_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "run_canary10_leadgen.py"
+    spec = importlib.util.spec_from_file_location("run_canary10_leadgen_stop", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    guard = mod.SpendGuard(max_budget_usd=2.50)
+    assert guard._estimate_cost("hlrlookup.people.phone.validate") == 0.0
+    assert guard._estimate_cost("hlrlookup.people.phone.network") > 0.0
+    assert guard._estimate_cost("treg.people.phone.find") == 0.005
+
+    delta = guard.sync_live_balance(20.00, 17.64, safety_cushion_usd=0.15)
+    assert delta == pytest.approx(2.36)
+    assert guard.halted is True
+    assert guard.spent_usd >= 2.36
+    assert len(guard.real_balance_checks) == 1
+
+    # Balance sequence: initial=20.00, post-discovery=19.95, checkpoint#1 (after 3)=17.60 (halts!), final=17.60
+    balances = iter([20.00, 19.95, 17.60, 17.60])
+    monkeypatch.setattr(mod, "probe_treg_balance", lambda: next(balances))
+    fake_cands = [
+        {
+            "vein": "A_app_store",
+            "company_name": f"App {i}",
+            "developer": f"Dev {i}",
+            "domain": f"app{i}.com",
+            "vertical": "Lifestyle",
+            "geo": "US",
+            "source": "apple_top_grossing_rss",
+            "app_id": str(1000 + i),
+            "page_id": "",
+            "seed_signal": "test",
+        }
+        for i in range(6)
+    ]
+    monkeypatch.setattr(mod, "discover_vein_a_apps", lambda max_candidates=12: fake_cands)
+    monkeypatch.setattr(mod, "discover_vein_b_meta_ads", lambda *a, **k: [])
+    monkeypatch.setattr(mod, "discover_vein_c_ats_hirers", lambda *a, **k: [])
+
+    seen_domains: list[str] = []
+    import leadgen.freshness_gate as fg
+    import leadgen.multi_dm_waterfall as mdm_mod
+    import leadgen.online_activity as oa_mod
+
+    def fake_fresh(name: str, dom: str, **kwargs: Any) -> dict[str, Any]:
+        seen_domains.append(dom)
+        return {"passed": True, "budget_proof": "test proof", "organic_gap": "no tiktok", "cost_usd": 0.0}
+
+    def fake_dms(name: str, dom: str, **kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": f"Founder {dom}",
+                "role": "CEO",
+                "role_class": "economic_buyer",
+                "contacts": {
+                    "phone_e164": "+14155550111",
+                    "tg": "@founder_test",
+                    "ig": "https://instagram.com/founder_test",
+                    "x": "https://x.com/founder_test",
+                    "linkedin": "https://linkedin.com/in/founder-test",
+                    "whatsapp_verif": {
+                        "phone_e164": "+14155550111",
+                        "carrier_type": "MOBILE_WIRELESS",
+                        "current_carrier_name": "T-MOBILE USA INC.",
+                        "is_mobile": True,
+                        "is_support_rejected": False,
+                        "wa_check_status": "requires_vps_whatsmeow",
+                    },
+                },
+            },
+            {
+                "name": f"Growth {dom}",
+                "role": "Head of Growth",
+                "role_class": "operational_champion",
+                "contacts": {"linkedin": "https://linkedin.com/in/growth-test"},
+            },
+        ]
+
+    monkeypatch.setattr(fg, "check_company_freshness", fake_fresh)
+    monkeypatch.setattr(mdm_mod, "find_company_decision_makers", fake_dms)
+    monkeypatch.setattr(
+        oa_mod,
+        "check_dm_online_activity",
+        lambda dm, **k: {"online_score": 60, "online_tier": "ACTIVE", "best_channel": "telegram"},
+    )
+
+    out_dir = tmp_path / "stop_test"
+    payload = mod.run_canary10(
+        target=10,
+        max_budget_usd=2.50,
+        out_dir=out_dir,
+        dry_run_discovery=False,
+        mode="phone-first",
+        skip_tg_hunter=True,
+    )
+    assert payload["budget_halted"] is True
+    assert seen_domains == ["app0.com", "app1.com", "app2.com"]
+    assert payload["balance_delta_usd"] == pytest.approx(2.40)
+    assert payload["tg_candidates_count"] == 0
+    assert len(payload["real_balance_checks"]) == 2
+    csv_path = out_dir / "phone_first_contacts.csv"
+    assert csv_path.is_file()
+    csv_text = csv_path.read_text(encoding="utf-8")
+    assert "+14155550111" in csv_text and "@founder_test" in csv_text
+    assert "T-MOBILE USA INC." in csv_text
+    md_text = (out_dir / "canary10_report.md").read_text(encoding="utf-8")
+    assert "Все найденные контакты ЛПР (Mobile / TG / IG / X)" in md_text
+    assert "+14155550111" in md_text and "@founder_test" in md_text
