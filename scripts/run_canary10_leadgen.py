@@ -96,6 +96,7 @@ _EXTRA_MEGACORP_DOMAINS: frozenset[str] = frozenset(
         "unilever.com", "loreal.com", "pfizer.com", "abbvie.com", "lilly.com",
         "novonordisk.com", "kaplan.com", "coursera.org", "pearson.com", "gnc.com",
         "iherb.com", "vitacost.com", "hims.com", "ro.co",
+        "tp-link.com", "tapo.com",
     }
 )
 _EXTRA_MEGACORP_NAMES_RE = re.compile(
@@ -104,7 +105,8 @@ _EXTRA_MEGACORP_NAMES_RE = re.compile(
     r"petsmart|cvs|walgreens|sephora|ulta|nestle|mars|unilever|loreal|pfizer|"
     r"abbvie|eli\s+lilly|novo\s+nordisk|procter\s*&\s*gamble|johnson\s*&\s*johnson|"
     r"kaplan|coursera|pearson|match\s+group|tinder|bumble|hinge|calm|headspace|"
-    r"noom|peloton|strava|canva|adobe|disney|warner|sony|electronic\s+arts|roblox)\b",
+    r"noom|peloton|strava|canva|adobe|disney|warner|sony|electronic\s+arts|roblox|"
+    r"tp-?link|tapo)\b",
     re.IGNORECASE,
 )
 _SUPPORT_LOCALPART_RE = re.compile(r"^(?:support|info|help|hello|contact|sales|admin|noreply|no-reply|privacy|legal)@", re.I)
@@ -689,7 +691,7 @@ def _render_canary10_markdown(payload: Mapping[str, Any]) -> str:
         budget_cell = _md_cell(fresh.get("budget_proof") or "; ".join(fresh.get("freshness_reasons") or []), 200)
         gap_raw = fresh.get("organic_gap")
         if isinstance(gap_raw, Mapping):
-            gap_cell = _md_cell(gap_raw.get("note") or gap_raw.get("organic_gap_note") or json.dumps(gap_raw, ensure_ascii=False), 180)
+            gap_cell = _md_cell(gap_raw.get("note") or gap_raw.get("organic_gap_note") or "—", 180)
         else:
             gap_cell = _md_cell(gap_raw, 180)
         cost_cell = f"${_safe_float(comp.get('cost_usd')):.4f}"

@@ -334,6 +334,21 @@ def _add_candidate(pool: list[dict[str, Any]], idx_map: dict[str, int], cand: di
                 if mk:
                     idx_map[mk] = idx_map[k]
             return
+    # Fuzzy same-company duplicate collapse: e.g. Apollo "Gleb" (no last name/LI) vs Serper "Gleb Safronov" (same role_class).
+    cand_fn = str(cand.get("first_name") or "").strip().lower()
+    cand_ln = str(cand.get("last_name") or "").strip().lower()
+    cand_rc = str(cand.get("role_class") or "other")
+    if cand_fn and len(cand_fn) >= 3 and cand_rc != "other":
+        for existing_idx, existing in enumerate(pool):
+            ex_fn = str(existing.get("first_name") or "").strip().lower()
+            ex_ln = str(existing.get("last_name") or "").strip().lower()
+            ex_rc = str(existing.get("role_class") or "other")
+            if ex_fn == cand_fn and ex_rc == cand_rc and (not ex_ln or not cand_ln or ex_ln == cand_ln):
+                _merge_candidate(existing, cand)
+                for mk in (key, li_key, em_key, nm_key):
+                    if mk:
+                        idx_map[mk] = existing_idx
+                return
     pos = len(pool)
     pool.append(cand)
     for k in (key, li_key, em_key, nm_key):
@@ -840,8 +855,17 @@ def find_company_decision_makers(
             organic = sr_payload.get("organic") or []
             if isinstance(organic, list):
                 for hit in organic:
-                    if isinstance(hit, Mapping):
-                        _add_candidate(pool, idx_map, _parse_serper_xray_result(hit))
+                    if not isinstance(hit, Mapping):
+                        continue
+                    blob_low = f"{hit.get('title') or ''} {hit.get('snippet') or ''}".lower()
+                    co_tok = re.sub(r"[^a-z0-9]+", " ", clean_company.lower()).strip()
+                    dom_stem = clean_dom.split(".", 1)[0].lower() if clean_dom else ""
+                    if (co_tok or dom_stem) and not (
+                        (dom_stem and len(dom_stem) >= 3 and dom_stem in blob_low)
+                        or (co_tok and len(co_tok) >= 3 and co_tok in blob_low)
+                    ):
+                        continue
+                    _add_candidate(pool, idx_map, _parse_serper_xray_result(hit))
 
     selected = _select_role_diverse_dms(pool, max_dms=target_max, headcount=est_headcount)
     if not selected:
@@ -935,8 +959,11 @@ def find_company_decision_makers(
         if not dm.get("email") and (dm.get("apollo_id") or dm.get("linkedin") or (dm.get("first_name") and clean_dom)):
             need_apollo_bulk.append((idx, dm))
 
-    # Email enrichment #3: Apollo bulk_enrich fallback (1 batched call!)
-    if need_apollo_bulk and (cap - spent) >= EST_COST_APOLLO_BULK_ENRICH - 1e-9:
+    # Email enrichment #3: Apollo bulk_enrich fallback (reserve $0.015 for MV/Filtrat/HLR verification!)
+    _apollo_reserve = 0.015
+    _max_apollo_batch = min(10, len(need_apollo_bulk))
+    _est_apollo_cost = EST_COST_APOLLO_BULK_ENRICH * max(1, _max_apollo_batch)
+    if need_apollo_bulk and (cap - spent - _apollo_reserve) >= _est_apollo_cost - 1e-9:
         details: list[dict[str, Any]] = []
         for _idx, dm in need_apollo_bulk[:10]:
             obj: dict[str, Any] = {}

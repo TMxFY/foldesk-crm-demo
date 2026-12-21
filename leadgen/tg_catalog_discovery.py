@@ -498,7 +498,8 @@ _CHAT_RED_FLAG_RE = re.compile(
     r"(?:crypto|free|vip)\s+signals?|сигналы?\s+крипт|раскрутка\s+счет|бинарные\s+опцион|"
     r"job[\s\-]*board|jobs?\s+(?:channel|group|chat|uae|dubai|remote)|vacanc(?:y|ies)|"
     r"hiring\s+only|ваканси(?:и|я|й)|работа\s+(?:в|удален|онлайн)|подработк\w*|resume\s+channel|"
-    r"uaejobs|jobs_uae|emaratijob|menajobs|\beos\s*network\b|eosnetworkfoundation|edenmembers"
+    r"uaejobs|jobs_uae|emaratijob|menajobs|\beos\s*network\b|eosnetworkfoundation|edenmembers|"
+    r"producthuntmafiaboost|growthproducthunt|\bupvote\s+pod\b|\bproduct\s+hunt\s+upvote\b"
     r")",
     re.IGNORECASE,
 )
@@ -2207,7 +2208,9 @@ def score_tg_chat_candidate(chat: Mapping[str, Any]) -> dict[str, Any]:
     elif clean_handle and not raw_url:
         raw_url = f"https://t.me/{clean_handle}"
 
-    combined = " ".join(p for p in (clean_handle, title, bio, snippet, raw_url) if p).strip()
+    # Strip echoed negative search operators (e.g. "-airdrop -casino -memecoin -onlyfans") from snippets.
+    sanitized_snippet = re.sub(r"(?:^|\s)-[A-Za-z0-9_]+", " ", snippet).strip()
+    combined = " ".join(p for p in (clean_handle, title, bio, sanitized_snippet, raw_url) if p).strip()
     low_combined = combined.lower()
     kw_haystack = low_combined.replace("_", " ").replace("-", " ")
     reasons: list[str] = []
@@ -2301,7 +2304,7 @@ def score_tg_chat_candidate(chat: Mapping[str, Any]) -> dict[str, Any]:
     elif size_hard_skip:
         recommendation = "SKIP"
         reasons.append("public_size_out_of_bounds")
-    elif score >= 55:
+    elif score >= 55 and (core_pts > 0 or cluster_pts > 0):
         recommendation = "AUTO_JOIN_RO"
     elif score >= 35:
         recommendation = "MANUAL_INVITE_REVIEW"

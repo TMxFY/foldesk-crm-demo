@@ -571,7 +571,15 @@ def _check_organic_gap(
             if platform == "tiktok":
                 payload = fetch_tiktok_videos_free(handle, limit=6, lane="discovery_tt_yt", allow_paid_fallback=False)
             elif platform == "instagram":
-                payload = fetch_instagram_reels_free(handle, limit=6, lane="contact_waterfall")
+                try:
+                    ig_sig = inspect.signature(fetch_instagram_reels_free)
+                    if "allow_paid_fallback" in ig_sig.parameters:
+                        payload = fetch_instagram_reels_free(handle, limit=6, lane="contact_waterfall", allow_paid_fallback=False)
+                    else:
+                        # Avoid unguarded paid fallback outside SpendGuard when monid_free_social lacks the flag.
+                        payload = None
+                except Exception:
+                    payload = None
 
         if not payload:
             continue
@@ -779,12 +787,19 @@ def check_company_freshness(
         )
 
     has_live_signal = bool(freshness_reasons)
+    non_pixel_fresh = [r for r in freshness_reasons if not r.startswith("pixel:")]
+    stale_ads_only = (
+        "stale_meta_ads_over_30d" in fail_reasons
+        and not non_pixel_fresh
+    )
     if parked:
         passed = False
     elif not has_live_signal:
         passed = False
         if "no_freshness_signal" not in fail_reasons:
             fail_reasons.append("no_freshness_signal")
+    elif stale_ads_only:
+        passed = False
     else:
         # Remove soft site_unreachable failure when App Store or Meta Ads proved life
         if not clean_dom or app_info["lookup_ok"] or int(meta_info["active_ads_count"]) > 0:
