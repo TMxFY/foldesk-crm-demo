@@ -1931,9 +1931,18 @@ if _tg_gw_file_ac.is_file():
 
 _v3_copy_file_ac = root / "leadgen" / "softugc_v3_copy.py"
 if _v3_copy_file_ac.is_file():
-    if "def has_v3_legacy_or_tag_violation(" not in _v3_copy_file_ac.read_text(encoding="utf-8"):
+    _v3_copy_src_ac = _v3_copy_file_ac.read_text(encoding="utf-8")
+    if "def has_v3_legacy_or_tag_violation(" not in _v3_copy_src_ac:
         errors.append(
             "Gate AC violation in leadgen/softugc_v3_copy.py: missing has_v3_legacy_or_tag_violation"
+        )
+    if "Посмотрели {brand} (" in _v3_copy_src_ac or "looked at {brand} (" in _v3_copy_src_ac:
+        errors.append(
+            "Gate AC violation in leadgen/softugc_v3_copy.py: parenthetical bio template 'Посмотрели {brand} (' / 'looked at {brand} (' is forbidden"
+        )
+    if "_STEP1_PARENTHETICAL_BIO_RE" not in _v3_copy_src_ac:
+        errors.append(
+            "Gate AC violation in leadgen/softugc_v3_copy.py: missing _STEP1_PARENTHETICAL_BIO_RE guard"
         )
 for _v3_guard_rel in ("app/mcp_server.py", "app/outreach.py"):
     _v3_guard_path = root / _v3_guard_rel

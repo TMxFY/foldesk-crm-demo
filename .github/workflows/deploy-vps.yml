@@ -59,6 +59,14 @@ jobs:
         run: |
           npm ci --prefix frontend && npm run build --prefix frontend
 
+      - name: Upload Inbox v2 React bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inbox-v2-dist
+          path: app/static/inbox-v2
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Run full test suite, proactive self-test & design/launch gates
         run: |
           bash ./scripts/verify.sh --fast-checks-only
@@ -72,6 +80,29 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
+      - name: Download Inbox v2 React bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: inbox-v2-dist
+          path: .deploy_stage/inbox-v2
+
+      - name: Stage Inbox v2 bundle to VPS via rsync
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SERVER_HOST: ${{ vars.SERVER_HOST || '5.183.35.229' }}
+          SERVER_USER: ${{ vars.SERVER_USER || 'root' }}
+          SERVER_PORT: ${{ vars.SERVER_PORT || '22' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SSH_KEY_FILE="$(mktemp)"
+          trap 'rm -f "$SSH_KEY_FILE"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_KEY_FILE"
+          chmod 600 "$SSH_KEY_FILE"
+          SSH_ARGS=(-i "$SSH_KEY_FILE" -p "$SERVER_PORT" -o StrictHostKeyChecking=accept-new -o BatchMode=yes)
+          ssh "${SSH_ARGS[@]}" "${SERVER_USER}@${SERVER_HOST}" "mkdir -p /opt/crmtg/.deploy_stage/inbox-v2"
+          rsync -az --delete -e "ssh -i \"$SSH_KEY_FILE\" -p \"$SERVER_PORT\" -o StrictHostKeyChecking=accept-new -o BatchMode=yes" .deploy_stage/inbox-v2/ "${SERVER_USER}@${SERVER_HOST}:/opt/crmtg/.deploy_stage/inbox-v2/"
+
       - name: Deploy to Contabo VPS (5.183.35.229) with rollback guard
         uses: appleboy/ssh-action@v1.2.0
         with:
@@ -94,16 +125,56 @@ jobs:
             if [ -f "$APP_DIR/data/crm.db" ]; then
               OLD_UMASK="$(umask)"
               umask 077
-              "$APP_DIR/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('$APP_DIR/data/crm.db', timeout=30); d=sqlite3.connect('$APP_DIR/backups/crm.db.pre-${TARGET_SHA:0:8}'); s.backup(d); d.close(); s.close()"
+              "$APP_DIR/.venv/bin/python" -c "import sqlite3; s=sqlite3.connect('$APP_DIR/data/crm.db', timeout=30); d=sqlite3.connect('$APP_DIR/backups/crm.db.pre-${TARGET_SHA:0:8}'); s.backup(d, pages=100, sleep=0.02); d.close(); s.close()"
               chmod 600 "$APP_DIR/backups/crm.db.pre-${TARGET_SHA:0:8}"
               umask "$OLD_UMASK"
               ls -1t "$APP_DIR/backups"/crm.db.pre-* 2>/dev/null | tail -n +11 | xargs -r rm -f
             fi
 
+            if [ -d "$APP_DIR/app/static/inbox-v2" ]; then
+              rm -rf "$APP_DIR/backups/inbox-v2.prev"
+              mkdir -p "$APP_DIR/backups/inbox-v2.prev"
+              cp -a "$APP_DIR/app/static/inbox-v2/." "$APP_DIR/backups/inbox-v2.prev/"
+            fi
+
             git fetch origin main
             git reset --hard "$TARGET_SHA"
-            "$APP_DIR/.venv/bin/pip" install -q -r requirements.txt
-            if [ -f "$APP_DIR/frontend/package.json" ]; then npm ci --prefix "$APP_DIR/frontend" && npm run build --prefix "$APP_DIR/frontend"; fi
+
+            REQ_HASH="$(sha256sum "$APP_DIR/requirements.txt" | awk '{print $1}')"
+            PREV_REQ_HASH="$(cat "$APP_DIR/.venv/.requirements.sha256" 2>/dev/null || true)"
+            if [ "$REQ_HASH" != "$PREV_REQ_HASH" ]; then
+              "$APP_DIR/.venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
+              printf '%s\n' "$REQ_HASH" > "$APP_DIR/.venv/.requirements.sha256"
+            else
+              echo "requirements.txt unchanged ($REQ_HASH), skipping pip install"
+            fi
+
+            STAGE_V2="$APP_DIR/.deploy_stage/inbox-v2"
+            LIVE_V2="$APP_DIR/app/static/inbox-v2"
+            NEXT_V2="$APP_DIR/app/static/.inbox-v2.next"
+            OLD_V2="$APP_DIR/app/static/.inbox-v2.old"
+            if [ ! -f "$STAGE_V2/inbox-v2.js" ] || [ ! -f "$STAGE_V2/inbox-v2.css" ]; then
+              echo "::error::Missing staged Inbox v2 bundle in $STAGE_V2"
+              exit 1
+            fi
+            rm -rf "$NEXT_V2" "$OLD_V2"
+            mkdir -p "$NEXT_V2"
+            cp -a "$STAGE_V2/." "$NEXT_V2/"
+            if [ -d "$APP_DIR/backups/inbox-v2.prev/assets" ]; then
+              mkdir -p "$NEXT_V2/assets"
+              find "$APP_DIR/backups/inbox-v2.prev/assets" -maxdepth 1 -type f -mtime +2 -delete || true
+              cp -an "$APP_DIR/backups/inbox-v2.prev/assets/." "$NEXT_V2/assets/" || true
+            fi
+            if [ -d "$LIVE_V2/assets" ]; then
+              mkdir -p "$NEXT_V2/assets"
+              find "$LIVE_V2/assets" -maxdepth 1 -type f -mtime +2 -delete || true
+              cp -an "$LIVE_V2/assets/." "$NEXT_V2/assets/" || true
+            fi
+            if [ -d "$LIVE_V2" ]; then
+              mv "$LIVE_V2" "$OLD_V2"
+            fi
+            mv "$NEXT_V2" "$LIVE_V2"
+            rm -rf "$OLD_V2"
 
             if [ -f "$APP_DIR/deploy/systemd/crmtg.service" ]; then
               install -m 0644 "$APP_DIR/deploy/systemd/crmtg.service" /etc/systemd/system/crmtg.service
@@ -111,7 +182,15 @@ jobs:
                 install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.service" /etc/systemd/system/crmtg-leadgen.service
                 install -m 0644 "$APP_DIR/deploy/systemd/crmtg-leadgen.timer" /etc/systemd/system/crmtg-leadgen.timer
               fi
+              if [ -f "$APP_DIR/deploy/systemd/crmtg-dnat.service" ] && [ -f "$APP_DIR/deploy/systemd/crmtg-dnat.sh" ]; then
+                chmod 0755 "$APP_DIR/deploy/systemd/crmtg-dnat.sh"
+                install -m 0644 "$APP_DIR/deploy/systemd/crmtg-dnat.service" /etc/systemd/system/crmtg-dnat.service
+              fi
               systemctl daemon-reload
+              if [ -f /etc/systemd/system/crmtg-dnat.service ]; then
+                systemctl enable --now crmtg-dnat.service
+                systemctl disable --now softugc-crmtg-socat.service || true
+              fi
               if [ -f /etc/systemd/system/crmtg-leadgen.timer ]; then
                 systemctl enable --now crmtg-leadgen.timer || true
               fi
@@ -120,8 +199,25 @@ jobs:
               fi
             fi
 
-            if [ -f "$APP_DIR/data/crm.db" ] && [ -f "$APP_DIR/scripts/proactive_audit.py" ]; then
-              "$APP_DIR/.venv/bin/python" "$APP_DIR/scripts/proactive_audit.py" --db "$APP_DIR/data/crm.db" --heal || true
+            if [ -d "/opt/softugc/caddy/conf.d" ] && [ -f "$APP_DIR/deploy/caddy/crmtg.caddy" ]; then
+              tmp_caddy="/opt/softugc/caddy/conf.d/crmtg.caddy.tmp"
+              target_caddy="/opt/softugc/caddy/conf.d/crmtg.caddy"
+              "$APP_DIR/.venv/bin/python" -c 'from pathlib import Path; src = Path("'"$APP_DIR"'/deploy/caddy/crmtg.caddy").read_text(encoding="utf-8"); Path("'"$tmp_caddy"'").write_text(src.replace("crm.softugc.com, crm-169-58-145-85.sslip.io", "crm.softugc.com").replace("127.0.0.1:18084", "172.18.0.1:18084"), encoding="utf-8")'
+              if [ -f "$target_caddy" ] && cmp -s "$tmp_caddy" "$target_caddy"; then
+                rm -f "$tmp_caddy"
+                echo "crmtg.caddy unchanged, skipping caddy reload"
+              else
+                if [ -f "$target_caddy" ]; then
+                  cp -a "$target_caddy" /opt/softugc/caddy/conf.d/.crmtg.caddy.bak
+                fi
+                mv "$tmp_caddy" "$target_caddy"
+                if ! docker exec softugc-shadow-caddy caddy validate --config /etc/caddy/Caddyfile; then
+                  [ -f /opt/softugc/caddy/conf.d/.crmtg.caddy.bak ] && mv /opt/softugc/caddy/conf.d/.crmtg.caddy.bak "$target_caddy"
+                  exit 1
+                fi
+                rm -f /opt/softugc/caddy/conf.d/.crmtg.caddy.bak
+                docker exec softugc-shadow-caddy caddy reload --config /etc/caddy/Caddyfile
+              fi
             fi
 
             systemctl restart crmtg.service
@@ -148,10 +244,28 @@ jobs:
               echo "Last deep health payload: ${hc_json:-<unreachable>}"
               echo "::error::Healthcheck failed on 127.0.0.1:18084, rolling back to $PREV_SHA"
               git reset --hard "$PREV_SHA"
-              "$APP_DIR/.venv/bin/pip" install -q -r requirements.txt
-              if [ -f "$APP_DIR/frontend/package.json" ]; then npm ci --prefix "$APP_DIR/frontend" && npm run build --prefix "$APP_DIR/frontend"; fi
+              ROLLBACK_REQ_HASH="$(sha256sum "$APP_DIR/requirements.txt" | awk '{print $1}')"
+              CURR_REQ_HASH="$(cat "$APP_DIR/.venv/.requirements.sha256" 2>/dev/null || true)"
+              if [ "$ROLLBACK_REQ_HASH" != "$CURR_REQ_HASH" ]; then
+                "$APP_DIR/.venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
+                printf '%s\n' "$ROLLBACK_REQ_HASH" > "$APP_DIR/.venv/.requirements.sha256"
+              fi
+              if [ -d "$APP_DIR/backups/inbox-v2.prev" ] && [ -f "$APP_DIR/backups/inbox-v2.prev/inbox-v2.js" ]; then
+                rm -rf "$APP_DIR/app/static/.inbox-v2.rollback" "$OLD_V2"
+                mkdir -p "$APP_DIR/app/static/.inbox-v2.rollback"
+                cp -a "$APP_DIR/backups/inbox-v2.prev/." "$APP_DIR/app/static/.inbox-v2.rollback/"
+                if [ -d "$LIVE_V2" ]; then
+                  mv "$LIVE_V2" "$OLD_V2"
+                fi
+                mv "$APP_DIR/app/static/.inbox-v2.rollback" "$LIVE_V2"
+                rm -rf "$OLD_V2"
+              fi
               systemctl restart crmtg.service
               exit 1
+            fi
+
+            if [ -f "$APP_DIR/data/crm.db" ] && [ -f "$APP_DIR/scripts/proactive_audit.py" ]; then
+              "$APP_DIR/.venv/bin/python" "$APP_DIR/scripts/proactive_audit.py" --db "$APP_DIR/data/crm.db" --heal || true
             fi
 
             echo "crmtg deployed and healthy at $TARGET_SHA"

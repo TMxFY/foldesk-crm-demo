@@ -250,6 +250,25 @@ function mountAll() {
   mountAnalyticsV7();
 }
 
+const PRELOAD_RELOAD_KEY = "crmtg_preload_reload_ts";
+const PRELOAD_RELOAD_COOLDOWN_MS = 60_000;
+
+window.addEventListener("vite:preloadError", (event) => {
+  try {
+    const now = Date.now();
+    const lastRaw = window.sessionStorage.getItem(PRELOAD_RELOAD_KEY);
+    const lastTs = lastRaw ? Number(lastRaw) : 0;
+    if (Number.isFinite(lastTs) && lastTs > 0 && now - lastTs < PRELOAD_RELOAD_COOLDOWN_MS) {
+      return;
+    }
+    window.sessionStorage.setItem(PRELOAD_RELOAD_KEY, String(now));
+    event.preventDefault();
+    window.location.reload();
+  } catch {
+    // Ignore storage failures in restricted browsers to avoid reload loops.
+  }
+});
+
 if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", mountAll, { once: true });
 } else {

@@ -15,6 +15,7 @@ import re
 import sys
 import time
 from collections import deque
+from contextlib import ExitStack
 from urllib.parse import urlparse
 
 from telethon import TelegramClient
@@ -42,6 +43,14 @@ except ImportError:
         import tg_web_client  # type: ignore
     except ImportError:
         tg_web_client = None  # type: ignore
+
+try:
+    from b2c_group_bandit import is_b2c_promotable_chat
+except ImportError:
+    try:
+        from leadgen.b2c_group_bandit import is_b2c_promotable_chat
+    except ImportError:
+        is_b2c_promotable_chat = None  # type: ignore
 
 _ORIG_TG_WEB_CLIENT = tg_web_client
 
@@ -688,11 +697,19 @@ async def crawl_channel_graph(
     web_posts_fn=None,
     probe_fn=None,
     http_get_fn=None,
+    export_b2c_chats_path: str = "",
 ) -> list[dict]:
     state_dir = os.path.dirname(os.path.abspath(state_path))
     state_discovered_path = os.path.join(state_dir, "discovered_comment_channels.txt")
     if not linked_chats_path:
         linked_chats_path = state_discovered_path
+
+    exported_chat_keys: set[str] = set()
+    export_chat_path = str(export_b2c_chats_path or "").strip()
+    if export_chat_path:
+        export_dir = os.path.dirname(os.path.abspath(export_chat_path))
+        if export_dir:
+            os.makedirs(export_dir, exist_ok=True)
 
     seen_channels, expanded_channels, saved_frontier = _load_graph_state(state_path)
     discovered_invite_links: set[str] = set(_load_discovered_invite_links(state_path))
@@ -870,7 +887,9 @@ async def crawl_channel_graph(
                 queued_keys.add(cand_key)
                 queue.append((cand, next_d))
 
-    with open(output_path, "w", encoding="utf-8") as out_fh:
+    with ExitStack() as stack:
+        out_fh = stack.enter_context(open(output_path, "w", encoding="utf-8"))
+        export_fh = stack.enter_context(open(export_chat_path, "w", encoding="utf-8")) if export_chat_path else None
         while queue and len(discovered_rows) < limit:
             if deadline is not None and time.monotonic() >= deadline:
                 print("# tg_channel_graph: runtime budget reached; saving partial state", file=sys.stderr)
@@ -930,6 +949,7 @@ async def crawl_channel_graph(
                     ch_title = ch_username
                     subscribers = 0
                     linked_chat_id = None
+                    full_chats: list[object] = []
                     post_texts: list[str] = []
                     msgs_for_links: list[object] = []
                     used_web_data = False
@@ -956,10 +976,11 @@ async def crawl_channel_graph(
                                         entity = await _resolve_entity_lazy(target)
                                     if entity is not None and _is_channel_entity(entity):
                                         full = await client(GetFullChannelRequest(channel=entity))
+                                        full_chats = list(getattr(full, "chats", []) or [])
                                         linked_chat_id = getattr(full.full_chat, "linked_chat_id", None)
                                         if not about:
                                             about = getattr(full.full_chat, "about", "") or ""
-                                        chat_obj = full.chats[0] if getattr(full, "chats", None) else entity
+                                        chat_obj = full_chats[0] if full_chats else entity
                                         if not web_info.get("title"):
                                             ch_title = getattr(chat_obj, "title", "") or ch_title
                                         if not subscribers:
@@ -981,8 +1002,9 @@ async def crawl_channel_graph(
                         if entity is None or not _is_channel_entity(entity):
                             continue
                         full = await client(GetFullChannelRequest(channel=entity))
+                        full_chats = list(getattr(full, "chats", []) or [])
                         about = getattr(full.full_chat, "about", "") or ""
-                        chat_obj = full.chats[0] if getattr(full, "chats", None) else entity
+                        chat_obj = full_chats[0] if full_chats else entity
                         ch_title = getattr(chat_obj, "title", "") or getattr(entity, "title", "") or ch_username
                         ch_username = getattr(chat_obj, "username", None) or ch_username
                         ch_key = ch_username.lower()
@@ -1007,6 +1029,41 @@ async def crawl_channel_graph(
                     fetch_ok = True
 
                     _harvest_invite_links([about, *post_texts], ch_title=ch_title, subscribers=subscribers)
+                    if export_fh is not None and is_b2c_promotable_chat is not None:
+                        export_candidates = [
+                            (ch_username, ch_title, about, int(subscribers or 0)),
+                        ]
+                        if linked_chat_id is not None and full_chats:
+                            for lc in full_chats:
+                                lc_id = getattr(lc, "id", None)
+                                lc_uname = str(getattr(lc, "username", "") or "").strip().lstrip("@")
+                                if lc_id == linked_chat_id and lc_uname:
+                                    lc_title = str(getattr(lc, "title", "") or ch_title or lc_uname).strip()
+                                    lc_pcount = int(getattr(lc, "participants_count", 0) or subscribers or 0)
+                                    export_candidates.append((lc_uname, lc_title, about, lc_pcount))
+                        for cand_u, cand_t, cand_a, cand_cnt in export_candidates:
+                            cand_key = str(cand_u or "").strip().lstrip("@").lower()
+                            if (
+                                cand_key
+                                and not (cand_key.startswith("id") and cand_key[2:].isdigit())
+                                and cand_key not in exported_chat_keys
+                                and is_b2c_promotable_chat(cand_u, cand_t, cand_a, cand_cnt)
+                            ):
+                                exported_chat_keys.add(cand_key)
+                                export_fh.write(
+                                    json.dumps(
+                                        {
+                                            "username": str(cand_u).strip().lstrip("@"),
+                                            "title": cand_t,
+                                            "about": cand_a[:240],
+                                            "participants_count": cand_cnt,
+                                            "discovered_via": "channel_graph",
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n"
+                                )
+                                export_fh.flush()
 
                     parsed = parse_channel_founder_info(
                         about=about,
@@ -1272,6 +1329,7 @@ async def _async_main(args: argparse.Namespace) -> None:
             output_path=args.output,
             delay=args.delay,
             max_runtime_sec=float(getattr(args, "max_runtime_sec", 150.0) or 150.0),
+            export_b2c_chats_path=str(getattr(args, "export_b2c_chats", "") or ""),
         )
         print(f"# tg_channel_graph: discovered {len(rows)} founder leads -> {args.output}", file=sys.stderr)
     finally:
@@ -1290,6 +1348,7 @@ def main() -> None:
     ap.add_argument("--output", required=True)
     ap.add_argument("--delay", type=float, default=1.5)
     ap.add_argument("--max-runtime-sec", type=float, default=150.0)
+    ap.add_argument("--export-b2c-chats", default="")
     args = ap.parse_args()
     asyncio.run(_async_main(args))
 

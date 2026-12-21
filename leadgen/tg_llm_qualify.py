@@ -158,6 +158,21 @@ except ImportError:
         except ImportError:
             anti_icp_hard_drop_reason = None  # type: ignore[assignment]
 
+try:
+    from gemini_decision import (
+        filter_b2c_leads_batch as _d2_filter_b2c_leads_batch,
+        is_gemini_decision_configured as _is_d2_configured,
+    )
+except ImportError:
+    try:
+        from leadgen.gemini_decision import (
+            filter_b2c_leads_batch as _d2_filter_b2c_leads_batch,
+            is_gemini_decision_configured as _is_d2_configured,
+        )
+    except ImportError:
+        _d2_filter_b2c_leads_batch = None  # type: ignore[assignment]
+        _is_d2_configured = None  # type: ignore[assignment]
+
 if os.environ.get("CRMTG_SKIP_DOTENV") != "1":
     try:
         from dotenv import load_dotenv
@@ -251,6 +266,7 @@ Calibration Few-Shot Anchors (30-lead + prod campaign audit):
 
 For EACH lead in the input array decide:
 - is_lead: true ONLY if Founder/CEO/CMO/Marketing/Growth/Advertiser of an own monetized product with short-form viral potential and commercial budget/ads/store evidence — NEVER Gaming/Roblox/Fortnite/FiveM, agencies, consultancies, pure B2D dev-only CLI/SDK/infra, robotics/hardware makers, universities, or free hobbies
+- Note on famous / minimal-bio founders: do NOT reject a well-known or verified B2C founder solely because their Telegram bio is short or empty if `name` + `username`, `personal_channel`, `sample`, or `founder_evidence` proves they run/own a consumer/prosumer B2C product (still NEVER fabricate a product without evidence).
 - icp_score: integer 0..100 (70..95 for verified monetized products with Paid Scale Evidence or clear monetization + short_form_fit; < 70 for unmonetized, pure enterprise B2B ERP/devops without short-form consumer angle, agencies, or weak fit)
 - monetization: one of ["subscription", "ecom", "iap", "cpa_deposit", "paid_product", "none"]
 - short_form_fit: bool (true if product can convert from TikTok/Reels/Shorts)
@@ -271,8 +287,12 @@ def lead_view(i, r):
         "name": r.get("name") or "",
         "username": r.get("username") or "",
         "source": r.get("source") or r.get("lead_source") or "",
+        "group": r.get("group") or "",
         "role": r.get("role") or "",
         "bio": (r.get("bio") or "")[:400],
+        "personal_channel": (r.get("personal_channel") or "")[:240],
+        "sample": (r.get("sample") or "")[:240],
+        "founder_evidence": (r.get("founder_evidence") or "")[:300],
         "project": r.get("project") or r.get("company") or "",
         "project_url": r.get("project_url") or "",
         "what_they_do": (r.get("what_they_do") or "")[:200],
@@ -783,6 +803,29 @@ def qualify_loaded(
         routed.append(row)
 
     rows = routed
+    if (
+        rows
+        and _is_d2_configured is not None
+        and _d2_filter_b2c_leads_batch is not None
+        and _is_d2_configured()
+        and os.getenv("GEMINI_DECISION_PREFILTER", "1") != "0"
+    ):
+        d2_kept, d2_dropped, d2_stats = _d2_filter_b2c_leads_batch(rows, mode="sieve")
+        for r_drop in d2_dropped:
+            dropped += 1
+            _quarantine_row(
+                r_drop,
+                f"gemini_decision2_sieve:b2c={r_drop.get('decision2_b2c_prob')}:anti={r_drop.get('decision2_anti_icp_prob')}",
+                quarantine,
+            )
+        rows = d2_kept
+        print(
+            f"Gemini Decision 2 sieve: kept {d2_stats['kept']}/{d2_stats['evaluated']}, "
+            f"dropped {d2_stats['dropped']}, degraded {d2_stats['degraded']}, "
+            f"input_tokens={d2_stats['input_tokens']} -> Claude runs ONLY on survivors",
+            file=sys.stderr,
+        )
+
     total = len(rows)
     api_key = (relay_endpoint()[0] or API_KEY or "").strip()
     if total and not api_key:
