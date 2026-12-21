@@ -1724,7 +1724,7 @@ def _auto_enrich_b2b_items_with_sonnet(
         need_indices.append(idx)
         need_payloads.append(
             {
-                "company": it.get("company") or it.get("project") or it.get("name") or "",
+                "company": it.get("company") or it.get("project") or "",
                 "name": it.get("name") or "",
                 "website": it.get("website") or it.get("url") or "",
                 "category": it.get("category") or it.get("niche") or "",
@@ -1757,7 +1757,7 @@ def _auto_enrich_b2b_items_with_sonnet(
             if aud:
                 target["audience"] = aud
             f1 = followup_one(
-                str(pay.get("company") or pay.get("name") or ""),
+                str(pay.get("company") or ""),
                 str(pay.get("their_angle") or ""),
                 audience=aud,
                 category=str(pay.get("category") or ""),
@@ -3178,7 +3178,9 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                     cand_s2 = sanitize_copy_text(str(raw_step2 or "")).strip()
                     if (
                         not cand_s2
-                        or has_v3_legacy_or_tag_violation(cand_s2, step_order=2)[0]
+                        or has_v3_legacy_or_tag_violation(
+                            cand_s2, step_order=2, lead_name=str(display_name or "")
+                        )[0]
                         or not check_copy_language(cand_s2, v3_lang)[0]
                     ):
                         cand_s2 = ""
@@ -3186,7 +3188,9 @@ def _handle_ingest_discovered_leads(conn: sqlite3.Connection, args: dict) -> dic
                     cand_s3 = sanitize_copy_text(str(raw_step3 or "")).strip() if raw_step3 is not None else ""
                     if (
                         not cand_s3
-                        or has_v3_legacy_or_tag_violation(cand_s3, step_order=3)[0]
+                        or has_v3_legacy_or_tag_violation(
+                            cand_s3, step_order=3, lead_name=str(display_name or "")
+                        )[0]
                         or not check_copy_language(cand_s3, v3_lang)[0]
                     ):
                         cand_s3 = ""

@@ -4579,7 +4579,7 @@ def _build_enriched_recipient_ctx(
     if raw_name and not rec_ctx.get("first_name"):
         rec_ctx["first_name"] = raw_name.split()[0]
     if not rec_ctx.get("brand"):
-        rec_ctx["brand"] = str(rec_ctx.get("company") or rec_ctx.get("name") or "your brand").strip()
+        rec_ctx["brand"] = str(rec_ctx.get("company") or "").strip()
     if not rec_ctx.get("role"):
         rec_ctx["role"] = str(rec_ctx.get("their_angle") or rec_ctx.get("company") or "").strip()
     return rec_ctx
@@ -4729,7 +4729,9 @@ def _render_step_text(
             from leadgen.outreach_copy import build_outreach_sequence
             from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
 
-            has_v3_bad, _ = has_v3_legacy_or_tag_violation(base, step_order=step_idx + 1)
+            has_v3_bad, _ = has_v3_legacy_or_tag_violation(
+                base, step_order=step_idx + 1, lead_name=str(rec_ctx.get("name") or "")
+            )
             if has_v3_bad:
                 v3_lang = "ru" if camp_profile_raw == "softugc_v3_ru" else "en"
                 seq_heal = build_outreach_sequence(
@@ -5920,9 +5922,13 @@ def import_campaign_csv(
                 allow_tier1=(v3_lang == "en" or _is_ru_intl_lead(v3_lead_ctx)),
             )[0]:
                 step1_text = v3_seq.step1_text
-            if step2_text and has_v3_legacy_or_tag_violation(step2_text, step_order=2)[0]:
+            if step2_text and has_v3_legacy_or_tag_violation(
+                step2_text, step_order=2, lead_name=str(name or "")
+            )[0]:
                 step2_text = v3_seq.step2_text
-            if step3_text and has_v3_legacy_or_tag_violation(step3_text, step_order=3)[0]:
+            if step3_text and has_v3_legacy_or_tag_violation(
+                step3_text, step_order=3, lead_name=str(name or "")
+            )[0]:
                 step3_text = v3_seq.step3_text
         camp_lang = str(camp.get("language") or "").strip().lower()
         if not error_reason and camp_lang in ("ru", "en", "ar"):
@@ -8320,7 +8326,7 @@ async def run_campaign_batch(
                 from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
 
                 v3_bad_send, v3_bad_reason = has_v3_legacy_or_tag_violation(
-                    rendered_text, step_order=step_idx + 1
+                    rendered_text, step_order=step_idx + 1, lead_name=str(rec.get("name") or "")
                 )
                 if v3_bad_send:
                     conn.execute(
@@ -11036,6 +11042,29 @@ def preview_outreach_batch(
             )
         )
 
+        camp_prof_all = str(camp.get("copy_profile") or "").strip().lower()
+        if camp_prof_all in ("softugc_v3", "softugc_v3_ru") and not is_qa_preview:
+            from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+
+            for fu_order, fu_col in ((2, "step2_text"), (3, "step3_text")):
+                if step_idx <= fu_order - 1:
+                    fu_val = str(rec.get(fu_col) or "").strip()
+                    if fu_val:
+                        bad_fu, bad_fu_reason = has_v3_legacy_or_tag_violation(
+                            fu_val, step_order=fu_order, lead_name=str(rec.get("name") or "")
+                        )
+                        if bad_fu:
+                            violations.append(
+                                {
+                                    "code": "legacy_v2_or_tag_leak_in_v3",
+                                    "recipient_id": int(rec["id"]),
+                                    "message": (
+                                        f"В v3-кампании для получателя #{rec['id']} Step {fu_order} "
+                                        f"содержит старый v2-копирайт или @тег: {bad_fu_reason}"
+                                    ),
+                                }
+                            )
+
         if step_idx >= 1 or rec.get("status") == "in_progress":
             has_followup_defect = False
             if not is_qa_preview and not rec_has_contact:
@@ -11073,28 +11102,6 @@ def preview_outreach_batch(
                 )
             elif not has_followup_defect:
                 valid_followup_count += 1
-            camp_prof_fu = str(camp.get("copy_profile") or "").strip().lower()
-            if camp_prof_fu in ("softugc_v3", "softugc_v3_ru") and not is_qa_preview:
-                from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
-
-                for fu_order, fu_col in ((2, "step2_text"), (3, "step3_text")):
-                    if step_idx <= fu_order - 1:
-                        fu_val = str(rec.get(fu_col) or "").strip()
-                        if fu_val:
-                            bad_fu, bad_fu_reason = has_v3_legacy_or_tag_violation(
-                                fu_val, step_order=fu_order
-                            )
-                            if bad_fu:
-                                violations.append(
-                                    {
-                                        "code": "legacy_v2_or_tag_leak_in_v3",
-                                        "recipient_id": int(rec["id"]),
-                                        "message": (
-                                            f"В v3-кампании для получателя #{rec['id']} Step {fu_order} "
-                                            f"содержит старый v2-копирайт или @тег: {bad_fu_reason}"
-                                        ),
-                                    }
-                                )
             continue
 
         if is_legacy_exhausted_recipient(rec, step_idx=0, campaign_name=camp.get("name")):
