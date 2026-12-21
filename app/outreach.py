@@ -62,8 +62,8 @@ async def _run_db_off_loop(conn, fn, *args, use_lock: bool = True, **kwargs):
 
 logger = logging.getLogger(__name__)
 PREWARM_STORIES_TIMEOUT_SEC: float = 8.0
-TG_MIN_COLD_INTERVAL_SECONDS: int = 1200  # 20 min
-TG_MAX_COLD_INTERVAL_SECONDS: int = 2100  # 35 min
+TG_MIN_COLD_INTERVAL_SECONDS: int = 2100  # 35 min
+TG_MAX_COLD_INTERVAL_SECONDS: int = 3300  # 55 min
 _DEFAULT_VPS_RO_PREFLIGHT_SESSION = "/opt/crmtg/data/scraper_sessions/phone_checker_1.session"
 MAX_TG_PHONE_DIRECT_PER_ACCOUNT_DAY: int = 5
 MAX_TG_SEND_TIMEOUT_RETRIES: int = 3
@@ -8777,7 +8777,7 @@ async def run_campaign_batch(
                     and (step_idx >= 1 or not st.get("spambot_warm_only"))
                     and (step_idx >= 1 or not st.get("cis_geo_blocked"))
                     and (step_idx >= 1 or not st.get("wa_cold_blocked"))
-                    and (step_idx >= 1 or not st.get("tg_cold_blocked"))
+                    and not st.get("tg_cold_blocked")
                 ]
                 if not globally_available:
                     if step_idx == 0:
@@ -8910,6 +8910,7 @@ async def run_campaign_batch(
                         elif (
                             not pinned_state.get("disabled")
                             and not pinned_state.get("dead")
+                            and not pinned_state.get("tg_cold_blocked")
                             and pinned_state["id"] not in excluded_for_rec
                             and pinned_state["sent_today"] < min(pinned_state["daily_limit"], pinned_state["paced_limit"])
                         ):
@@ -8923,6 +8924,7 @@ async def run_campaign_batch(
                         and not pinned_state.get("spambot_warm_only")
                         and not pinned_state.get("cis_geo_blocked")
                         and not pinned_state.get("wa_cold_blocked")
+                        and not pinned_state.get("tg_cold_blocked")
                         and (
                             not premium_required_for_rec
                             or _is_account_tg_premium(conn, pinned_state["raw"])
@@ -10239,7 +10241,6 @@ async def run_campaign_batch(
                     chosen_state["wa_cold_blocked"] = True
             elif (
                 acc_provider == "telegram"
-                and step_idx == 0
                 and pace_across_schedule
                 and not is_demo_session
             ):
