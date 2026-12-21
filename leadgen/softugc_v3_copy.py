@@ -141,6 +141,20 @@ _CONTACT_OR_BOT_LEAK_RE = re.compile(
     r"(?:(?<![А-Яа-яЁёA-Za-z])почта\s*(?::|\s+\S+@\S+)|(?<![A-Za-z])e-?mail\s*(?::|\s+\S+@\S+)|\bactive\s+meta\s+video\s+ads\b|(?<![A-Za-z0-9_./])/(?:start|menu|help|support|buy|subscribe|catalog|price|faq|bot|pay|app)\b)",
     re.I,
 )
+_STEP1_PARENTHETICAL_BIO_RE = re.compile(
+    r"(?:посмотрели|изучили|looked\s+at|checked\s+out(?:\s+what\s+you(?:'re|\s+are)\s+building\s+at)?)"
+    r"\s+(?:[^.!?\n(]|\.(?=\S)){1,80}\([^\n]{2,180}\)",
+    re.I,
+)
+_BIO_AS_BRAND_RE = re.compile(
+    r"(?:"
+    r"^(?:основатель|сооснователь|предприниматель|главный\s+технолог|делаю|создаю|производим|помогаю|"
+    r"маркетолог|продюсер|эксперт|бизнес[- ]?тренер|селлер|инвестор|руководитель|директор|"
+    r"founder|co-founder|ceo|cto|cmo|owner|entrepreneur|helping|building|making|creating)\b|"
+    r"[а-яёa-z]{4,}\.\s+[А-ЯЁA-Z]"
+    r")",
+    re.I,
+)
 _LEGACY_V2_PITCH_RE = re.compile(
     r"(?:183[.,]5\s*(?:M|млн)|\b1[03]\s*(?:to|[-–])\s*40\s*x\b|в\s+1[03]\s*[-–]\s*40\s*раз|\b1[\s,]?500\+?\s*(?:reels|ролик|публикац)|\bstandard\s+clippers\b|\b500K\s*[-–]\s*2M\s+reach\b|\bdoing\s+me\s+dirty\b|\b50\s*%\s*\+\s*US\b|\brev[- ]?share\b)",
     re.I,
@@ -825,6 +839,8 @@ def has_v3_legacy_or_tag_violation(
         return True, "forbidden @handle or email in outreach copy"
     if _CONTACT_OR_BOT_LEAK_RE.search(s):
         return True, "forbidden contact label, bot command, or raw meta-ads prefix"
+    if step_order == 1 and _STEP1_PARENTHETICAL_BIO_RE.search(s):
+        return True, "forbidden parenthetical bio/detail dump after brand in Step 1"
     if _URL_IN_COPY_RE.search(s):
         return True, "URLs/links are forbidden in cold v3 copy"
     if step_order == 1 and _STEP1_FREE_DEMO_RE.search(s):
@@ -841,14 +857,22 @@ def has_v3_legacy_or_tag_violation(
 
 
 def _sanitize_v3_brand(raw: str | None, *, lead_name: str = "") -> str:
-    """Clean brand/display names so @handles, links, bot commands, emojis, and person names never leak into v3 copy."""
+    """Clean brand/display names so @handles, links, bot commands, parenthetical bios, emojis, and person names never leak into v3 copy."""
     raw_s = fix_utf8_mojibake(str(raw or "")).strip()
     raw_low = raw_s.lower()
     if not raw_s or raw_s.startswith("@") or "://" in raw_s or raw_low.startswith("www."):
         return ""
+    raw_s = re.split(r"[|·•]", raw_s, maxsplit=1)[0].strip()
+    while True:
+        stripped = re.sub(r"\s*\([^()]*\)", "", raw_s).strip()
+        if stripped == raw_s:
+            break
+        raw_s = stripped
     cand = _sanitize_dossier_hint(raw_s)
     cand_low = cand.lower()
     if not cand or "@" in cand or "://" in cand or cand_low.startswith("www.") or len(cand) > 48:
+        return ""
+    if len(cand.split()) > 6 or _BIO_AS_BRAND_RE.search(cand):
         return ""
     if _GENERIC_COMPANY_NAMES_RE.match(cand):
         return ""
@@ -1227,6 +1251,7 @@ def build_v3_step1_messages(
         "- STRICTLY FORBIDDEN (ANY VIOLATION REJECTS OUTPUT):\n"
         "  * ZERO URLs or links (no https://, no www., no t.me/)\n"
         "  * ZERO @handles, @mentions, Telegram tags, email addresses, bot /commands, or contact headers (never copy @username or email/Почта from bio/note)\n"
+        "  * ZERO parenthetical bio/note/role dumps after the brand/company name (NEVER write 'Посмотрели Brand (...)' or 'looked at Brand (...)')\n"
         "  * ZERO em-dashes (—) or double-hyphens (--) or braces ({{ / }})\n"
         "  * ZERO mention of 'refund', 'money-back', 'рефанд', 'возврат' (save guarantee for Step 3)\n"
         "  * ZERO mention of '3 demo reels', '3 free videos', '3 примера', 'бесплатных ролика'\n"
@@ -1266,6 +1291,8 @@ def validate_v3_step1(
         return False, "forbidden @handle or email in Step 1"
     if _CONTACT_OR_BOT_LEAK_RE.search(s):
         return False, "forbidden contact label, bot command, or raw meta-ads prefix in Step 1"
+    if _STEP1_PARENTHETICAL_BIO_RE.search(s):
+        return False, "forbidden parenthetical bio/detail dump after brand in Step 1"
     if _LEGACY_V2_PITCH_RE.search(s):
         return False, "legacy v2 outreach copy (183.5M / 13-40x / 1500+ reels / clippers)"
     if _STEP1_REFUND_RE.search(s):
@@ -1322,7 +1349,6 @@ def build_v3_fallback_step1(
     branch = ctx["branch"]
     first_name = ctx["first_name"]
     brand = ctx["brand"]
-    hero = ctx["hero_offer"]
     ad_angles = ctx["ad_angles"]
     ads_count = int(ctx["active_ads_count"] or 0)
     app_name = ctx["app_name"]
@@ -1377,28 +1403,16 @@ def build_v3_fallback_step1(
             )
             return _fit_560(body)
 
-        detail = _clean_v3_detail_snippet(hero or ctx["angle_hint"] or "", lang="ru", brand=brand)
-        if brand and detail:
-            anchor = f"Посмотрели {brand} ({detail})."
-        elif brand:
+        if brand:
             anchor = f"Посмотрели проект {brand}."
         else:
             anchor = "Изучили ваш продукт и текущее продвижение."
-        body = _fit_560(
+        return _fit_560(
             f"{greet} {anchor} "
             f"Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M {tier_label} "
             "без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
             "Готовы протестировать это как дополнительный канал привлечения?"
         )
-        if detail and not validate_v3_step1(body, lang="ru", allow_tier1=is_ru_intl)[0]:
-            safe_anchor = f"Посмотрели проект {brand}." if brand else "Изучили ваш продукт и текущее продвижение."
-            body = _fit_560(
-                f"{greet} {safe_anchor} "
-                f"Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M {tier_label} "
-                "без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
-                "Готовы протестировать это как дополнительный канал привлечения?"
-            )
-        return body
 
     # EN
     greet = f"Hey {first_name}," if first_name else "Hey,"
@@ -1437,28 +1451,16 @@ def build_v3_fallback_step1(
         )
         return _fit_560(body)
 
-    detail = _clean_v3_detail_snippet(hero or ctx["angle_hint"] or "", lang="en", brand=brand)
-    if brand and detail:
-        anchor = f"looked at {brand} ({detail})."
-    elif brand:
+    if brand:
         anchor = f"checked out what you're building at {brand}."
     else:
         anchor = "checked out your product funnel."
-    body = _fit_560(
+    return _fit_560(
         f"{greet} {anchor} "
         "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your funnel across our "
         "owned TikTok, Reels and Shorts network without shoots or clippers: you pay for views, not videos. "
         "Would you be open to testing this as an extra acquisition layer?"
     )
-    if detail and not validate_v3_step1(body, lang="en")[0]:
-        safe_anchor = f"checked out what you're building at {brand}." if brand else "checked out your product funnel."
-        body = _fit_560(
-            f"{greet} {safe_anchor} "
-            "At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo on top of your funnel across our "
-            "owned TikTok, Reels and Shorts network without shoots or clippers: you pay for views, not videos. "
-            "Would you be open to testing this as an extra acquisition layer?"
-        )
-    return body
 
 
 def build_v3_step2(

@@ -1,0 +1,13 @@
+[Unit]
+Description=Foldesk Telegram CRM Bridge DNAT (172.18.0.1:18084 -> 127.0.0.1:18084)
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment="CRMTG_VPS_RUNTIME=1"
+ExecStart=/bin/bash /opt/crmtg/deploy/systemd/crmtg-dnat.sh
+
+[Install]
+WantedBy=multi-user.target

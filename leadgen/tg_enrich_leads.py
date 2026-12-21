@@ -8,12 +8,15 @@ Output: enriched JSONL with extra fields.
 import argparse
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from html import unescape
 import json
 import os
+from pathlib import Path
 import re
 import sys
+import time
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -178,7 +181,7 @@ _SPAM_SHILL_RE = re.compile(
     re.IGNORECASE,
 )
 
-TG_DISCOVERY_SOURCES = frozenset({"tg_groups", "tg_channel_graph", "tg_ad_spy", "b2b_tg"})
+TG_DISCOVERY_SOURCES = frozenset({"tg_groups", "tg_channel_graph", "tg_ad_spy", "b2b_tg", "b2c_news_founders"})
 _TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 _TG_NOISE_USERNAMES = frozenset(
     {
@@ -723,16 +726,190 @@ def apply_vlad_sonnet_or_fallback(rows: list[dict]) -> list[dict]:
     return rows
 
 
+_FOUNDER_LOOKUP_TTL_SEC = 30 * 86400
+_FOUNDER_SAMPLE_SIGNAL_RE = re.compile(
+    r"(?:\b(?:app|ios|android|adapty|revenuecat|stripe|meta\s+ads|fb\s+ads|tiktok\s+ads|"
+    r"shopify|d2c|ecom|founder|startup|launch|users|retention|ltv|cac)\b|"
+    r"приложен\w*|стартап\w*|трафик|реклам\w*|бренд\w*|юнит)",
+    re.IGNORECASE,
+)
+_FOUNDER_EVIDENCE_KW_RE = re.compile(
+    r"\b(?:founder|co-?founder|ceo|cmo|owner|creator|app|startup|launched|raised)\b",
+    re.IGNORECASE,
+)
+_DDG_BOT_MARKER_RE = re.compile(
+    r"(?:anomaly-modal|challenge-form|g-recaptcha|captcha|too many requests|verify you are human)",
+    re.IGNORECASE,
+)
+
+
+def should_run_founder_lookup(row: Mapping[str, Any]) -> bool:
+    """Return True when a thin-bio human candidate merits a zero-cost web footprint lookup."""
+    if not isinstance(row, Mapping):
+        return False
+    if row.get("has_agency_signal") or is_spam_shill(row):
+        return False
+    if str(row.get("project_url") or row.get("site") or "").strip():
+        return False
+    if len(str(row.get("bio") or "").strip()) >= 60:
+        return False
+    raw_name = str(row.get("name") or "").strip()
+    words = [w for w in re.findall(r"[A-Za-zА-Яа-яЁё]{2,}", raw_name) if w]
+    alpha_total = sum(len(w) for w in words)
+    if len(words) < 2 or alpha_total < 6:
+        return False
+    src = str(row.get("source") or row.get("lead_source") or "").strip().lower()
+    if src == "b2c_news_founders":
+        return True
+    sample_blob = " ".join(
+        str(x or "")
+        for x in (
+            row.get("sample") or "",
+            " ".join(str(m) for m in (row.get("sample_messages") or []) if m),
+            row.get("personal_channel") or "",
+        )
+    )
+    return bool(_FOUNDER_SAMPLE_SIGNAL_RE.search(sample_blob))
+
+
+def _decode_ddg_href(raw_href: str) -> str:
+    href = unescape(str(raw_href or "").strip())
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = f"https:{href}"
+    if "duckduckgo.com/l/" in href or "uddg=" in href:
+        parsed = urlparse(href)
+        qs = parse_qs(parsed.query)
+        uddg = (qs.get("uddg") or [""])[0]
+        if uddg:
+            return unquote(uddg).strip()
+    return href
+
+
+def lookup_founder_footprint_ddg(
+    name: str,
+    username: str = "",
+    *,
+    cache: dict[str, Any] | None = None,
+    timeout: float = 6.0,
+    http_get=None,
+) -> dict[str, str]:
+    """Search DDG HTML conservatively for external founder proof (30d cache, fail-closed)."""
+    clean_name = " ".join(str(name or "").split()).strip()
+    if not clean_name:
+        return {}
+    cache_key = f"{clean_name.lower()}|{str(username or '').strip().lstrip('@').lower()}"
+    now_ts = time.time()
+    if isinstance(cache, dict):
+        cached = cache.get(cache_key)
+        if isinstance(cached, Mapping) and (now_ts - float(cached.get("ts") or 0.0)) < _FOUNDER_LOOKUP_TTL_SEC:
+            ev = str(cached.get("founder_evidence") or "").strip()
+            purl = str(cached.get("project_url") or "").strip()
+            return {"founder_evidence": ev, "project_url": purl} if (ev or purl) else {}
+
+    query = f'"{clean_name}" (founder OR co-founder OR CEO OR CMO OR app OR startup)'
+    getter = http_get or requests.get
+    try:
+        resp = getter(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            headers=UA,
+            timeout=float(timeout),
+        )
+    except Exception:
+        return {}
+
+    if getattr(resp, "status_code", 0) != 200:
+        return {}
+    html_text = str(getattr(resp, "text", "") or "")
+    if not html_text or _DDG_BOT_MARKER_RE.search(html_text):
+        return {}
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    name_low = clean_name.lower()
+    best_evidence = ""
+    best_url = ""
+    anchors = soup.select("a.result__a") or soup.find_all("a", href=True)
+    for anc in anchors[:8]:
+        title = " ".join(anc.get_text(" ", strip=True).split())
+        parent = anc.find_parent(class_=re.compile(r"result")) or anc.parent
+        snip_el = parent.select_one(".result__snippet") if parent is not None else None
+        snippet = " ".join(snip_el.get_text(" ", strip=True).split()) if snip_el is not None else ""
+        combined = f"{title} — {snippet}".strip(" —")
+        comb_low = combined.lower()
+        if name_low not in comb_low or not _FOUNDER_EVIDENCE_KW_RE.search(combined):
+            continue
+        raw_url = _decode_ddg_href(anc.get("href") or "")
+        if raw_url.startswith(("http://", "https://")) and not is_social(raw_url) and not best_url:
+            best_url = raw_url
+        if not best_evidence:
+            best_evidence = combined[:280]
+        if best_evidence and best_url:
+            break
+
+    result = {}
+    if best_evidence or best_url:
+        result = {"founder_evidence": best_evidence, "project_url": best_url}
+        if isinstance(cache, dict):
+            cache[cache_key] = {
+                "ts": now_ts,
+                "founder_evidence": best_evidence,
+                "project_url": best_url,
+            }
+    elif isinstance(cache, dict):
+        cache[cache_key] = {"ts": now_ts, "founder_evidence": "", "project_url": ""}
+    return result
+
+
 def enrich_rows(
     rows: list[dict],
     *,
     fetch: bool = False,
     max_workers: int = MAX_ENRICH_WORKERS,
     skip_copy: bool = False,
+    founder_lookup: bool = False,
+    founder_lookup_max: int = 15,
+    founder_lookup_cache_path: str | os.PathLike[str] = "",
 ) -> list[dict]:
     prepared: list[tuple[dict, str, str, str, str]] = []
     urls_to_fetch: list[str] = []
     seen_urls: set[str] = set()
+
+    lookup_cache: dict[str, Any] = {}
+    lookup_cache_file = Path(founder_lookup_cache_path) if str(founder_lookup_cache_path or "").strip() else None
+    if founder_lookup and lookup_cache_file is not None and lookup_cache_file.is_file():
+        try:
+            loaded_cache = json.loads(lookup_cache_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_cache, dict):
+                lookup_cache = loaded_cache
+        except (OSError, json.JSONDecodeError):
+            lookup_cache = {}
+    lookup_used = 0
+    lookup_budget = max(0, int(founder_lookup_max or 0))
+    enriched_input_rows: list[dict] = []
+    for raw_r in rows:
+        r_item = dict(raw_r)
+        if founder_lookup and lookup_used < lookup_budget and should_run_founder_lookup(r_item):
+            lookup_used += 1
+            hit = lookup_founder_footprint_ddg(
+                str(r_item.get("name") or ""),
+                str(r_item.get("username") or ""),
+                cache=lookup_cache,
+            )
+            if hit.get("founder_evidence") and not r_item.get("founder_evidence"):
+                r_item["founder_evidence"] = hit["founder_evidence"]
+            if hit.get("project_url") and not str(r_item.get("project_url") or "").strip():
+                r_item["project_url"] = hit["project_url"]
+        enriched_input_rows.append(r_item)
+    if founder_lookup and lookup_used > 0 and lookup_cache_file is not None:
+        try:
+            lookup_cache_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_lc = lookup_cache_file.with_name(f".{lookup_cache_file.name}.tmp.{os.getpid()}")
+            tmp_lc.write_text(json.dumps(lookup_cache, ensure_ascii=False), encoding="utf-8")
+            tmp_lc.replace(lookup_cache_file)
+        except OSError:
+            pass
 
     strong_cats = {
         "SaaS / AI app",
@@ -757,7 +934,7 @@ def enrich_rows(
         "fb_groups",
         "facebook_groups",
     }
-    for r in rows:
+    for r in enriched_input_rows:
         bio = r.get("bio") or ""
         sample_msgs = [str(m) for m in (r.get("sample_messages") or []) if str(m or "").strip()]
         fallback_text = (
@@ -965,6 +1142,9 @@ def main():
     p.add_argument("--output", required=True)
     p.add_argument("--fetch", action="store_true", help="fetch project sites")
     p.add_argument("--skip-copy", action="store_true", help="defer LLM copy generation to post-qualify curation")
+    p.add_argument("--founder-lookup", action="store_true", help="run DDG web lookup for thin-bio human leads")
+    p.add_argument("--founder-lookup-max", type=int, default=15, help="max DDG founder lookups per run")
+    p.add_argument("--founder-lookup-cache", default="", help="path to founder_lookup_cache.json")
     p.add_argument("--limit", type=int, default=0, help="debug limit")
     args = p.parse_args()
 
@@ -978,6 +1158,9 @@ def main():
         fetch=bool(args.fetch),
         max_workers=MAX_ENRICH_WORKERS,
         skip_copy=bool(args.skip_copy),
+        founder_lookup=bool(args.founder_lookup),
+        founder_lookup_max=int(args.founder_lookup_max or 15),
+        founder_lookup_cache_path=str(args.founder_lookup_cache or ""),
     )
 
     with open(args.output, "w") as f:
