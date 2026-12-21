@@ -697,6 +697,23 @@ def _extract_phone_from_payload(payload: Mapping[str, Any] | None) -> str:
     return ""
 
 
+def _social_hit_matches_dm(handle_or_url: str, title: str, dm_name: str) -> bool:
+    """Reject unrelated X/IG handles or brand pages whose handle/title lack the DM's name."""
+    import unicodedata
+
+    def _tokens(txt: str) -> list[str]:
+        folded = unicodedata.normalize("NFKD", str(txt or "")).encode("ascii", "ignore").decode("ascii").lower()
+        return [t for t in re.split(r"[^a-z0-9]+", folded) if len(t) >= 3]
+
+    dm_tokens = _tokens(dm_name)
+    if not dm_tokens:
+        return False
+    handle = str(handle_or_url or "").rstrip("/").rsplit("/", 1)[-1].lstrip("@")
+    handle_alnum = re.sub(r"[^a-z0-9]+", "", handle.lower())
+    title_tokens = set(_tokens(title))
+    return any(tok in handle_alnum or tok in title_tokens for tok in dm_tokens)
+
+
 def _discover_founder_ig_x(
     dm: Mapping[str, Any],
     company: str,
@@ -729,18 +746,19 @@ def _discover_founder_ig_x(
                 if not isinstance(hit, Mapping):
                     continue
                 link = str(hit.get("link") or "").strip()
+                title = str(hit.get("title") or "").strip()
                 if not link:
                     continue
                 if not found_x and ("x.com/" in link.lower() or "twitter.com/" in link.lower()):
                     cand_x = x_profile_url({"x_url": link})
-                    if cand_x and "/status/" not in link.lower():
+                    if cand_x and "/status/" not in link.lower() and _social_hit_matches_dm(cand_x, title, name):
                         found_x = cand_x
                 if not found_ig and "instagram.com/" in link.lower():
                     low_l = link.lower()
                     if any(seg in low_l for seg in ("/p/", "/reel/", "/reels/", "/explore/", "/stories/")):
                         continue
                     cand_ig = _clean_ig_url(link)
-                    if cand_ig:
+                    if cand_ig and _social_hit_matches_dm(cand_ig, title, name):
                         found_ig = cand_ig
     return found_x, found_ig, round(cost, 6)
 
@@ -1541,7 +1559,12 @@ def find_company_decision_makers(
                     ph = d["contacts"].get("phone_e164") or ""
                     hit = tg_map.get(ph)
                     if isinstance(hit, Mapping):
-                        enriched_hit = evaluate_tg_probe_match(hit, d.get("name") or "")
+                        wa_v = d["contacts"].get("whatsapp_verif") or {}
+                        enriched_hit = evaluate_tg_probe_match(
+                            hit,
+                            d.get("name") or "",
+                            phone_owner_verified=bool(wa_v.get("trestle_name_match") is True),
+                        )
                         d["contacts"]["tg_probe"] = enriched_hit
                         if enriched_hit.get("tg_usable") is True and not d["contacts"].get("tg"):
                             uname = str(enriched_hit.get("tg_username") or "").strip().lstrip("@")

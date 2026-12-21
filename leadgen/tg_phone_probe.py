@@ -186,8 +186,19 @@ def _token_matches(dm_tok: str, tg_tok: str) -> bool:
     return False
 
 
-def evaluate_tg_probe_match(probe_res: Mapping[str, Any], dm_name: str) -> dict[str, Any]:
-    """Gate Telegram phone-probe hits on BOTH live recency (`<=14d`) AND owner name match."""
+def evaluate_tg_probe_match(
+    probe_res: Mapping[str, Any],
+    dm_name: str,
+    *,
+    phone_owner_verified: bool = False,
+) -> dict[str, Any]:
+    """Gate Telegram phone-probe hits on live recency (`<=14d`) AND owner name match.
+
+    When `phone_owner_verified=True` (e.g., TrestleIQ `name_match=True` already verified
+    the phone's real owner) and Telegram hides the real name (empty or legacy `Check <n>`
+    import alias with no public username), treat owner identity as confirmed so active
+    `<=14d` founders are not falsely dropped.
+    """
     enriched = dict(probe_res)
     found = bool(enriched.get("found"))
     if not found:
@@ -206,9 +217,14 @@ def evaluate_tg_probe_match(probe_res: Mapping[str, Any], dm_name: str) -> dict[
     first_tok = dm_tokens[0] if dm_tokens else ""
     last_tok = dm_tokens[-1] if len(dm_tokens) >= 2 and len(dm_tokens[-1]) >= 3 else ""
 
-    tg_name_tokens = _norm_ascii_tokens(
-        f"{enriched.get('tg_first_name') or ''} {enriched.get('tg_last_name') or ''}"
-    )
+    raw_tg_first = str(enriched.get("tg_first_name") or "").strip()
+    raw_tg_last = str(enriched.get("tg_last_name") or "").strip()
+    is_legacy_probe_alias = raw_tg_first == "Check" and raw_tg_last.isdigit()
+    if is_legacy_probe_alias:
+        tg_name_tokens: list[str] = []
+    else:
+        tg_name_tokens = _norm_ascii_tokens(f"{raw_tg_first} {raw_tg_last}")
+
     tg_uname_raw = str(enriched.get("tg_username") or "").strip().lstrip("@").lower()
     tg_uname_alnum = re.sub(r"[^a-z0-9]+", "", tg_uname_raw)
 
@@ -223,6 +239,9 @@ def evaluate_tg_probe_match(probe_res: Mapping[str, Any], dm_name: str) -> dict[
                 len(first_tok) >= 4 and first_tok in tg_uname_alnum
             ):
                 name_match = True
+
+    if phone_owner_verified and not name_match and not tg_name_tokens and not tg_uname_alnum:
+        name_match = True
 
     tg_usable = bool(found and is_active_14d and name_match)
     if tg_usable:
@@ -278,6 +297,19 @@ async def _telethon_import_and_cleanup(
                 tg_first = str(getattr(u, "first_name", "") or "").strip()
                 tg_last = str(getattr(u, "last_name", "") or "").strip()
                 bucket, active_14d = _classify_tg_user_status(getattr(u, "status", None), now_epoch)
+                try:
+                    del_res = await client(DeleteContactsRequest(id=[u]))
+                    del_users = list(getattr(del_res, "users", None) or [])
+                    if del_users:
+                        du = del_users[0]
+                        du_first = str(getattr(du, "first_name", "") or "").strip()
+                        du_last = str(getattr(du, "last_name", "") or "").strip()
+                        if du_first or du_last:
+                            tg_first, tg_last = du_first, du_last
+                except Exception as del_exc:
+                    logger.debug("Cleanup DeleteContactsRequest failed for %s: %s", phone, del_exc)
+                if tg_first == "Check" and tg_last.isdigit():
+                    tg_first, tg_last = "", ""
                 results[phone] = {
                     "found": True,
                     "tg_username": uname,
@@ -290,10 +322,6 @@ async def _telethon_import_and_cleanup(
                     "status": "found_with_username" if uname else "found_no_username",
                     "cache_schema_v": CACHE_SCHEMA_VERSION,
                 }
-                try:
-                    await client(DeleteContactsRequest(id=[u]))
-                except Exception as del_exc:
-                    logger.debug("Cleanup DeleteContactsRequest failed for %s: %s", phone, del_exc)
             else:
                 results[phone] = {
                     "found": False,

@@ -732,3 +732,61 @@ def test_clean_ig_rejects_popular_and_serper_blocks_lookalike_companies() -> Non
     assert mdm._role_matches_company_strict("Co-founder, Sweat Pants Agency", "Creative agency", "Sweat", "sweat.com") is False
     assert mdm._role_matches_company_strict("Founder of Advocare Care Management", "Pediatric care", "AdvoCare", "advocare.com") is False
     assert mdm._role_matches_company_strict("CEO at Sleep Cycle", "Leading sleepcycle.com app", "Sleep Cycle", "sleepcycle.com") is True
+
+
+def test_ig_x_name_match_and_tg_probe_trestle_alias_fallback() -> None:
+    def fake_serper(endpoint: str, **kw: Any):
+        assert endpoint == "serper.web.search"
+        return (
+            200,
+            {
+                "organic": [
+                    {"link": "https://x.com/jacobshamberger", "title": "Jacob Shamberger / X"},
+                    {"link": "https://instagram.com/nutramax_labs", "title": "Nutramax Labs (@nutramax_labs)"},
+                    {"link": "https://x.com/nadavmills", "title": "Nadav Mills (@nadavmills) / X"},
+                    {"link": "https://instagram.com/thelizbradley", "title": "Liz Bradley"},
+                ]
+            },
+            0.001,
+        )
+
+    fx, fig, _ = mdm._discover_founder_ig_x(
+        {"name": "Nadav Mills", "last_name": "Mills"},
+        "DOWN",
+        "downapp.com",
+        treg_fn=fake_serper,
+        remaining_budget=0.01,
+    )
+    assert fx == "https://x.com/nadavmills"
+    assert fig == ""  # rejects nutramax_labs & mismatched Liz Bradley
+
+    fx2, fig2, _ = mdm._discover_founder_ig_x(
+        {"name": "Keith Johnson", "last_name": "Johnson"},
+        "Nutramax Laboratories",
+        "dasuquin.com",
+        treg_fn=fake_serper,
+        remaining_budget=0.01,
+    )
+    assert fx2 == "" and fig2 == ""
+
+    # Legacy Check 0 alias with NO username: accepted ONLY when phone_owner_verified=True AND active<=14d
+    active_alias = {
+        "found": True,
+        "tg_username": "",
+        "tg_first_name": "Check",
+        "tg_last_name": "0",
+        "tg_last_seen_bucket": "offline_2d",
+        "is_active_14d": True,
+    }
+    unverified = tg_phone_probe.evaluate_tg_probe_match(active_alias, "Nadav Mills", phone_owner_verified=False)
+    assert unverified["tg_usable"] is False and unverified["tg_reject_reason"] == "owner_name_mismatch"
+
+    verified = tg_phone_probe.evaluate_tg_probe_match(active_alias, "Nadav Mills", phone_owner_verified=True)
+    assert verified["tg_usable"] is True and verified["tg_name_match"] is True and verified["tg_reject_reason"] == ""
+
+    stale_verified = tg_phone_probe.evaluate_tg_probe_match(
+        {**active_alias, "tg_last_seen_bucket": "offline_94d", "is_active_14d": False},
+        "Anushka Salinas",
+        phone_owner_verified=True,
+    )
+    assert stale_verified["tg_usable"] is False and stale_verified["tg_reject_reason"] == "stale_last_seen"
