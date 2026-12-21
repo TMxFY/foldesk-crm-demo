@@ -146,11 +146,11 @@ def test_dnc_and_warm_statuses_block_outreach_check(tmp_path: Path) -> None:
         assert reason == "lead_do_not_contact"
 
         # 2. Lead statuses & Airtable statuses
-        for st in ("talking", "on_hold", "disqualified", "won"):
+        for st in ("on_hold", "disqualified", "won"):
             ok, r = _check_recipient_global_stop_or_dnc(conn, {"lead_status": st})
             assert ok is True
             assert r == f"lead_status:{st}"
-        for at in ("Signed", "In conversation", "Call scheduled", "On hold"):
+        for at in ("Signed", "Call scheduled", "On hold"):
             ok, r = _check_recipient_global_stop_or_dnc(conn, {"airtable_status": at})
             assert ok is True
             assert r == f"airtable_status:{at.lower()}"

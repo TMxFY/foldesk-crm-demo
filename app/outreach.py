@@ -6806,7 +6806,6 @@ _GLOBAL_STOP_DNC_LEAD_STATUSES = frozenset(
     {
         "lost",
         "won",
-        "talking",
         "on_hold",
         "disqualified",
         "dnc",
@@ -6826,7 +6825,6 @@ _GLOBAL_STOP_DNC_AIRTABLE_STATUSES = frozenset(
         "do not contact",
         "dnc",
         "signed",
-        "in conversation",
         "call scheduled",
         "on hold",
     }
@@ -7018,11 +7016,11 @@ def _check_recipient_global_stop_or_dnc(
                     if ev is not None:
                         return True, f"lead_event:{ev['event_type']}"
         if raw_domain and "company_domain" in lcols:
-            dom_conds = ["lower(COALESCE(status, '')) IN ('won', 'talking', 'call_booked', 'call_scheduled', 'on_hold', 'disqualified')"]
+            dom_conds = ["lower(COALESCE(status, '')) IN ('won', 'call_booked', 'call_scheduled', 'on_hold', 'disqualified')"]
             if "do_not_contact" in lcols:
                 dom_conds.append("COALESCE(do_not_contact, 0) = 1")
             if "airtable_status" in lcols:
-                dom_conds.append("lower(COALESCE(airtable_status, '')) IN ('signed', 'in conversation', 'call scheduled', 'on hold')")
+                dom_conds.append("lower(COALESCE(airtable_status, '')) IN ('signed', 'call scheduled', 'on hold')")
             drow = conn.execute(
                 f"SELECT id, status{at_sel}{dnc_sel} FROM leads WHERE lower(COALESCE(company_domain, '')) = ? AND ({' OR '.join(dom_conds)}) LIMIT 1",
                 (raw_domain,),
@@ -9736,37 +9734,42 @@ async def run_campaign_batch(
                                             if has_prior or p_reason == "check_timeout":
                                                 return has_prior, p_reason
                                         if should_prewarm:
-                                            await prewarm_recipient_stories(client, target_entity)
+                                            try:
+                                                await asyncio.wait_for(
+                                                    prewarm_recipient_stories(client, target_entity),
+                                                    timeout=PREWARM_STORIES_TIMEOUT_SEC,
+                                                )
+                                            except (asyncio.TimeoutError, TimeoutError):
+                                                logger.warning(
+                                                    "prewarm_recipient_stories timed out after %.2fs for %s on %s",
+                                                    PREWARM_STORIES_TIMEOUT_SEC,
+                                                    target_entity,
+                                                    session_path,
+                                                )
+                                            except Exception as pre_exc:
+                                                logger.debug(
+                                                    "prewarm_recipient_stories skipped for %s: %s",
+                                                    target_entity,
+                                                    pre_exc,
+                                                )
                                         return False, ""
 
-                                    guard_timeout = (
-                                        (PREWARM_STORIES_TIMEOUT_SEC if should_prewarm else 0.0)
-                                        + (5.0 if should_check_prior else 0.0)
-                                    )
                                     try:
                                         lock_fn = getattr(active_gw, "_session_lock", None)
                                         if callable(lock_fn):
                                             async with lock_fn(session_path):
-                                                prior_history_has, prior_history_reason = await asyncio.wait_for(
-                                                    _do_prior_check_and_prewarm(),
-                                                    timeout=guard_timeout,
-                                                )
+                                                prior_history_has, prior_history_reason = await _do_prior_check_and_prewarm()
                                         else:
-                                            prior_history_has, prior_history_reason = await asyncio.wait_for(
-                                                _do_prior_check_and_prewarm(),
-                                                timeout=guard_timeout,
-                                            )
+                                            prior_history_has, prior_history_reason = await _do_prior_check_and_prewarm()
                                     except (asyncio.TimeoutError, TimeoutError):
                                         logger.warning(
                                             "prior check/prewarm timed out for %s on %s",
                                             target_entity,
                                             session_path,
                                         )
-                                        if should_check_prior:
-                                            prior_history_reason = "check_timeout"
                                     except Exception as pre_exc:
                                         logger.debug(
-                                            "prewarm_recipient_stories skipped for %s: %s",
+                                            "prior check/prewarm skipped for %s: %s",
                                             target_entity,
                                             pre_exc,
                                         )
