@@ -990,6 +990,36 @@ def _run_tg_chat_hunter(
     return len(combined), str(out_json), str(out_md)
 
 
+def _dm_has_verified_mobile(dm: Mapping[str, Any]) -> bool:
+    contacts = _extract_dm_contacts(dm)
+    wa = contacts.get("whatsapp_verif")
+    if not isinstance(wa, Mapping):
+        return False
+    phone = str(wa.get("phone_e164") or contacts.get("phone_e164") or "").strip()
+    return bool(phone and wa.get("is_mobile") is True and not wa.get("is_support_rejected"))
+
+
+def _load_replay_candidates(path: Path) -> list[dict[str, Any]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        return []
+    combined: list[dict[str, Any]] = []
+    seen_doms: set[str] = set()
+    for section in ("companies", "partial_phone_hits"):
+        rows = raw.get(section) or []
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, Mapping):
+                continue
+            dom = str(item.get("domain") or "").strip().lower()
+            if not dom or dom.endswith(".edu") or dom in seen_doms:
+                continue
+            seen_doms.add(dom)
+            combined.append(dict(item))
+    return combined
+
+
 def run_canary10(
     *,
     target: int = 10,
@@ -999,12 +1029,15 @@ def run_canary10(
     mode: str = "phone-first",
     tg_phone_probe: bool = False,
     skip_tg_hunter: bool = False,
+    from_companies_json: Path | None = None,
+    phone_route_max_cost: float = 0.015,
 ) -> dict[str, Any]:
     norm_mode = "balanced" if str(mode or "").strip().lower() == "balanced" else "phone-first"
     phone_first = norm_mode == "phone-first"
     out_path = _validate_out_dir(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     spend_guard = SpendGuard(max_budget_usd=max(0.0, float(max_budget_usd)))
+    replay_mode = from_companies_json is not None
 
     balance_before = None if dry_run_discovery else probe_treg_balance()
     if balance_before is not None and balance_before < 0.05 and not dry_run_discovery:
@@ -1014,22 +1047,24 @@ def run_canary10(
     vein_a: list[dict[str, Any]] = []
     vein_b: list[dict[str, Any]] = []
     vein_c: list[dict[str, Any]] = []
-    if not dry_run_discovery and not spend_guard.halted:
-        vein_a = discover_vein_a_apps(max_candidates=max(12, target))
-        seen_a = {c["domain"] for c in vein_a}
-        vein_b = discover_vein_b_meta_ads(
-            spend_guard, max_candidates=max(12, target), exclude_domains=seen_a
-        )
-        seen_ab = seen_a | {c["domain"] for c in vein_b}
-        vein_c = discover_vein_c_ats_hirers(
-            spend_guard, max_candidates=max(8, target // 2), exclude_domains=seen_ab
-        )
-        if balance_before is not None:
-            spend_guard.sync_live_balance(
-                balance_before, probe_treg_balance(), safety_cushion_usd=0.15
+    if replay_mode and from_companies_json is not None:
+        candidates = _load_replay_candidates(from_companies_json)
+    else:
+        if not dry_run_discovery and not spend_guard.halted:
+            vein_a = discover_vein_a_apps(max_candidates=max(12, target))
+            seen_a = {c["domain"] for c in vein_a}
+            vein_b = discover_vein_b_meta_ads(
+                spend_guard, max_candidates=max(12, target), exclude_domains=seen_a
             )
-
-    candidates = _interleave_veins([vein_a, vein_b, vein_c])
+            seen_ab = seen_a | {c["domain"] for c in vein_b}
+            vein_c = discover_vein_c_ats_hirers(
+                spend_guard, max_candidates=max(8, target // 2), exclude_domains=seen_ab
+            )
+            if balance_before is not None:
+                spend_guard.sync_live_balance(
+                    balance_before, probe_treg_balance(), safety_cushion_usd=0.15
+                )
+        candidates = _interleave_veins([vein_a, vein_b, vein_c])
 
     funnel: dict[str, int] = {
         "candidates_raw": len(candidates),
@@ -1049,7 +1084,7 @@ def run_canary10(
 
     if candidates and not dry_run_discovery and not spend_guard.halted:
         from leadgen.freshness_gate import check_company_freshness
-        from leadgen.multi_dm_waterfall import find_company_decision_makers
+        from leadgen.multi_dm_waterfall import _discover_founder_ig_x, find_company_decision_makers
         from leadgen.online_activity import check_dm_online_activity
 
         probe_cb = None
@@ -1075,63 +1110,103 @@ def run_canary10(
             processed_candidates += 1
 
             spent_before = spend_guard.spent_usd
-            fresh = check_company_freshness(
-                cand["company_name"],
-                cand["domain"],
-                source=cand["source"],
-                app_id=cand.get("app_id", ""),
-                page_id=cand.get("page_id", ""),
-                treg_fn=spend_guard.call_with_cost,
-                check_meta_ads=not spend_guard.halted,
-                check_social_gap=True,
-                budget_cap_usd=min(0.02, spend_guard.remaining_usd),
-            )
-            fresh_cost = round(max(_safe_float(fresh.get("cost_usd")), spend_guard.spent_usd - spent_before), 6)
-            if not fresh.get("passed"):
-                continue
-            funnel["fresh_passed"] += 1
-
-            slots_left = max(1, target - len(qualified))
-            reserve_end = 0.0 if skip_tg_hunter else 0.05
-            enrich_pool = max(0.0, spend_guard.remaining_usd - reserve_end)
-            max_per_co = 0.06 if phone_first else 0.12
-            per_company_cap = min(max_per_co, enrich_pool / slots_left) if enrich_pool > 0 else 0.0
-            if per_company_cap <= 0.002:
-                spend_guard.halted = True
-                break
-
-            spent_before_dm = spend_guard.spent_usd
-            dms = find_company_decision_makers(
-                cand["company_name"],
-                cand["domain"],
-                min_dms=2,
-                max_dms=3,
-                include_phones=True,
-                verify_emails=not phone_first,
-                phone_first=phone_first,
-                allow_apollo_bulk_enrich=False,
-                discover_socials=True,
-                tg_probe_fn=probe_cb,
-                budget_cap_usd=per_company_cap,
-                treg_fn=spend_guard.call_with_cost,
-            ) or []
-            enriched_dms: list[dict[str, Any]] = []
-            has_verified_mobile = False
-            for dm in dms:
-                dm_copy = dict(dm)
-                activity = check_dm_online_activity(
-                    dm_copy,
+            if replay_mode:
+                fresh = cand.get("freshness") if isinstance(cand.get("freshness"), Mapping) else {"passed": True}
+                fresh_cost = 0.0
+                funnel["fresh_passed"] += 1
+            else:
+                fresh = check_company_freshness(
+                    cand["company_name"],
+                    cand["domain"],
+                    source=cand["source"],
+                    app_id=cand.get("app_id", ""),
+                    page_id=cand.get("page_id", ""),
                     treg_fn=spend_guard.call_with_cost,
-                    allow_paid=not spend_guard.halted and spend_guard.remaining_usd >= 0.002,
+                    check_meta_ads=not spend_guard.halted,
+                    check_social_gap=True,
                     budget_cap_usd=min(0.02, spend_guard.remaining_usd),
                 )
-                dm_copy["activity"] = activity
-                dm_copy["online_score"] = activity.get("online_score")
-                dm_tier = activity.get("online_tier") or activity.get("tier")
-                dm_copy["online_tier"] = dm_tier
-                dm_copy["best_channel"] = activity.get("best_channel")
-                enriched_dms.append(dm_copy)
+                fresh_cost = round(max(_safe_float(fresh.get("cost_usd")), spend_guard.spent_usd - spent_before), 6)
+                if not fresh.get("passed"):
+                    continue
+                funnel["fresh_passed"] += 1
 
+            existing_dms = [dict(dm) for dm in (cand.get("decision_makers") or []) if isinstance(dm, Mapping)]
+            already_has_mobile = replay_mode and any(_dm_has_verified_mobile(dm) for dm in existing_dms)
+            reserve_end = 0.0 if skip_tg_hunter else 0.05
+            enrich_pool = max(0.0, spend_guard.remaining_usd - reserve_end)
+            if already_has_mobile:
+                spent_before_dm = spend_guard.spent_usd
+                enriched_dms: list[dict[str, Any]] = []
+                for dm_copy in existing_dms:
+                    contacts = _extract_dm_contacts(dm_copy)
+                    dm_for_soc = {
+                        "name": dm_copy.get("name", ""),
+                        "first_name": dm_copy.get("first_name", ""),
+                        "last_name": dm_copy.get("last_name", ""),
+                        "x": contacts.get("x", ""),
+                        "ig": contacts.get("ig", ""),
+                    }
+                    if not (dm_for_soc["x"] and dm_for_soc["ig"]) and enrich_pool >= 0.001 and not spend_guard.halted:
+                        fx, fig, _soc_cost = _discover_founder_ig_x(
+                            dm_for_soc,
+                            str(cand.get("company_name") or ""),
+                            str(cand.get("domain") or ""),
+                            treg_fn=spend_guard.call_with_cost,
+                            remaining_budget=min(0.01, spend_guard.remaining_usd),
+                        )
+                        if fx and not contacts.get("x"):
+                            contacts["x"] = fx
+                        if fig and not contacts.get("ig"):
+                            contacts["ig"] = fig
+                        dm_copy["contacts"] = contacts
+                    enriched_dms.append(dm_copy)
+            else:
+                slots_left = (
+                    max(1, len(candidates) - processed_candidates + 1)
+                    if replay_mode
+                    else max(1, target - len(qualified))
+                )
+                max_per_co = 0.08 if replay_mode else (0.06 if phone_first else 0.12)
+                per_company_cap = min(max_per_co, enrich_pool / slots_left) if enrich_pool > 0 else 0.0
+                if per_company_cap <= 0.002:
+                    spend_guard.halted = True
+                    break
+
+                spent_before_dm = spend_guard.spent_usd
+                dms = find_company_decision_makers(
+                    cand["company_name"],
+                    cand["domain"],
+                    min_dms=2,
+                    max_dms=3,
+                    include_phones=True,
+                    verify_emails=not phone_first,
+                    phone_first=phone_first,
+                    allow_apollo_bulk_enrich=False,
+                    discover_socials=True,
+                    tg_probe_fn=probe_cb,
+                    budget_cap_usd=per_company_cap,
+                    treg_fn=spend_guard.call_with_cost,
+                    phone_route_max_cost=phone_route_max_cost,
+                ) or []
+                enriched_dms = []
+                for dm in dms:
+                    dm_copy = dict(dm)
+                    activity = check_dm_online_activity(
+                        dm_copy,
+                        treg_fn=spend_guard.call_with_cost,
+                        allow_paid=not spend_guard.halted and spend_guard.remaining_usd >= 0.002,
+                        budget_cap_usd=min(0.02, spend_guard.remaining_usd),
+                    )
+                    dm_copy["activity"] = activity
+                    dm_copy["online_score"] = activity.get("online_score")
+                    dm_tier = activity.get("online_tier") or activity.get("tier")
+                    dm_copy["online_tier"] = dm_tier
+                    dm_copy["best_channel"] = activity.get("best_channel")
+                    enriched_dms.append(dm_copy)
+
+            has_verified_mobile = False
+            for dm_copy in enriched_dms:
                 funnel["total_dms"] += 1
                 contacts = _extract_dm_contacts(dm_copy)
                 email = str(contacts.get("email") or dm_copy.get("work_email") or dm_copy.get("email") or "").strip()
@@ -1142,8 +1217,10 @@ def run_canary10(
                 elif is_bb:
                     funnel["catchall_bb_verified"] += 1
 
+                act = dm_copy.get("activity") if isinstance(dm_copy.get("activity"), Mapping) else {}
+                dm_tier = dm_copy.get("online_tier") or act.get("online_tier") or act.get("tier")
                 tier = str(dm_tier or "").strip().upper()
-                score = _safe_float(activity.get("online_score"), 0.0)
+                score = _safe_float(act.get("online_score", dm_copy.get("online_score")), 0.0)
                 if tier in _ACTIVE_TIERS or score >= 40:
                     funnel["active_online_dms"] += 1
 
@@ -1167,14 +1244,14 @@ def run_canary10(
                 6,
             )
             record = {
-                "vein": cand["vein"],
-                "company_name": cand["company_name"],
-                "domain": cand["domain"],
-                "vertical": cand["vertical"],
-                "geo": cand["geo"],
-                "source": cand["source"],
-                "seed_signal": cand["seed_signal"],
-                "freshness": fresh,
+                "vein": cand.get("vein", ""),
+                "company_name": cand.get("company_name", ""),
+                "domain": cand.get("domain", ""),
+                "vertical": cand.get("vertical", ""),
+                "geo": cand.get("geo", "US"),
+                "source": cand.get("source", ""),
+                "seed_signal": cand.get("seed_signal", ""),
+                "freshness": dict(fresh) if isinstance(fresh, Mapping) else {},
                 "decision_makers": enriched_dms,
                 "cost_usd": comp_cost,
             }
@@ -1266,6 +1343,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip social TG chat/invite hunter step at end of run",
     )
+    parser.add_argument(
+        "--from-companies-json",
+        type=Path,
+        default=None,
+        help="Replay enrichment over already-fresh companies JSON (skips discovery & freshness)",
+    )
+    parser.add_argument(
+        "--phone-route-max-cost",
+        type=float,
+        default=0.015,
+        help="Max X-Treg-Route-Max-Cost USD for treg.people.phone.find (default: 0.015)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1280,6 +1369,8 @@ def main(argv: list[str] | None = None) -> int:
         mode=str(args.mode),
         tg_phone_probe=bool(args.tg_phone_probe),
         skip_tg_hunter=bool(args.skip_tg_hunter),
+        from_companies_json=args.from_companies_json,
+        phone_route_max_cost=max(0.001, float(args.phone_route_max_cost)),
     )
     print(
         json.dumps(

@@ -367,3 +367,188 @@ def test_live_balance_checkpoint_halts_before_budget_cap_and_writes_csv(
     md_text = (out_dir / "canary10_report.md").read_text(encoding="utf-8")
     assert "Все найденные контакты ЛПР (Mobile / TG / IG / X)" in md_text
     assert "+14155550111" in md_text and "@founder_test" in md_text
+
+
+def test_apollo_first_name_stubs_trigger_serper_xray_and_ig_x_omits_bad_num(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    serper_calls: list[dict[str, Any]] = []
+    phone_calls: list[dict[str, Any]] = []
+
+    def fake_treg(
+        endpoint: str,
+        *,
+        method: str | None = None,
+        data: dict[str, Any] | None = None,
+        query: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ):
+        if endpoint == "apollo.people.search":
+            return (
+                200,
+                {
+                    "people": [
+                        {"id": "a1", "first_name": "Ana", "name": "Ana", "title": "CEO"},
+                        {"id": "a2", "first_name": "Judy", "name": "Judy", "title": "Head of Growth"},
+                        {"id": "a3", "first_name": "Lani", "name": "Lani", "title": "CMO"},
+                    ]
+                },
+                0.0,
+            )
+        if endpoint == "serper.web.search":
+            body = dict(data or {})
+            serper_calls.append(body)
+            q = str(body.get("q") or "")
+            if "site:linkedin.com/in" in q:
+                return (
+                    200,
+                    {
+                        "organic": [
+                            {
+                                "title": "Dave Navaro - CEO at Nav Ent | LinkedIn",
+                                "link": "https://www.linkedin.com/in/dave-navaro-noise",
+                                "snippet": "Leading Nav Ent studio",
+                            },
+                            {
+                                "title": "Clara Ruiz - Founder at Navaro | LinkedIn",
+                                "link": "https://www.linkedin.com/in/clara-ruiz-navaro",
+                                "snippet": "Building trynavaro.com supplements",
+                            },
+                        ]
+                    },
+                    0.001,
+                )
+            # Founder IG/X search MUST omit num < 10
+            assert "num" not in body or int(body["num"]) >= 10
+            return (
+                200,
+                {
+                    "organic": [
+                        {"link": "https://x.com/clararuiz"},
+                        {"link": "https://www.instagram.com/clararuiz_fit/"},
+                    ]
+                },
+                0.001,
+            )
+        if endpoint == "treg.people.phone.find":
+            phone_calls.append(dict(data or {}))
+            assert headers and float(headers["X-Treg-Route-Max-Cost"]) <= 0.03 + 1e-9
+            assert (data or {}).get("linkedin_url") or (
+                (data or {}).get("first_name") and (data or {}).get("last_name")
+            )
+            return 200, {"output": {"phone": "+14155550199"}}, 0.005
+        if endpoint == "hlrlookup.people.phone.validate":
+            return (
+                200,
+                {"results": [{"error": "NONE", "telephone_number_type": "MOBILE", "original_network_details": {"name": "T-Mobile"}}]},
+                0.0,
+            )
+        raise AssertionError(f"Unexpected call: {endpoint} {data}")
+
+    dms = mdm.find_company_decision_makers(
+        "Navaro: Skin & Health",
+        "trynavaro.com",
+        min_dms=2,
+        max_dms=2,
+        phone_first=True,
+        phone_route_max_cost=0.03,
+        budget_cap_usd=0.08,
+        treg_fn=fake_treg,
+    )
+    assert any("site:linkedin.com/in" in c["q"] and '"Navaro"' in c["q"] for c in serper_calls)
+    assert any("site:x.com" in c["q"] and "num" not in c for c in serper_calls)
+    assert len(phone_calls) == 1
+    assert phone_calls[0]["linkedin_url"] == "https://www.linkedin.com/in/clara-ruiz-navaro"
+    names = [d["name"] for d in dms]
+    assert "Clara Ruiz" in names
+    assert "Dave Navaro" not in names
+    clara = [d for d in dms if d["name"] == "Clara Ruiz"][0]
+    assert clara["contacts"]["x"] == "https://x.com/clararuiz"
+    assert clara["contacts"]["ig"] == "https://instagram.com/clararuiz_fit"
+    stub_dm = [d for d in dms if d["name"] != "Clara Ruiz"][0]
+    assert stub_dm["contacts"]["whatsapp_verif"]["wa_check_status"] == "skipped_no_identity"
+
+    # Test --from-companies-json replay skips discovery/freshness, skips .edu, preserves mobile & adds IG/X
+    seed_json = tmp_path / "seed.json"
+    seed_json.write_text(
+        json.dumps(
+            {
+                "companies": [
+                    {
+                        "vein": "A_app_store",
+                        "company_name": "Edu Co",
+                        "domain": "uni.edu",
+                        "freshness": {"passed": True},
+                        "decision_makers": [],
+                    },
+                    {
+                        "vein": "A_app_store",
+                        "company_name": "PURE: Dating",
+                        "domain": "pure.app",
+                        "freshness": {"passed": True, "budget_proof": "meta_ads:30_active"},
+                        "decision_makers": [
+                            {
+                                "name": "Luka Dremelj",
+                                "role": "CEO",
+                                "contacts": {
+                                    "phone_e164": "+491705805952",
+                                    "linkedin": "https://www.linkedin.com/in/lukadremelj",
+                                    "whatsapp_verif": {
+                                        "phone_e164": "+491705805952",
+                                        "is_mobile": True,
+                                        "is_support_rejected": False,
+                                        "carrier_type": "MOBILE",
+                                        "current_carrier_name": "Telekom DE",
+                                        "wa_check_status": "requires_vps_whatsmeow",
+                                    },
+                                },
+                            }
+                        ],
+                    },
+                ],
+                "partial_phone_hits": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "run_canary10_leadgen.py"
+    spec = importlib.util.spec_from_file_location("run_canary10_leadgen_replay", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setattr(mod, "probe_treg_balance", lambda: 19.62)
+    monkeypatch.setattr(
+        mod,
+        "discover_vein_a_apps",
+        lambda **k: (_ for _ in ()).throw(AssertionError("Discovery must be skipped in replay mode")),
+    )
+    monkeypatch.setattr(
+        mod.SpendGuard,
+        "call_with_cost",
+        lambda self, ep, **kw: (
+            200,
+            {"organic": [{"link": "https://x.com/lukadremelj"}]},
+            0.001,
+        )
+        if ep == "serper.web.search"
+        else (_ for _ in ()).throw(AssertionError(f"Unexpected paid call on preserved mobile: {ep}")),
+    )
+    out_dir = tmp_path / "replay_out"
+    res = mod.run_canary10(
+        target=5,
+        max_budget_usd=1.0,
+        out_dir=out_dir,
+        mode="phone-first",
+        skip_tg_hunter=True,
+        from_companies_json=seed_json,
+    )
+    assert res["funnel"]["candidates_raw"] == 1
+    assert res["funnel"]["hlr_mobile_phones"] == 1
+    assert res["funnel"]["ig_x_handles_found"] == 1
+    preserved_dm = res["partial_phone_hits"][0]["decision_makers"][0]
+    assert preserved_dm["contacts"]["phone_e164"] == "+491705805952"
+    assert preserved_dm["contacts"]["x"] == "https://x.com/lukadremelj"

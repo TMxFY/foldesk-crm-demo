@@ -413,14 +413,27 @@ def _parse_serper_xray_result(item: Mapping[str, Any]) -> dict[str, Any] | None:
     return _normalize_person_candidate({"name": name, "role": role, "linkedin_url": li}, source="serper_xray")
 
 
+def _is_reachable_dm(c: Mapping[str, Any]) -> bool:
+    return bool(c.get("linkedin")) or bool(c.get("email")) or (
+        bool(c.get("first_name")) and bool(c.get("last_name"))
+    )
+
+
+def _short_company_anchor(company: str, domain: str) -> str:
+    clean = " ".join(str(company or "").split()).strip()
+    short = clean.split(":", 1)[0].split(" - ", 1)[0].strip()
+    return short or clean or domain
+
+
 def _select_role_diverse_dms(
     pool: list[dict[str, Any]],
     *,
     max_dms: int,
     headcount: int | None,
 ) -> list[dict[str, Any]]:
-    def _quality(c: Mapping[str, Any]) -> tuple[int, int, int, int]:
+    def _quality(c: Mapping[str, Any]) -> tuple[int, int, int, int, int]:
         return (
+            1 if _is_reachable_dm(c) else 0,
             1 if c.get("linkedin") else 0,
             1 if c.get("email") else 0,
             1 if c.get("last_name") else 0,
@@ -429,6 +442,8 @@ def _select_role_diverse_dms(
 
     buyers = sorted([c for c in pool if c.get("role_class") == "economic_buyer"], key=_quality, reverse=True)
     champs = sorted([c for c in pool if c.get("role_class") == "operational_champion"], key=_quality, reverse=True)
+    r_buyers = [c for c in buyers if _is_reachable_dm(c)]
+    r_champs = [c for c in champs if _is_reachable_dm(c)]
 
     selected: list[dict[str, Any]] = []
     used_keys: set[str] = set()
@@ -439,17 +454,25 @@ def _select_role_diverse_dms(
             used_keys.add(dk)
             selected.append(c)
 
-    if buyers:
+    if r_buyers:
+        _pick(r_buyers[0])
+    elif buyers:
         _pick(buyers[0])
-    # Role-diverse pair: DM #2 prefers Operational Champion
-    if champs:
+
+    # Role-diverse pair: prefer reachable champion; don't let a stub displace a reachable buyer.
+    if r_champs:
+        _pick(r_champs[0])
+    elif len(r_buyers) > 1:
+        _pick(r_buyers[1])
+    elif champs:
         _pick(champs[0])
     elif len(buyers) > 1 and (headcount is None or headcount < 15 or not champs):
         _pick(buyers[1])
 
-    # Fill remaining slots (e.g. DM #3, or if DM #1 was missing)
-    remainder = (champs[1:] + buyers[1:]) if buyers else champs
-    for c in remainder:
+    # Fill remaining slots preferring reachable candidates before falling back to stubs.
+    reachable_rest = (r_champs[1:] + r_buyers[1:]) if r_buyers else r_champs
+    stub_rest = [c for c in (champs + buyers) if not _is_reachable_dm(c)]
+    for c in reachable_rest + stub_rest:
         if len(selected) >= max_dms:
             break
         _pick(c)
@@ -599,13 +622,13 @@ def _discover_founder_ig_x(
     name = " ".join(str(dm.get("name") or "").split()).strip()
     if not name or not (dm.get("last_name") or " " in name) or not (company or domain):
         return str(dm.get("x") or ""), str(dm.get("ig") or ""), 0.0
-    anchor = company or domain
+    anchor = _short_company_anchor(company, domain)
     q = f'"{name}" "{anchor}" (site:x.com OR site:twitter.com OR site:instagram.com)'
     st, payload, cost = _invoke_treg(
         treg_fn,
         "serper.web.search",
         method="POST",
-        data={"q": q, "gl": "us", "hl": "en", "num": 6},
+        data={"q": q, "gl": "us", "hl": "en"},
         est_cost_usd=EST_COST_SERPER_SEARCH,
     )
     found_x = str(dm.get("x") or "")
@@ -668,9 +691,11 @@ def verify_lpr_phone_and_wa(
         "wa_usable": False,
         "is_on_whatsapp": None,
     }
-    has_identity = bool(linkedin_url or (domain and first_name and last_name) or (domain and full_name) or email)
+    has_identity = bool(linkedin_url or email or (domain and first_name and last_name))
     # Step 1: ONLY for qualified LPRs (Founder/CMO/Growth) with clean identity fields
     if role_class not in {"economic_buyer", "operational_champion"} or not has_identity:
+        if not has_identity:
+            empty_verif["wa_check_status"] = "skipped_no_identity"
         return "", "", empty_verif, 0.0
     if remaining_budget < EST_COST_BLITZ_PHONE - 1e-9:
         empty_verif["wa_check_status"] = "skipped_budget"
@@ -912,6 +937,7 @@ def find_company_decision_makers(
     site_contacts: Mapping[str, Any] | None = None,
     company_linkedin_url: str = "",
     headcount: int | None = None,
+    phone_route_max_cost: float = TREG_PHONE_ROUTE_MAX_COST,
 ) -> list[dict[str, Any]]:
     """Discover and verify a role-diverse set of 2-3 decision-makers for a company.
 
@@ -973,9 +999,10 @@ def find_company_decision_makers(
 
     # Step 2a: BlitzAPI waterfall-icp ($0.001/result)
     def _has_diverse_pair() -> bool:
-        b = any(c.get("role_class") == "economic_buyer" for c in pool)
-        ch = any(c.get("role_class") == "operational_champion" for c in pool)
-        return len(pool) >= target_min and (b and ch if target_min >= 2 else True)
+        reachable = [c for c in pool if _is_reachable_dm(c)]
+        b = any(c.get("role_class") == "economic_buyer" for c in reachable)
+        ch = any(c.get("role_class") == "operational_champion" for c in reachable)
+        return len(reachable) >= target_min and (b and ch if target_min >= 2 else True)
 
     if comp_li and not _has_diverse_pair() and (cap - spent) >= EST_COST_BLITZ_SEARCH - 1e-9:
         st_bz, bz_payload, bz_cost = _invoke_treg(
@@ -1007,7 +1034,7 @@ def find_company_decision_makers(
                         _add_candidate(pool, idx_map, _normalize_person_candidate(row, source="blitzapi"))
 
     # Step 2b: BlitzAPI employee-finder ($0.001/result)
-    if comp_li and len(pool) < target_min and (cap - spent) >= EST_COST_BLITZ_SEARCH - 1e-9:
+    if comp_li and sum(1 for c in pool if _is_reachable_dm(c)) < target_min and (cap - spent) >= EST_COST_BLITZ_SEARCH - 1e-9:
         st_ef, ef_payload, ef_cost = _invoke_treg(
             treg_fn,
             "blitzapi.people.employee-finder",
@@ -1023,12 +1050,13 @@ def find_company_decision_makers(
                     if isinstance(row, Mapping):
                         _add_candidate(pool, idx_map, _normalize_person_candidate(row, source="blitzapi"))
 
-    # Step 3: Serper LinkedIn X-Ray fallback if < min_dms found
-    if len(pool) < target_min and (clean_company or clean_dom) and (cap - spent) >= EST_COST_SERPER_SEARCH - 1e-9:
+    # Step 3: Serper LinkedIn X-Ray fallback if < min_dms reachable DMs found
+    if sum(1 for c in pool if _is_reachable_dm(c)) < target_min and (clean_company or clean_dom) and (cap - spent) >= EST_COST_SERPER_SEARCH - 1e-9:
+        anchor_company = _short_company_anchor(clean_company, clean_dom)
         anchor = (
-            f'("{clean_company}" OR "{clean_dom}")'
-            if (clean_company and clean_dom)
-            else f'"{clean_company or clean_dom}"'
+            f'("{anchor_company}" OR "{clean_dom}")'
+            if (anchor_company and clean_dom)
+            else f'"{anchor_company or clean_dom}"'
         )
         xray_q = (
             f'site:linkedin.com/in {anchor} '
@@ -1045,18 +1073,21 @@ def find_company_decision_makers(
         if st_sr is not None and st_sr < 400 and isinstance(sr_payload, Mapping):
             organic = sr_payload.get("organic") or []
             if isinstance(organic, list):
+                co_tok = re.sub(r"[^a-z0-9]+", " ", anchor_company.lower()).strip()
+                dom_stem = clean_dom.split(".", 1)[0].lower() if clean_dom else ""
                 for hit in organic:
                     if not isinstance(hit, Mapping):
                         continue
-                    blob_low = f"{hit.get('title') or ''} {hit.get('snippet') or ''}".lower()
-                    co_tok = re.sub(r"[^a-z0-9]+", " ", clean_company.lower()).strip()
-                    dom_stem = clean_dom.split(".", 1)[0].lower() if clean_dom else ""
+                    cand = _parse_serper_xray_result(hit)
+                    if not cand:
+                        continue
+                    role_snip_low = f"{cand.get('role') or ''} {hit.get('snippet') or ''}".lower()
                     if (co_tok or dom_stem) and not (
-                        (dom_stem and len(dom_stem) >= 3 and dom_stem in blob_low)
-                        or (co_tok and len(co_tok) >= 3 and co_tok in blob_low)
+                        (dom_stem and len(dom_stem) >= 3 and dom_stem in role_snip_low)
+                        or (co_tok and len(co_tok) >= 3 and co_tok in role_snip_low)
                     ):
                         continue
-                    _add_candidate(pool, idx_map, _parse_serper_xray_result(hit))
+                    _add_candidate(pool, idx_map, cand)
 
     selected = _select_role_diverse_dms(pool, max_dms=target_max, headcount=est_headcount)
     if not selected:
@@ -1234,6 +1265,7 @@ def find_company_decision_makers(
                 last_name=str(dm.get("last_name") or ""),
                 domain=clean_dom,
                 email=email,
+                route_max_cost=phone_route_max_cost,
             )
             spent += ph_cost
             per_dm_costs[idx] += ph_cost
