@@ -1125,6 +1125,14 @@ def init_db(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_companies_freshness
             ON companies(freshness_passed, active_dm_count);
+
+        CREATE TABLE IF NOT EXISTS whatsapp_number_cache (
+            phone_e164 TEXT PRIMARY KEY,
+            exists_on_wa INTEGER NOT NULL,
+            wa_jid TEXT,
+            checked_at TEXT NOT NULL,
+            source_session TEXT
+        );
         """
     )
     _migrate(conn)
@@ -1427,6 +1435,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_companies_freshness ON companies(freshness_passed, active_dm_count)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS whatsapp_number_cache (
+            phone_e164 TEXT PRIMARY KEY,
+            exists_on_wa INTEGER NOT NULL,
+            wa_jid TEXT,
+            checked_at TEXT NOT NULL,
+            source_session TEXT
+        )
+        """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_dialogs_peer ON dialogs(peer_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_dialogs_lead ON dialogs(lead_id)")
@@ -3522,6 +3541,75 @@ def upsert_company(
         if commit:
             conn.commit()
     return domain
+
+
+def _normalize_wa_cache_e164(phone_e164: str | None) -> str:
+    import re as _re
+
+    digits = _re.sub(r"\D", "", str(phone_e164 or ""))
+    return f"+{digits}" if digits else ""
+
+
+def get_wa_number_cache(conn: sqlite3.Connection, phone_e164: str | None) -> dict[str, Any] | None:
+    """Return cached 1x WhatsApp check-exists result for normalized E.164 number, or None."""
+    norm = _normalize_wa_cache_e164(phone_e164)
+    if not norm:
+        return None
+    with locked_conn(conn):
+        row = conn.execute(
+            """
+            SELECT phone_e164, exists_on_wa, wa_jid, checked_at, source_session
+            FROM whatsapp_number_cache
+            WHERE phone_e164 = ?
+            """,
+            (norm,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "phone_e164": str(row[0]),
+        "exists_on_wa": bool(row[1]),
+        "wa_jid": str(row[2]) if row[2] is not None else None,
+        "checked_at": str(row[3] or ""),
+        "source_session": str(row[4]) if row[4] is not None else None,
+    }
+
+
+def upsert_wa_number_cache(
+    conn: sqlite3.Connection,
+    phone_e164: str,
+    exists_on_wa: bool,
+    *,
+    wa_jid: str | None = None,
+    source_session: str | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Persist a 1x WhatsApp check-exists result forever in whatsapp_number_cache."""
+    norm = _normalize_wa_cache_e164(phone_e164)
+    if not norm:
+        raise ValueError("phone_e164 must contain digits")
+    checked_at = utc_now()
+    clean_jid = str(wa_jid or "").strip() or None
+    clean_sess = str(source_session or "").strip() or None
+    with locked_conn(conn):
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO whatsapp_number_cache (
+                phone_e164, exists_on_wa, wa_jid, checked_at, source_session
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (norm, 1 if exists_on_wa else 0, clean_jid, checked_at, clean_sess),
+        )
+        if commit:
+            conn.commit()
+    return {
+        "phone_e164": norm,
+        "exists_on_wa": bool(exists_on_wa),
+        "wa_jid": clean_jid,
+        "checked_at": checked_at,
+        "source_session": clean_sess,
+    }
+
 
 
 

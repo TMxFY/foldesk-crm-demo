@@ -1322,11 +1322,22 @@ async def start_login(
     qr_code = None
 
     req_sess_str: str | None = None
+    sent_res = None
     try:
         if gateway is not None and hasattr(gateway, "set_proxy"):
             gateway.set_proxy(session_path, effective_proxy)
         if norm_provider == "whatsapp":
-            raise GatewayError("WhatsApp отключён (поддерживается только Telegram)")
+            if gateway is None:
+                raise GatewayError("WhatsApp-шлюз WAHA не настроен (задайте WAHA_BASE_URL)")
+            sent_res = await gateway.request_code(
+                phone,
+                session_path,
+                auth_mode=norm_mode,
+                proxy_url=effective_proxy,
+            )
+            if isinstance(sent_res, dict):
+                qr_code = sent_res.get("qr_code")
+                pairing_code = sent_res.get("pairing_code")
         else:
             sent_res = await gateway.request_code(phone, session_path)
         if isinstance(sent_res, dict):
@@ -1399,7 +1410,15 @@ async def start_login(
     if req_sess_str and gateway is not None and hasattr(gateway, "set_session_string"):
         gateway.set_session_string(session_path, req_sess_str)
     if norm_provider == "whatsapp" and str(phone_code_hash).startswith("wa:connected:"):
-        wa_info = _inspect_whatsmeow_db(session_path) or {}
+        wa_fallback = _inspect_whatsmeow_db(session_path) or {}
+        wa_info = {
+            **wa_fallback,
+            **(
+                {k: v for k, v in sent_res.items() if v is not None}
+                if isinstance(sent_res, dict)
+                else {}
+            ),
+        }
         conn.execute(
             """
             UPDATE accounts
@@ -1983,7 +2002,7 @@ async def confirm_login(conn, account_id: int, code: str, gateway) -> dict:
     provider = str(account.get("provider") or "telegram").strip().lower()
     active_gateway = gateway
     if provider == "whatsapp" and active_gateway is None:
-        raise GatewayError("WhatsApp отключён (поддерживается только Telegram)")
+        raise GatewayError("WhatsApp-шлюз WAHA не настроен (задайте WAHA_BASE_URL)")
     try:
         result = await active_gateway.confirm_code(
             account["phone"],

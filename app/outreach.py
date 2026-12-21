@@ -8913,8 +8913,23 @@ async def run_campaign_batch(
                     chosen_state["disabled"] = True
                     continue
                 if acc_provider == "whatsapp" and not is_demo_session and step_idx == 0:
-                    chosen_state["disabled"] = True
-                    continue
+                    from app.whatsapp_gateway import evaluate_wa_cold_send_guard
+
+                    wa_rec_phone = str(rec.get("phone") or "")
+                    wa_allowed, wa_reason = evaluate_wa_cold_send_guard(
+                        conn,
+                        account_raw,
+                        wa_rec_phone,
+                        effective_rendered_text,
+                        now_dt=eff_now_dt,
+                    )
+                    if not wa_allowed:
+                        if wa_reason.startswith(
+                            ("warmup_day_", "warmup_daily_cap_reached", "reply_ratio_breaker")
+                        ):
+                            chosen_state["wa_cold_blocked"] = True
+                            continue
+                        break
                 if (
                     acc_provider == "whatsapp"
                     and not is_demo_session
@@ -9516,8 +9531,28 @@ async def run_campaign_batch(
                         )
                         peer_target = phone_digits or rec.get("telegram_user_id") or dialog["peer_id"]
                         if use_gateway:
+                            send_kwargs: dict[str, Any] = {}
+                            try:
+                                import inspect as _inspect
+
+                                sig_params = _inspect.signature(active_gw.send_message).parameters
+                                accepts_var_kw = any(
+                                    p.kind == _inspect.Parameter.VAR_KEYWORD
+                                    for p in sig_params.values()
+                                )
+                                if accepts_var_kw or "is_cold_step1" in sig_params:
+                                    send_kwargs["is_cold_step1"] = step_idx == 0
+                                if accepts_var_kw or "account_row" in sig_params:
+                                    send_kwargs["account_row"] = account_raw
+                                if accepts_var_kw or "conn" in sig_params:
+                                    send_kwargs["conn"] = conn
+                            except (TypeError, ValueError):
+                                send_kwargs = {}
                             sent = await active_gw.send_message(
-                                session_path, peer_target, effective_rendered_text
+                                session_path,
+                                peer_target,
+                                effective_rendered_text,
+                                **send_kwargs,
                             )
                             tg_mid = int(sent["telegram_message_id"])
                             sent_at = str(sent.get("sent_at") or now)

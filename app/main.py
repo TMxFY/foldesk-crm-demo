@@ -2026,6 +2026,15 @@ def _seed_gateway_session_strings(conn, gateway) -> None:
 def _resolve_app_gateway(app, provider: str = "telegram"):
     norm = str(provider or "telegram").strip().lower()
     if norm == "whatsapp":
+        wa_gw = getattr(app.state, "wa_gateway", None)
+        if wa_gw is not None:
+            return wa_gw
+        if os.getenv("WAHA_BASE_URL", "").strip():
+            from app.whatsapp_gateway import WahaWhatsAppGateway
+
+            wa_gw = WahaWhatsAppGateway()
+            app.state.wa_gateway = wa_gw
+            return wa_gw
         return None
     if not getattr(app.state, "tg_lease_ready", True):
         return None
@@ -2074,7 +2083,7 @@ def _gateway(request: Request):
 def _gateway_for_provider(request: Request, provider: str = "telegram"):
     norm = str(provider or "telegram").strip().lower()
     if norm == "whatsapp":
-        return None
+        return _resolve_app_gateway(request.app, "whatsapp")
     return _gateway(request)
 
 
@@ -4048,6 +4057,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
     _PUBLIC_EXACT_PATHS.add("/sw-inbox.js")
     _PUBLIC_EXACT_PATHS.add("/api/webhooks/calcom")
+    _PUBLIC_EXACT_PATHS.add("/api/webhooks/waha")
     register_security_middleware(app)
 
     def _resolve_db_file_path(conn_obj) -> str | None:
@@ -7850,6 +7860,117 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 "app.funnel_analytics", "record_calcom_booking"
             )
         return _call(record_fn, request.app.state.conn, payload)
+
+    @app.post("/api/webhooks/waha")
+    async def webhook_waha(request: Request):
+        expected_secret = os.getenv("WAHA_WEBHOOK_SECRET", "").strip()
+        provided_secret = str(
+            request.headers.get("x-waha-webhook-secret") or ""
+        ).strip()
+        if not expected_secret or not provided_secret or not hmac.compare_digest(
+            expected_secret, provided_secret
+        ):
+            raise HTTPException(status_code=401, detail="Неверный секрет вебхука WAHA")
+        raw_body = await request.body()
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        from app.whatsapp_gateway import parse_waha_webhook_event, session_name_for
+
+        parsed = parse_waha_webhook_event(payload)
+        if parsed is None:
+            return {"ok": True, "ignored": True}
+        target_session = str(parsed.get("session") or "default").strip() or "default"
+        with locked_conn(request.app.state.conn):
+            wa_rows = request.app.state.conn.execute(
+                """
+                SELECT id, session_path FROM accounts
+                WHERE COALESCE(provider, 'telegram') = 'whatsapp'
+                  AND status = 'connected'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        matched_account_id: int | None = None
+        for r in wa_rows:
+            if session_name_for(r["session_path"]) == target_session:
+                matched_account_id = int(r["id"])
+                break
+        if matched_account_id is None and target_session == "default" and len(wa_rows) == 1:
+            matched_account_id = int(wa_rows[0]["id"])
+        if matched_account_id is None:
+            return {"ok": True, "ignored": True, "reason": "account_not_found"}
+        dialog = await _run_db_sync(
+            request.app.state.conn,
+            apply_incoming,
+            request.app.state.conn,
+            matched_account_id,
+            parsed,
+        )
+        if isinstance(dialog, dict):
+            request.app.state.inbox_hub.publish(matched_account_id, dialog)
+        return {
+            "ok": True,
+            "account_id": matched_account_id,
+            "dialog_id": dialog.get("id") if isinstance(dialog, dict) else None,
+        }
+
+    @app.post("/api/whatsapp/check-exists")
+    async def whatsapp_check_exists(request: Request):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        raw_phones = body.get("phones")
+        if not isinstance(raw_phones, list):
+            raise HTTPException(status_code=400, detail="Передайте список phones")
+        phones = [str(p or "").strip() for p in raw_phones if str(p or "").strip()]
+        if not phones:
+            return {"results": []}
+        wa_gw = _resolve_app_gateway(request.app, "whatsapp")
+        if wa_gw is None:
+            raise HTTPException(
+                status_code=503,
+                detail="WhatsApp-шлюз WAHA не настроен (задайте WAHA_BASE_URL)",
+            )
+        req_account_id = body.get("account_id")
+        session_path = "data/sessions/wa_default.session"
+        with locked_conn(request.app.state.conn):
+            if req_account_id is not None:
+                row = request.app.state.conn.execute(
+                    """
+                    SELECT session_path FROM accounts
+                    WHERE id = ? AND COALESCE(provider, 'telegram') = 'whatsapp'
+                    """,
+                    (int(req_account_id),),
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="WhatsApp аккаунт не найден")
+                session_path = str(row["session_path"] or session_path)
+            else:
+                row = request.app.state.conn.execute(
+                    """
+                    SELECT session_path FROM accounts
+                    WHERE COALESCE(provider, 'telegram') = 'whatsapp'
+                      AND status = 'connected'
+                    ORDER BY id ASC LIMIT 1
+                    """
+                ).fetchone()
+                if row is not None and row["session_path"]:
+                    session_path = str(row["session_path"])
+        try:
+            results = await wa_gw.check_numbers(
+                session_path,
+                phones,
+                conn=request.app.state.conn,
+            )
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"results": results}
 
     def _require_admin_or_mcp_auth(request: Request) -> None:
         from app.crm_auth import resolve_request_crm_user
