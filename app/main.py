@@ -2034,6 +2034,28 @@ def _resolve_app_gateway(app, provider: str = "telegram"):
             from app.whatsapp_gateway import WahaWhatsAppGateway
 
             wa_gw = WahaWhatsAppGateway()
+            conn = getattr(app.state, "conn", None)
+            if conn is not None:
+                try:
+                    with locked_conn(conn):
+                        wa_proxy_rows = conn.execute(
+                            """
+                            SELECT session_path, proxy_url FROM accounts
+                            WHERE COALESCE(provider, 'telegram') = 'whatsapp'
+                              AND proxy_url IS NOT NULL
+                              AND TRIM(proxy_url) != ''
+                            """
+                        ).fetchall()
+                    for r in wa_proxy_rows:
+                        sp = str(r["session_path"] or "").strip()
+                        pu = str(r["proxy_url"] or "").strip()
+                        if sp and pu:
+                            try:
+                                wa_gw.set_proxy(sp, pu)
+                            except (GatewayError, ValueError):
+                                pass
+                except Exception:
+                    pass
             app.state.wa_gateway = wa_gw
             return wa_gw
         return None
@@ -4662,11 +4684,21 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         pre_path = row["session_path"] if row else None
         provider = str((row["provider"] if row else "") or "telegram").strip().lower()
         target_gw = (
-            getattr(request.app.state, "wa_gateway", None)
+            _resolve_app_gateway(request.app, "whatsapp")
             if provider == "whatsapp"
             else request.app.state.gateway
         )
         await _cleanup_deleted_account_runtime(request.app, account_id, pre_path)
+        if (
+            provider == "whatsapp"
+            and target_gw is not None
+            and pre_path
+            and hasattr(target_gw, "delete_session")
+        ):
+            try:
+                await target_gw.delete_session(pre_path)
+            except Exception:
+                pass
         res = _call(
             delete_account,
             request.app.state.conn,

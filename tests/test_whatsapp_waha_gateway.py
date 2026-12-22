@@ -476,3 +476,155 @@ def test_outreach_step1_wa_guard_allows_warmed_uk_and_blocks_us_or_day1(
         assert sent_calls[0]["is_cold_step1"] is True
     finally:
         conn.close()
+
+
+def test_send_message_seeds_proxy_from_account_row_and_blocks_missing():
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        if request.url.path in ("/api/startTyping", "/api/stopTyping"):
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/api/sendText":
+            return httpx.Response(200, json={"id": "true_447700900555@c.us_ABC1"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    async def _noop_sleep(_s: float) -> None:
+        return None
+
+    async def _run() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            gw = WahaWhatsAppGateway(
+                base_url="http://127.0.0.1:3088",
+                require_proxy=True,
+                client=client,
+                sleep_fn=_noop_sleep,
+            )
+            # Without proxy in memory or account_row -> blocked
+            with pytest.raises(GatewayError, match="прокси"):
+                await gw.send_message(
+                    "data/sessions/wa_noproxy.session",
+                    "+447700900555",
+                    "Hi",
+                    account_row={"id": 1, "proxy_url": ""},
+                )
+            assert calls == []
+
+            # Empty in-memory _proxies (simulates restart), proxy seeded from account_row
+            res = await gw.send_message(
+                "data/sessions/wa_restart.session",
+                "+447700900555",
+                "Hi there",
+                account_row={"id": 2, "proxy_url": "socks5://u:p@1.2.3.4:1080"},
+            )
+            assert res["telegram_message_id"] > 0
+            assert "POST /api/sendText" in calls
+
+    asyncio.run(_run())
+
+
+def test_fetch_messages_and_delete_session_and_main_proxy_seeding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.main import _resolve_app_gateway
+
+    requests_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/api/wa_hist1/chats/447700900777@c.us/messages":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "false_447700900777@c.us_M2",
+                        "fromMe": False,
+                        "body": "Yes send examples",
+                        "timestamp": 1766314860,
+                    },
+                    {
+                        "id": "true_447700900777@c.us_M1",
+                        "fromMe": True,
+                        "body": "Hey Alex quick idea",
+                        "timestamp": 1766314800,
+                    },
+                    {
+                        "id": "false_447700900777@c.us_EMPTY",
+                        "fromMe": False,
+                        "body": "   ",
+                        "timestamp": 1766314830,
+                    },
+                ],
+            )
+        if request.url.path == "/api/sessions/wa_hist1" and request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True})
+        return httpx.Response(404, json={"error": "not found"})
+
+    async def _run() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            gw = WahaWhatsAppGateway(
+                base_url="http://127.0.0.1:3088",
+                client=client,
+            )
+            msgs = await gw.fetch_messages("data/sessions/wa_hist1.session", 447700900777, limit=25)
+            assert len(msgs) == 2
+            assert msgs[0]["direction"] == "out"
+            assert msgs[0]["text"] == "Hey Alex quick idea"
+            assert msgs[1]["direction"] == "in"
+            assert msgs[1]["text"] == "Yes send examples"
+            assert all(isinstance(m["telegram_message_id"], int) for m in msgs)
+
+            gw.set_proxy("data/sessions/wa_hist1.session", "socks5://u:p@1.2.3.4:1080")
+            await gw.delete_session("data/sessions/wa_hist1.session")
+            assert "DELETE /api/sessions/wa_hist1" in requests_seen
+            assert "wa_hist1" not in gw._proxies
+
+    asyncio.run(_run())
+
+    # Verify _resolve_app_gateway seeds WhatsApp account proxies from DB on lazy init
+    monkeypatch.setenv("WAHA_BASE_URL", "http://127.0.0.1:3088")
+    conn = connect(tmp_path / "wa_seed.db")
+    init_db(conn)
+    _seed_wa_account(conn, phone="+447700900301", session_path="data/sessions/wa_seed_ok.session")
+    conn.execute(
+        "UPDATE accounts SET proxy_url = ? WHERE session_path = ?",
+        ("socks5://user:pass@10.20.30.40:1080", "data/sessions/wa_seed_ok.session"),
+    )
+    _seed_wa_account(conn, phone="+447700900302", session_path="data/sessions/wa_seed_auto.session")
+    conn.execute(
+        "UPDATE accounts SET proxy_url = 'auto' WHERE session_path = ?",
+        ("data/sessions/wa_seed_auto.session",),
+    )
+    conn.commit()
+    app = create_app(conn=conn)
+    seeded_gw = _resolve_app_gateway(app, "whatsapp")
+    assert seeded_gw is not None
+    assert seeded_gw._proxies.get("wa_seed_ok") == "socks5://user:pass@10.20.30.40:1080"
+    assert "wa_seed_auto" not in seeded_gw._proxies
+    conn.close()
+
+
+def test_whatsapp_qr_tab_wired_in_html_and_js():
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "app" / "templates" / "index.html").read_text(encoding="utf-8")
+    js = (root / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    for token in (
+        'id="auth-tab-btn-whatsapp"',
+        'id="auth-pane-whatsapp"',
+        'id="wa-login-form"',
+        'id="wa-phone-input"',
+        'id="wa-proxy-input"',
+        'id="wa-qr-img"',
+        'id="wa-confirm-btn"',
+    ):
+        assert token in html, f"missing {token} in index.html"
+    for token in (
+        'querySelector("#auth-tab-btn-whatsapp")',
+        'querySelector("#wa-login-form")',
+        'querySelector("#wa-confirm-btn")',
+        'startsWith("data:image/png;base64,")',
+        'provider: "whatsapp"',
+    ):
+        assert token in js, f"missing {token} in app.js"

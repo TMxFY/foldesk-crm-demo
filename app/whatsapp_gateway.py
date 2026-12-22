@@ -788,6 +788,13 @@ class WahaWhatsAppGateway:
         msg_text = str(text or "").strip()
         if not msg_text:
             raise GatewayError("Пустое сообщение WhatsApp")
+        if not self._proxies.get(name) and isinstance(account_row, dict):
+            row_proxy = str(account_row.get("proxy_url") or "").strip()
+            if row_proxy:
+                try:
+                    self.set_proxy(session_path, row_proxy)
+                except (GatewayError, ValueError):
+                    pass
         if self.require_proxy and not self._proxies.get(name):
             raise GatewayError(
                 "Отправка WhatsApp заблокирована: не задан выделенный прокси на сессию"
@@ -884,6 +891,73 @@ class WahaWhatsAppGateway:
                 }
             )
         return out
+
+    async def fetch_messages(
+        self,
+        session_path: str,
+        peer_target: str | int,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Fetch incoming and outgoing WhatsApp messages for a peer chat from WAHA."""
+        name = session_name_for(session_path)
+        digits = _normalize_wa_e164_digits(peer_target)
+        if not digits:
+            return []
+        eff_limit = max(1, min(int(limit or 50), 100))
+        resp = await self._request(
+            "GET",
+            f"/api/{name}/chats/{digits}@c.us/messages",
+            params={"limit": eff_limit},
+        )
+        items = resp.json() if resp.content else []
+        if not isinstance(items, list):
+            return []
+        messages: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            body = str(item.get("body") or item.get("text") or "").strip()
+            if not body:
+                continue
+            raw_ts = item.get("timestamp")
+            ts_sec: float | None = None
+            if raw_ts is not None:
+                try:
+                    ts_val = float(raw_ts)
+                    if ts_val > 10_000_000_000:
+                        ts_val /= 1000.0
+                    ts_sec = ts_val
+                except (TypeError, ValueError):
+                    ts_sec = None
+            sent_at = (
+                datetime.fromtimestamp(ts_sec, tz=timezone.utc).isoformat()
+                if ts_sec is not None
+                else utc_now()
+            )
+            raw_id = str(item.get("id") or f"{digits}:{sent_at}:{body[:24]}")
+            direction = "out" if item.get("fromMe") is True else "in"
+            messages.append(
+                {
+                    "telegram_message_id": _wa_monotonic_mid(raw_id, ts_sec),
+                    "direction": direction,
+                    "text": body,
+                    "sent_at": sent_at,
+                }
+            )
+        messages.sort(
+            key=lambda m: (str(m.get("sent_at") or ""), int(m["telegram_message_id"]))
+        )
+        return messages
+
+    async def delete_session(self, session_path: str) -> None:
+        """Delete a WAHA session remotely (ignoring 404/network errors) and clear local state."""
+        name = session_name_for(session_path)
+        try:
+            await self._request("DELETE", f"/api/sessions/{name}")
+        except GatewayError:
+            pass
+        finally:
+            self.clear_session(session_path)
 
     async def watch_private(
         self,
