@@ -54,7 +54,38 @@ STAGE_COLORS = {
 
 HEALTH_KEYS = ("active", "offline", "unauthorized", "banned", "frozen")
 
-VALID_PERIODS = ("7d", "30d", "90d", "all")
+VALID_PERIODS = ("1d", "7d", "30d", "90d", "all")
+OUTREACH_REPORT_PERIODS = ("1d", "7d")
+
+_OUTREACH_PERIOD_ALIASES: dict[str, str] = {
+    "1d": "1d",
+    "day": "1d",
+    "today": "1d",
+    "daily": "1d",
+    "24h": "1d",
+    "день": "1d",
+    "7d": "7d",
+    "week": "7d",
+    "weekly": "7d",
+    "неделя": "7d",
+}
+
+
+def normalize_outreach_report_period(period: str | None = "7d") -> str:
+    """Strictly allow only day ('1d') or week ('7d') for regular outreach reports."""
+    if period is None:
+        return "7d"
+    raw = str(period).strip().lower()
+    if not raw:
+        raise ValueError(
+            "Регулярный отчёт рассылки поддерживает только периоды '1d' (день) или '7d' (неделя); all-time отключён"
+        )
+    normalized = _OUTREACH_PERIOD_ALIASES.get(raw)
+    if normalized in OUTREACH_REPORT_PERIODS:
+        return normalized
+    raise ValueError(
+        "Регулярный отчёт рассылки поддерживает только периоды '1d' (день) или '7d' (неделя); all-time отключён"
+    )
 
 HEATMAP_DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 HEATMAP_SLOTS = ["00–04", "04–08", "08–12", "12–16", "16–20", "20–24"]
@@ -446,6 +477,53 @@ _REFUSAL_INTENT_WORDS_RE = re.compile(r"\b(?:stop|pass)\b", re.IGNORECASE)
 
 def _norm_username(value: str | None) -> str:
     return clean_tg_username_lookup(value)
+
+
+_POSITIVE_AI_INTENTS_PERIOD = frozenset({"hot_positive", "demo_request"})
+_NEGATIVE_AI_INTENTS_PERIOD = frozenset({"not_interested", "noise"})
+_QUESTION_AI_INTENTS_PERIOD = frozenset({"pricing_question", "objection", "later_ooo"})
+
+
+def _classify_outreach_reply_bucket(
+    reply_text: str | None,
+    *,
+    ai_intent: str | None = None,
+    extra_intent: str | None = None,
+) -> str:
+    """Classify an outreach reply into strictly one of: 'positive', 'negative', 'question'.
+
+    Fresh reply text signals take priority over potentially stale cached intents.
+    """
+    txt = str(reply_text or "").strip()
+    if txt:
+        from app.funnel_analytics import (
+            _has_positive_reply_signal,
+            _is_demo_request_reply,
+            _is_negative_reply,
+        )
+
+        if _is_negative_reply(txt) or _infer_reply_intent(txt) == "refusal_not_interested":
+            return "negative"
+        if _has_positive_reply_signal(txt) or _is_demo_request_reply(txt):
+            return "positive"
+
+    ai_key = str(ai_intent or "").strip().lower()
+    if ai_key in _POSITIVE_AI_INTENTS_PERIOD:
+        return "positive"
+    if ai_key in _NEGATIVE_AI_INTENTS_PERIOD:
+        return "negative"
+    if ai_key in _QUESTION_AI_INTENTS_PERIOD:
+        return "question"
+
+    ext_key = str(extra_intent or "").strip().lower()
+    if ext_key == "positive_interested":
+        return "positive"
+    if ext_key == "refusal_not_interested":
+        return "negative"
+    if ext_key in ("neutral_or_question", "defer_contact_later", "media_or_auto"):
+        return "question"
+
+    return "question"
 
 
 def _infer_reply_intent(reply_text: str | None) -> str:
@@ -896,8 +974,8 @@ def _load_ssot_crm_context(conn: sqlite3.Connection) -> dict:
                     "account_id": aid,
                     "peer_id": peer_id,
                     "sender_account": acc_meta["handle"] if acc_meta else f"#{aid}",
-                    "account_health": acc_meta["health"] if acc_meta else "unknown",
-                    "account_is_dropped": bool(acc_meta["is_dropped"]) if acc_meta else False,
+                    "account_health": acc_meta["health"] if acc_meta else "offline",
+                    "account_is_dropped": bool(acc_meta["is_dropped"]) if acc_meta else True,
                     "username": uname or (matched_lead.get("username") if matched_lead else None),
                     "name": (
                         d.get("title")
@@ -1516,11 +1594,14 @@ def _compute_accounts_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
 
 
 def _resolve_date_list_and_cutoff(
-    conn: sqlite3.Connection, period: str
+    conn: sqlite3.Connection, period: str, *, now_date=None
 ) -> tuple[list[str], str | None]:
-    today_dt = datetime.now(timezone.utc).date()
+    today_dt = now_date if now_date is not None else datetime.now(timezone.utc).date()
     clean_p = str(period or "30d").strip().lower()
-    if clean_p == "7d":
+    if clean_p == "1d":
+        days_count = 1
+        cutoff_dt = today_dt
+    elif clean_p == "7d":
         days_count = 7
         cutoff_dt = today_dt - timedelta(days=days_count - 1)
     elif clean_p == "90d":
@@ -2505,6 +2586,55 @@ def _compute_outreach_deep_breakdown(conn: sqlite3.Connection, ctx: dict | None 
     waiting_total = len(waiting_items)
     waiting_on_healthy = sum(1 for x in waiting_items if not x.get("account_is_dropped"))
     waiting_on_dropped = sum(1 for x in waiting_items if x.get("account_is_dropped"))
+    waiting_on_frozen = sum(
+        1 for x in waiting_items if str(x.get("account_health") or "").strip().lower() == "frozen"
+    )
+    unanswered_acc_buckets: dict[int | str, dict] = {}
+    for w_item in waiting_items:
+        w_aid = w_item.get("account_id")
+        w_key: int | str = int(w_aid) if w_aid is not None else str(w_item.get("sender_account") or "unknown")
+        acc_meta_w = ctx["accounts_by_id"].get(int(w_aid)) if w_aid is not None else None
+        dlg_w = ctx["dialogs_by_id"].get(int(w_item["dialog_id"])) if w_item.get("dialog_id") is not None else None
+        w_health = str(
+            (acc_meta_w.get("health") if acc_meta_w else w_item.get("account_health")) or "unknown"
+        ).strip().lower()
+        w_status = str((acc_meta_w.get("status") if acc_meta_w else "error") or "error").strip().lower()
+        w_dropped = bool(acc_meta_w.get("is_dropped")) if acc_meta_w else bool(w_item.get("account_is_dropped"))
+        w_frozen = w_health == "frozen"
+        w_handle = str(
+            (acc_meta_w.get("handle") if acc_meta_w else w_item.get("sender_account")) or "unknown"
+        ).strip()
+        bucket = unanswered_acc_buckets.get(w_key)
+        if bucket is None:
+            bucket = {
+                "account_id": int(w_aid) if w_aid is not None else None,
+                "handle": w_handle,
+                "status": w_status,
+                "health": w_health,
+                "is_dropped": w_dropped,
+                "is_frozen": w_frozen,
+                "unanswered_count": 0,
+                "positive_count": 0,
+                "question_count": 0,
+                "negative_count": 0,
+            }
+            unanswered_acc_buckets[w_key] = bucket
+        bucket["unanswered_count"] += 1
+        w_sent = _classify_outreach_reply_bucket(
+            w_item.get("reply_text"),
+            ai_intent=(dlg_w.get("ai_intent") if dlg_w else None),
+            extra_intent=w_item.get("reply_intent"),
+        )
+        if w_sent == "positive":
+            bucket["positive_count"] += 1
+        elif w_sent == "negative":
+            bucket["negative_count"] += 1
+        else:
+            bucket["question_count"] += 1
+    unanswered_by_account_list = sorted(
+        unanswered_acc_buckets.values(),
+        key=lambda x: (-int(x["unanswered_count"]), 0 if x["is_dropped"] else 1, str(x["handle"]).lower()),
+    )
     unseen_total = max(0, total_contacted - total_read)
 
     rec_by_lead_id = ctx.get("rec_by_lead_id", {})
@@ -2569,6 +2699,7 @@ def _compute_outreach_deep_breakdown(conn: sqlite3.Connection, ctx: dict | None 
             "waiting_our_answer": waiting_total,
             "waiting_on_healthy_accounts": waiting_on_healthy,
             "waiting_on_dropped_accounts": waiting_on_dropped,
+            "waiting_on_frozen_accounts": waiting_on_frozen,
             "waiting_positive": sum(1 for x in waiting_items if x["reply_intent"] == "positive_interested"),
             "waiting_question": sum(1 for x in waiting_items if x["reply_intent"] != "positive_interested"),
             "stalled_after_answer": fine_counts.get("replied_we_answered_seen_stalled", 0),
@@ -2582,6 +2713,7 @@ def _compute_outreach_deep_breakdown(conn: sqlite3.Connection, ctx: dict | None 
             "failed_total": failed_real,
             "in_progress_followup": sum(1 for r in unique_recs if r.get("status") == "in_progress"),
             "waiting_by_account": dict(sorted(waiting_by_account.items(), key=lambda x: -x[1])),
+            "unanswered_by_account": unanswered_by_account_list,
         },
         "steps_breakdown": steps_breakdown,
         "hooks_breakdown": hooks_list,
@@ -2711,10 +2843,16 @@ def _enforce_summary_payload_budget(
                 "is_dropped": a.get("is_dropped"),
                 "sent_today": a.get("sent_today"),
                 "daily_limit": a.get("daily_limit"),
+                "waiting_our_answer": a.get("waiting_our_answer", 0),
             }
             for a in acc_obj["accounts"]
             if isinstance(a, dict)
         ]
+    op_obj = payload.get("outreach_period")
+    if isinstance(op_obj, dict) and isinstance(op_obj.get("dropped_accounts"), list):
+        for d_acc in op_obj["dropped_accounts"]:
+            if isinstance(d_acc, dict) and d_acc.get("last_error"):
+                d_acc["last_error"] = str(d_acc["last_error"])[:60]
     if len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")) <= max_bytes:
         return payload
 
@@ -2724,6 +2862,18 @@ def _enforce_summary_payload_budget(
             charts["daily_flow"] = charts["daily_flow"][-30:]
         if isinstance(charts.get("revenue_timeline"), list) and len(charts["revenue_timeline"]) > 30:
             charts["revenue_timeline"] = charts["revenue_timeline"][-30:]
+    if isinstance(op_obj, dict):
+        if isinstance(op_obj.get("dropped_accounts"), list):
+            for d_acc in op_obj["dropped_accounts"]:
+                if isinstance(d_acc, dict):
+                    d_acc.pop("last_error", None)
+            if len(op_obj["dropped_accounts"]) > 25:
+                op_obj["dropped_accounts_total"] = len(op_obj["dropped_accounts"])
+                op_obj["dropped_accounts"] = op_obj["dropped_accounts"][:25]
+        op_un = op_obj.get("unanswered")
+        if isinstance(op_un, dict) and isinstance(op_un.get("by_account"), list) and len(op_un["by_account"]) > 25:
+            op_un["by_account_total"] = len(op_un["by_account"])
+            op_un["by_account"] = op_un["by_account"][:25]
     return payload
 
 
@@ -2790,6 +2940,461 @@ def get_deep_outreach_bucket(
     }
 
 
+def _lookup_matched_recipient_for_dialog(dlg: dict, ctx: dict) -> dict | None:
+    dlid = int(dlg["lead_id"]) if dlg.get("lead_id") is not None else None
+    peer_id = int(dlg["peer_id"]) if dlg.get("peer_id") is not None else None
+    uname = _norm_username(dlg.get("username"))
+    ph15 = _norm_phone_15(dlg.get("phone"))
+    matched_rec = (
+        (ctx["rec_by_lead_id"].get(dlid) if dlid is not None else None)
+        or (ctx["rec_by_peer"].get(peer_id) if peer_id is not None else None)
+        or (ctx["rec_by_user"].get(uname) if uname else None)
+        or (ctx["rec_by_phone"].get(ph15) if ph15 else None)
+    )
+    if matched_rec is not None:
+        return matched_rec
+    matched_lead = _resolve_dialog_lead(dlg, ctx)
+    if matched_lead is None:
+        return None
+    l_id = int(matched_lead["id"])
+    l_peer = int(matched_lead["telegram_user_id"]) if matched_lead.get("telegram_user_id") is not None else None
+    l_uname = _norm_username(matched_lead.get("username"))
+    l_ph15 = _norm_phone_15(matched_lead.get("phone"))
+    return (
+        ctx["rec_by_lead_id"].get(l_id)
+        or (ctx["rec_by_peer"].get(l_peer) if l_peer is not None else None)
+        or (ctx["rec_by_user"].get(l_uname) if l_uname else None)
+        or (ctx["rec_by_phone"].get(l_ph15) if l_ph15 else None)
+    )
+
+
+def compute_outreach_period_report(
+    conn: sqlite3.Connection,
+    *,
+    period: str = "7d",
+    ctx: dict | None = None,
+    now: str | None = None,
+    dialogs_per_account: int = 5,
+) -> dict:
+    """Strict period-only ('1d' or '7d') outreach report + live unanswered dialogs by account."""
+    clean_period = normalize_outreach_report_period(period)
+    parsed_now = _parse_iso_dt(now) if now else None
+    end_date = parsed_now.date() if parsed_now is not None else datetime.now(timezone.utc).date()
+    days_count = 1 if clean_period == "1d" else 7
+    start_date = end_date - timedelta(days=days_count - 1)
+    dates = [(start_date + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days_count)]
+    date_set = set(dates)
+    start_str = dates[0]
+    end_str = dates[-1]
+
+    if ctx is None:
+        if not getattr(conn, "_is_readonly_conn", False):
+            _sync_running_and_all_campaign_replies(conn)
+        ctx = _load_ssot_crm_context(conn)
+
+    # 1. Sent strictly within [start_str, end_str] — deduplicate by person_key across all contacted recipients first
+    sent_by_day: dict[str, int] = {d: 0 for d in dates}
+    sent_candidates: list[tuple[str, int, str, dict]] = []
+    for r in ctx["rec_rows"]:
+        if r.get("_is_vacancy") or r.get("_is_hygiene_v11"):
+            continue
+        err_txt = str(r.get("error_text") or "").strip()
+        if not is_recipient_contacted_outreach(
+            r.get("status"), r.get("current_step"), r.get("last_sent_at"), err_txt
+        ):
+            continue
+        ls_norm = _norm_ts(r.get("last_sent_at"))
+        u = _norm_username(r.get("username"))
+        ph = _norm_phone_15(r.get("phone"))
+        person_key = f"u:{u}" if u else (f"p:{ph}" if ph else f"id:{r.get('id')}")
+        sent_candidates.append((ls_norm or "9999-99-99T99:99:99", int(r.get("id") or 0), person_key, r))
+
+    sent_candidates.sort(key=lambda item: (item[0], item[1]))
+    seen_sent_keys: set[str] = set()
+    for ls_norm, _rid, person_key, _rec in sent_candidates:
+        if person_key in seen_sent_keys:
+            continue
+        seen_sent_keys.add(person_key)
+        ls_day = ls_norm[:10] if len(ls_norm) >= 10 else ""
+        if ls_day in date_set:
+            sent_by_day[ls_day] += 1
+
+    sent_total = sum(sent_by_day.values())
+
+    # 2. Replies & sentiment strictly within [start_str, end_str]
+    #    Scoped strictly to outreach-contacted dialogs (no inbound/manual/quarantined bleed)
+    #    and deduplicated by person_key so sum(daily_breakdown.replied) == metrics.replied.
+    eligible_ids = sorted(ctx["eligible_crm_dialog_ids"])
+    outreach_eligible_ids: list[int] = []
+    matched_rec_by_dlg: dict[int, dict] = {}
+    for did in eligible_ids:
+        dlg = ctx["dialogs_by_id"].get(did)
+        if dlg is None:
+            continue
+        matched_rec = _lookup_matched_recipient_for_dialog(dlg, ctx)
+        if matched_rec is None or matched_rec.get("_is_vacancy") or matched_rec.get("_is_hygiene_v11"):
+            continue
+        rec_err = str(matched_rec.get("error_text") or "").strip()
+        if not is_recipient_contacted_outreach(
+            matched_rec.get("status"),
+            matched_rec.get("current_step"),
+            matched_rec.get("last_sent_at"),
+            rec_err,
+        ):
+            continue
+        matched_lead = _resolve_dialog_lead(dlg, ctx)
+        if matched_lead and str(matched_lead.get("next_step") or "").startswith("Авто-карантин Sniper ICP"):
+            continue
+        outreach_eligible_ids.append(did)
+        matched_rec_by_dlg[did] = matched_rec
+
+    sql_lower_day = (start_date - timedelta(days=1)).strftime("%Y-%m-%d")
+    period_in_by_dlg: dict[int, list[tuple[str, int, str]]] = {}
+    has_any_in_msg_dlgs: set[int] = set()
+
+    for start in range(0, len(outreach_eligible_ids), 400):
+        chunk_ids = outreach_eligible_ids[start : start + 400]
+        ph_elig = ",".join("?" for _ in chunk_ids)
+        for m_any in conn.execute(
+            f"SELECT DISTINCT dialog_id FROM messages WHERE dialog_id IN ({ph_elig}) AND direction = 'in'",
+            chunk_ids,
+        ).fetchall():
+            has_any_in_msg_dlgs.add(int(m_any["dialog_id"]))
+        for m in conn.execute(
+            f"""
+            SELECT id, dialog_id, text, sent_at, created_at
+            FROM messages
+            WHERE dialog_id IN ({ph_elig})
+              AND direction = 'in'
+              AND substr(COALESCE(NULLIF(sent_at, ''), created_at, ''), 1, 10) >= ?
+            ORDER BY id
+            """,
+            (*chunk_ids, sql_lower_day),
+        ).fetchall():
+            did = int(m["dialog_id"])
+            ts_norm = _norm_ts(m["sent_at"] or m["created_at"])
+            m_day = ts_norm[:10] if len(ts_norm) >= 10 else ""
+            if m_day not in date_set:
+                continue
+            period_in_by_dlg.setdefault(did, []).append(
+                (ts_norm, int(m["id"] or 0), str(m["text"] or "").strip())
+            )
+
+    msg_summary_map = ctx.get("msg_in_summary_by_dlg", {})
+    for did in outreach_eligible_ids:
+        dlg = ctx["dialogs_by_id"].get(did)
+        if not dlg or int(dlg.get("last_from_peer") or 0) != 1:
+            continue
+        raw_last_at = dlg.get("last_message_at")
+        if not raw_last_at:
+            continue
+        msum = msg_summary_map.get(did)
+        dlg_prev = str(dlg.get("last_message_preview") or "").strip()
+        if is_newer_dialog_snapshot_unbacked(
+            dlg_prev,
+            raw_last_at,
+            dlg.get("last_from_peer"),
+            (msum or {}).get("last_any_text"),
+            (msum or {}).get("max_any_ts"),
+            (msum or {}).get("last_any_dir"),
+        ):
+            dt = _parse_iso_dt(raw_last_at)
+            if dt is not None:
+                snap_day = dt.strftime("%Y-%m-%d")
+                if snap_day in date_set:
+                    period_in_by_dlg.setdefault(did, []).append(
+                        (dt.strftime("%Y-%m-%dT%H:%M:%S"), 0, dlg_prev)
+                    )
+
+    positive_total = 0
+    negative_total = 0
+    questions_total = 0
+    replied_keys_by_day: dict[str, set[str]] = {d: set() for d in dates}
+    counted_reply_person_keys: set[str] = set()
+
+    # Deduplicate by person_key across outreach dialogs; attribute each replied person to their first reply day in period
+    reply_candidates: list[tuple[str, int, str, dict, dict, list[tuple[str, int, str]]]] = []
+    for did, entries in period_in_by_dlg.items():
+        dlg = ctx["dialogs_by_id"].get(did)
+        if dlg is None:
+            continue
+        matched_rec = matched_rec_by_dlg[did]
+        in_entries = sorted(entries, key=lambda item: (item[0], item[1]))
+        first_ts = in_entries[0][0]
+        ru = _norm_username(matched_rec.get("username")) or _norm_username(dlg.get("username"))
+        rph = _norm_phone_15(matched_rec.get("phone")) or _norm_phone_15(dlg.get("phone"))
+        pkey = f"u:{ru}" if ru else (f"p:{rph}" if rph else f"id:{matched_rec.get('id')}")
+        reply_candidates.append((first_ts, did, pkey, dlg, matched_rec, in_entries))
+
+    reply_candidates.sort(key=lambda item: (item[0], item[1]))
+    for first_ts, _did, pkey, dlg, matched_rec, in_entries in reply_candidates:
+        if pkey in counted_reply_person_keys:
+            continue
+        counted_reply_person_keys.add(pkey)
+        replied_keys_by_day[first_ts[:10]].add(pkey)
+        extra = (
+            matched_rec.get("_extra")
+            if isinstance(matched_rec.get("_extra"), dict)
+            else _parse_extra_json(matched_rec.get("extra_json"))
+        )
+        non_empty_texts = [txt for _ts, _mid, txt in in_entries if txt]
+        latest_text = non_empty_texts[-1] if non_empty_texts else ""
+        if not latest_text:
+            latest_text = str(
+                dlg.get("last_message_preview")
+                or extra.get("last_reply_text")
+                or extra.get("reply_text")
+                or ""
+            ).strip()
+        bucket = _classify_outreach_reply_bucket(
+            latest_text,
+            ai_intent=dlg.get("ai_intent"),
+            extra_intent=extra.get("reply_intent"),
+        )
+        if bucket == "positive":
+            positive_total += 1
+        elif bucket == "negative":
+            negative_total += 1
+        else:
+            questions_total += 1
+
+    # Tertiary fallback ONLY when matched dialog has NO direction='in' messages at all
+    # and an explicit reply timestamp exists (NEVER fall back to mutable updated_at!).
+    seen_fallback_keys: set[str] = set()
+    for r in ctx["rec_rows"]:
+        if r.get("_is_vacancy") or r.get("_is_hygiene_v11"):
+            continue
+        if str(r.get("status") or "").lower() != "replied":
+            continue
+        err_txt = str(r.get("error_text") or "").strip()
+        if not is_recipient_contacted_outreach(
+            r.get("status"), r.get("current_step"), r.get("last_sent_at"), err_txt
+        ):
+            continue
+        u = _norm_username(r.get("username"))
+        ph = _norm_phone_15(r.get("phone"))
+        pkey = f"u:{u}" if u else (f"p:{ph}" if ph else f"id:{r.get('id')}")
+        if pkey in counted_reply_person_keys or pkey in seen_fallback_keys:
+            continue
+        extra = r.get("_extra") if isinstance(r.get("_extra"), dict) else _parse_extra_json(r.get("extra_json"))
+        dlg = _match_recipient_dialog(r, ctx)
+        fb_day = ""
+        if dlg is not None:
+            did = int(dlg["id"])
+            if did in period_in_by_dlg or did in has_any_in_msg_dlgs:
+                continue
+            if int(dlg.get("last_from_peer") or 0) != 1:
+                continue
+            fb_day = _norm_ts(dlg.get("last_message_at"))[:10]
+        else:
+            explicit_reply_ts = extra.get("replied_at") or extra.get("last_reply_at")
+            fb_day = _norm_ts(explicit_reply_ts)[:10] if explicit_reply_ts else ""
+        if fb_day not in date_set:
+            continue
+        seen_fallback_keys.add(pkey)
+        replied_keys_by_day[fb_day].add(f"r:{pkey}")
+        fb_text = str(
+            (dlg.get("last_message_preview") if dlg else "")
+            or extra.get("last_reply_text")
+            or extra.get("reply_text")
+            or r.get("note")
+            or ""
+        ).strip()
+        bucket = _classify_outreach_reply_bucket(
+            fb_text,
+            ai_intent=(dlg.get("ai_intent") if dlg else None),
+            extra_intent=extra.get("reply_intent"),
+        )
+        if bucket == "positive":
+            positive_total += 1
+        elif bucket == "negative":
+            negative_total += 1
+        else:
+            questions_total += 1
+
+    replied_total = positive_total + negative_total + questions_total
+    reply_rate_pct = round((replied_total / sent_total) * 100, 1) if sent_total > 0 else 0.0
+    positive_pct = round((positive_total / replied_total) * 100, 1) if replied_total > 0 else 0.0
+    negative_pct = round((negative_total / replied_total) * 100, 1) if replied_total > 0 else 0.0
+    questions_pct = round((questions_total / replied_total) * 100, 1) if replied_total > 0 else 0.0
+
+    # 3. Live unanswered dialogs by account (including frozen & dropped accounts)
+    acc_unanswered_map: dict[int | str, dict] = {}
+    unanswered_on_active = 0
+    unanswered_on_dropped = 0
+    unanswered_on_frozen = 0
+    unanswered_pos = 0
+    unanswered_neg = 0
+    unanswered_q = 0
+
+    for w in ctx["live_waiting_dialogs"]:
+        did = w.get("dialog_id")
+        aid = w.get("account_id")
+        dlg = ctx["dialogs_by_id"].get(int(did)) if did is not None else None
+        acc = ctx["accounts_by_id"].get(int(aid)) if aid is not None else None
+        if acc is not None:
+            status = str(acc.get("status") or "error").strip().lower()
+            health = str(acc.get("health") or ("active" if status == "connected" else "offline")).strip().lower()
+            is_dropped = bool(acc.get("is_dropped"))
+            handle = str(acc.get("handle") or f"#{aid}").strip()
+            name = str(acc.get("telegram_name") or acc.get("phone") or handle).strip()
+            provider = str(acc.get("provider") or "telegram").strip().lower()
+            raw_err = acc.get("last_error")
+            last_error = str(raw_err).strip()[:140] if raw_err else None
+            acc_key: int | str = int(aid) if aid is not None else handle
+        else:
+            status = "error"
+            health = "offline"
+            is_dropped = True
+            handle = str(w.get("sender_account") or f"#{aid}").strip()
+            name = handle
+            provider = "telegram"
+            last_error = None
+            acc_key = int(aid) if aid is not None else handle
+        is_frozen = health == "frozen"
+
+        sentiment = _classify_outreach_reply_bucket(
+            w.get("reply_text"),
+            ai_intent=(dlg.get("ai_intent") if dlg else None),
+            extra_intent=w.get("reply_intent"),
+        )
+        if sentiment == "positive":
+            unanswered_pos += 1
+        elif sentiment == "negative":
+            unanswered_neg += 1
+        else:
+            unanswered_q += 1
+
+        if is_dropped:
+            unanswered_on_dropped += 1
+        else:
+            unanswered_on_active += 1
+        if is_frozen:
+            unanswered_on_frozen += 1
+
+        entry = acc_unanswered_map.get(acc_key)
+        if entry is None:
+            entry = {
+                "account_id": int(aid) if aid is not None else None,
+                "handle": handle,
+                "name": name,
+                "provider": provider,
+                "status": status,
+                "health": health,
+                "is_dropped": is_dropped,
+                "is_frozen": is_frozen,
+                "last_error": last_error,
+                "unanswered_count": 0,
+                "positive_count": 0,
+                "question_count": 0,
+                "negative_count": 0,
+                "_dialogs": [],
+            }
+            acc_unanswered_map[acc_key] = entry
+        entry["unanswered_count"] += 1
+        if sentiment == "positive":
+            entry["positive_count"] += 1
+        elif sentiment == "negative":
+            entry["negative_count"] += 1
+        else:
+            entry["question_count"] += 1
+        entry["_dialogs"].append(
+            {
+                "dialog_id": did,
+                "lead_id": w.get("lead_id"),
+                "username": w.get("username"),
+                "name": w.get("name"),
+                "company": w.get("company") or "",
+                "sentiment": sentiment,
+                "last_touch_at": w.get("last_touch_at") or "",
+                "preview": str(w.get("reply_text") or "")[:80],
+            }
+        )
+
+    sent_rank = {"positive": 0, "question": 1, "negative": 2}
+    safe_dlg_cap = max(0, int(dialogs_per_account))
+    by_account: list[dict] = []
+    for entry in acc_unanswered_map.values():
+        dlgs = entry.pop("_dialogs")
+        # Keep positive-first, and within same sentiment newest first
+        dlgs.sort(key=lambda d: str(d["last_touch_at"] or ""), reverse=True)
+        dlgs.sort(key=lambda d: sent_rank.get(d["sentiment"], 9))
+        entry["dialogs_total"] = len(dlgs)
+        entry["dialogs"] = dlgs[:safe_dlg_cap] if safe_dlg_cap > 0 else []
+        by_account.append(entry)
+
+    by_account.sort(
+        key=lambda a: (-int(a["unanswered_count"]), 0 if a["is_dropped"] else 1, str(a["handle"]).lower())
+    )
+
+    dropped_accounts: list[dict] = []
+    for aid, acc in ctx["accounts_by_id"].items():
+        if not acc.get("is_dropped"):
+            continue
+        health = str(acc.get("health") or "offline").strip().lower()
+        status = str(acc.get("status") or "error").strip().lower()
+        raw_err = acc.get("last_error")
+        u_entry = acc_unanswered_map.get(int(aid))
+        dropped_accounts.append(
+            {
+                "account_id": int(aid),
+                "handle": str(acc.get("handle") or f"#{aid}").strip(),
+                "name": str(acc.get("telegram_name") or acc.get("phone") or acc.get("handle") or f"#{aid}").strip(),
+                "status": status,
+                "health": health,
+                "is_frozen": health == "frozen",
+                "last_error": str(raw_err).strip()[:140] if raw_err else None,
+                "unanswered_count": int(u_entry["unanswered_count"]) if u_entry else 0,
+            }
+        )
+    dropped_accounts.sort(
+        key=lambda a: (-int(a["unanswered_count"]), 0 if a["is_frozen"] else 1, str(a["handle"]).lower())
+    )
+
+    daily_breakdown = [
+        {
+            "date": d,
+            "label": f"{d[8:10]}.{d[5:7]}",
+            "sent": sent_by_day[d],
+            "replied": len(replied_keys_by_day[d]),
+        }
+        for d in dates
+    ]
+
+    return {
+        "period": clean_period,
+        "period_label": "За день" if clean_period == "1d" else "За неделю",
+        "start_date": start_str,
+        "end_date": end_str,
+        "metrics": {
+            "sent": sent_total,
+            "replied": replied_total,
+            "reply_rate_pct": reply_rate_pct,
+            "positive": positive_total,
+            "positive_pct": positive_pct,
+            "negative": negative_total,
+            "negative_pct": negative_pct,
+            "questions": questions_total,
+            "questions_pct": questions_pct,
+        },
+        "daily_breakdown": daily_breakdown,
+        "unanswered": {
+            "total": unanswered_on_active + unanswered_on_dropped,
+            "on_active_accounts": unanswered_on_active,
+            "on_dropped_accounts": unanswered_on_dropped,
+            "on_frozen_accounts": unanswered_on_frozen,
+            "positive": unanswered_pos,
+            "negative": unanswered_neg,
+            "questions": unanswered_q,
+            "accounts_with_unanswered": len(by_account),
+            "dropped_accounts_with_unanswered": sum(1 for a in by_account if a["is_dropped"]),
+            "frozen_accounts_with_unanswered": sum(1 for a in by_account if a["is_frozen"]),
+            "by_account": by_account,
+        },
+        "dropped_accounts": dropped_accounts,
+    }
+
+
 def get_analytics_summary(conn: sqlite3.Connection, period: str = "30d") -> dict:
     clean_period = str(period or "30d").strip().lower()
     if clean_period not in VALID_PERIODS:
@@ -2809,11 +3414,19 @@ def get_analytics_summary(conn: sqlite3.Connection, period: str = "30d") -> dict
     )
     deep_outreach_full = _compute_outreach_deep_breakdown(conn, ctx=ctx)
     deep_outreach = _compact_deep_outreach_for_summary(deep_outreach_full)
+    report_period = "1d" if clean_period == "1d" else "7d"
+    outreach_period = compute_outreach_period_report(
+        conn,
+        period=report_period,
+        ctx=ctx,
+        dialogs_per_account=0,
+    )
 
     payload = {
         "period": clean_period,
         "funnel": funnel,
         "outreach": outreach,
+        "outreach_period": outreach_period,
         "accounts": accounts,
         "charts": charts,
         "deep_outreach": deep_outreach,

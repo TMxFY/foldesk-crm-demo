@@ -1453,6 +1453,207 @@ def send_morning_digest(conn, opener=None, now: str | None = None) -> dict:
     return {"ok": True, "chat_id": clean_chat, "text": text, "count": len(rows)}
 
 
+def _format_account_status_badge(
+    health: str | None,
+    status: str | None,
+    is_dropped: bool,
+) -> str:
+    h_low = str(health or "").strip().lower()
+    st_low = str(status or "").strip().lower()
+    if h_low == "frozen":
+        return "❄️ frozen (заморожен)"
+    if h_low == "banned":
+        return "🚫 banned (забанен)"
+    if h_low == "unauthorized":
+        return "⚠️ unauthorized (отвалился)"
+    if h_low == "offline" or is_dropped:
+        label = (
+            h_low
+            if h_low and h_low not in ("active", "connected")
+            else (st_low if st_low and st_low not in ("connected", "active") else "offline")
+        )
+        return f"⚠️ {label} (отвалился)"
+    return "✅ active"
+
+
+def _fmt_ddmm(iso_date: str) -> str:
+    s = str(iso_date or "").strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[8:10]}.{s[5:7]}"
+    return s
+
+
+def format_outreach_period_report(report: dict, *, title: str | None = None) -> str:
+    """Format strictly period-scoped ('1d'/'7d') outreach metrics + unanswered dialogs by account."""
+    period = str(report.get("period") or "7d").strip().lower()
+    start_date = str(report.get("start_date") or "").strip()
+    end_date = str(report.get("end_date") or "").strip()
+    header_title = (title or "Отчёт рассылки SoftUGC").strip()
+    if period == "1d":
+        header = f"📊 {header_title} — За день ({start_date})"
+    else:
+        header = f"📊 {header_title} — За неделю ({_fmt_ddmm(start_date)} — {_fmt_ddmm(end_date)})"
+
+    metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
+    sent = int(metrics.get("sent") or 0)
+    replied = int(metrics.get("replied") or 0)
+    reply_rate_pct = metrics.get("reply_rate_pct", 0.0)
+    positive = int(metrics.get("positive") or 0)
+    positive_pct = metrics.get("positive_pct", 0.0)
+    questions = int(metrics.get("questions") or 0)
+    questions_pct = metrics.get("questions_pct", 0.0)
+    negative = int(metrics.get("negative") or 0)
+    negative_pct = metrics.get("negative_pct", 0.0)
+
+    lines: list[str] = [
+        header,
+        "",
+        "📬 Метрики за период:",
+        f"• Отправлено: {sent}",
+        f"• Ответов: {replied} ({reply_rate_pct}%)",
+        (
+            f"• Позитив: {positive} ({positive_pct}%) | "
+            f"Вопросы: {questions} ({questions_pct}%) | "
+            f"Негатив: {negative} ({negative_pct}%)"
+        ),
+    ]
+
+    daily = report.get("daily_breakdown") if isinstance(report.get("daily_breakdown"), list) else []
+    if period == "7d" and daily:
+        active_days = [
+            d for d in daily
+            if isinstance(d, dict) and (int(d.get("sent") or 0) > 0 or int(d.get("replied") or 0) > 0)
+        ]
+        if active_days:
+            day_parts = [
+                f"{d.get('label') or _fmt_ddmm(str(d.get('date') or ''))}: "
+                f"{int(d.get('sent') or 0)}/{int(d.get('replied') or 0)}"
+                for d in active_days
+            ]
+            lines.append(f"📅 По дням (отпр/отв): {' | '.join(day_parts)}")
+
+    unanswered = report.get("unanswered") if isinstance(report.get("unanswered"), dict) else {}
+    u_total = int(unanswered.get("total") or 0)
+    u_active = int(unanswered.get("on_active_accounts") or 0)
+    u_dropped = int(unanswered.get("on_dropped_accounts") or 0)
+    u_frozen = int(unanswered.get("on_frozen_accounts") or 0)
+    by_account = unanswered.get("by_account") if isinstance(unanswered.get("by_account"), list) else []
+
+    lines.append("")
+    if u_total > 0:
+        frozen_note = f", из них заморожены: {u_frozen}" if u_frozen > 0 else ""
+        lines.append(
+            f"🔥 Неотвеченные диалоги: {u_total} "
+            f"(живые акк: {u_active}, заморожены/отвалились: {u_dropped}{frozen_note})"
+        )
+        # Prioritize frozen/dropped accounts first so TG truncation never hides them
+        ordered_accounts = sorted(
+            (a for a in by_account if isinstance(a, dict)),
+            key=lambda a: (0 if a.get("is_frozen") else (1 if a.get("is_dropped") else 2), -int(a.get("unanswered_count") or 0), str(a.get("handle") or "").lower()),
+        )
+        for acc in ordered_accounts:
+            handle = str(acc.get("handle") or "unknown").strip()
+            badge = _format_account_status_badge(
+                acc.get("health"), acc.get("status"), bool(acc.get("is_dropped"))
+            )
+            a_cnt = int(acc.get("unanswered_count") or 0)
+            a_pos = int(acc.get("positive_count") or 0)
+            a_q = int(acc.get("question_count") or 0)
+            a_neg = int(acc.get("negative_count") or 0)
+            line = f"• {handle} [{badge}]: {a_cnt} (позитив: {a_pos}, вопросы: {a_q}, негатив: {a_neg})"
+            dlgs = acc.get("dialogs") if isinstance(acc.get("dialogs"), list) else []
+            if dlgs:
+                lead_tags: list[str] = []
+                for dlg in dlgs[:3]:
+                    if not isinstance(dlg, dict):
+                        continue
+                    uname = str(dlg.get("username") or "").strip().lstrip("@")
+                    label = f"@{uname}" if uname else str(dlg.get("name") or f"#{dlg.get('dialog_id') or '?'}").strip()
+                    lead_tags.append(label)
+                dlgs_total = int(acc.get("dialogs_total") or len(dlgs))
+                extra_cnt = max(0, dlgs_total - len(lead_tags))
+                if lead_tags:
+                    suffix = f" (+{extra_cnt})" if extra_cnt > 0 else ""
+                    line += f" — {', '.join(lead_tags)}{suffix}"
+            lines.append(line)
+    else:
+        lines.append("✅ Неотвеченных диалогов нет")
+
+    dropped_all = report.get("dropped_accounts") if isinstance(report.get("dropped_accounts"), list) else []
+    dropped_zero = [
+        d for d in dropped_all
+        if isinstance(d, dict) and int(d.get("unanswered_count") or 0) == 0
+    ]
+    if dropped_zero:
+        zero_tags = []
+        for d in dropped_zero:
+            h_low = str(d.get("health") or "").strip().lower()
+            st_low = str(d.get("status") or "").strip().lower()
+            if d.get("is_frozen") or h_low == "frozen":
+                badge = "❄️ frozen"
+            elif h_low == "banned":
+                badge = "🚫 banned"
+            else:
+                lbl = (
+                    h_low
+                    if h_low and h_low not in ("active", "connected")
+                    else (st_low if st_low and st_low not in ("connected", "active") else "offline")
+                )
+                badge = f"⚠️ {lbl}"
+            zero_tags.append(f"{d.get('handle') or 'unknown'} [{badge}]")
+        lines.append(f"⚠️ Заморожены/отвалились (0 висящих): {', '.join(zero_tags)}")
+
+    text = "\n".join(lines).strip()
+    if len(text) > 4090:
+        text = text[:4085].rstrip() + "\n…"
+    return text
+
+
+def build_outreach_period_report(
+    conn,
+    *,
+    period: str = "7d",
+    now: str | None = None,
+    title: str | None = None,
+) -> dict:
+    """Build strict day/week outreach report dict + Telegram-ready text."""
+    from app.analytics import compute_outreach_period_report
+
+    report = compute_outreach_period_report(conn, period=period, now=now)
+    text = format_outreach_period_report(report, title=title)
+    return {
+        "ok": True,
+        "period": report["period"],
+        "text": text,
+        "report": report,
+    }
+
+
+def send_outreach_period_report(
+    conn,
+    *,
+    period: str = "7d",
+    opener=None,
+    now: str | None = None,
+    title: str | None = None,
+) -> dict:
+    """Send strict day/week outreach report to the configured operator TG bot chat."""
+    token, chat_id = _operator(conn)
+    clean_chat = str(chat_id or "").strip()
+    if not clean_chat:
+        raise ValueError(NO_OPERATOR)
+    built = build_outreach_period_report(conn, period=period, now=now, title=title)
+    payload = {"chat_id": clean_chat, "text": built["text"]}
+    _post(SEND_URL.format(token=token), payload, opener)
+    return {
+        "ok": True,
+        "chat_id": clean_chat,
+        "period": built["period"],
+        "text": built["text"],
+        "report": built["report"],
+    }
+
+
 def _store_active_reply_dialog(conn, dialog_id: int, chat_id: str | None = None) -> None:
     now_stamp = utc_now()
     clean_chat = str(chat_id or "").strip()

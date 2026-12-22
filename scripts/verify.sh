@@ -2302,6 +2302,47 @@ if _fmt_ts_ag.is_file():
             "Gate AG violation in frontend/src/utils/format.ts: CLOSED_DEAL_STATUSES must include \"unqualified\", \"disqualified\", \"неквал\""
         )
 
+# Gate AH: Period-Only Outreach Report ('1d'/'7d') & Unanswered-by-Account Gate
+_ana_path_ah = root / "app" / "analytics.py"
+_dig_path_ah = root / "app" / "digest.py"
+_main_path_ah = root / "app" / "main.py"
+_mcp_path_ah = root / "app" / "mcp_server.py"
+if _ana_path_ah.is_file():
+    _ana_src_ah = _ana_path_ah.read_text(encoding="utf-8")
+    if "def get_analytics_summary(" in _ana_src_ah:
+        for _tok_ah in (
+            'OUTREACH_REPORT_PERIODS = ("1d", "7d")',
+            "def normalize_outreach_report_period(",
+            "def compute_outreach_period_report(",
+            "waiting_on_frozen_accounts",
+            "unanswered_by_account",
+        ):
+            if _tok_ah not in _ana_src_ah:
+                errors.append(f"Gate AH violation in app/analytics.py: missing '{_tok_ah}'")
+if _dig_path_ah.is_file():
+    _dig_src_ah = _dig_path_ah.read_text(encoding="utf-8")
+    if "def send_morning_digest(" in _dig_src_ah:
+        for _tok_ah in (
+            "def format_outreach_period_report(",
+            "def build_outreach_period_report(",
+            "def send_outreach_period_report(",
+        ):
+            if _tok_ah not in _dig_src_ah:
+                errors.append(f"Gate AH violation in app/digest.py: missing '{_tok_ah}'")
+if _main_path_ah.is_file():
+    _main_src_ah = _main_path_ah.read_text(encoding="utf-8")
+    if "def create_app(" in _main_src_ah:
+        for _tok_ah in (
+            '@app.get("/api/analytics/outreach-report")',
+            '@app.post("/api/digest/outreach-report")',
+        ):
+            if _tok_ah not in _main_src_ah:
+                errors.append(f"Gate AH violation in app/main.py: missing route '{_tok_ah}'")
+if _mcp_path_ah.is_file():
+    _mcp_src_ah = _mcp_path_ah.read_text(encoding="utf-8")
+    if "TOOLS_SCHEMA" in _mcp_src_ah and '"name": "get_outreach_period_report"' not in _mcp_src_ah:
+        errors.append("Gate AH violation in app/mcp_server.py: missing MCP tool 'get_outreach_period_report'")
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)
