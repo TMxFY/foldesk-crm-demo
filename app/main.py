@@ -163,12 +163,14 @@ from app.bot_login import (
 from app.digest import (
     _norm_ts,
     apply_digest_callback,
+    build_outreach_period_report,
     callback_data_from_update,
     forward_urgent_notification_to_bot,
     get_bot_reply_draft,
     is_ineligible_reply_notify_peer,
     list_bot_reply_drafts,
     send_morning_digest,
+    send_outreach_period_report,
     send_sla_breach_alerts,
 )
 from app.media_pipeline import build_range_response
@@ -604,6 +606,11 @@ class PostponeIn(BaseModel):
 
 class DigestCallbackIn(BaseModel):
     data: str
+
+
+class OutreachReportSendIn(BaseModel):
+    period: str = "7d"
+    title: str | None = None
 
 
 class MessageIn(BaseModel):
@@ -5678,6 +5685,28 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         opener = getattr(request.app.state, "digest_opener", None)
         return _call(send_morning_digest, request.app.state.conn, opener=opener)
 
+    @app.post("/api/digest/outreach-report")
+    def digest_outreach_report_send(
+        request: Request,
+        body: OutreachReportSendIn | None = None,
+        period: str | None = None,
+    ):
+        if body is not None and body.period is not None:
+            eff_period = body.period
+        elif period is not None:
+            eff_period = period
+        else:
+            eff_period = "7d"
+        eff_title = body.title if body is not None else None
+        opener = getattr(request.app.state, "digest_opener", None)
+        return _call(
+            send_outreach_period_report,
+            request.app.state.conn,
+            period=eff_period,
+            opener=opener,
+            title=eff_title,
+        )
+
     @app.post("/api/digest/callback")
     def digest_callback(body: DigestCallbackIn, request: Request):
         return _call(apply_digest_callback, request.app.state.conn, body.data)
@@ -7836,6 +7865,22 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         ):
             lg_cache[clean_period] = (time.monotonic(), analytics_seq, raw_bytes)
         return Response(content=raw_bytes, media_type="application/json")
+
+    @app.get("/api/analytics/outreach-report")
+    async def analytics_outreach_report(
+        request: Request,
+        period: str = "7d",
+        title: str | None = None,
+    ):
+        try:
+            return await _call_ro_async(
+                request.app.state.conn,
+                build_outreach_period_report,
+                period=period,
+                title=title,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/analytics/deep-outreach")
     def analytics_deep_outreach(

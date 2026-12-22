@@ -2177,6 +2177,47 @@ if (root / "app" / "outreach.py").is_file():
                 "Gate AF violation in app/accounts.py: probe_account must use _apply_frozen_spambot_probe_outcome"
             )
 
+# Gate AG: Period-Only Outreach Report ('1d'/'7d') & Unanswered-by-Account Gate
+_ana_path_ag = root / "app" / "analytics.py"
+_dig_path_ag = root / "app" / "digest.py"
+_main_path_ag = root / "app" / "main.py"
+_mcp_path_ag = root / "app" / "mcp_server.py"
+if _ana_path_ag.is_file():
+    _ana_src_ag = _ana_path_ag.read_text(encoding="utf-8")
+    if "def get_analytics_summary(" in _ana_src_ag:
+        for _tok_ag in (
+            'OUTREACH_REPORT_PERIODS = ("1d", "7d")',
+            "def normalize_outreach_report_period(",
+            "def compute_outreach_period_report(",
+            "waiting_on_frozen_accounts",
+            "unanswered_by_account",
+        ):
+            if _tok_ag not in _ana_src_ag:
+                errors.append(f"Gate AG violation in app/analytics.py: missing '{_tok_ag}'")
+if _dig_path_ag.is_file():
+    _dig_src_ag = _dig_path_ag.read_text(encoding="utf-8")
+    if "def send_morning_digest(" in _dig_src_ag:
+        for _tok_ag in (
+            "def format_outreach_period_report(",
+            "def build_outreach_period_report(",
+            "def send_outreach_period_report(",
+        ):
+            if _tok_ag not in _dig_src_ag:
+                errors.append(f"Gate AG violation in app/digest.py: missing '{_tok_ag}'")
+if _main_path_ag.is_file():
+    _main_src_ag = _main_path_ag.read_text(encoding="utf-8")
+    if "def create_app(" in _main_src_ag:
+        for _tok_ag in (
+            '@app.get("/api/analytics/outreach-report")',
+            '@app.post("/api/digest/outreach-report")',
+        ):
+            if _tok_ag not in _main_src_ag:
+                errors.append(f"Gate AG violation in app/main.py: missing route '{_tok_ag}'")
+if _mcp_path_ag.is_file():
+    _mcp_src_ag = _mcp_path_ag.read_text(encoding="utf-8")
+    if "TOOLS_SCHEMA" in _mcp_src_ag and '"name": "get_outreach_period_report"' not in _mcp_src_ag:
+        errors.append("Gate AG violation in app/mcp_server.py: missing MCP tool 'get_outreach_period_report'")
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)

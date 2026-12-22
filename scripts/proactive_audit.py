@@ -44,7 +44,11 @@ from app.accounts import (  # noqa: E402
     compute_account_pool_summary,
     reconcile_disk_sessions_with_db,
 )
-from app.analytics import _sync_running_and_all_campaign_replies, get_analytics_summary  # noqa: E402
+from app.analytics import (  # noqa: E402
+    _sync_running_and_all_campaign_replies,
+    compute_outreach_period_report,
+    get_analytics_summary,
+)
 from app.db import (  # noqa: E402
     DEFAULT_DB,
     connect,
@@ -155,12 +159,39 @@ def _audit_ssot_statistics(conn: sqlite3.Connection) -> dict:
             f"inbox_linked={inbox_linked_waiting},leads_linked={leads_crm_linked_waiting})"
         )
 
+    outreach_period = summary.get("outreach_period")
+    if not isinstance(outreach_period, dict):
+        issues.append("outreach_period_missing")
+    else:
+        op_period = outreach_period.get("period")
+        if op_period not in ("1d", "7d"):
+            issues.append(f"outreach_period_invalid({op_period})")
+        op_metrics = outreach_period.get("metrics") or {}
+        op_pos = int(op_metrics.get("positive") or 0)
+        op_neg = int(op_metrics.get("negative") or 0)
+        op_q = int(op_metrics.get("questions") or 0)
+        op_rep = int(op_metrics.get("replied") or 0)
+        if op_pos + op_neg + op_q != op_rep:
+            issues.append(f"outreach_period_sentiment_sum({op_pos}+{op_neg}+{op_q})!={op_rep}")
+        op_unanswered = outreach_period.get("unanswered") or {}
+        op_un_total = int(op_unanswered.get("total") or 0)
+        op_un_active = int(op_unanswered.get("on_active_accounts") or 0)
+        op_un_dropped = int(op_unanswered.get("on_dropped_accounts") or 0)
+        if op_un_total != inbox_waiting:
+            issues.append(f"outreach_period_unanswered_mismatch({op_un_total}!={inbox_waiting})")
+        if op_un_active + op_un_dropped != op_un_total:
+            issues.append(f"outreach_period_unanswered_split({op_un_active}+{op_un_dropped}!={op_un_total})")
+        op_daily = outreach_period.get("daily_breakdown") or []
+        if op_daily and sum(int(d.get("replied") or 0) for d in op_daily if isinstance(d, dict)) != op_rep:
+            issues.append("outreach_period_daily_replied_mismatch")
+
     accounts_obj = summary.get("accounts") or {}
     dropped_items = accounts_obj.get("dropped_accounts") or []
     dropped_ids = {int(a["id"]) for a in dropped_items if a.get("id") is not None}
     db_dropped = conn.execute(
-        "SELECT id, COALESCE(telegram_username, telegram_name, phone, '') AS label, status FROM accounts "
-        "WHERE lower(COALESCE(status, '')) NOT IN ('connected', 'active', 'online')"
+        "SELECT id, COALESCE(telegram_username, telegram_name, phone, '') AS label, status, health FROM accounts "
+        "WHERE lower(COALESCE(status, '')) NOT IN ('connected', 'active', 'online') "
+        "   OR lower(COALESCE(health, '')) IN ('frozen', 'banned', 'unauthorized', 'offline')"
     ).fetchall()
     missing_dropped = [
         f"#{r['id']}({r['label'] or r['status']})"
@@ -2570,6 +2601,25 @@ def _run_self_test() -> int:
             if int(healed_dangling.get("repaired") or 0) < 1 or _audit_ssot_statistics(conn).get("ok") is not True:
                 print(f"SELFTEST FAILED: _heal_lead_dialog_links failed to heal dangling dialog_id: {healed_dangling}", file=sys.stderr)
                 return 1
+            conn.execute("UPDATE dialogs SET last_from_peer = 0 WHERE id = ?", (drift_dlg_id,))
+            conn.commit()
+
+            # (g3) Period-only outreach report rejects all-time and surfaces frozen unanswered accounts
+            try:
+                compute_outreach_period_report(conn, period="all")
+                print("SELFTEST FAILED: compute_outreach_period_report(period='all') did not raise ValueError", file=sys.stderr)
+                return 1
+            except ValueError:
+                pass
+            conn.execute("UPDATE accounts SET health = 'frozen' WHERE id = ?", (acc_id,))
+            conn.execute("UPDATE dialogs SET last_from_peer = 1 WHERE id = ?", (drift_dlg_id,))
+            conn.commit()
+            fr_rep = compute_outreach_period_report(conn, period="7d")
+            fr_accs = [a for a in (fr_rep.get("unanswered") or {}).get("by_account") or [] if a.get("is_frozen")]
+            if not fr_accs:
+                print(f"SELFTEST FAILED: frozen account with unanswered dialog missing in report: {fr_rep}", file=sys.stderr)
+                return 1
+            conn.execute("UPDATE accounts SET health = 'active' WHERE id = ?", (acc_id,))
             conn.execute("UPDATE dialogs SET last_from_peer = 0 WHERE id = ?", (drift_dlg_id,))
             conn.commit()
 

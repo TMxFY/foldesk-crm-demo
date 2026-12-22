@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from app.analytics import get_analytics_summary
+from app.digest import build_outreach_period_report
 from app.crm_auth import resolve_request_crm_user
 from app.runtime_config import should_allow_auto_sonnet
 from app.security import is_auth_enforced
@@ -116,10 +117,33 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "properties": {
                 "period": {
                     "type": "string",
-                    "enum": ["7d", "30d", "90d", "all"],
+                    "enum": ["1d", "7d", "30d", "90d", "all"],
                     "default": "30d",
-                    "description": "Период аналитики: 7d, 30d, 90d или all.",
+                    "description": "Период аналитики: 1d, 7d, 30d, 90d или all.",
                 }
+            },
+        },
+    },
+    {
+        "name": "get_outreach_period_report",
+        "description": (
+            "Регулярный отчёт рассылки строго за период (день '1d' или неделя '7d', без all-time): "
+            "отправлено, ответов, позитив, негатив, вопросы и разбивка по аккаунтам с неотвеченными "
+            "диалогами (включая замороженные/отвалившиеся)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "period": {
+                    "type": "string",
+                    "enum": ["1d", "7d"],
+                    "default": "7d",
+                    "description": "Период отчёта: '1d' (день) или '7d' (неделя). all-time отключён.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Необязательный заголовок отчёта.",
+                },
             },
         },
     },
@@ -1205,6 +1229,11 @@ def call_mcp_tool_handler(conn: sqlite3.Connection, name: str, arguments: dict |
             "count": len(sliced),
             "counts": counts,
         }
+
+    if name == "get_outreach_period_report":
+        period = str(args.get("period") or "7d").strip() or "7d"
+        title = str(args.get("title") or "").strip() or None
+        return build_outreach_period_report(conn, period=period, title=title)
 
     if name == "get_focus_today":
         stale_days = int(args.get("stale_days") or 3)
