@@ -31,6 +31,7 @@ const STATUSES = [
   ["waiting", "Ждём"],
   ["won", "Выигран"],
   ["lost", "Проигран"],
+  ["unqualified", "Неквал"],
 ];
 
 const BADGE = {
@@ -41,6 +42,7 @@ const BADGE = {
   on_hold: "b-wait",
   won: "b-won",
   lost: "b-lost",
+  unqualified: "b-unqualified",
 };
 
 const ACCOUNT_STATUS = {
@@ -1875,7 +1877,15 @@ function shortProxyLabel(account) {
   }
 }
 
-const CLOSED_DEAL_STATUSES = new Set(["lost", "won", "on_hold", "archived"]);
+const CLOSED_DEAL_STATUSES = new Set([
+  "lost",
+  "won",
+  "on_hold",
+  "archived",
+  "unqualified",
+  "disqualified",
+  "неквал",
+]);
 
 function isLeadStatusClosed(status) {
   return CLOSED_DEAL_STATUSES.has(String(status || "").trim().toLowerCase());
@@ -5615,8 +5625,8 @@ function hydrateBoardSummaryFromLeads(leadsList = state.leads, bootMeta = state.
     if (lead.status === "won") {
       wonLeadsCount += 1;
       wonAmt += amt;
-    } else if (lead.status === "lost") {
-      lostAmt += amt;
+    } else if (lead.status === "lost" || lead.status === "unqualified") {
+      lostAmt += lead.status === "lost" ? amt : 0;
     } else {
       activeLeadsCount += 1;
       pipelineAmt += amt;
@@ -5649,7 +5659,9 @@ function hydrateBoardSummaryFromLeads(leadsList = state.leads, bootMeta = state.
   setBoardKpi("#analytics-kpi-won-sub", `${wonLeadsCount} выиграно · всего ${totalLeadsCount}`);
   setBoardKpi("#analytics-kpi-win-rate", boardWinRate);
   setBoardKpi("#analytics-kpi-win-rate-sub", `Общий объём: ${boardTotalVal}`);
-  setBoardKpi("#leads-summary-pill", `${totalLeadsCount} сделок · ${boardPipelineVal}`);
+  if (!window.__PIPELINE_V7_ACTIVE__) {
+    setBoardKpi("#leads-summary-pill", `${totalLeadsCount} сделок · ${boardPipelineVal}`);
+  }
   hydrateLeadsTopKpis(state.analytics, state.accounts);
   syncQuickWaitingCount(waitingCount);
   if (typeof syncVladQueueCountsFromLeads === "function") syncVladQueueCountsFromLeads();

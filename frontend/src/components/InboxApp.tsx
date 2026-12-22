@@ -10,6 +10,7 @@ import { useInboxStore } from "../hooks/useInboxStore";
 import type { DialogItem, LeadItem, SnippetItem } from "../types";
 import {
   isDialogWaitingOurAnswer,
+  isLeadStatusClosed,
   matchLeadForDialog,
   normalizeDialogStamp,
 } from "../utils/format";
@@ -283,6 +284,14 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
         video_status?: string | null;
         videos_sent_at?: string | null;
       }) | null;
+      if (
+        isLeadStatusClosed(
+          lead?.status || d.lead_status,
+          lead?.airtable_status || d.lead_airtable_status,
+        )
+      ) {
+        continue;
+      }
       const vs = String(
         lead?.video_status ||
           (d as DialogItem & { video_status?: string | null }).video_status ||
@@ -687,6 +696,7 @@ export function InboxApp({ hostEl }: { hostEl: HTMLElement }) {
           }}
           onOpenFullProfile={handleOpenFullProfile}
           onCreateLead={store.handleCreateLeadFromDialog}
+          onMarkUnqualified={() => store.handleMoveStage("unqualified")}
           onPatchLeadField={store.handlePatchLeadField}
           onAddNote={store.handleAddNote}
           onCreateSnippet={store.handleCreateSnippet}

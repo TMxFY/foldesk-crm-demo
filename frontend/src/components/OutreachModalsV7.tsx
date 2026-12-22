@@ -188,6 +188,7 @@ const STAGE_LABELS: Record<string, string> = {
   on_hold: "На паузе",
   won: "Выигран",
   lost: "Проигран",
+  unqualified: "Неквал",
 };
 
 const LEGACY_BRAND_RX = /\bCreator\s*OS\b|creatoros/i;

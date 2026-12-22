@@ -19,6 +19,7 @@ import {
   formatMoney,
   formatShortTime,
   getInitials,
+  isLeadStatusClosed,
   safeHref,
 } from "../utils/format";
 
@@ -59,6 +60,7 @@ const STAGE_META_FALLBACK: Record<string, { label: string; color: string }> = {
   on_hold: { label: "На паузе", color: "#636366" },
   won: { label: "Выигран", color: "#30D158" },
   lost: { label: "Проигран", color: "#FF453A" },
+  unqualified: { label: "Неквал", color: "#FB923C" },
 };
 
 const VIDEO_STATUS_OPTIONS = [
@@ -141,6 +143,7 @@ const STAGE_SORT_PRIORITY: Record<string, number> = {
   won: 4,
   on_hold: 5,
   lost: 6,
+  unqualified: 7,
 };
 
 function cleanLeadPreviewText(raw: string): string {
@@ -479,7 +482,7 @@ export function PipelineV7() {
     }
     for (const st of stages) {
       if (!st?.key || seen.has(st.key)) continue;
-      if (st.key === "on_hold" || st.key === "lost") {
+      if (st.key === "on_hold" || st.key === "lost" || st.key === "unqualified") {
         const srvCount = bootMeta?.truncated ? Number(bootMeta.stage_counts?.[st.key] ?? 0) : 0;
         const hasCards = srvCount > 0 || leads.some((l) => l.status === st.key);
         if (!hasCards) continue;
@@ -548,11 +551,14 @@ export function PipelineV7() {
   }, [leads, filter, query, inboxMap]);
 
   const totalPoolMoney = useMemo(
-    () => leads.filter((l) => l.status !== "lost").reduce((s, l) => s + parseLeadAmount(l), 0),
+    () =>
+      leads
+        .filter((l) => !isLeadStatusClosed(l.status, l.airtable_status) || String(l.status || "").toLowerCase() === "won")
+        .reduce((s, l) => s + parseLeadAmount(l), 0),
     [leads],
   );
   const activeDealsCount = useMemo(
-    () => leads.filter((l) => l.status !== "won" && l.status !== "lost").length,
+    () => leads.filter((l) => !isLeadStatusClosed(l.status, l.airtable_status)).length,
     [leads],
   );
 
@@ -598,13 +604,18 @@ export function PipelineV7() {
   const counts = useMemo(
     () => ({
       all: leads.length,
-      waiting_videos: leads.filter((l) => l.video_status === "waiting_videos").length,
-      videos_silent_24h: leads.filter((l) => l.video_status === "videos_silent_24h").length,
+      waiting_videos: leads.filter(
+        (l) => l.video_status === "waiting_videos" && !isLeadStatusClosed(l.status, l.airtable_status),
+      ).length,
+      videos_silent_24h: leads.filter(
+        (l) => l.video_status === "videos_silent_24h" && !isLeadStatusClosed(l.status, l.airtable_status),
+      ).length,
       calls: leads.filter(
         (l) =>
-          l.status === "call_scheduled" ||
-          Boolean(String(l.call_at || "").trim()) ||
-          String(l.airtable_status || "").toLowerCase().includes("call"),
+          !isLeadStatusClosed(l.status, l.airtable_status) &&
+          (l.status === "call_scheduled" ||
+            Boolean(String(l.call_at || "").trim()) ||
+            String(l.airtable_status || "").toLowerCase().includes("call")),
       ).length,
     }),
     [leads],

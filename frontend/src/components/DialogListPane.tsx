@@ -40,6 +40,7 @@ import {
   getInitials,
   isAccountDead,
   isDialogWaitingOurAnswer,
+  isLeadStatusClosed,
   normalizeDialogStamp,
   normalizeProvider,
   resolveDialogAvatarSrc,
@@ -335,6 +336,7 @@ const STAGE_DOT_COLORS: Record<string, string> = {
   on_hold: "#636366",
   won: "#30D158",
   lost: "#FF453A",
+  unqualified: "#FB923C",
 };
 
 const QUEUE_LABELS: Record<string, string> = {
@@ -781,10 +783,7 @@ export function DialogListPane({
       const isArchived = patch?.archived ?? Boolean(d.archived);
       if (isArchived && !showArchived) continue;
       const lead = lookupLeadForDialog(d);
-      const waiting =
-        activeTab === "awaiting_reply" && activeChips.includes("waiting")
-          ? true
-          : isDialogWaitingOurAnswer(d, lead);
+      const waiting = isDialogWaitingOurAnswer(d, lead);
       if (!waiting) continue;
       totalWaitingInLoaded += 1;
       if (getEffectiveUnread(d) > 0) {
@@ -1816,10 +1815,14 @@ export function DialogListPane({
                     </span>
 
                     {(() => {
+                      const rowClosed = isLeadStatusClosed(
+                        stageKey,
+                        lead?.airtable_status || dialog.lead_airtable_status,
+                      );
                       const intentKey = String(dialog.ai_intent || "").trim().toLowerCase();
-                      const intentBadge = AI_INTENT_BADGES[intentKey] || null;
+                      const intentBadge = rowClosed ? null : AI_INTENT_BADGES[intentKey] || null;
                       const slaRaw = String(dialog.sla_level || "none").trim().toLowerCase();
-                      const hasSla = slaRaw === "warn_5m" || slaRaw === "breach_15m";
+                      const hasSla = !rowClosed && (slaRaw === "warn_5m" || slaRaw === "breach_15m");
                       const slaMins = Math.max(
                         slaRaw === "breach_15m" ? 15 : 5,
                         Math.round(Number(dialog.sla_wait_minutes ?? (slaRaw === "breach_15m" ? 15 : 5))),
@@ -1830,7 +1833,7 @@ export function DialogListPane({
                           : slaMins >= 60
                             ? `${Math.round(slaMins / 60)}ч`
                             : `${slaMins}м`;
-                      const isGhost = Boolean(dialog.is_ghosting_rescue);
+                      const isGhost = !rowClosed && Boolean(dialog.is_ghosting_rescue);
                       const senderAcc = resolveSenderAccountMeta({
                         username: dialog.account_username,
                         name: dialog.account_name,

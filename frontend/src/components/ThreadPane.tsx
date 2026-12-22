@@ -215,6 +215,7 @@ const STAGE_COLOR_MAP: Record<string, string> = {
   on_hold: "#636366",
   won: "#30D158",
   lost: "#FF453A",
+  unqualified: "#FB923C",
 };
 
 function fileToBase64(file: Blob): Promise<string> {

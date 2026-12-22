@@ -226,6 +226,8 @@ def has_valid_bot_webhook_secret(request: Request) -> bool:
         if val
     ]
     if not expected:
+        if os.getenv("CRMTG_VPS_RUNTIME", "").strip() == "1":
+            return False
         return True
     auth_hdr = (request.headers.get("authorization") or "").strip()
     bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""

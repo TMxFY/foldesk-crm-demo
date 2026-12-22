@@ -154,6 +154,7 @@ from app.properties import (
     set_lead_property,
 )
 from app.bot_login import (
+    _answer_callback_safe,
     apply_bot_update,
     handle_bot_reply_to_lead,
     handle_send_draft_callback,
@@ -168,6 +169,7 @@ from app.digest import (
     get_bot_reply_draft,
     is_ineligible_reply_notify_peer,
     list_bot_reply_drafts,
+    resolve_colleague_bot_credentials,
     send_morning_digest,
     send_sla_breach_alerts,
 )
@@ -2386,9 +2388,13 @@ def _summarize_lead_items(items: list[dict], *, per_stage: int, truncated: bool 
     total_leads = len(items)
     won_value = stage_sums.get("won", 0)
     lost_value = stage_sums.get("lost", 0)
+    unqualified_value = stage_sums.get("unqualified", 0)
     won_leads_count = stage_counts.get("won", 0)
     lost_leads_count = stage_counts.get("lost", 0)
-    pipeline_value = sum(v for k, v in stage_sums.items() if k not in ("won", "lost"))
+    unqualified_leads_count = stage_counts.get("unqualified", 0)
+    pipeline_value = sum(
+        v for k, v in stage_sums.items() if k not in ("won", "lost", "unqualified")
+    )
     return {
         "items": items,
         "total": total_leads,
@@ -2401,9 +2407,11 @@ def _summarize_lead_items(items: list[dict], *, per_stage: int, truncated: bool 
             "pipeline_value": pipeline_value,
             "won_value": won_value,
             "lost_value": lost_value,
+            "unqualified_value": unqualified_value,
             "total_pool_money": pipeline_value + won_value,
-            "active_leads_count": total_leads - won_leads_count - lost_leads_count,
+            "active_leads_count": total_leads - won_leads_count - lost_leads_count - unqualified_leads_count,
             "won_leads_count": won_leads_count,
+            "unqualified_leads_count": unqualified_leads_count,
         },
         "chip_counts": {
             "all": total_leads,
@@ -5768,7 +5776,35 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 wa_gateway=_resolve_app_gateway(request.app, "whatsapp"),
                 opener=opener,
             )
-        return _call(apply_digest_callback, request.app.state.conn, data, chat_id=chat_id)
+        cb_res = _call(
+            apply_digest_callback,
+            request.app.state.conn,
+            data,
+            chat_id=chat_id,
+            require_chat_auth=True,
+        )
+        if isinstance(cb_res, dict) and cb_res.get("error") == "unauthorized_chat":
+            if cb_id:
+                opener = getattr(request.app.state, "digest_opener", None) or getattr(
+                    request.app.state, "bot_opener", None
+                )
+                with locked_conn(request.app.state.conn):
+                    bot_tok, _ = resolve_colleague_bot_credentials(request.app.state.conn)
+                _answer_callback_safe(bot_tok, cb_id, "Нет доступа к чату", opener)
+            raise HTTPException(status_code=403, detail="Нет доступа к чату")
+        if isinstance(cb_res, dict) and cb_res.get("action") == "unqualified" and cb_id:
+            opener = getattr(request.app.state, "digest_opener", None) or getattr(
+                request.app.state, "bot_opener", None
+            )
+            with locked_conn(request.app.state.conn):
+                bot_tok, _ = resolve_colleague_bot_credentials(request.app.state.conn)
+            _answer_callback_safe(
+                bot_tok,
+                cb_id,
+                "Переведён в Неквал — алерты отключены",
+                opener,
+            )
+        return cb_res
 
     @app.get("/api/operator")
     def operator_get(request: Request):

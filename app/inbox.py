@@ -1051,17 +1051,17 @@ def stop_outreach_on_reply(
                     next_step = 'Авто-карантин Sniper ICP: фейк-вакансия / спам-приманка в ответе',
                     updated_at = ?
                 WHERE id IN ({ph_bait})
-                  AND lower(coalesce(status, '')) NOT IN ('won', 'on_hold', 'call_scheduled')
-                  AND lower(coalesce(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled')
+                  AND lower(coalesce(status, '')) NOT IN ('won', 'on_hold', 'call_scheduled', 'unqualified')
+                  AND lower(coalesce(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled', 'disqualified')
                 """,
                 [now, *sorted(matched_lead_ids)],
             )
             for lid in matched_lead_ids:
                 if (
                     str(prev_lead_statuses.get(lid) or "").lower()
-                    not in ("won", "on_hold", "call_scheduled")
+                    not in ("won", "on_hold", "call_scheduled", "unqualified")
                     and str(prev_lead_airtable_statuses.get(lid) or "").lower()
-                    not in ("signed", "on hold", "call scheduled")
+                    not in ("signed", "on hold", "call scheduled", "disqualified")
                 ):
                     prev_lead_statuses[lid] = "lost"
                     prev_lead_airtable_statuses[lid] = "Cancelled"
@@ -1099,7 +1099,7 @@ def stop_outreach_on_reply(
 
         backfill_dlg_id = int(dlg_row["id"]) if dlg_row is not None else None
         ph = ",".join("?" for _ in matched_lead_ids)
-        open_at_guard = "lower(coalesce(airtable_status, '')) NOT IN ('signed', 'cancelled', 'closed won', 'closed lost')"
+        open_at_guard = "lower(coalesce(airtable_status, '')) NOT IN ('signed', 'cancelled', 'closed won', 'closed lost', 'disqualified', 'unqualified', 'неквал')"
         conn.execute(
             f"""
             UPDATE leads
@@ -1108,7 +1108,7 @@ def stop_outreach_on_reply(
                 next_step = CASE
                     WHEN status IN ('new', 'waiting') AND {open_at_guard}
                     THEN 'Клиент ответил — цепочка остановлена, ответьте вручную'
-                    WHEN status NOT IN ('won', 'lost') AND {open_at_guard}
+                    WHEN status NOT IN ('won', 'lost', 'unqualified') AND {open_at_guard}
                     THEN COALESCE(next_step, 'Клиент ответил — цепочка остановлена, ответьте вручную')
                     ELSE next_step
                 END,
@@ -2236,7 +2236,15 @@ def apply_incoming(conn, account_id: int, message: dict, opener=None) -> dict:
                     is_bot=row_is_bot,
                 )
                 cancelled_cnt = int(snooze_res.get("cancelled_count") or 0)
-                if not inelig_peer and (row["lead_id"] is not None or cancelled_cnt > 0):
+                lead_is_closed = False
+                if row["lead_id"] is not None:
+                    l_st = conn.execute(
+                        "SELECT status, airtable_status FROM leads WHERE id = ?",
+                        (int(row["lead_id"]),),
+                    ).fetchone()
+                    if l_st is not None and is_closed_lead_status(l_st["status"], l_st["airtable_status"]):
+                        lead_is_closed = True
+                if not inelig_peer and not lead_is_closed and (row["lead_id"] is not None or cancelled_cnt > 0):
                     chat_label = (row["title"] or row["username"] or f"Диалог #{row['id']}").strip()
                     notif_kind = "urgent_reply" if cancelled_cnt > 0 else "reply"
                     notif_title = (
@@ -2748,7 +2756,12 @@ _INBOX_SELECT_SQL = """
             (SELECT l.status FROM leads l WHERE l.id = d.lead_id LIMIT 1),
             (SELECT l.status FROM leads l WHERE l.telegram_user_id = d.peer_id AND (l.account_id = d.account_id OR l.account_id IS NULL) ORDER BY l.account_id DESC, l.id LIMIT 1),
             (SELECT l.status FROM leads l WHERE l.telegram_user_id = d.peer_id ORDER BY l.id LIMIT 1)
-        ) AS lead_status
+        ) AS lead_status,
+        COALESCE(
+            (SELECT l.airtable_status FROM leads l WHERE l.id = d.lead_id LIMIT 1),
+            (SELECT l.airtable_status FROM leads l WHERE l.telegram_user_id = d.peer_id AND (l.account_id = d.account_id OR l.account_id IS NULL) ORDER BY l.account_id DESC, l.id LIMIT 1),
+            (SELECT l.airtable_status FROM leads l WHERE l.telegram_user_id = d.peer_id ORDER BY l.id LIMIT 1)
+        ) AS lead_airtable_status
     FROM dialogs d
     JOIN accounts a ON a.id = d.account_id
 """
@@ -2834,10 +2847,12 @@ def _resolve_missing_lead_status_by_phone(conn, dialogs: list[dict]) -> None:
         )[0]
         if not d.get("lead_status") and best.get("status"):
             d["lead_status"] = best["status"]
+        if not d.get("lead_airtable_status") and best.get("airtable_status"):
+            d["lead_airtable_status"] = best["airtable_status"]
         if not d.get("lead_id") and best.get("id"):
             d["lead_id"] = best["id"]
         d["is_waiting_our_answer"] = is_waiting_our_answer(
-            d.get("last_from_peer"), d.get("lead_status")
+            d.get("last_from_peer"), d.get("lead_status"), d.get("lead_airtable_status")
         )
 
 
@@ -3342,7 +3357,9 @@ def compute_inbox_counts(dialogs: list[dict], *, include_ai_counts: bool = False
         "waiting": sum(
             1
             for d in dialogs
-            if is_waiting_our_answer(d.get("last_from_peer"), d.get("lead_status"))
+            if is_waiting_our_answer(
+                d.get("last_from_peer"), d.get("lead_status"), d.get("lead_airtable_status")
+            )
         ),
         "our_turn": sum(1 for d in dialogs if int(d.get("last_from_peer") or 0) == 0),
         "unread": sum(1 for d in dialogs if int(d.get("unread_count") or 0) > 0),
@@ -3385,7 +3402,7 @@ def get_inbox_counts(
 
 def _matches_chips(row: dict, chips: set[str]) -> bool:
     if "waiting" in chips and not is_waiting_our_answer(
-        row.get("last_from_peer"), row.get("lead_status")
+        row.get("last_from_peer"), row.get("lead_status"), row.get("lead_airtable_status")
     ):
         return False
     if "our_turn" in chips and int(row.get("last_from_peer") or 0) != 0:

@@ -125,14 +125,14 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "get_pipeline_stages",
-        "description": "Получить список всех стадий воронки CRM (включая 7 стадий Airtable).",
+        "description": "Получить список всех стадий воронки CRM (включая стадии Airtable и Неквал / unqualified).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ensure_airtable_stages": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Гарантировать наличие всех 7 стадий Airtable в БД.",
+                    "description": "Гарантировать наличие всех стадий Airtable (включая Disqualified / Неквал) в БД.",
                 }
             },
         },
@@ -189,7 +189,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "type": ["string", "null"],
                     "description": (
                         "Стадия: New / In conversation / Call scheduled / Offer sent / "
-                        "On hold / Signed / Cancelled (или new, talking, call_scheduled, waiting, on_hold, won, lost)"
+                        "On hold / Signed / Cancelled / Disqualified / Неквал "
+                        "(или new, talking, call_scheduled, waiting, on_hold, won, lost, unqualified)"
                     ),
                 },
                 "amount": {"type": ["integer", "null"], "description": "Бюджет сделки"},

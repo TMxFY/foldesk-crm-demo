@@ -23,7 +23,8 @@ test('F28-V5 Full E2E across MCP Modal, 7-Stage Airtable Pipeline, SoftUGC Card 
   await page.reload();
   await expect(page.locator('#board .col[data-stage="call_scheduled"]')).toBeVisible();
   await expect(page.locator('#board .col[data-stage="on_hold"]')).toBeVisible();
-  expect(await page.locator('#board .col').count()).toBe(7);
+  await expect(page.locator('#board .col[data-stage="unqualified"]')).toBeVisible();
+  expect(await page.locator('#board .col').count()).toBe(8);
 
   // 2. Open MCP modal and check config JSON blocks
   await page.locator('#open-mcp-modal-btn').click();

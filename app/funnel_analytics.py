@@ -7,6 +7,7 @@ from typing import Any, Mapping
 from urllib.parse import parse_qs, urlparse
 
 from app.db import (
+    UNQUALIFIED_STATUS_ALIASES,
     as_dict,
     clean_tg_username,
     is_recipient_contacted_outreach,
@@ -55,6 +56,10 @@ _POSITIVE_LEAD_STAGES = frozenset(
         "call scheduled",
         "call booked",
     }
+)
+
+_DISQUALIFIED_OR_LOST_STAGES = (
+    frozenset({"lost", "cancelled", "canceled"}) | UNQUALIFIED_STATUS_ALIASES
 )
 
 _TARGET_CATEGORY_PATTERNS = re.compile(
@@ -976,7 +981,7 @@ def get_outreach_funnel(
 
         lead_stage_low = str(rd.get("lead_status") or "").strip().lower()
         lead_id_val = int(rd["lead_id"]) if rd.get("lead_id") is not None else None
-        is_positive_or_call = (
+        is_positive_or_call = lead_stage_low not in _DISQUALIFIED_OR_LOST_STAGES and (
             (lead_stage_low in _POSITIVE_LEAD_STAGES)
             or (lead_id_val is not None and lead_id_val in calendar_lead_ids)
             or (has_reply and _has_positive_reply_signal(last_inbound_text))
@@ -1791,7 +1796,12 @@ def _evaluate_recipient_outcome(
         or (lead_id_val is not None and lead_id_val in indexes["call_booked_lead_ids"])
     )
 
-    is_negative = (ai_intent in _NEGATIVE_AI_INTENTS) or _is_negative_or_spam_reply(last_inbound_text)
+    is_disqualified = lead_stage_low in UNQUALIFIED_STATUS_ALIASES
+    is_negative = (
+        (lead_stage_low in _DISQUALIFIED_OR_LOST_STAGES)
+        or (ai_intent in _NEGATIVE_AI_INTENTS)
+        or _is_negative_or_spam_reply(last_inbound_text)
+    )
     if is_negative and not (is_won or has_call_booked):
         is_positive = False
     else:
@@ -1823,6 +1833,7 @@ def _evaluate_recipient_outcome(
     )
     is_junk_row = (
         is_hygiene_v11
+        or is_disqualified
         or is_junk_failed
         or (is_bot_target and not is_positive)
         or (extra.get("is_junk") is True)

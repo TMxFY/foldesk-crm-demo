@@ -16,6 +16,7 @@ from typing import Any
 from app.db import (
     INBOX_MEDIA_DIR,
     ROOT,
+    UNQUALIFIED_STATUS_ALIASES,
     _ensure_column,
     as_dict,
     clean_tg_username_lookup,
@@ -49,19 +50,23 @@ VALID_INTENTS: frozenset[str] = frozenset(
 VALID_DRAFT_MODES: frozenset[str] = frozenset(
     {"draft", "the_go", "price_deflect", "calm_bump"}
 )
-GHOSTING_EXCLUDED_STAGES: frozenset[str] = frozenset(
-    {
-        "won",
-        "lost",
-        "call_booked",
-        "call_scheduled",
-        "signed",
-        "cancelled",
-        "closed won",
-        "closed lost",
-        "call scheduled",
-        "call booked",
-    }
+GHOSTING_EXCLUDED_STAGES: frozenset[str] = (
+    frozenset(
+        {
+            "won",
+            "lost",
+            "call_booked",
+            "call_scheduled",
+            "signed",
+            "cancelled",
+            "canceled",
+            "closed won",
+            "closed lost",
+            "call scheduled",
+            "call booked",
+        }
+    )
+    | UNQUALIFIED_STATUS_ALIASES
 )
 
 # Defensive legacy brand guard (Sacred Rule 1: SoftUGC only).
@@ -850,9 +855,12 @@ def apply_intent_side_effects(
                 ).fetchone()
                 if lrow is None:
                     continue
-                if is_closed_lead_status(lrow["status"], lrow["airtable_status"], won_only=True):
+                if is_closed_lead_status(lrow["status"], lrow["airtable_status"], won_only=True) or (
+                    str(lrow["status"] or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+                    or str(lrow["airtable_status"] or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+                ):
                     conn.execute(
-                        "UPDATE leads SET do_not_contact = 1, updated_at = ? WHERE id = ?",
+                        "UPDATE leads SET do_not_contact = 1, snooze_until = NULL, updated_at = ? WHERE id = ?",
                         (now, lid),
                     )
                 else:
@@ -894,6 +902,12 @@ def apply_intent_side_effects(
 
         if snooze_until_set and lead_ids and _table_exists(conn, "leads"):
             for lid in lead_ids:
+                lrow = conn.execute(
+                    "SELECT status, airtable_status FROM leads WHERE id = ?",
+                    (lid,),
+                ).fetchone()
+                if lrow is not None and is_closed_lead_status(lrow["status"], lrow["airtable_status"]):
+                    continue
                 conn.execute(
                     """
                     UPDATE leads

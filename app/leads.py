@@ -998,6 +998,29 @@ def update_lead(conn, lead_id: int, **fields) -> dict:
             {"old_status": old_status, "new_status": fields["status"]},
             created_at=now,
         )
+        if fields["status"] == "unqualified":
+            try:
+                lead_cols = get_table_columns(conn, "leads")
+                if "snooze_until" in lead_cols:
+                    conn.execute(
+                        "UPDATE leads SET snooze_until = NULL WHERE id = ?",
+                        (lead_id,),
+                    )
+            except sqlite3.OperationalError:
+                pass
+            try:
+                from app.outreach import global_stop_all_channels_for_lead
+
+                global_stop_all_channels_for_lead(
+                    conn,
+                    lead_id,
+                    reason="unqualified",
+                    source_channel="crm",
+                    clear_snooze=True,
+                    include_company_siblings=False,
+                )
+            except (ImportError, sqlite3.OperationalError):
+                pass
     if "amount" in fields and int(fields["amount"] or 0) != old_amount:
         new_cur = fields.get("currency") or old_currency
         record_lead_event(
@@ -1210,11 +1233,15 @@ def search_leads_windowed(
     total_leads = sum(stage_counts.values())
     won_value = stage_sums.get("won", 0)
     lost_value = stage_sums.get("lost", 0)
+    unqualified_value = stage_sums.get("unqualified", 0)
     won_leads_count = stage_counts.get("won", 0)
     lost_leads_count = stage_counts.get("lost", 0)
-    active_leads_count = total_leads - won_leads_count - lost_leads_count
+    unqualified_leads_count = stage_counts.get("unqualified", 0)
+    active_leads_count = (
+        total_leads - won_leads_count - lost_leads_count - unqualified_leads_count
+    )
     pipeline_value = sum(
-        v for k, v in stage_sums.items() if k not in ("won", "lost")
+        v for k, v in stage_sums.items() if k not in ("won", "lost", "unqualified")
     )
 
     win_id_rows = conn.execute(
@@ -1272,9 +1299,11 @@ def search_leads_windowed(
             "pipeline_value": pipeline_value,
             "won_value": won_value,
             "lost_value": lost_value,
+            "unqualified_value": unqualified_value,
             "total_pool_money": pipeline_value + won_value,
             "active_leads_count": active_leads_count,
             "won_leads_count": won_leads_count,
+            "unqualified_leads_count": unqualified_leads_count,
         },
         "chip_counts": {
             "all": total_leads,
@@ -1552,10 +1581,12 @@ def bulk_leads_action(
         if not target_status or target_status not in _valid_statuses(conn):
             raise ValueError("Неизвестный статус")
         airtable_st = status_to_airtable(target_status)
+        lead_cols = get_table_columns(conn, "leads")
+        clear_snooze_sql = ", snooze_until = NULL" if (target_status == "unqualified" and "snooze_until" in lead_cols) else ""
         for chunk in _iter_chunks(existing_ids):
             ep = ",".join("?" for _ in chunk)
             conn.execute(
-                f"UPDATE leads SET status = ?, airtable_status = ?, updated_at = ? WHERE id IN ({ep})",
+                f"UPDATE leads SET status = ?, airtable_status = ?, updated_at = ?{clear_snooze_sql} WHERE id IN ({ep})",
                 [target_status, airtable_st, now, *chunk],
             )
         for lid in existing_ids:
@@ -1573,6 +1604,20 @@ def bulk_leads_action(
                 },
                 created_at=now,
             )
+            if target_status == "unqualified" and str(old_status).strip().lower() != "unqualified":
+                try:
+                    from app.outreach import global_stop_all_channels_for_lead
+
+                    global_stop_all_channels_for_lead(
+                        conn,
+                        lid,
+                        reason="unqualified",
+                        source_channel="crm",
+                        clear_snooze=True,
+                        include_company_siblings=False,
+                    )
+                except (ImportError, sqlite3.OperationalError):
+                    pass
         conn.commit()
         return {
             "ok": True,

@@ -734,6 +734,7 @@ section {
 .stage-dot[data-stage="waiting"] { background: var(--warning); }
 .stage-dot[data-stage="won"] { background: var(--success); }
 .stage-dot[data-stage="lost"] { background: var(--danger); }
+.stage-dot[data-stage="unqualified"] { background: #fb923c; }
 
 .col header .meta {
   display: inline-grid;
@@ -1979,6 +1980,7 @@ input:disabled, textarea:disabled, select:disabled {
 .b-wait { background: var(--warning-soft); color: var(--warning); }
 .b-won, .b-ok { background: var(--success-soft); color: var(--success); }
 .b-lost, .b-bad { background: var(--danger-soft); color: var(--danger); }
+.b-unqualified { background: rgba(251, 146, 60, 0.14); color: #fb923c; }
 .b-login { background: var(--warning-soft); color: var(--warning); }
 .b-off { background: var(--sunken); color: var(--text-muted); }
 
@@ -8855,6 +8857,7 @@ html[data-theme="dark"] .workspace[data-view-mode="sheet"] .surface-subcard {
   align-items: stretch;
   overflow-x: auto;
   padding-bottom: 6px;
+  padding-right: 16px;
 }
 @media (max-width: 1120px) {
   .kanban-grid-5 {
@@ -9802,6 +9805,14 @@ html[data-theme="light"] .b-ok {
 html[data-theme="light"] .b-lost,
 html[data-theme="light"] .b-bad {
   color: #C92A2A;
+}
+.b-unqualified {
+  background: rgba(251, 146, 60, 0.16);
+  color: #FB923C;
+  border-color: rgba(251, 146, 60, 0.34);
+}
+html[data-theme="light"] .b-unqualified {
+  color: #C2410C;
 }
 .b-off {
   background: var(--bg-surface);

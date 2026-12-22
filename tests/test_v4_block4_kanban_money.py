@@ -138,11 +138,11 @@ def test_lead_amount_edge_cases(tmp_path):
 def test_pipeline_stages_list_rename_and_create(tmp_path):
     client, conn = _make_client(tmp_path)
 
-    # 1. Default 5 stages
+    # 1. Default 6 stages (incl. unqualified / Неквал)
     r_stages = client.get("/api/pipeline/stages")
     assert r_stages.status_code == 200
     stages = r_stages.json()
-    assert [s["key"] for s in stages] == ["new", "talking", "waiting", "won", "lost"]
+    assert [s["key"] for s in stages] == ["new", "talking", "waiting", "won", "lost", "unqualified"]
     assert stages[1]["label"] == "Разговор"
 
     # 2. Rename stage via PATCH /api/pipeline/stages/{key}

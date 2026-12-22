@@ -204,7 +204,7 @@ _POSITIVE_LEAD_STATUSES = frozenset(
     {"talking", "waiting", "call_scheduled", "won", "qualified", "interested"}
 )
 _NEGATIVE_LEAD_STATUSES = frozenset(
-    {"lost", "dnc", "rejected", "not_interested", "junk", "archived"}
+    {"lost", "dnc", "rejected", "not_interested", "junk", "archived", "unqualified", "disqualified", "неквал"}
 )
 _NEGATIVE_REPLY_TEXT_RE = re.compile(
     r"(?:\bnot\s+interested\b|\bno\s+thanks\b|\bunsubscribe\b|\bstop\s+messaging\b|"

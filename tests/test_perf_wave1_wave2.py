@@ -1439,9 +1439,11 @@ def test_wave4_windowed_leads_exact_aggregates_parity_and_watermark(tmp_path):
             "pipeline_value": 7700,
             "won_value": 4500,
             "lost_value": 900,
+            "unqualified_value": 0,
             "total_pool_money": 12200,
             "active_leads_count": 6,
             "won_leads_count": 1,
+            "unqualified_leads_count": 0,
         }
         assert win_data["chip_counts"] == {
             "all": 8,

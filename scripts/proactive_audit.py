@@ -1247,7 +1247,7 @@ _WAVE_C_HOT_INTENTS: frozenset[str] = frozenset(
     {"hot_positive", "pricing_question", "demo_request"}
 )
 _WAVE_C_CLOSED_LEAD_STATUSES: frozenset[str] = frozenset(
-    {"won", "lost", "dnc", "archived", "not_interested", "call_booked"}
+    {"won", "lost", "dnc", "archived", "not_interested", "call_booked", "unqualified", "disqualified", "неквал"}
 )
 
 
