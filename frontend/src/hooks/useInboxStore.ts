@@ -2680,15 +2680,13 @@ export function useInboxStore() {
           }
           return next;
         });
-        setAllDialogsPool((prevPool) => {
-          const nextPool = prevPool.map((row) =>
-            Number(row.id) === Number(dlg.id) || doesDialogMatchLead(row, updated)
-              ? { ...row, ...buildDialogPatch(row) }
-              : row,
-          );
-          setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
-          return nextPool;
-        });
+        const nextPool = stateRef.current.allDialogsPool.map((row) =>
+          Number(row.id) === Number(dlg.id) || doesDialogMatchLead(row, updated)
+            ? { ...row, ...buildDialogPatch(row) }
+            : row,
+        );
+        setAllDialogsPool(nextPool);
+        setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
         const ctxPatch = buildDialogPatch(dlg);
         window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
         loadContextForDialog({ ...dlg, ...ctxPatch }).catch(() => {});
@@ -2724,15 +2722,13 @@ export function useInboxStore() {
         ...prev,
         [dlg.id]: { ...prev[dlg.id], ...leadPatch },
       }));
-      setAllDialogsPool((prevPool) => {
-        const nextPool = prevPool.map((row) =>
-          Number(row.id) === Number(dlg.id) || doesDialogMatchLead(row, created)
-            ? { ...row, ...leadPatch }
-            : row,
-        );
-        setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
-        return nextPool;
-      });
+      const nextPool = stateRef.current.allDialogsPool.map((row) =>
+        Number(row.id) === Number(dlg.id) || doesDialogMatchLead(row, created)
+          ? { ...row, ...leadPatch }
+          : row,
+      );
+      setAllDialogsPool(nextPool);
+      setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
       window.__CRM_BRIDGE__?.onLeadUpdated?.(created);
       loadContextForDialog({ ...dlg, ...leadPatch }).catch(() => {});
       notifyToast("Записан в лиды", "ok");
@@ -2870,13 +2866,11 @@ export function useInboxStore() {
         }
         return next;
       });
-      setAllDialogsPool((prevPool) => {
-        const nextPool = prevPool.map((row) =>
-          doesDialogMatchLead(row, updated) ? { ...row, ...buildDialogPatch(row) } : row,
-        );
-        setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
-        return nextPool;
-      });
+      const nextPool = stateRef.current.allDialogsPool.map((row) =>
+        doesDialogMatchLead(row, updated) ? { ...row, ...buildDialogPatch(row) } : row,
+      );
+      setAllDialogsPool(nextPool);
+      setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
     }
     window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
     notifyToast("Сохранено", "ok");

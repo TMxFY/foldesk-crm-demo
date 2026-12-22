@@ -58,6 +58,7 @@ from app.runtime_config import (
 from app.db import (
     INBOX_MEDIA_DIR,
     ROOT,
+    UNQUALIFIED_STATUS_ALIASES,
     ThreadSafeConnection,
     as_dict,
     connect,
@@ -167,6 +168,7 @@ from app.digest import (
     callback_data_from_update,
     forward_urgent_notification_to_bot,
     get_bot_reply_draft,
+    is_closed_lead_status,
     is_ineligible_reply_notify_peer,
     list_bot_reply_drafts,
     resolve_colleague_bot_credentials,
@@ -2363,7 +2365,8 @@ def _summarize_lead_items(items: list[dict], *, per_stage: int, truncated: bool 
     calls_total = 0
     whales_total = 0
     for ld in items:
-        st_key = str(ld.get("status") or "new").strip() or "new"
+        raw_st = str(ld.get("status") or "new").strip().lower() or "new"
+        st_key = "unqualified" if raw_st in UNQUALIFIED_STATUS_ALIASES else raw_st
         raw_amt = ld.get("amount") if ld.get("amount") is not None else ld.get("monthly_value")
         try:
             num_amt = float(raw_amt or 0)
@@ -2372,19 +2375,20 @@ def _summarize_lead_items(items: list[dict], *, per_stage: int, truncated: bool 
         amt_val = int(round(num_amt)) if num_amt > 0 else 0
         stage_counts[st_key] = stage_counts.get(st_key, 0) + 1
         stage_sums[st_key] = stage_sums.get(st_key, 0) + amt_val
-        vs = ld.get("video_status")
-        if vs == "waiting_videos":
-            waiting_videos_total += 1
-        elif vs == "videos_silent_24h":
-            videos_silent_24h_total += 1
-        if (
-            st_key.lower() == "call_scheduled"
-            or bool(str(ld.get("call_at") or "").strip())
-            or "call" in str(ld.get("airtable_status") or "").lower()
-        ):
-            calls_total += 1
-        if str(ld.get("segment") or "").strip().lower() == "whale" or amt_val >= 5000:
-            whales_total += 1
+        if not is_closed_lead_status(st_key, ld.get("airtable_status")):
+            vs = ld.get("video_status")
+            if vs == "waiting_videos":
+                waiting_videos_total += 1
+            elif vs == "videos_silent_24h":
+                videos_silent_24h_total += 1
+            if (
+                st_key == "call_scheduled"
+                or bool(str(ld.get("call_at") or "").strip())
+                or "call" in str(ld.get("airtable_status") or "").lower()
+            ):
+                calls_total += 1
+            if str(ld.get("segment") or "").strip().lower() == "whale" or amt_val >= 5000:
+                whales_total += 1
     total_leads = len(items)
     won_value = stage_sums.get("won", 0)
     lost_value = stage_sums.get("lost", 0)
@@ -5792,18 +5796,22 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                     bot_tok, _ = resolve_colleague_bot_credentials(request.app.state.conn)
                 _answer_callback_safe(bot_tok, cb_id, "Нет доступа к чату", opener)
             raise HTTPException(status_code=403, detail="Нет доступа к чату")
-        if isinstance(cb_res, dict) and cb_res.get("action") == "unqualified" and cb_id:
-            opener = getattr(request.app.state, "digest_opener", None) or getattr(
-                request.app.state, "bot_opener", None
-            )
-            with locked_conn(request.app.state.conn):
-                bot_tok, _ = resolve_colleague_bot_credentials(request.app.state.conn)
-            _answer_callback_safe(
-                bot_tok,
-                cb_id,
-                "Переведён в Неквал — алерты отключены",
-                opener,
-            )
+        if isinstance(cb_res, dict) and cb_id:
+            cb_act = cb_res.get("action")
+            cb_toast = None
+            if cb_act == "unqualified":
+                cb_toast = "Переведён в Неквал — алерты отключены"
+            elif cb_act == "unqualified_skipped_won":
+                cb_toast = "Сделка уже выиграна — не переводим в Неквал"
+            elif cb_act == "unqualified_skipped_ineligible":
+                cb_toast = "Сервисный/бот-чат пропущен"
+            if cb_toast:
+                opener = getattr(request.app.state, "digest_opener", None) or getattr(
+                    request.app.state, "bot_opener", None
+                )
+                with locked_conn(request.app.state.conn):
+                    bot_tok, _ = resolve_colleague_bot_credentials(request.app.state.conn)
+                _answer_callback_safe(bot_tok, cb_id, cb_toast, opener)
         return cb_res
 
     @app.get("/api/operator")

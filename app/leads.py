@@ -4,7 +4,9 @@ import re
 import sqlite3
 
 from app.db import (
+    CLOSED_WAITING_STATUSES,
     STATUSES,
+    UNQUALIFIED_STATUS_ALIASES,
     as_dict,
     clean_tg_username,
     clean_tg_username_lookup,
@@ -1158,19 +1160,26 @@ def search_leads_windowed(
         conn, status=status, folder_id=folder_id, provider=provider
     )
     lead_cols = get_table_columns(conn, "leads")
-    st_expr = "COALESCE(NULLIF(TRIM(status), ''), 'new')"
+    st_expr = "LOWER(COALESCE(NULLIF(TRIM(status), ''), 'new'))"
+    closed_sql_vals = ", ".join(f"'{s}'" for s in sorted(CLOSED_WAITING_STATUSES))
+    active_chip_parts = [f"{st_expr} NOT IN ({closed_sql_vals})"]
+    if "airtable_status" in lead_cols:
+        active_chip_parts.append(
+            f"LOWER(TRIM(COALESCE(airtable_status, ''))) NOT IN ({closed_sql_vals})"
+        )
+    active_chip_guard = " AND ".join(active_chip_parts)
     amt_expr = (
         "CASE WHEN COALESCE(amount, 0) > 0 THEN ROUND(amount) ELSE 0 END"
         if "amount" in lead_cols
         else "0"
     )
     waiting_videos_sql = (
-        "COALESCE(SUM(CASE WHEN video_status = 'waiting_videos' THEN 1 ELSE 0 END), 0)"
+        f"COALESCE(SUM(CASE WHEN ({active_chip_guard}) AND video_status = 'waiting_videos' THEN 1 ELSE 0 END), 0)"
         if "video_status" in lead_cols
         else "0"
     )
     silent_24h_sql = (
-        "COALESCE(SUM(CASE WHEN video_status = 'videos_silent_24h' THEN 1 ELSE 0 END), 0)"
+        f"COALESCE(SUM(CASE WHEN ({active_chip_guard}) AND video_status = 'videos_silent_24h' THEN 1 ELSE 0 END), 0)"
         if "video_status" in lead_cols
         else "0"
     )
@@ -1185,7 +1194,7 @@ def search_leads_windowed(
         else ""
     )
     calls_sql = (
-        f"COALESCE(SUM(CASE WHEN LOWER({st_expr}) = 'call_scheduled'{call_at_part}{airtable_call_part} THEN 1 ELSE 0 END), 0)"
+        f"COALESCE(SUM(CASE WHEN ({active_chip_guard}) AND ({st_expr} = 'call_scheduled'{call_at_part}{airtable_call_part}) THEN 1 ELSE 0 END), 0)"
     )
     whale_seg_part = (
         "LOWER(TRIM(COALESCE(segment, ''))) = 'whale'"
@@ -1194,7 +1203,7 @@ def search_leads_windowed(
     )
     whale_amt_part = "COALESCE(amount, 0) >= 5000" if "amount" in lead_cols else "0"
     whales_sql = (
-        f"COALESCE(SUM(CASE WHEN ({whale_seg_part} OR {whale_amt_part}) THEN 1 ELSE 0 END), 0)"
+        f"COALESCE(SUM(CASE WHEN ({active_chip_guard}) AND ({whale_seg_part} OR {whale_amt_part}) THEN 1 ELSE 0 END), 0)"
     )
 
     agg_rows = conn.execute(
@@ -1220,7 +1229,8 @@ def search_leads_windowed(
     calls_total = 0
     whales_total = 0
     for ar in agg_rows:
-        st_key = str(ar[0] or "new")
+        raw_st = str(ar[0] or "new").strip().lower() or "new"
+        st_key = "unqualified" if raw_st in UNQUALIFIED_STATUS_ALIASES else raw_st
         cnt_val = int(ar[1] or 0)
         sum_val = int(round(float(ar[2] or 0)))
         stage_counts[st_key] = stage_counts.get(st_key, 0) + cnt_val

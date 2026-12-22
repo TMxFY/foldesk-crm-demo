@@ -517,15 +517,23 @@ export function PipelineV7() {
   const filteredLeads = useMemo(() => {
     const q = query.trim().toLowerCase();
     return leads.filter((l) => {
-      if (filter === "waiting_videos" && l.video_status !== "waiting_videos") return false;
-      if (filter === "videos_silent_24h" && l.video_status !== "videos_silent_24h") return false;
-      if (
-        filter === "calls" &&
-        l.status !== "call_scheduled" &&
-        !String(l.call_at || "").trim() &&
-        !String(l.airtable_status || "").toLowerCase().includes("call")
-      ) {
-        return false;
+      if (filter === "waiting_videos") {
+        if (isLeadStatusClosed(l.status, l.airtable_status)) return false;
+        if (l.video_status !== "waiting_videos") return false;
+      }
+      if (filter === "videos_silent_24h") {
+        if (isLeadStatusClosed(l.status, l.airtable_status)) return false;
+        if (l.video_status !== "videos_silent_24h") return false;
+      }
+      if (filter === "calls") {
+        if (isLeadStatusClosed(l.status, l.airtable_status)) return false;
+        if (
+          l.status !== "call_scheduled" &&
+          !String(l.call_at || "").trim() &&
+          !String(l.airtable_status || "").toLowerCase().includes("call")
+        ) {
+          return false;
+        }
       }
       if (!q) return true;
       const inboxInfo = inboxMap[Number(l.id)];
@@ -553,7 +561,12 @@ export function PipelineV7() {
   const totalPoolMoney = useMemo(
     () =>
       leads
-        .filter((l) => !isLeadStatusClosed(l.status, l.airtable_status) || String(l.status || "").toLowerCase() === "won")
+        .filter(
+          (l) =>
+            !isLeadStatusClosed(l.status, l.airtable_status) ||
+            String(l.status || "").toLowerCase() === "won" ||
+            String(l.airtable_status || "").trim().toLowerCase() === "signed",
+        )
         .reduce((s, l) => s + parseLeadAmount(l), 0),
     [leads],
   );

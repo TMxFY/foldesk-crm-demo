@@ -1885,10 +1885,26 @@ const CLOSED_DEAL_STATUSES = new Set([
   "unqualified",
   "disqualified",
   "неквал",
+  "неквалифицирован",
+  "неквалифицированный",
+  "нецелевой",
+  "not qualified",
+  "not_qualified",
+  "dq",
+  "junk",
+  "spam",
 ]);
 
-function isLeadStatusClosed(status) {
-  return CLOSED_DEAL_STATUSES.has(String(status || "").trim().toLowerCase());
+function isLeadStatusClosed(status, airtableStatus) {
+  const s = String(status || "").trim().toLowerCase();
+  if (CLOSED_DEAL_STATUSES.has(s)) return true;
+  if (airtableStatus != null && String(airtableStatus).trim() !== "") {
+    const a = String(airtableStatus).trim().toLowerCase();
+    if (CLOSED_DEAL_STATUSES.has(a) || a === "signed" || a === "cancelled" || a === "canceled") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isAccountPoolActive(account) {

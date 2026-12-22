@@ -13,7 +13,14 @@ import time
 from typing import Any, TypeVar
 import uuid
 
-from app.db import _is_sqlite_busy_snapshot, as_dict, locked_conn, utc_now, utc_today
+from app.db import (
+    UNQUALIFIED_STATUS_ALIASES,
+    _is_sqlite_busy_snapshot,
+    as_dict,
+    locked_conn,
+    utc_now,
+    utc_today,
+)
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -203,8 +210,9 @@ _NEGATIVE_AI_INTENTS = frozenset({"not_interested", "noise", "dnc", "spam", "uns
 _POSITIVE_LEAD_STATUSES = frozenset(
     {"talking", "waiting", "call_scheduled", "won", "qualified", "interested"}
 )
-_NEGATIVE_LEAD_STATUSES = frozenset(
-    {"lost", "dnc", "rejected", "not_interested", "junk", "archived", "unqualified", "disqualified", "неквал"}
+_NEGATIVE_LEAD_STATUSES = (
+    frozenset({"lost", "dnc", "rejected", "not_interested", "archived"})
+    | UNQUALIFIED_STATUS_ALIASES
 )
 _NEGATIVE_REPLY_TEXT_RE = re.compile(
     r"(?:\bnot\s+interested\b|\bno\s+thanks\b|\bunsubscribe\b|\bstop\s+messaging\b|"

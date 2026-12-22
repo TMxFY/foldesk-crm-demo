@@ -36,9 +36,9 @@ from app.digest import (
 )
 from app.events import get_today_focus
 from app.funnel_analytics import _evaluate_recipient_outcome, _load_dialog_and_booking_indexes, get_outreach_funnel
-from app.inbox import apply_incoming, get_inbox_counts, list_inbox
+from app.inbox import apply_incoming, get_inbox_counts, list_inbox, stop_outreach_on_reply
 from app.leads import bulk_leads_action, create_lead, search_leads, search_leads_windowed, update_lead
-from app.main import create_app
+from app.main import _summarize_lead_items, create_app
 from app.mcp_server import call_mcp_tool_handler
 from app.security import has_valid_bot_webhook_secret
 
@@ -864,13 +864,14 @@ def test_analytics_by_source_c_waiting_ids_and_ab_outcome_exclude_unqualified(co
     assert by_src["TG Ads"]["count"] == 1
     assert by_src["TG Ads"]["amount"] == 5000
     assert by_src["TG Ads"]["win_rate_pct"] == 100.0
-    camps = {c["campaign_id"]: c for c in summary.get("campaigns", [])}
-    if camp_id in camps:
-        assert camps[camp_id]["waiting_our_answer"] == 0
+    camps = {c["id"]: c for c in summary.get("outreach", {}).get("campaigns", [])}
+    assert camp_id in camps
+    assert camps[camp_id]["waiting_our_answer"] == 0
 
     rd = conn.execute(
         """
-        SELECT cr.*, l.status AS lead_status, d.ai_intent AS ai_intent, d.last_message_preview AS last_in
+        SELECT cr.*, l.status AS lead_status, l.airtable_status AS lead_airtable_status,
+               d.ai_intent AS ai_intent, d.last_message_preview AS last_in
         FROM campaign_recipients cr
         JOIN leads l ON l.id = cr.lead_id
         JOIN dialogs d ON d.lead_id = l.id
@@ -882,4 +883,351 @@ def test_analytics_by_source_c_waiting_ids_and_ab_outcome_exclude_unqualified(co
     outcome = _evaluate_recipient_outcome(dict(rd), camp_account_id=acc_id, indexes=indexes)
     assert outcome["is_positive"] is False
     assert outcome["is_junk"] is True
+
+
+def test_digest_callback_fail_closed_empty_bot_chat_and_authorized_200(conn, monkeypatch):
+    acc_id = _seed_account(conn)
+    lead = create_lead(conn, account_id=acc_id, username="fc_target", name="FC Target", status="talking")
+
+    # Empty BOT_CHAT_ID and empty kv_settings must fail closed when require_chat_auth=True
+    monkeypatch.delenv("BOT_CHAT_ID", raising=False)
+    monkeypatch.delenv("BOT_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("MCP_API_KEY", raising=False)
+    monkeypatch.delenv("CRMTG_VPS_RUNTIME", raising=False)
+    conn.execute("DELETE FROM kv_settings WHERE key IN ('bot_chat_id', 'colleague_bot_chat_id')")
+    conn.commit()
+
+    denied = apply_digest_callback(
+        conn,
+        f"unqualify_lead:{lead['id']}",
+        chat_id="999999",
+        require_chat_auth=True,
+    )
+    assert denied["ok"] is False
+    assert denied["error"] == "unauthorized_chat"
+    assert conn.execute("SELECT status FROM leads WHERE id = ?", (lead["id"],)).fetchone()["status"] == "talking"
+
+    # Authorized webhook request with matching BOT_CHAT_ID returns HTTP 200 and updates status
+    calls: list[dict] = []
+    _install_mock_opener(monkeypatch, calls)
+    monkeypatch.setenv("BOT_CHAT_ID", "777888999")
+    app = create_app(conn=conn)
+    with TestClient(app) as client:
+        r200 = client.post(
+            "/api/digest/webhook",
+            json={
+                "update_id": 5002,
+                "callback_query": {
+                    "id": "cb_ok",
+                    "data": f"unqualify_lead:{lead['id']}",
+                    "message": {"chat": {"id": 777888999}},
+                },
+            },
+        )
+        assert r200.status_code == 200
+        body = r200.json()
+        assert body["ok"] is True
+        assert body["action"] == "unqualified"
+    assert conn.execute("SELECT status FROM leads WHERE id = ?", (lead["id"],)).fetchone()["status"] == "unqualified"
+
+
+def test_unqualify_protects_won_signed_and_marks_lead_notifications_read(conn):
+    acc_id = _seed_account(conn)
+    won_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        telegram_user_id=79601,
+        username="won_safe",
+        name="Won Safe",
+        status="won",
+    )
+    signed_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        telegram_user_id=79602,
+        username="signed_safe",
+        name="Signed Safe",
+        status="talking",
+    )
+    conn.execute("UPDATE leads SET airtable_status = 'Signed' WHERE id = ?", (signed_lead["id"],))
+    won_dlg_id = _seed_dialog(
+        conn,
+        account_id=acc_id,
+        peer_id=79601,
+        username="won_safe",
+        lead_id=won_lead["id"],
+    )
+    active_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        telegram_user_id=79603,
+        username="dq_notif",
+        name="DQ Notif",
+        status="talking",
+    )
+    now = utc_now()
+    conn.execute(
+        """
+        INSERT INTO notifications (user_target, kind, title, lead_id, read_at, created_at)
+        VALUES ('all', 'reply', 'Unread lead alert', ?, NULL, ?)
+        """,
+        (active_lead["id"], now),
+    )
+    conn.commit()
+
+    res_won_lead = apply_digest_callback(conn, f"unqualify_lead:{won_lead['id']}")
+    assert res_won_lead["ok"] is True
+    assert res_won_lead["action"] == "unqualified_skipped_won"
+    assert conn.execute("SELECT status FROM leads WHERE id = ?", (won_lead["id"],)).fetchone()["status"] == "won"
+
+    res_signed_lead = apply_digest_callback(conn, f"unqualify_lead:{signed_lead['id']}")
+    assert res_signed_lead["ok"] is True
+    assert res_signed_lead["action"] == "unqualified_skipped_won"
+    assert (
+        conn.execute("SELECT airtable_status FROM leads WHERE id = ?", (signed_lead["id"],)).fetchone()[
+            "airtable_status"
+        ]
+        == "Signed"
+    )
+
+    res_won_dlg = apply_digest_callback(conn, f"unqualify_dlg:{won_dlg_id}")
+    assert res_won_dlg["ok"] is True
+    assert res_won_dlg["action"] == "unqualified_skipped_won"
+    assert res_won_dlg["status"] == "won"
+    assert conn.execute("SELECT status FROM leads WHERE id = ?", (won_lead["id"],)).fetchone()["status"] == "won"
+
+    res_active = apply_digest_callback(conn, f"unqualify_lead:{active_lead['id']}")
+    assert res_active["ok"] is True
+    assert res_active["action"] == "unqualified"
+    unread_left = conn.execute(
+        "SELECT COUNT(*) FROM notifications WHERE lead_id = ? AND read_at IS NULL",
+        (active_lead["id"],),
+    ).fetchone()[0]
+    assert unread_left == 0
+
+
+def test_funnel_analytics_airtable_disqualified_even_with_call_is_junk(conn):
+    acc_id = _seed_account(conn)
+    now = utc_now()
+    ld = create_lead(
+        conn,
+        account_id=acc_id,
+        telegram_user_id=79701,
+        username="at_dq_call",
+        name="AT DQ Call",
+        status="new",
+    )
+    conn.execute("UPDATE leads SET airtable_status = 'Disqualified' WHERE id = ?", (ld["id"],))
+    cur_c = conn.execute(
+        "INSERT INTO campaigns (name, status, account_id, created_at, updated_at) VALUES ('Camp ATDQ', 'running', ?, ?, ?)",
+        (acc_id, now, now),
+    )
+    camp_id = int(cur_c.lastrowid)
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, status, current_step, last_sent_at, created_at, updated_at
+        ) VALUES (?, ?, 79701, 'at_dq_call', 'replied', 1, ?, ?, ?)
+        """,
+        (camp_id, ld["id"], now, now, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO calendar_events (title, start_at, status, lead_id, created_at, updated_at)
+        VALUES ('Booked call', ?, 'scheduled', ?, ?, ?)
+        """,
+        (now, ld["id"], now, now),
+    )
+    conn.commit()
+
+    out_funnel = get_outreach_funnel(conn, campaign_id=camp_id)
+    assert out_funnel["summary"]["positive_or_call_total"] == 0
+    assert out_funnel["summary"]["stages"]["positive_or_call"] == 0
+
+    rd = conn.execute(
+        """
+        SELECT cr.*, l.status AS lead_status, l.airtable_status AS lead_airtable_status
+        FROM campaign_recipients cr
+        JOIN leads l ON l.id = cr.lead_id
+        WHERE cr.lead_id = ?
+        """,
+        (ld["id"],),
+    ).fetchone()
+    indexes = _load_dialog_and_booking_indexes(conn)
+    outcome = _evaluate_recipient_outcome(dict(rd), camp_account_id=acc_id, indexes=indexes)
+    assert outcome["is_positive"] is False
+    assert outcome["is_negative"] is True
+    assert outcome["is_junk"] is True
+
+
+def test_duplicate_open_plus_unqualified_suppresses_colleague_and_inapp_alerts(conn, monkeypatch):
+    acc_id = _seed_account(conn)
+    calls: list[dict] = []
+    _install_mock_opener(monkeypatch, calls)
+    monkeypatch.setenv("BOT_TOKEN", "8685610974:colleague-secret-token")
+    monkeypatch.setenv("BOT_CHAT_ID", "978069541")
+    now = utc_now()
+
+    open_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        telegram_user_id=79801,
+        username="dup_mix",
+        name="Dup Open",
+        status="new",
+    )
+    dq_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        telegram_user_id=None,
+        username="dup_mix",
+        name="Dup DQ",
+        status="unqualified",
+    )
+    acc2_id = _seed_account(conn, account_id=2, phone="+79991112244", username="mgr_acc2")
+    dlg_open = _seed_dialog(
+        conn,
+        account_id=acc_id,
+        peer_id=79801,
+        username="dup_mix",
+        lead_id=open_lead["id"],
+        last_from_peer=0,
+        unread_count=0,
+    )
+    dlg_nolead = _seed_dialog(
+        conn,
+        account_id=acc2_id,
+        peer_id=79801,
+        username="dup_mix",
+        lead_id=None,
+        last_from_peer=0,
+        unread_count=0,
+    )
+    cur_c = conn.execute(
+        "INSERT INTO campaigns (name, status, account_id, created_at, updated_at) VALUES ('Camp Dup', 'running', ?, ?, ?)",
+        (acc_id, now, now),
+    )
+    camp_id = int(cur_c.lastrowid)
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, lead_id, telegram_user_id, username, status, current_step, last_sent_at, created_at, updated_at
+        ) VALUES (?, ?, 79801, 'dup_mix', 'in_progress', 1, ?, ?, ?)
+        """,
+        (camp_id, open_lead["id"], now, now, now),
+    )
+    conn.commit()
+    assert dq_lead["id"] != open_lead["id"]
+
+    stop_outreach_on_reply(
+        conn,
+        account_id=acc_id,
+        peer_id=79801,
+        username="dup_mix",
+        lead_id=open_lead["id"],
+        preview="Hey!",
+        force_event=True,
+        notify=True,
+    )
+    assert calls == []
+
+    msg_ts = (datetime.now(timezone.utc) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S")
+    apply_incoming(
+        conn,
+        acc_id,
+        {
+            "peer_type": "user",
+            "telegram_user_id": 79801,
+            "username": "dup_mix",
+            "name": "Dup Open",
+            "text": "Still here",
+            "telegram_message_id": 555,
+            "sent_at": msg_ts,
+            "direction": "in",
+        },
+    )
+    apply_incoming(
+        conn,
+        acc2_id,
+        {
+            "peer_type": "user",
+            "telegram_user_id": 79801,
+            "username": "dup_mix",
+            "name": "Dup NoLead",
+            "text": "Second ping",
+            "telegram_message_id": 556,
+            "sent_at": msg_ts,
+            "direction": "in",
+        },
+    )
+    notif_cnt = conn.execute(
+        "SELECT COUNT(*) FROM notifications WHERE dialog_id IN (?, ?)",
+        (dlg_open, dlg_nolead),
+    ).fetchone()[0]
+    assert notif_cnt == 0
+
+
+def test_chip_counts_summarize_and_by_channel_exclude_unqualified_and_airtable_dq(conn):
+    acc_id = _seed_account(conn)
+    now = utc_now()
+    active_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        username="chip_active",
+        name="Chip Active",
+        status="call_scheduled",
+        amount=6000,
+    )
+    conn.execute("UPDATE leads SET video_status = 'waiting_videos' WHERE id = ?", (active_lead["id"],))
+
+    unq_lead = create_lead(
+        conn,
+        account_id=acc_id,
+        username="chip_unq",
+        name="Chip Unq",
+        status="unqualified",
+        amount=9000,
+    )
+    conn.execute(
+        "UPDATE leads SET video_status = 'videos_silent_24h', airtable_status = 'Call scheduled', segment = 'whale' WHERE id = ?",
+        (unq_lead["id"],),
+    )
+
+    at_dq = create_lead(
+        conn,
+        account_id=acc_id,
+        username="chip_atdq",
+        name="Chip AT DQ",
+        status="new",
+        amount=8000,
+    )
+    conn.execute(
+        "UPDATE leads SET airtable_status = 'Disqualified', video_status = 'waiting_videos', segment = 'whale' WHERE id = ?",
+        (at_dq["id"],),
+    )
+    conn.commit()
+
+    win = search_leads_windowed(conn, per_stage=10)
+    assert win["chip_counts"] == {
+        "all": 3,
+        "waiting_videos": 1,
+        "videos_silent_24h": 0,
+        "calls": 1,
+        "whales": 1,
+    }
+
+    rows = [dict(r) for r in conn.execute("SELECT * FROM leads").fetchall()]
+    summarized = _summarize_lead_items(rows, per_stage=10)
+    assert summarized["chip_counts"] == {
+        "all": 3,
+        "waiting_videos": 1,
+        "videos_silent_24h": 0,
+        "calls": 1,
+        "whales": 1,
+    }
+
+    summary = get_analytics_summary(conn, period="30d")
+    by_ch = {c["provider"]: c for c in summary["charts"]["channels_and_sources"]["by_channel"]}
+    assert by_ch["telegram"]["leads_count"] == 1
+
 

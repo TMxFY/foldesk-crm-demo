@@ -756,6 +756,7 @@ def get_outreach_funnel(
             f"""
             SELECT cr.*,
                    l.status AS lead_status,
+                   l.airtable_status AS lead_airtable_status,
                    l.url AS lead_url,
                    l.niche AS lead_niche,
                    l.lead_source AS lead_source_col,
@@ -980,8 +981,12 @@ def get_outreach_funnel(
         )
 
         lead_stage_low = str(rd.get("lead_status") or "").strip().lower()
+        lead_at_low = str(rd.get("lead_airtable_status") or "").strip().lower()
         lead_id_val = int(rd["lead_id"]) if rd.get("lead_id") is not None else None
-        is_positive_or_call = lead_stage_low not in _DISQUALIFIED_OR_LOST_STAGES and (
+        is_positive_or_call = (
+            lead_stage_low not in _DISQUALIFIED_OR_LOST_STAGES
+            and lead_at_low not in _DISQUALIFIED_OR_LOST_STAGES
+        ) and (
             (lead_stage_low in _POSITIVE_LEAD_STAGES)
             or (lead_id_val is not None and lead_id_val in calendar_lead_ids)
             or (has_reply and _has_positive_reply_signal(last_inbound_text))
@@ -1788,21 +1793,29 @@ def _evaluate_recipient_outcome(
     )
 
     lead_stage_low = str(rd.get("lead_status") or "").strip().lower()
+    lead_at_low = str(rd.get("lead_airtable_status") or "").strip().lower()
     lead_id_val = int(rd["lead_id"]) if rd.get("lead_id") is not None else None
-    is_won = lead_stage_low in _WON_LEAD_STATUSES
+    is_won = (lead_stage_low in _WON_LEAD_STATUSES) or (lead_at_low == "signed")
     has_call_booked = (
         lead_stage_low in _CALL_BOOKED_LEAD_STATUSES
         or (lead_id_val is not None and lead_id_val in indexes["calendar_lead_ids"])
         or (lead_id_val is not None and lead_id_val in indexes["call_booked_lead_ids"])
     )
 
-    is_disqualified = lead_stage_low in UNQUALIFIED_STATUS_ALIASES
+    is_disqualified = (
+        lead_stage_low in UNQUALIFIED_STATUS_ALIASES
+        or lead_at_low in UNQUALIFIED_STATUS_ALIASES
+    )
     is_negative = (
-        (lead_stage_low in _DISQUALIFIED_OR_LOST_STAGES)
+        is_disqualified
+        or (lead_stage_low in _DISQUALIFIED_OR_LOST_STAGES)
+        or (lead_at_low in _DISQUALIFIED_OR_LOST_STAGES)
         or (ai_intent in _NEGATIVE_AI_INTENTS)
         or _is_negative_or_spam_reply(last_inbound_text)
     )
-    if is_negative and not (is_won or has_call_booked):
+    if is_disqualified and not is_won:
+        is_positive = False
+    elif is_negative and not (is_won or has_call_booked):
         is_positive = False
     else:
         is_positive = (
@@ -1894,6 +1907,7 @@ def compute_stratified_ab_report(
             f"""
             SELECT cr.*,
                    l.status AS lead_status,
+                   l.airtable_status AS lead_airtable_status,
                    l.dialog_id AS lead_dialog_id
             FROM campaign_recipients cr
             LEFT JOIN leads l ON l.id = cr.lead_id
@@ -2518,6 +2532,7 @@ def compute_rp100_and_source_weights(
             f"""
             SELECT cr.*,
                    l.status AS lead_status,
+                   l.airtable_status AS lead_airtable_status,
                    l.lead_source AS lead_source_col,
                    l.dialog_id AS lead_dialog_id,
                    {amount_sql},

@@ -8,6 +8,7 @@ from app.db import (
     AIRTABLE_STAGE_KEYS,
     KEY_TO_AIRTABLE_STATUS,
     STATUSES,
+    UNQUALIFIED_STATUS_ALIASES,
     as_dict,
     clean_tg_username_lookup,
     ensure_enrichment_ledger_table,
@@ -244,6 +245,11 @@ def _compute_funnel_analytics(conn: sqlite3.Connection, *, ctx: dict | None = No
             else:
                 st = normalize_status(raw_s, conn) or "new"
                 norm_status_cache[raw_s] = st
+        if (
+            st != "won"
+            and str(lead.get("airtable_status") or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+        ):
+            st = "unqualified"
         if st not in stage_counts:
             stage_counts[st] = 0
             stage_amounts[st] = 0
@@ -1670,6 +1676,11 @@ def _compute_charts_analytics(
     enriched_leads = []
     for ld in lead_rows:
         st = normalize_status(ld.get("status"), conn) or "new"
+        if (
+            st != "won"
+            and str(ld.get("airtable_status") or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+        ):
+            st = "unqualified"
         amt = _resolve_lead_amount(ld, prop_amounts)
         mrr = _resolve_lead_monthly(ld)
         c_day = str(ld.get("created_at") or "")[:10]
@@ -1896,6 +1907,8 @@ def _compute_charts_analytics(
     }
 
     for el in period_leads:
+        if el["status"] == "unqualified":
+            continue
         ld = el["raw"]
         prov = str(ld.get("provider") or "telegram").strip().lower()
         if prov not in channel_stats:

@@ -1564,6 +1564,8 @@ def apply_digest_callback(
         _, expected_chat = resolve_colleague_bot_credentials(conn)
         clean_expected = str(expected_chat or "").strip()
         clean_got = str(chat_id or "").strip()
+        if require_chat_auth and not clean_expected:
+            return {"ok": False, "error": "unauthorized_chat", "action": action}
         if clean_expected and (
             (require_chat_auth and not clean_got)
             or (clean_got and clean_got != clean_expected)
@@ -1620,6 +1622,17 @@ def apply_digest_callback(
         target_lead_id: int | None = None
         if matched_rows:
             target_lead_id = int(matched_rows[0]["id"])
+            if all(
+                is_closed_lead_status(mr["status"], mr["airtable_status"], won_only=True)
+                for mr in matched_rows
+            ):
+                return {
+                    "ok": True,
+                    "action": "unqualified_skipped_won",
+                    "dialog_id": dialog_id,
+                    "lead_id": target_lead_id,
+                    "status": str(matched_rows[0]["status"] or "won").strip().lower(),
+                }
             for mr in matched_rows:
                 mlid = int(mr["id"])
                 cur_st = str(mr["status"] or "").strip().lower()
@@ -1675,8 +1688,8 @@ def apply_digest_callback(
         if _table_exists(conn, "notifications"):
             try:
                 conn.execute(
-                    "UPDATE notifications SET is_read = 1 WHERE dialog_id = ? AND COALESCE(is_read, 0) = 0",
-                    (dialog_id,),
+                    "UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE dialog_id = ? AND read_at IS NULL",
+                    (utc_now(), dialog_id),
                 )
                 conn.commit()
             except sqlite3.OperationalError:
@@ -1701,10 +1714,26 @@ def apply_digest_callback(
             raise LookupError("lead")
         cur_st = str(lrow["status"] or "").strip().lower()
         cur_at = str(lrow["airtable_status"] or "").strip().lower()
+        if is_closed_lead_status(cur_st, cur_at, won_only=True):
+            return {
+                "ok": True,
+                "action": "unqualified_skipped_won",
+                "lead_id": lead_id,
+                "status": cur_st or "won",
+            }
         if not (cur_st == "unqualified" and cur_at == "disqualified"):
             from app.leads import update_lead
 
             update_lead(conn, lead_id, status="unqualified")
+        if _table_exists(conn, "notifications"):
+            try:
+                conn.execute(
+                    "UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE lead_id = ? AND read_at IS NULL",
+                    (utc_now(), lead_id),
+                )
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
         return {
             "ok": True,
             "action": "unqualified",
