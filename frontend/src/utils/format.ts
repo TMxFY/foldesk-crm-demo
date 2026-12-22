@@ -1,6 +1,30 @@
 import type { AccountItem, DialogItem, LeadItem, MessageItem, Provider, StageItem } from "../types";
 
-export const CLOSED_DEAL_STATUSES = new Set(["lost", "won", "on_hold", "archived"]);
+export const CLOSED_DEAL_STATUSES = new Set([
+  "lost",
+  "won",
+  "on_hold",
+  "archived",
+  "cancelled",
+  "canceled",
+  "signed",
+  "closed",
+  "done",
+  "rejected",
+  "closed won",
+  "closed lost",
+  "unqualified",
+  "disqualified",
+  "неквал",
+  "неквалифицирован",
+  "неквалифицированный",
+  "нецелевой",
+  "not qualified",
+  "not_qualified",
+  "dq",
+  "junk",
+  "spam",
+]);
 
 export const DEFAULT_STAGES: StageItem[] = [
   { key: "new", label: "Лид" },
@@ -8,6 +32,7 @@ export const DEFAULT_STAGES: StageItem[] = [
   { key: "waiting", label: "Ждём" },
   { key: "won", label: "Выигран" },
   { key: "lost", label: "Проигран" },
+  { key: "unqualified", label: "Неквал" },
 ];
 
 export const STAGE_BADGE_CLASS: Record<string, string> = {
@@ -18,6 +43,7 @@ export const STAGE_BADGE_CLASS: Record<string, string> = {
   on_hold: "b-wait",
   won: "b-won",
   lost: "b-lost",
+  unqualified: "b-unqualified",
 };
 
 export const LEAD_EVENT_META: Record<string, { label: string; badge: string }> = {
@@ -50,8 +76,14 @@ export function normalizeProvider(raw: string | null | undefined): Provider {
   return String(raw || "").trim().toLowerCase() === "whatsapp" ? "whatsapp" : "telegram";
 }
 
-export function isLeadStatusClosed(status: string | null | undefined): boolean {
-  return CLOSED_DEAL_STATUSES.has(String(status || "").trim().toLowerCase());
+export function isLeadStatusClosed(
+  status: string | null | undefined,
+  airtableStatus?: string | null,
+): boolean {
+  const s = String(status || "").trim().toLowerCase();
+  if (s && CLOSED_DEAL_STATUSES.has(s)) return true;
+  const a = String(airtableStatus || "").trim().toLowerCase();
+  return Boolean(a && CLOSED_DEAL_STATUSES.has(a));
 }
 
 export function isAccountDead(acc: AccountItem | null | undefined): boolean {
@@ -165,7 +197,8 @@ export function sortDialogsByRecency(rows: DialogItem[]): DialogItem[] {
 export function isDialogWaitingOurAnswer(dialog: DialogItem | null | undefined, lead?: LeadItem | null): boolean {
   if (!dialog) return false;
   const rawStatus = lead?.status || dialog.lead_status || "";
-  if (isLeadStatusClosed(rawStatus)) return false;
+  const rawAtStatus = lead?.airtable_status || dialog.lead_airtable_status || "";
+  if (isLeadStatusClosed(rawStatus, rawAtStatus)) return false;
   if (dialog.waiting_our_answer != null) return Boolean(dialog.waiting_our_answer);
   if (dialog.is_waiting_our_answer != null) return Boolean(dialog.is_waiting_our_answer);
   return Number(dialog.last_from_peer || 0) === 1;

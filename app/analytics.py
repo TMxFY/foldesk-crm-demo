@@ -8,6 +8,7 @@ from app.db import (
     AIRTABLE_STAGE_KEYS,
     KEY_TO_AIRTABLE_STATUS,
     STATUSES,
+    UNQUALIFIED_STATUS_ALIASES,
     as_dict,
     clean_tg_username_lookup,
     ensure_enrichment_ledger_table,
@@ -37,6 +38,7 @@ STAGE_LABELS = {
     "on_hold": "На паузе",
     "won": "Выигран",
     "lost": "Проигран",
+    "unqualified": "Неквал",
 }
 
 STAGE_COLORS = {
@@ -47,6 +49,7 @@ STAGE_COLORS = {
     "on_hold": "#64748b",
     "won": "#34d399",
     "lost": "#f87171",
+    "unqualified": "#fb923c",
 }
 
 HEALTH_KEYS = ("active", "offline", "unauthorized", "banned", "frozen")
@@ -273,6 +276,11 @@ def _compute_funnel_analytics(conn: sqlite3.Connection, *, ctx: dict | None = No
             else:
                 st = normalize_status(raw_s, conn) or "new"
                 norm_status_cache[raw_s] = st
+        if (
+            st != "won"
+            and str(lead.get("airtable_status") or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+        ):
+            st = "unqualified"
         if st not in stage_counts:
             stage_counts[st] = 0
             stage_amounts[st] = 0
@@ -287,19 +295,21 @@ def _compute_funnel_analytics(conn: sqlite3.Connection, *, ctx: dict | None = No
     total_leads = len(lead_rows)
     won_leads = stage_counts.get("won", 0)
     lost_leads = stage_counts.get("lost", 0)
+    unqualified_leads = stage_counts.get("unqualified", 0)
     active_leads = sum(
-        cnt for st, cnt in stage_counts.items() if st not in ("won", "lost")
+        cnt for st, cnt in stage_counts.items() if st not in ("won", "lost", "unqualified")
     )
 
     won_value = stage_amounts.get("won", 0)
     lost_value = stage_amounts.get("lost", 0)
+    unqualified_value = stage_amounts.get("unqualified", 0)
     pipeline_value = sum(
-        amt for st, amt in stage_amounts.items() if st not in ("won", "lost")
+        amt for st, amt in stage_amounts.items() if st not in ("won", "lost", "unqualified")
     )
     total_value = pipeline_value + won_value + lost_value
 
     active_monthly_value = sum(
-        m for st, m in stage_monthly.items() if st not in ("won", "lost")
+        m for st, m in stage_monthly.items() if st not in ("won", "lost", "unqualified")
     )
     won_monthly_value = stage_monthly.get("won", 0)
     monthly_value = active_monthly_value + won_monthly_value
@@ -421,10 +431,12 @@ def _compute_funnel_analytics(conn: sqlite3.Connection, *, ctx: dict | None = No
         "active_leads": active_leads,
         "won_leads": won_leads,
         "lost_leads": lost_leads,
+        "unqualified_leads": unqualified_leads,
         "pipeline_value": pipeline_value,
         "won_value": won_value,
         "won_revenue": won_value,
         "lost_value": lost_value,
+        "unqualified_value": unqualified_value,
         "total_value": total_value,
         "monthly_value": monthly_value,
         "active_monthly_value": active_monthly_value,
@@ -531,7 +543,7 @@ def _infer_reply_intent(reply_text: str | None) -> str:
 def _lead_preference_key(lead: dict) -> tuple[int, int]:
     norm_st = str(lead.get("_norm_status") or "").strip().lower()
     is_closed = bool(lead.get("_is_closed"))
-    if not is_closed and norm_st not in ("won", "lost"):
+    if not is_closed and norm_st not in ("won", "lost", "unqualified"):
         rank = 3
     elif norm_st == "won" or is_closed_lead_status(
         norm_st, lead.get("airtable_status"), won_only=True
@@ -1212,7 +1224,7 @@ def _compute_outreach_analytics(conn: sqlite3.Connection, ctx: dict | None = Non
                     is_sniper_q = str((eff_lead or {}).get("next_step") or "").startswith(
                         "Авто-карантин Sniper ICP"
                     )
-                    if not is_sniper_q and (not is_closed or int(dlg.get("unread_count") or 0) > 0):
+                    if not is_sniper_q and not is_closed:
                         c_waiting_ids.add(did)
 
         acc_ids = _parse_account_ids(camp.get("account_id"), camp.get("account_ids_json"))
@@ -1745,6 +1757,11 @@ def _compute_charts_analytics(
     enriched_leads = []
     for ld in lead_rows:
         st = normalize_status(ld.get("status"), conn) or "new"
+        if (
+            st != "won"
+            and str(ld.get("airtable_status") or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+        ):
+            st = "unqualified"
         amt = _resolve_lead_amount(ld, prop_amounts)
         mrr = _resolve_lead_monthly(ld)
         c_day = str(ld.get("created_at") or "")[:10]
@@ -1778,13 +1795,13 @@ def _compute_charts_analytics(
         pipeline_on_day = sum(
             el["amount"]
             for el in enriched_leads
-            if el["status"] not in ("won", "lost")
+            if el["status"] not in ("won", "lost", "unqualified")
             and (not el["created_day"] or el["created_day"] <= d)
         )
         mrr_on_day = sum(
             el["monthly_value"]
             for el in enriched_leads
-            if el["status"] != "lost"
+            if el["status"] not in ("lost", "unqualified")
             and (not el["created_day"] or el["created_day"] <= d)
         )
         revenue_timeline.append(
@@ -1830,7 +1847,7 @@ def _compute_charts_analytics(
     total_period_amount = sum(el["amount"] for el in period_leads)
 
     progressive_keys = [
-        k for k, _ in stage_catalog if k != "lost"
+        k for k, _ in stage_catalog if k not in ("lost", "unqualified")
     ]
     funnel_dropoff = []
     prev_reached_count = total_period_leads
@@ -1914,6 +1931,31 @@ def _compute_charts_analytics(
             "color": STAGE_COLORS["lost"],
         }
     )
+    unq_cnt = stage_counts.get("unqualified", 0)
+    unq_amt = stage_amounts.get("unqualified", 0)
+    unq_mrr = stage_mrr.get("unqualified", 0)
+    unq_lbl = stage_labels.get("unqualified", STAGE_LABELS["unqualified"])
+    unq_pct = (
+        round((unq_cnt / total_period_leads) * 100, 1)
+        if total_period_leads > 0
+        else 0.0
+    )
+    funnel_dropoff.append(
+        {
+            "key": "unqualified",
+            "label": unq_lbl,
+            "airtable_label": KEY_TO_AIRTABLE_STATUS.get("unqualified", "Disqualified"),
+            "count": unq_cnt,
+            "amount": unq_amt,
+            "monthly_value": unq_mrr,
+            "reached_count": unq_cnt,
+            "reached_amount": unq_amt,
+            "conversion_from_prev_pct": unq_pct,
+            "dropoff_count": unq_cnt,
+            "dropoff_amount": unq_amt,
+            "color": STAGE_COLORS["unqualified"],
+        }
+    )
 
     # 4. channels_and_sources
     channel_stats: dict[str, dict] = {
@@ -1946,6 +1988,8 @@ def _compute_charts_analytics(
     }
 
     for el in period_leads:
+        if el["status"] == "unqualified":
+            continue
         ld = el["raw"]
         prov = str(ld.get("provider") or "telegram").strip().lower()
         if prov not in channel_stats:
@@ -1956,7 +2000,7 @@ def _compute_charts_analytics(
             cs["won_count"] += 1
             cs["won_value"] += el["amount"]
             cs["monthly_value"] += el["monthly_value"]
-        elif el["status"] != "lost":
+        elif el["status"] not in ("lost", "unqualified"):
             cs["pipeline_value"] += el["amount"]
             cs["monthly_value"] += el["monthly_value"]
 
@@ -1979,6 +2023,8 @@ def _compute_charts_analytics(
 
     source_buckets: dict[str, dict] = {}
     for el in period_leads:
+        if el["status"] == "unqualified":
+            continue
         ld = el["raw"]
         raw_src = (ld.get("lead_source") or "").strip()
         if not raw_src:

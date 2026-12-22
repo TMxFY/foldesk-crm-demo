@@ -965,6 +965,11 @@ def dialog_matches_vlad_queue(
         return False
     if key in ("", "all"):
         return True
+    if key in ("unread", "waiting_videos", "videos_sent", "videos_silent_24h", "whales"):
+        from app.digest import is_closed_lead_status
+
+        if is_closed_lead_status(row.get("lead_status"), row.get("lead_airtable_status")):
+            return False
     if key == "unread":
         return int(row.get("unread_count") or 0) > 0
 
@@ -1009,6 +1014,7 @@ def compute_vlad_queue_counts(
         SELECT
             d.*,
             l.status AS lead_status,
+            l.airtable_status AS lead_airtable_status,
             l.amount AS amount,
             l.monthly_value AS monthly_value,
             l.pool_usd AS pool_usd,
@@ -1078,7 +1084,7 @@ def cancel_snooze_on_incoming_reply(conn: sqlite3.Connection, dialog_id: int) ->
 
     lead_rows = conn.execute(
         f"""
-        SELECT id, snooze_until, COALESCE(snooze_cancel_on_reply, 1) AS cancel_on_reply
+        SELECT id, status, airtable_status, snooze_until, COALESCE(snooze_cancel_on_reply, 1) AS cancel_on_reply
         FROM leads
         WHERE ({' OR '.join(clauses)})
           AND snooze_until IS NOT NULL
@@ -1086,10 +1092,14 @@ def cancel_snooze_on_incoming_reply(conn: sqlite3.Connection, dialog_id: int) ->
         params,
     ).fetchall()
 
+    from app.digest import is_closed_lead_status
+
     now = utc_now()
     cancelled_ids: list[int] = []
     for lr in lead_rows:
         if int(lr["cancel_on_reply"] or 0) != 1:
+            continue
+        if is_closed_lead_status(lr["status"], lr["airtable_status"]):
             continue
         lid = int(lr["id"])
         prev_snooze = lr["snooze_until"]

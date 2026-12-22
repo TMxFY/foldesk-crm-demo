@@ -10,7 +10,7 @@ import {
   type LeadgenDailyAnalyticsPayload,
 } from "../api";
 import type { AccountItem, LeadItem } from "../types";
-import { accountDisplayHandle, formatMoney, isAccountDead } from "../utils/format";
+import { accountDisplayHandle, formatMoney, isAccountDead, isLeadStatusClosed } from "../utils/format";
 import {
   AnalyticsChartsStyles,
   ChannelsSourcesCard,
@@ -262,7 +262,8 @@ export function AnalyticsV7() {
   const wonVal = Number(funnel.won_value ?? 0);
   const monthlyVal = Number(funnel.monthly_value ?? summary?.monthly_value ?? 0);
   const activeLeadsCount = Number(
-    funnel.active_leads ?? leads.filter((l) => l.status !== "won" && l.status !== "lost").length,
+    funnel.active_leads ??
+    leads.filter((l) => !isLeadStatusClosed(l.status, l.airtable_status)).length,
   );
   const wonLeadsCount = Number(
     funnel.won_leads ?? leads.filter((l) => l.status === "won").length,
@@ -355,15 +356,19 @@ export function AnalyticsV7() {
 
     const videosLeads = leads.filter(
       (l) =>
-        l.video_status === "videos_sent" ||
-        l.video_status === "videos_silent_24h" ||
-        Boolean(l.videos_sent_at),
+        !isLeadStatusClosed(l.status, l.airtable_status) &&
+        (l.video_status === "videos_sent" ||
+          l.video_status === "videos_silent_24h" ||
+          Boolean(l.videos_sent_at)),
     ).length;
     const rawVideos = Math.max(videosLeads, Number(outreach.converted_to_talking ?? 0));
     const videosSent = replied > 0 ? Math.min(replied, rawVideos) : Math.min(step1Sent || rawVideos, rawVideos);
 
     const callStageCount = leads.filter(
-      (l) => l.status === "call_scheduled" || Boolean(l.call_at) || l.status === "won",
+      (l) =>
+        l.status === "won" ||
+        (!isLeadStatusClosed(l.status, l.airtable_status) &&
+          (l.status === "call_scheduled" || Boolean(l.call_at))),
     ).length;
     const callsScheduled =
       videosSent > 0 ? Math.min(videosSent, callStageCount) : Math.min(replied || callStageCount, callStageCount);
