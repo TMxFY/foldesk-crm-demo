@@ -2253,34 +2253,75 @@ async def probe_account(conn, account_id: int, gateway) -> dict:
         and _is_spambot_restriction_error(account.get("last_error"))
     ):
         if gateway is not None and hasattr(gateway, "probe_spambot"):
-            sb = await gateway.probe_spambot(account["session_path"])
+            from datetime import datetime, timezone
+
+            eff_now = datetime.now(timezone.utc)
             try:
                 from app.outreach import (
                     _SPAMBOT_PROBE_CACHE,
+                    _SPAMBOT_UNKNOWN_COOLDOWN_SEC,
+                    _apply_frozen_spambot_probe_outcome,
+                    _call_probe_spambot,
                     _spambot_cache_key,
-                    clear_account_cooldown,
-                    set_account_cooldown_until,
+                    format_spambot_last_error,
+                    set_spambot_last_probe_ts,
+                    set_spambot_probe_backoff_until,
                 )
-
-                _SPAMBOT_PROBE_CACHE.pop(
-                    _spambot_cache_key(conn, account_id, account["session_path"]),
-                    None,
-                )
-                if sb.get("limited") is False:
-                    clear_account_cooldown(conn, account_id)
-                elif sb.get("limited") is True and sb.get("limited_until_utc"):
-                    set_account_cooldown_until(conn, account_id, sb["limited_until_utc"])
             except Exception:
-                pass
-            if sb.get("limited") is False:
-                probe = {"health": "active", "last_error": None}
-            elif sb.get("limited") is True:
-                probe = {
-                    "health": "frozen",
-                    "last_error": f"@SpamBot: {sb.get('reply_text') or ''}".strip()[:500],
-                }
-            else:
+                _call_probe_spambot = None
+                _apply_frozen_spambot_probe_outcome = None
+                format_spambot_last_error = None
+                set_spambot_last_probe_ts = None
+                set_spambot_probe_backoff_until = None
+                _SPAMBOT_PROBE_CACHE = None
+                _spambot_cache_key = None
+                _SPAMBOT_UNKNOWN_COOLDOWN_SEC = 3600.0
+
+            if callable(set_spambot_last_probe_ts):
+                set_spambot_last_probe_ts(conn, account_id, eff_now.timestamp())
+            try:
+                if callable(_call_probe_spambot):
+                    sb = await _call_probe_spambot(
+                        gateway, account["session_path"], now_utc=eff_now
+                    )
+                else:
+                    sb = await gateway.probe_spambot(account["session_path"])
+            except Exception:
+                if callable(set_spambot_probe_backoff_until):
+                    set_spambot_probe_backoff_until(
+                        conn,
+                        account_id,
+                        eff_now.timestamp() + _SPAMBOT_UNKNOWN_COOLDOWN_SEC,
+                    )
                 probe = {"health": "frozen", "last_error": account.get("last_error")}
+            else:
+                if callable(_apply_frozen_spambot_probe_outcome):
+                    _apply_frozen_spambot_probe_outcome(
+                        conn,
+                        account_id,
+                        account["session_path"],
+                        sb,
+                        eff_now=eff_now,
+                        write_health=False,
+                    )
+                if sb.get("limited") is False and sb.get("ok") is not False:
+                    probe = {"health": "active", "last_error": None}
+                elif sb.get("limited") is True:
+                    formatted_err = (
+                        format_spambot_last_error(
+                            sb.get("reply_text"),
+                            limited_until_utc=sb.get("limited_until_utc"),
+                            max_len=500,
+                        )
+                        if callable(format_spambot_last_error)
+                        else f"@SpamBot: {sb.get('reply_text') or ''}".strip()[:500]
+                    )
+                    probe = {
+                        "health": "frozen",
+                        "last_error": formatted_err,
+                    }
+                else:
+                    probe = {"health": "frozen", "last_error": account.get("last_error")}
         else:
             probe = {"health": "frozen", "last_error": account.get("last_error")}
     _write_health(conn, account_id, probe["health"], probe["last_error"])

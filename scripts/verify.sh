@@ -2116,6 +2116,67 @@ if _v3_copy_ae.is_file():
     except Exception as _ae_exc:
         errors.append(f"Gate AE runtime check failed: {_ae_exc}")
 
+# Gate AF: @SpamBot anti-loop ratchet (AST-verified constants, no automated sends from frozen accounts, persistent backoff)
+if (root / "app" / "outreach.py").is_file():
+    _outreach_src_af = (root / "app" / "outreach.py").read_text(encoding="utf-8")
+    _outreach_tree_af = ast.parse(_outreach_src_af)
+    _consts_af = {}
+    for _node_af in _outreach_tree_af.body:
+        if isinstance(_node_af, ast.Assign) and len(_node_af.targets) == 1 and isinstance(_node_af.targets[0], ast.Name):
+            if isinstance(_node_af.value, ast.Constant) and isinstance(_node_af.value.value, (int, float)):
+                _consts_af[_node_af.targets[0].id] = float(_node_af.value.value)
+        elif isinstance(_node_af, ast.AnnAssign) and isinstance(_node_af.target, ast.Name):
+            if isinstance(_node_af.value, ast.Constant) and isinstance(_node_af.value.value, (int, float)):
+                _consts_af[_node_af.target.id] = float(_node_af.value.value)
+    for _cname_af, _cmin_af in (
+        ("_SPAMBOT_PROBE_COOLDOWN_SEC", 900.0),
+        ("_SPAMBOT_EXPIRED_RETRY_SEC", 900.0),
+        ("_SPAMBOT_UNKNOWN_COOLDOWN_SEC", 1800.0),
+        ("_SPAMBOT_WARM_RECHECK_SEC", 21600.0),
+    ):
+        if _consts_af.get(_cname_af, 0.0) < _cmin_af:
+            errors.append(
+                f"Gate AF violation in app/outreach.py: {_cname_af} must be >= {_cmin_af}"
+            )
+    _run_batch_fn_af = next(
+        (n for n in _outreach_tree_af.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_campaign_batch"),
+        None,
+    )
+    if _run_batch_fn_af is None:
+        errors.append("Gate AF violation in app/outreach.py: run_campaign_batch not found")
+    else:
+        for _sub_af in ast.walk(_run_batch_fn_af):
+            if isinstance(_sub_af, ast.Call) and isinstance(_sub_af.func, ast.Name):
+                if _sub_af.func.id in ("_reserve_account_send_slot", "is_account_eligible_for_outreach"):
+                    for _kw_af in _sub_af.keywords:
+                        if _kw_af.arg == "allow_spambot_warm" and _sub_af.func.id == "_reserve_account_send_slot":
+                            if not (isinstance(_kw_af.value, ast.Constant) and _kw_af.value.value is False):
+                                errors.append(
+                                    "Gate AF violation in app/outreach.py: _reserve_account_send_slot must pass allow_spambot_warm=False"
+                                )
+        _rb_src_af = ast.get_source_segment(_outreach_src_af, _run_batch_fn_af) or ""
+        if "acc_cd_until is not None and not is_spambot_warm_only" in _rb_src_af:
+            errors.append(
+                "Gate AF violation in app/outreach.py: frozen @SpamBot accounts must stay disabled during automated outreach"
+            )
+        if "not st.get(\"spambot_warm_only\")" not in _rb_src_af:
+            errors.append(
+                "Gate AF violation in app/outreach.py: run_campaign_batch must filter out spambot_warm_only for all steps"
+            )
+        for _req_af in ("_should_probe_frozen_spambot", "set_spambot_last_probe_ts", "set_spambot_probe_backoff_until"):
+            if _req_af not in _outreach_src_af:
+                errors.append(f"Gate AF violation in app/outreach.py: missing {_req_af}")
+    if (root / "app" / "accounts.py").is_file():
+        _acc_src_af = (root / "app" / "accounts.py").read_text(encoding="utf-8")
+        if "clear_spambot_last_probe_ts" in _acc_src_af:
+            errors.append(
+                "Gate AF violation in app/accounts.py: probe_account must not unconditionally clear_spambot_last_probe_ts"
+            )
+        if "_apply_frozen_spambot_probe_outcome" not in _acc_src_af:
+            errors.append(
+                "Gate AF violation in app/accounts.py: probe_account must use _apply_frozen_spambot_probe_outcome"
+            )
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)

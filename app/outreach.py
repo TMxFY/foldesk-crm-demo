@@ -3346,9 +3346,12 @@ def heal_transient_failed_recipients(conn, campaign_id: int | None = None) -> in
 
 
 _SPAMBOT_PROBE_CACHE: dict[tuple[str, int, str], tuple[float, dict]] = {}
-_SPAMBOT_PROBE_COOLDOWN_SEC = 600.0
-_SPAMBOT_UNKNOWN_COOLDOWN_SEC = 120.0
-_SPAMBOT_WARM_RECHECK_SEC = 3600.0
+_SPAMBOT_LAST_PROBE_TS: dict[tuple[str, int], float] = {}
+_SPAMBOT_PROBE_BACKOFF_UNTIL: dict[tuple[str, int], float] = {}
+_SPAMBOT_PROBE_COOLDOWN_SEC = 1800.0
+_SPAMBOT_UNKNOWN_COOLDOWN_SEC = 3600.0
+_SPAMBOT_WARM_RECHECK_SEC = 43200.0
+_SPAMBOT_EXPIRED_RETRY_SEC = 1800.0
 _ACCOUNT_COOLDOWN_UNTIL: dict[tuple[str, int], float] = {}
 _FLOOD_WAIT_SEC_RE = re.compile(
     r"(?:wait\s+of\s+(\d+)\s+seconds|flood_?wait_?(\d+))",
@@ -3408,6 +3411,8 @@ def set_account_cooldown(
     _ACCOUNT_COOLDOWN_UNTIL[(_db_ident(conn), int(account_id))] = until_ts
     try:
         _set_kv(conn, f"account_cooldown_until:{int(account_id)}", str(until_ts))
+        if conn is not None:
+            conn.commit()
     except Exception:
         pass
     return until_ts
@@ -3486,6 +3491,221 @@ def clear_account_cooldown(conn, account_id: int) -> None:
             conn.commit()
     except Exception:
         pass
+
+
+def get_spambot_last_probe_ts(conn, account_id: int) -> float | None:
+    key = (_db_ident(conn), int(account_id))
+    if conn is not None:
+        try:
+            raw_kv = _get_kv(conn, f"spambot_last_probe_ts:{int(account_id)}", None)
+            if raw_kv:
+                ts_val = float(raw_kv)
+                _SPAMBOT_LAST_PROBE_TS[key] = ts_val
+                return ts_val
+            _SPAMBOT_LAST_PROBE_TS.pop(key, None)
+            return None
+        except (sqlite3.OperationalError, TypeError, ValueError):
+            pass
+    return _SPAMBOT_LAST_PROBE_TS.get(key)
+
+
+def set_spambot_last_probe_ts(conn, account_id: int, ts_epoch: float) -> float:
+    ts_val = float(ts_epoch)
+    _SPAMBOT_LAST_PROBE_TS[(_db_ident(conn), int(account_id))] = ts_val
+    try:
+        if conn is not None:
+            _set_kv(conn, f"spambot_last_probe_ts:{int(account_id)}", str(ts_val))
+            conn.commit()
+    except Exception:
+        pass
+    return ts_val
+
+
+def clear_spambot_last_probe_ts(conn, account_id: int) -> None:
+    _SPAMBOT_LAST_PROBE_TS.pop((_db_ident(conn), int(account_id)), None)
+    try:
+        if conn is not None:
+            conn.execute(
+                "DELETE FROM kv_settings WHERE key = ?",
+                (f"spambot_last_probe_ts:{int(account_id)}",),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def get_spambot_probe_backoff_until(
+    conn,
+    account_id: int,
+    *,
+    now_dt: datetime | None = None,
+) -> float | None:
+    key = (_db_ident(conn), int(account_id))
+    until_ts: float | None = None
+    if conn is not None:
+        try:
+            raw_kv = _get_kv(conn, f"spambot_probe_backoff_until:{int(account_id)}", None)
+            if raw_kv:
+                until_ts = float(raw_kv)
+                _SPAMBOT_PROBE_BACKOFF_UNTIL[key] = until_ts
+            else:
+                _SPAMBOT_PROBE_BACKOFF_UNTIL.pop(key, None)
+                return None
+        except (sqlite3.OperationalError, TypeError, ValueError):
+            until_ts = _SPAMBOT_PROBE_BACKOFF_UNTIL.get(key)
+    else:
+        until_ts = _SPAMBOT_PROBE_BACKOFF_UNTIL.get(key)
+    if until_ts is None:
+        return None
+    if until_ts > _now_epoch_ts(now_dt=now_dt):
+        return until_ts
+    clear_spambot_probe_backoff_until(conn, account_id)
+    return None
+
+
+def set_spambot_probe_backoff_until(conn, account_id: int, until_ts: float) -> float:
+    ts_val = float(until_ts)
+    _SPAMBOT_PROBE_BACKOFF_UNTIL[(_db_ident(conn), int(account_id))] = ts_val
+    try:
+        if conn is not None:
+            _set_kv(conn, f"spambot_probe_backoff_until:{int(account_id)}", str(ts_val))
+            conn.commit()
+    except Exception:
+        pass
+    return ts_val
+
+
+def clear_spambot_probe_backoff_until(conn, account_id: int) -> None:
+    _SPAMBOT_PROBE_BACKOFF_UNTIL.pop((_db_ident(conn), int(account_id)), None)
+    try:
+        if conn is not None:
+            conn.execute(
+                "DELETE FROM kv_settings WHERE key = ?",
+                (f"spambot_probe_backoff_until:{int(account_id)}",),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def format_spambot_last_error(
+    reply_txt: str | None,
+    *,
+    limited_until_utc: str | None = None,
+    fallback: str = "",
+    max_len: int = 500,
+) -> str:
+    body = str(reply_txt or "").strip() or str(fallback or "").strip()
+    body = re.sub(r"^(?:@spambot\s*:\s*)+", "", body, flags=re.IGNORECASE).strip()
+    base = f"@SpamBot: {body}".strip() if body else "@SpamBot"
+    until_clean = str(limited_until_utc or "").strip()
+    if not until_clean:
+        return base[:max_len]
+    if len(base) <= max_len:
+        existing = parse_spambot_details(base)
+        if existing.get("limited_until_utc") == until_clean:
+            return base
+    suffix = f" [до {until_clean}]"
+    if len(suffix) >= max_len:
+        return suffix[:max_len]
+    head_budget = max_len - len(suffix)
+    head = base[:head_budget].rstrip()
+    candidate = f"{head}{suffix}"
+    if parse_spambot_details(candidate).get("limited_until_utc") == until_clean:
+        return candidate
+    # Avoid decoy earlier dates in truncated head overriding the real unlock timestamp in .search().
+    prefix = f"@SpamBot: [до {until_clean}] "
+    if len(prefix) >= max_len:
+        return prefix[:max_len]
+    return f"{prefix}{body[: max_len - len(prefix)].rstrip()}"
+
+
+def _should_probe_frozen_spambot(
+    conn,
+    account_id: int,
+    session_path: str,
+    last_error: str | None,
+    *,
+    eff_now: datetime,
+) -> bool:
+    eff_now_ts = eff_now.timestamp()
+    if get_account_cooldown_until(conn, account_id, now_dt=eff_now) is not None:
+        return False
+    if get_spambot_probe_backoff_until(conn, account_id, now_dt=eff_now) is not None:
+        return False
+    err_details = parse_spambot_details(last_error, now_utc=eff_now)
+    is_expired_limit = bool(err_details["is_expired_limit"])
+    exp_dt = _parse_iso_dt(err_details.get("limited_until_utc")) if is_expired_limit else None
+    last_probe_ts = get_spambot_last_probe_ts(conn, account_id)
+    first_post_expiry_probe = bool(
+        is_expired_limit
+        and exp_dt is not None
+        and (last_probe_ts is None or last_probe_ts < exp_dt.timestamp())
+    )
+    if first_post_expiry_probe:
+        return True
+    req_gap = _SPAMBOT_EXPIRED_RETRY_SEC if is_expired_limit else _SPAMBOT_WARM_RECHECK_SEC
+    if last_probe_ts is not None and (eff_now_ts - last_probe_ts) < req_gap:
+        return False
+    cache_key = _spambot_cache_key(conn, account_id, session_path)
+    cached = _SPAMBOT_PROBE_CACHE.get(cache_key)
+    if cached is not None and (time.monotonic() - cached[0]) < req_gap:
+        return False
+    return True
+
+
+def _apply_frozen_spambot_probe_outcome(
+    conn,
+    account_id: int,
+    session_path: str,
+    sb_res: dict,
+    *,
+    eff_now: datetime,
+    write_health: bool = True,
+) -> None:
+    cache_key = _spambot_cache_key(conn, account_id, session_path)
+    now_mono = time.monotonic()
+    eff_now_ts = eff_now.timestamp()
+    if sb_res.get("limited") is not None and sb_res.get("ok") is not False:
+        _SPAMBOT_PROBE_CACHE[cache_key] = (now_mono, sb_res)
+    else:
+        _SPAMBOT_PROBE_CACHE[cache_key] = (
+            now_mono - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
+            sb_res,
+        )
+        set_spambot_probe_backoff_until(
+            conn, account_id, eff_now_ts + _SPAMBOT_UNKNOWN_COOLDOWN_SEC
+        )
+        return
+
+    if sb_res.get("limited") is False:
+        clear_account_cooldown(conn, account_id)
+        clear_spambot_last_probe_ts(conn, account_id)
+        clear_spambot_probe_backoff_until(conn, account_id)
+        if write_health:
+            record_account_health_transition(conn, account_id, "active", None)
+    elif sb_res.get("limited") is True:
+        until_str = sb_res.get("limited_until_utc")
+        until_dt = _parse_iso_dt(until_str) if until_str else None
+        if until_dt is not None and until_dt > eff_now:
+            set_account_cooldown_until(conn, account_id, until_str)
+            set_spambot_probe_backoff_until(conn, account_id, until_dt.timestamp())
+        else:
+            # Indefinite/still-expired limit: back off @SpamBot probes for 12h WITHOUT
+            # setting account_cooldown_until so Step-0 pending leads still fail over.
+            set_spambot_probe_backoff_until(
+                conn, account_id, eff_now_ts + _SPAMBOT_WARM_RECHECK_SEC
+            )
+        reply_txt = str(sb_res.get("reply_text") or "").strip()
+        if write_health and (reply_txt or until_str):
+            record_account_health_transition(
+                conn,
+                account_id,
+                "frozen",
+                format_spambot_last_error(
+                    reply_txt, limited_until_utc=until_str, max_len=500
+                ),
+            )
 
 
 async def _call_probe_spambot(
@@ -3578,51 +3798,30 @@ async def _maybe_auto_heal_expired_spambot_accounts(
         ):
             continue
 
-        cache_key = _spambot_cache_key(conn, aid, sess_path)
-        cached = _SPAMBOT_PROBE_CACHE.get(cache_key)
-        now_mono = time.monotonic()
-        recheck_window = (
-            _SPAMBOT_PROBE_COOLDOWN_SEC
-            if err_details["is_expired_limit"]
-            else _SPAMBOT_WARM_RECHECK_SEC
-        )
-        if cached is not None and (now_mono - cached[0]) < recheck_window:
-            cached_until = _parse_iso_dt((cached[1] or {}).get("limited_until_utc"))
-            if cached_until is None or cached_until > eff_now:
-                continue
+        if not _should_probe_frozen_spambot(
+            conn, aid, sess_path, last_err, eff_now=eff_now
+        ):
+            continue
 
+        set_spambot_last_probe_ts(conn, aid, eff_now.timestamp())
         try:
             sb_res = await _call_probe_spambot(gateway, sess_path, now_utc=eff_now)
         except Exception as sb_exc:
             logger.debug("Auto-heal @SpamBot probe skipped for acc=%s: %s", aid, sb_exc)
-            _SPAMBOT_PROBE_CACHE[cache_key] = (
-                now_mono - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
+            _SPAMBOT_PROBE_CACHE[_spambot_cache_key(conn, aid, sess_path)] = (
+                time.monotonic() - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
                 {"ok": False, "limited": None},
+            )
+            set_spambot_probe_backoff_until(
+                conn, aid, eff_now.timestamp() + _SPAMBOT_UNKNOWN_COOLDOWN_SEC
             )
             continue
 
-        if sb_res.get("limited") is not None and sb_res.get("ok") is not False:
-            _SPAMBOT_PROBE_CACHE[cache_key] = (now_mono, sb_res)
-        else:
-            _SPAMBOT_PROBE_CACHE[cache_key] = (
-                now_mono - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
-                sb_res,
-            )
-
-        if sb_res.get("limited") is False:
-            clear_account_cooldown(conn, aid)
-            record_account_health_transition(conn, aid, "active", None)
+        _apply_frozen_spambot_probe_outcome(
+            conn, aid, sess_path, sb_res, eff_now=eff_now
+        )
+        if sb_res.get("limited") is False and sb_res.get("ok") is not False:
             healed.append(aid)
-        elif sb_res.get("limited") is True:
-            if sb_res.get("limited_until_utc"):
-                until_dt = _parse_iso_dt(sb_res["limited_until_utc"])
-                if until_dt is not None and until_dt > eff_now:
-                    set_account_cooldown_until(conn, aid, sb_res["limited_until_utc"])
-            reply_txt = str(sb_res.get("reply_text") or "").strip()
-            if reply_txt:
-                record_account_health_transition(
-                    conn, aid, "frozen", f"@SpamBot: {reply_txt}"[:300]
-                )
     return healed
 
 
@@ -7544,46 +7743,37 @@ async def run_campaign_batch(
                 and not acc_sess_path.startswith("data/sessions/demo")
                 and str(acc_raw.get("provider") or "telegram").strip().lower() == "telegram"
             ):
-                cache_key = _spambot_cache_key(conn, acc_id_int, acc_sess_path)
-                cached = _SPAMBOT_PROBE_CACHE.get(cache_key)
-                now_mono = time.monotonic()
-                active_cd = get_account_cooldown_until(conn, acc_id_int, now_dt=eff_now_dt)
-                cache_expired_by_until = False
-                if cached is not None and isinstance(cached[1], dict):
-                    cached_until_dt = _parse_iso_dt(cached[1].get("limited_until_utc"))
-                    if cached_until_dt is not None and cached_until_dt <= eff_now_dt:
-                        cache_expired_by_until = True
-                err_details = parse_spambot_details(acc_raw.get("last_error"), now_utc=eff_now_dt)
-                if err_details["is_expired_limit"]:
-                    cache_expired_by_until = True
-
-                should_reprobe = (
-                    cache_expired_by_until
-                    or (
-                        active_cd is None
-                        and (cached is None or (now_mono - cached[0]) >= _SPAMBOT_WARM_RECHECK_SEC)
-                    )
+                should_reprobe = _should_probe_frozen_spambot(
+                    conn,
+                    acc_id_int,
+                    acc_sess_path,
+                    acc_raw.get("last_error"),
+                    eff_now=eff_now_dt,
                 )
                 if should_reprobe:
-                    sb_res = await _call_probe_spambot(gateway, acc_sess_path, now_utc=eff_now_dt)
-                    if sb_res.get("limited") is not None and sb_res.get("ok") is not False:
-                        _SPAMBOT_PROBE_CACHE[cache_key] = (now_mono, sb_res)
-                    else:
-                        _SPAMBOT_PROBE_CACHE[cache_key] = (
-                            now_mono - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
-                            sb_res,
+                    set_spambot_last_probe_ts(conn, acc_id_int, eff_now_dt.timestamp())
+                    try:
+                        sb_res = await _call_probe_spambot(
+                            gateway, acc_sess_path, now_utc=eff_now_dt
                         )
-                    if sb_res.get("limited") is False:
-                        clear_account_cooldown(conn, acc_id_int)
-                        record_account_health_transition(conn, acc_id_int, "active", None)
-                        acc_raw["health"] = "active"
-                        acc_raw["last_error"] = None
-                        health_val = "active"
-                        is_spambot_warm_only = False
-                    elif sb_res.get("limited") is True and sb_res.get("limited_until_utc"):
-                        sb_until_dt = _parse_iso_dt(sb_res["limited_until_utc"])
-                        if sb_until_dt is not None and sb_until_dt > eff_now_dt:
-                            set_account_cooldown_until(conn, acc_id_int, sb_res["limited_until_utc"])
+                    except Exception as sb_exc:
+                        logger.debug("Pre-batch @SpamBot probe skipped for acc=%s: %s", acc_id_int, sb_exc)
+                        _SPAMBOT_PROBE_CACHE[_spambot_cache_key(conn, acc_id_int, acc_sess_path)] = (
+                            time.monotonic() - (_SPAMBOT_WARM_RECHECK_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
+                            {"ok": False, "limited": None},
+                        )
+                        set_spambot_probe_backoff_until(
+                            conn, acc_id_int, eff_now_dt.timestamp() + _SPAMBOT_UNKNOWN_COOLDOWN_SEC
+                        )
+                    else:
+                        _apply_frozen_spambot_probe_outcome(
+                            conn, acc_id_int, acc_sess_path, sb_res, eff_now=eff_now_dt
+                        )
+                        if sb_res.get("limited") is False and sb_res.get("ok") is not False:
+                            acc_raw["health"] = "active"
+                            acc_raw["last_error"] = None
+                            health_val = "active"
+                            is_spambot_warm_only = False
             eligible_final, _ = is_account_eligible_for_outreach(acc_raw, allow_spambot_warm=True)
             if not eligible_final:
                 continue
@@ -7674,7 +7864,7 @@ async def run_campaign_batch(
                     "sent_today": global_sent_today,
                     "sent_in_batch": 0,
                     "reserved_followups": 0,
-                    "disabled": acc_cd_until is not None and not is_spambot_warm_only,
+                    "disabled": (acc_cd_until is not None) or is_spambot_warm_only,
                     "cooldown_until": acc_cd_until,
                     "spambot_warm_only": is_spambot_warm_only,
                     "cis_geo_blocked": cis_geo_blocked,
@@ -8774,7 +8964,7 @@ async def run_campaign_batch(
                         )
                         >= (new_lead_slots_today if step_idx == 0 else 1)
                     )
-                    and (step_idx >= 1 or not st.get("spambot_warm_only"))
+                    and not st.get("spambot_warm_only")
                     and (step_idx >= 1 or not st.get("cis_geo_blocked"))
                     and (step_idx >= 1 or not st.get("wa_cold_blocked"))
                     and not st.get("tg_cold_blocked")
@@ -8971,13 +9161,12 @@ async def run_campaign_batch(
                     continue
                 chosen_state["raw"] = live_acc
                 eligible_now, _elig_reason = is_account_eligible_for_outreach(
-                    live_acc, allow_spambot_warm=(step_idx >= 1)
+                    live_acc, allow_spambot_warm=False
                 )
                 if not eligible_now:
-                    if step_idx == 0 and is_account_eligible_for_outreach(live_acc, allow_spambot_warm=True)[0]:
+                    if is_account_eligible_for_outreach(live_acc, allow_spambot_warm=True)[0]:
                         chosen_state["spambot_warm_only"] = True
-                    else:
-                        chosen_state["disabled"] = True
+                    chosen_state["disabled"] = True
                     continue
                 if (
                     step_idx == 0
@@ -9624,19 +9813,18 @@ async def run_campaign_batch(
                     reserved_ok, res_acc, res_lim, res_sent = _reserve_account_send_slot(
                         conn,
                         chosen_account_id,
-                        allow_spambot_warm=(step_idx >= 1),
+                        allow_spambot_warm=False,
                         today_iso=today_loop_iso,
                     )
                     if not reserved_ok:
                         if res_acc is not None:
                             chosen_state["raw"] = res_acc
                             if not is_account_eligible_for_outreach(
-                                res_acc, allow_spambot_warm=(step_idx >= 1)
+                                res_acc, allow_spambot_warm=False
                             )[0]:
-                                if step_idx == 0 and is_account_eligible_for_outreach(res_acc, allow_spambot_warm=True)[0]:
+                                if is_account_eligible_for_outreach(res_acc, allow_spambot_warm=True)[0]:
                                     chosen_state["spambot_warm_only"] = True
-                                else:
-                                    chosen_state["disabled"] = True
+                                chosen_state["disabled"] = True
                         else:
                             chosen_state["disabled"] = True
                         chosen_state["daily_limit"] = res_lim
@@ -10011,36 +10199,67 @@ async def run_campaign_batch(
                     ):
                         cache_key = _spambot_cache_key(conn, chosen_account_id, session_path)
                         now_mono = time.monotonic()
+                        eff_now_ts = eff_now_dt.timestamp()
                         cached_sb = _SPAMBOT_PROBE_CACHE.get(cache_key)
+                        last_probe_ts = get_spambot_last_probe_ts(conn, chosen_account_id)
                         cached_until_expired = False
                         if cached_sb is not None and isinstance(cached_sb[1], dict):
                             cu_dt = _parse_iso_dt(cached_sb[1].get("limited_until_utc"))
                             if cu_dt is not None and cu_dt <= eff_now_dt:
                                 cached_until_expired = True
-                        if (
+                        within_mem_cache = (
                             cached_sb is not None
                             and not cached_until_expired
                             and (now_mono - cached_sb[0]) < _SPAMBOT_PROBE_COOLDOWN_SEC
-                        ):
+                        )
+                        within_kv_cooldown = (
+                            last_probe_ts is not None
+                            and (eff_now_ts - last_probe_ts) < _SPAMBOT_PROBE_COOLDOWN_SEC
+                        )
+                        if within_mem_cache or (within_kv_cooldown and cached_sb is not None and not cached_until_expired):
                             sb_probe = cached_sb[1]
                             fresh_probe = False
+                        elif within_kv_cooldown:
+                            sb_probe = {
+                                "ok": False,
+                                "limited": None,
+                                "limited_until_utc": None,
+                                "reply_text": "",
+                            }
+                            fresh_probe = False
                         else:
-                            sb_probe = await _call_probe_spambot(
-                                active_gw, session_path, now_utc=eff_now_dt
-                            )
-                            if sb_probe.get("limited") is not None:
-                                _SPAMBOT_PROBE_CACHE[cache_key] = (now_mono, sb_probe)
-                            else:
-                                _SPAMBOT_PROBE_CACHE[cache_key] = (
-                                    now_mono - (_SPAMBOT_PROBE_COOLDOWN_SEC - _SPAMBOT_UNKNOWN_COOLDOWN_SEC),
-                                    sb_probe,
+                            set_spambot_last_probe_ts(conn, chosen_account_id, eff_now_ts)
+                            try:
+                                sb_probe = await _call_probe_spambot(
+                                    active_gw, session_path, now_utc=eff_now_dt
+                                )
+                            except Exception as sb_exc:
+                                logger.debug(
+                                    "PeerFlood @SpamBot probe failed for acc=%s: %s",
+                                    chosen_account_id,
+                                    sb_exc,
+                                )
+                                sb_probe = {
+                                    "ok": False,
+                                    "limited": None,
+                                    "limited_until_utc": None,
+                                    "reply_text": str(sb_exc),
+                                }
+                            _SPAMBOT_PROBE_CACHE[cache_key] = (now_mono, sb_probe)
+                            if sb_probe.get("limited") is None or sb_probe.get("ok") is False:
+                                set_spambot_probe_backoff_until(
+                                    conn,
+                                    chosen_account_id,
+                                    eff_now_ts + _SPAMBOT_UNKNOWN_COOLDOWN_SEC,
                                 )
                             fresh_probe = True
 
-                        if sb_probe.get("limited") is False:
+                        if sb_probe.get("limited") is False and sb_probe.get("ok") is not False:
                             clear_account_cooldown(conn, chosen_account_id)
                             chosen_state["cooldown_until"] = None
                             if str(account_raw.get("health") or "") == "frozen":
+                                clear_spambot_last_probe_ts(conn, chosen_account_id)
+                                clear_spambot_probe_backoff_until(conn, chosen_account_id)
                                 record_account_health_transition(conn, chosen_account_id, "active", None)
                                 account_raw["health"] = "active"
                                 account_raw["last_error"] = None
@@ -10058,23 +10277,66 @@ async def run_campaign_batch(
                         if sb_probe.get("limited") is True:
                             _cleanup_empty_step0_dialog(conn, step_idx, dialog)
                             chosen_state["spambot_warm_only"] = True
-                            if sb_probe.get("limited_until_utc"):
+                            chosen_state["disabled"] = True
+                            chosen_state["dead"] = True
+                            until_str = sb_probe.get("limited_until_utc")
+                            until_dt = _parse_iso_dt(until_str) if until_str else None
+                            if until_dt is not None and until_dt > eff_now_dt:
                                 chosen_state["cooldown_until"] = set_account_cooldown_until(
-                                    conn, chosen_account_id, sb_probe["limited_until_utc"]
+                                    conn, chosen_account_id, until_str
                                 )
-                            if step_idx >= 1:
-                                chosen_state["disabled"] = True
-                                chosen_state["dead"] = True
+                                set_spambot_probe_backoff_until(
+                                    conn, chosen_account_id, until_dt.timestamp()
+                                )
+                            else:
+                                set_spambot_probe_backoff_until(
+                                    conn,
+                                    chosen_account_id,
+                                    eff_now_ts + _SPAMBOT_WARM_RECHECK_SEC,
+                                )
                             rotated_after_failure = True
                             reply_snip = str(sb_probe.get("reply_text") or "").strip()
-                            err_str = f"@SpamBot: {reply_snip or str(exc)}"[:300]
-                            record_account_health_transition(conn, chosen_account_id, "frozen", err_str)
-                            if not sb_probe.get("limited_until_utc"):
+                            err_str = format_spambot_last_error(
+                                reply_snip,
+                                limited_until_utc=until_str,
+                                fallback=str(exc),
+                                max_len=500,
+                            )
+                            if (
+                                fresh_probe
+                                or str(account_raw.get("health") or "") != "frozen"
+                                or str(account_raw.get("last_error") or "") != err_str
+                            ):
+                                record_account_health_transition(conn, chosen_account_id, "frozen", err_str)
+                            if not until_str:
                                 _guard_failover_dead_account_pending(conn, chosen_account_id, now_iso=now)
                             record_source_send_outcome(conn, rec, outcome="spambot_hit")
                             if step_idx >= 1:
                                 break
                             continue
+
+                        # Unknown/failed @SpamBot probe (or restart inside 30m probe cooldown):
+                        # pause account without overwriting an existing @SpamBot last_error or
+                        # falsely freezing an active account on a transient probe timeout.
+                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                        chosen_state["disabled"] = True
+                        if (
+                            str(account_raw.get("health") or "") == "frozen"
+                            and _is_spambot_restriction_error(account_raw.get("last_error"))
+                        ):
+                            chosen_state["spambot_warm_only"] = True
+                            chosen_state["dead"] = True
+                        else:
+                            chosen_state["cooldown_until"] = set_account_cooldown(
+                                conn,
+                                chosen_account_id,
+                                _SPAMBOT_PROBE_COOLDOWN_SEC,
+                                now_dt=eff_now_dt,
+                            )
+                        rotated_after_failure = True
+                        if step_idx >= 1:
+                            break
+                        continue
 
                     if acc_provider == "telegram" and _is_tg_send_timeout_error(exc):
                         other_healthy_avail = [

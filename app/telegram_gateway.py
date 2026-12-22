@@ -1055,11 +1055,19 @@ _SPAMBOT_MONTHS: dict[str, int] = {
 }
 
 _SPAMBOT_UNTIL_DMY_RE = re.compile(
-    r"(?:until|до|до\s*—?|—\s*до)\s+(\d{1,2})\s+([A-Za-zА-Яа-яЁё]+)\.?\s+(\d{4})(?:[, ]+|\s+в\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT)?",
+    r"(?<!\w)(?:until|до|до\s*—?|—\s*до|автоматически(?:\s+до)?|сняты(?:\s+автоматически)?(?:\s+до)?|lifted(?:\s+automatically)?(?:\s+on)?|automatically\s+on)\s+(\d{1,2})\s+([A-Za-zА-Яа-яЁё]+)\.?\s+(\d{4})(?:\s*г\.?)?(?:[, ]+|\s+в\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT)?",
+    re.IGNORECASE,
+)
+_SPAMBOT_UTC_DMY_FALLBACK_RE = re.compile(
+    r"(\d{1,2})\s+([A-Za-zА-Яа-яЁё]+)\.?\s+(\d{4})(?:\s*г\.?)?(?:[, ]+|\s+в\s+)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT)\b",
     re.IGNORECASE,
 )
 _SPAMBOT_UNTIL_ISO_RE = re.compile(
-    r"(?:until|до)\s+(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)?",
+    r"(?<!\w)(?:until|до)\s+(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)?",
+    re.IGNORECASE,
+)
+_SPAMBOT_UTC_ISO_FALLBACK_RE = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:UTC|GMT|Z)\b",
     re.IGNORECASE,
 )
 
@@ -1075,36 +1083,46 @@ def _resolve_month_token(token: str) -> int | None:
     return None
 
 
-def _parse_spambot_until_dt(text: str | None) -> datetime | None:
+def _parse_spambot_until_dt(
+    text: str | None, *, allow_bare_utc: bool = False
+) -> datetime | None:
     if not text:
         return None
-    m_dmy = _SPAMBOT_UNTIL_DMY_RE.search(text)
-    if m_dmy:
-        day = int(m_dmy.group(1))
-        month = _resolve_month_token(m_dmy.group(2))
-        year = int(m_dmy.group(3))
-        hour = int(m_dmy.group(4))
-        minute = int(m_dmy.group(5))
-        second = int(m_dmy.group(6) or 0)
-        if month is not None:
+    patterns = [_SPAMBOT_UNTIL_DMY_RE]
+    if allow_bare_utc:
+        patterns.append(_SPAMBOT_UTC_DMY_FALLBACK_RE)
+    for pat in patterns:
+        m_dmy = pat.search(text)
+        if m_dmy:
+            day = int(m_dmy.group(1))
+            month = _resolve_month_token(m_dmy.group(2))
+            year = int(m_dmy.group(3))
+            hour = int(m_dmy.group(4))
+            minute = int(m_dmy.group(5))
+            second = int(m_dmy.group(6) or 0)
+            if month is not None:
+                try:
+                    return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+                except ValueError:
+                    pass
+    iso_patterns = [_SPAMBOT_UNTIL_ISO_RE]
+    if allow_bare_utc:
+        iso_patterns.append(_SPAMBOT_UTC_ISO_FALLBACK_RE)
+    for iso_pat in iso_patterns:
+        m_iso = iso_pat.search(text)
+        if m_iso:
             try:
-                return datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+                return datetime(
+                    int(m_iso.group(1)),
+                    int(m_iso.group(2)),
+                    int(m_iso.group(3)),
+                    int(m_iso.group(4)),
+                    int(m_iso.group(5)),
+                    int(m_iso.group(6) or 0),
+                    tzinfo=timezone.utc,
+                )
             except ValueError:
                 pass
-    m_iso = _SPAMBOT_UNTIL_ISO_RE.search(text)
-    if m_iso:
-        try:
-            return datetime(
-                int(m_iso.group(1)),
-                int(m_iso.group(2)),
-                int(m_iso.group(3)),
-                int(m_iso.group(4)),
-                int(m_iso.group(5)),
-                int(m_iso.group(6) or 0),
-                tzinfo=timezone.utc,
-            )
-        except ValueError:
-            pass
     return None
 
 
@@ -1125,9 +1143,6 @@ def parse_spambot_details(
         eff_now = eff_now.replace(tzinfo=timezone.utc)
     else:
         eff_now = eff_now.astimezone(timezone.utc)
-
-    until_dt = _parse_spambot_until_dt(raw)
-    until_iso = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if until_dt is not None else None
 
     has_clean_phrase = any(
         phrase in blob
@@ -1152,16 +1167,21 @@ def parse_spambot_details(
             "currently limited",
             "only send messages to mutual contacts",
             "account was blocked for violations",
+            "moderators have confirmed",
             "наложены ограничения",
             "пока действуют ограничения",
             "писать первым вы пока не можете",
             "ваш аккаунт временно ограничен",
             "аккаунт ограничен",
             "ограничения будут сняты",
+            "модераторы подтвердили",
             "обліковий запис обмежено",
             "hesabınız şu anda sınırlandırılmıştır",
         )
     )
+
+    until_dt = _parse_spambot_until_dt(raw, allow_bare_utc=has_limit_phrase)
+    until_iso = until_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if until_dt is not None else None
 
     if until_dt is not None:
         if until_dt <= eff_now:
@@ -1176,15 +1196,15 @@ def parse_spambot_details(
             "is_expired_limit": False,
         }
 
-    if has_limit_phrase:
-        return {
-            "limited": True,
-            "limited_until_utc": None,
-            "is_expired_limit": False,
-        }
     if has_clean_phrase:
         return {
             "limited": False,
+            "limited_until_utc": None,
+            "is_expired_limit": False,
+        }
+    if has_limit_phrase:
+        return {
+            "limited": True,
             "limited_until_utc": None,
             "is_expired_limit": False,
         }

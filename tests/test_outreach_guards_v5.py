@@ -1253,44 +1253,46 @@ def test_spambot_active_restriction_freezes_warm_only_then_auto_heals_when_lifte
     ) is True
 
 
-def test_spambot_warm_only_does_not_starve_followups_behind_cold_row(tmp_path):
+def test_spambot_frozen_account_parks_followups_without_starving_healthy_sibling(tmp_path):
     conn = connect(tmp_path / "warm_nostarve.db")
     init_db(conn)
     _seed_two_accounts(conn)
+    # acc21 is @SpamBot-frozen; acc31 is healthy
     conn.execute(
-        "UPDATE accounts SET health = 'frozen', last_error = 'Check @SpamBot' WHERE id IN (21, 31)"
+        "UPDATE accounts SET health = 'frozen', last_error = 'Check @SpamBot' WHERE id = 21"
+    )
+    conn.execute(
+        "UPDATE accounts SET health = 'active', last_error = NULL WHERE id = 31"
     )
     _seed_prior_outgoing_msg(
         conn,
         account_id=21,
         peer_id=65002,
-        username="warm_peer",
-        text="Step 1 warm",
+        username="parked_followup_peer",
+        text="Step 1 from acc21",
         sent_at="2026-11-10T10:00:00",
     )
     camp = create_campaign(
         conn,
-        name="[QA] Warm Followup Queue",
-        account_ids=[21],
+        name="[QA] SpamBot Frozen Followup Safety",
+        account_ids=[21, 31],
         status="running",
         steps=[
             {"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"},
-            {"step_order": 2, "delay_hours": 1, "template_text": "Warm followup step 2"},
+            {"step_order": 2, "delay_hours": 1, "template_text": "Followup step 2"},
         ],
     )
     now = "2026-11-11T18:00:00"
-    # Row 1: cold step 0 (must be skipped because acc21 is spambot_warm_only)
-    # Row 2: warm step 1 (MUST STILL SEND in the same batch!)
     conn.executemany(
         """
         INSERT INTO campaign_recipients (
             campaign_id, telegram_user_id, username, name, company, category,
-            step1_text, sent_account_id, current_step, status, last_sent_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'WarmCo', 'SaaS', 'Cold text', ?, ?, ?, ?, ?, ?)
+            step1_text, sent_account_id, assigned_account_id, current_step, status, last_sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'WarmCo', 'SaaS', 'Cold text', ?, ?, ?, ?, ?, ?, ?)
         """,
         [
-            (camp["id"], 65001, "cold_peer", "Cold", None, 0, "pending", None, now, now),
-            (camp["id"], 65002, "warm_peer", "Warm", 21, 1, "in_progress", "2026-11-10T10:00:00", now, now),
+            (camp["id"], 65001, "cold_peer_healthy", "Cold", None, 31, 0, "pending", None, now, now),
+            (camp["id"], 65002, "parked_followup_peer", "Parked", 21, 21, 1, "in_progress", "2026-11-10T10:00:00", now, now),
         ],
     )
     conn.commit()
@@ -1298,18 +1300,20 @@ def test_spambot_warm_only_does_not_starve_followups_behind_cold_row(tmp_path):
     gw = RecordingGateway(
         live_messages_by_session_peer={
             ("data/sessions/acc21.session", 65002): [
-                {"telegram_message_id": 101, "direction": "out", "text": "Step 1 warm", "sent_at": "2026-11-10T10:00:00"}
+                {"telegram_message_id": 101, "direction": "out", "text": "Step 1 from acc21", "sent_at": "2026-11-10T10:00:00"}
             ]
         }
     )
     res = asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=5, respect_delays=True))
+    # Frozen acc21 MUST NOT send unanswered step 2 (avoids PeerFlood hammer); healthy acc31 sends cold_peer_healthy
     assert res["sent"] == 1
     assert len(gw.sent) == 1
-    assert gw.sent[0]["peer_id"] == 65002
-    cold_st = conn.execute("SELECT status, current_step FROM campaign_recipients WHERE username = 'cold_peer'").fetchone()
-    warm_st = conn.execute("SELECT status, current_step FROM campaign_recipients WHERE username = 'warm_peer'").fetchone()
-    assert cold_st["status"] == "pending" and cold_st["current_step"] == 0
-    assert warm_st["status"] == "completed" and warm_st["current_step"] == 2
+    assert gw.sent[0]["session_path"] == "data/sessions/acc31.session"
+    assert gw.sent[0]["peer_id"] == 65001
+    cold_st = conn.execute("SELECT status, current_step FROM campaign_recipients WHERE username = 'cold_peer_healthy'").fetchone()
+    parked_st = conn.execute("SELECT status, current_step, sent_account_id FROM campaign_recipients WHERE username = 'parked_followup_peer'").fetchone()
+    assert cold_st["status"] == "in_progress" and cold_st["current_step"] == 1
+    assert parked_st["status"] == "in_progress" and parked_st["current_step"] == 1 and parked_st["sent_account_id"] == 21
 
 
 def test_delete_campaign_endpoint_blocks_running_and_deletes_completed(tmp_path, monkeypatch):

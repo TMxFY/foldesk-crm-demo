@@ -666,3 +666,311 @@ def test_zero_pytest_current_test_sniffing_in_gateway_outreach_and_accounts(tmp_
     accounts_mod.record_account_health_transition(conn, 41, "frozen", "@SpamBot: test", opener=_opener)
     assert len(captured) == 1
     assert "@clean_acc" in captured[0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression: @SpamBot infinite hammer loop prevention & RU date retention
+# ---------------------------------------------------------------------------
+def test_frozen_spambot_account_never_hammers_followups_or_spambot_across_ticks(tmp_path, monkeypatch):
+    conn = connect(tmp_path / "spambot_no_loop.db")
+    init_db(conn)
+    ru_indef = (
+        "@SpamBot: К сожалению, кто-то из пользователей Telegram посчитал Ваши сообщения "
+        "нежелательными и переслал их на проверку команде модераторов. Модераторы подтвердили, "
+        "что жалоба была обоснованной, и на Ваш аккаунт наложены ограничения."
+    )
+    en_indef = (
+        "@SpamBot: I’m afraid some Telegram users found your messages annoying and forwarded "
+        "them to our team of moderators for inspection. The moderators have confirmed the report "
+        "and your account is now limited."
+    )
+    for aid, uname, err in (
+        (32, "tim_korznikov", ru_indef),
+        (40, "realbyme_m", ru_indef),
+        (43, "make1tlo", en_indef),
+    ):
+        _seed_tg_account(conn, aid, username=uname, health="frozen", session_path=f"data/sessions/acc{aid}.session")
+        conn.execute("UPDATE accounts SET last_error = ? WHERE id = ?", (err, aid))
+
+    # Also test P1 #3: an untouched Step-0 lead assigned to frozen #32 must fail over immediately
+    # to healthy #30 (indefinite @SpamBot restriction sets probe_backoff, NOT account_cooldown_until).
+    _seed_tg_account(conn, 30, username="subscale", health="active", session_path="data/sessions/acc30.session")
+
+    camp = create_campaign(
+        conn,
+        name="SoftUGC — Реанимация EN (TG)",
+        account_ids=[30, 32, 40, 43],
+        daily_limit=80,
+        status="running",
+        steps=[
+            {"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"},
+            {"step_order": 2, "delay_hours": 1, "template_text": "Followup step 2"},
+        ],
+    )
+    for idx, aid in enumerate((32, 40, 43), start=1):
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                campaign_id, telegram_user_id, username, name, company, category,
+                step1_text, sent_account_id, assigned_account_id, current_step, status,
+                last_sent_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'LoopCo', 'SaaS', ?, ?, ?, 1, 'in_progress', '2026-12-20T10:00:00', '2026-12-20T10:00:00', '2026-12-20T10:00:00')
+            """,
+            (camp["id"], 910000 + idx, f"lead_{idx}", f"Lead {idx}", VALID_PITCH, aid, aid),
+        )
+        cur_d = conn.execute(
+            """
+            INSERT INTO dialogs (
+                account_id, peer_type, peer_id, username, title,
+                last_message_at, last_message_preview, created_at, updated_at
+            ) VALUES (?, 'user', ?, ?, ?, '2026-12-20T10:00:00', ?, '2026-12-20T10:00:00', '2026-12-20T10:00:00')
+            """,
+            (aid, 910000 + idx, f"lead_{idx}", f"Lead {idx}", VALID_PITCH[:80]),
+        )
+        conn.execute(
+            """
+            INSERT INTO messages (
+                dialog_id, telegram_message_id, direction, text, sent_at, created_at, updated_at
+            ) VALUES (?, ?, 'out', ?, '2026-12-20T10:00:00', '2026-12-20T10:00:00', '2026-12-20T10:00:00')
+            """,
+            (int(cur_d.lastrowid), 5000 + idx, VALID_PITCH),
+        )
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, category,
+            step1_text, assigned_account_id, current_step, status, created_at, updated_at
+        ) VALUES (?, 910099, 'step0_failover', 'Step0', 'LoopCo', 'SaaS', ?, 32, 0, 'pending', '2026-12-22T12:00:00', '2026-12-22T12:00:00')
+        """,
+        (camp["id"], VALID_PITCH),
+    )
+    conn.commit()
+
+    probes: list[str] = []
+    sends: list[str] = []
+
+    class _LoopSpyGateway(_BaseStubGateway):
+        async def search_dialogs(self, session_path: str, query: str, limit: int = 30) -> list:
+            return [{"telegram_user_id": 910099, "username": "step0_failover"}] if "step0_failover" in query else []
+
+        async def probe_spambot(self, session_path: str, *, now_utc: datetime | None = None) -> dict:
+            probes.append(session_path)
+            return {
+                "ok": True,
+                "limited": True,
+                "limited_until_utc": None,
+                "reply_text": en_indef.removeprefix("@SpamBot: "),
+            }
+
+        async def send_message(self, session_path: str, peer_id, text: str, reply_to=None, image_path=None) -> dict:
+            sends.append(f"{session_path}:{peer_id}")
+            if any(f"acc{a}" in str(session_path) for a in (32, 40, 43)):
+                raise RuntimeError("PeerFloodError: Check @SpamBot")
+            return {"telegram_message_id": 7771, "sent_at": outreach_mod.utc_now()}
+
+    db_path = tmp_path / "spambot_no_loop.db"
+    outreach_mod._SPAMBOT_PROBE_CACHE.clear()
+    outreach_mod._ACCOUNT_COOLDOWN_UNTIL.clear()
+    outreach_mod._SPAMBOT_LAST_PROBE_TS.clear()
+    outreach_mod._SPAMBOT_PROBE_BACKOFF_UNTIL.clear()
+    gw = _LoopSpyGateway()
+
+    active_conn = conn
+    for tick_idx in range(5):
+        t_now = datetime(2026, 12, 22, 13, 30 + tick_idx * 2, 0, tzinfo=timezone.utc)
+        _set_clock(monkeypatch, t_now.strftime("%Y-%m-%dT%H:%M:%S"))
+        if tick_idx == 2:
+            # Simulate real process restart: close & reopen SQLite + wipe all RAM caches
+            active_conn.close()
+            outreach_mod._SPAMBOT_PROBE_CACHE.clear()
+            outreach_mod._ACCOUNT_COOLDOWN_UNTIL.clear()
+            outreach_mod._SPAMBOT_LAST_PROBE_TS.clear()
+            outreach_mod._SPAMBOT_PROBE_BACKOFF_UNTIL.clear()
+            active_conn = connect(db_path)
+        asyncio.run(outreach_mod.run_autopilot_tick(active_conn, gateway=gw, respect_delays=True, now_dt=t_now))
+
+    assert all("acc30" in s for s in sends), sends
+    assert len(probes) == 3  # exactly 1 initial probe per frozen account, 0 repeats across ticks & restart
+    for r in active_conn.execute("SELECT status, current_step FROM campaign_recipients WHERE campaign_id = ? AND current_step = 1 AND username LIKE 'lead_%'", (camp["id"],)).fetchall():
+        assert r["status"] == "in_progress" and r["current_step"] == 1
+    # Indefinite freeze must NOT block Step-0 failover via account_cooldown_until
+    assert outreach_mod.get_account_cooldown_until(active_conn, 32, now_dt=datetime(2026, 12, 22, 13, 38, 0, tzinfo=timezone.utc)) is None
+    assert outreach_mod.get_spambot_probe_backoff_until(active_conn, 32, now_dt=datetime(2026, 12, 22, 13, 38, 0, tzinfo=timezone.utc)) is not None
+    step0_row = active_conn.execute("SELECT assigned_account_id, sent_account_id FROM campaign_recipients WHERE username = 'step0_failover'").fetchone()
+    assert step0_row["assigned_account_id"] != 32
+    active_conn.close()
+
+
+def test_spambot_ru_long_reply_without_do_parses_date_and_preserves_in_last_error():
+    parse_spambot_details = gw_mod.parse_spambot_details
+    format_spambot_last_error = outreach_mod.format_spambot_last_error
+
+    long_ru_reply = (
+        "К сожалению, кто-то из пользователей Telegram посчитал Ваши сообщения нежелательными "
+        "и переслал их на проверку команде модераторов. Модераторы подтвердили, что жалоба "
+        "была обоснованной, и теперь Вы не можете писать тем, кто не добавил Ваш номер в контакты. "
+        "Если Вы считаете, что это ошибка, Вы можете подать апелляцию через этого бота, подробно "
+        "описав ситуацию и указав примеры переписок с получателями, которые могли пожаловаться. "
+        "При соблюдении правил платформы повторные проверки не понадобятся и доступ полностью восстановится. "
+        "Ограничения будут сняты автоматически 25 дек. 2026 г., 14:30 UTC."
+    )
+    assert len(long_ru_reply) > 500
+    assert "до 25 дек" not in long_ru_reply
+
+    now_before = datetime(2026, 12, 22, 13, 30, 0, tzinfo=timezone.utc)
+    details = parse_spambot_details(long_ru_reply, now_utc=now_before)
+    assert details["limited"] is True
+    assert details["limited_until_utc"] == "2026-12-25T14:30:00Z"
+    assert details["is_expired_limit"] is False
+
+    formatted = format_spambot_last_error(
+        long_ru_reply, limited_until_utc=details["limited_until_utc"], max_len=500
+    )
+    assert formatted.startswith("@SpamBot: ")
+    assert len(formatted) <= 500
+    reparsed = parse_spambot_details(formatted, now_utc=now_before)
+    assert reparsed["limited_until_utc"] == "2026-12-25T14:30:00Z"
+    assert reparsed["limited"] is True
+
+    # Decoy earlier date at start of >500-char reply must NOT override real unlock date!
+    decoy_reply = "Жалоба от 01 Nov 2026, 10:00 UTC. " + ("Повторная проверка продолжается. " * 20) + "Ограничения будут сняты 25 дек. 2026 г., 14:30 UTC."
+    decoy_fmt = format_spambot_last_error(decoy_reply, limited_until_utc="2026-12-25T14:30:00Z", max_len=500)
+    assert decoy_fmt.startswith("@SpamBot: ")
+    assert len(decoy_fmt) <= 500
+    assert parse_spambot_details(decoy_fmt, now_utc=now_before)["limited_until_utc"] == "2026-12-25T14:30:00Z"
+
+    # Appeal-accepted clean message mentioning "Модераторы подтвердили" must classify as clean!
+    clean_appeal = "Модераторы подтвердили, что это была ошибка, аккаунт свободен от каких-либо ограничений."
+    assert parse_spambot_details(clean_appeal, now_utc=now_before)["limited"] is False
+
+    # Word-boundary guard: "надо 25 дек. 2026, 14:30" must not match as an unlock deadline
+    assert parse_spambot_details("Вам надо 25 дек. 2026, 14:30 написать в поддержку.", now_utc=now_before)["limited_until_utc"] is None
+
+
+@pytest.mark.parametrize(
+    "probe_result",
+    [
+        {"ok": True, "limited": True, "limited_until_utc": None, "reply_text": "Still limited by moderators."},
+        {"ok": True, "limited": True, "limited_until_utc": None, "reply_text": ""},
+        {"ok": False, "limited": None, "limited_until_utc": None, "reply_text": "Timeout"},
+    ],
+)
+def test_spambot_expired_limit_still_limited_or_failed_does_not_loop_every_tick(tmp_path, monkeypatch, probe_result):
+    db_path = tmp_path / "spambot_expired_loop.db"
+    conn = connect(db_path)
+    init_db(conn)
+    _seed_tg_account(conn, 55, username="expired_acc", health="frozen", session_path="data/sessions/acc55.session")
+    conn.execute(
+        "UPDATE accounts SET last_error = ? WHERE id = 55",
+        ("@SpamBot: Your account is now limited until 17 Nov 2026, 12:11 UTC.",),
+    )
+    conn.commit()
+
+    probes: list[str] = []
+
+    class _ExpiredRetryGw(_BaseStubGateway):
+        async def search_dialogs(self, session_path: str, query: str, limit: int = 30) -> list:
+            return []
+
+        async def probe_spambot(self, session_path: str, *, now_utc: datetime | None = None) -> dict:
+            probes.append(session_path)
+            return dict(probe_result)
+
+    outreach_mod._SPAMBOT_PROBE_CACHE.clear()
+    outreach_mod._ACCOUNT_COOLDOWN_UNTIL.clear()
+    outreach_mod._SPAMBOT_LAST_PROBE_TS.clear()
+    outreach_mod._SPAMBOT_PROBE_BACKOFF_UNTIL.clear()
+    gw = _ExpiredRetryGw()
+
+    active_conn = conn
+    for idx, minute in enumerate((12, 13, 14)):
+        t_now = datetime(2026, 11, 17, 12, minute, 0, tzinfo=timezone.utc)
+        _set_clock(monkeypatch, t_now.strftime("%Y-%m-%dT%H:%M:%S"))
+        if idx == 1:
+            # Verify persistence across DB reopen & full RAM wipe (catches missing commit() bugs!)
+            active_conn.close()
+            outreach_mod._SPAMBOT_PROBE_CACHE.clear()
+            outreach_mod._ACCOUNT_COOLDOWN_UNTIL.clear()
+            outreach_mod._SPAMBOT_LAST_PROBE_TS.clear()
+            outreach_mod._SPAMBOT_PROBE_BACKOFF_UNTIL.clear()
+            active_conn = connect(db_path)
+        asyncio.run(outreach_mod.run_autopilot_tick(active_conn, gateway=gw, respect_delays=True, now_dt=t_now))
+
+    assert len(probes) == 1
+    assert outreach_mod.get_spambot_probe_backoff_until(active_conn, 55, now_dt=datetime(2026, 11, 17, 12, 14, 0, tzinfo=timezone.utc)) is not None
+    active_conn.close()
+
+
+def test_probe_account_and_peerflood_preserve_spambot_backoff_and_error(tmp_path, monkeypatch):
+    conn = connect(tmp_path / "spambot_probe_acc.db")
+    init_db(conn)
+    _seed_tg_account(conn, 61, username="frozen_manual", health="frozen", session_path="data/sessions/acc61.session")
+    conn.execute("UPDATE accounts SET last_error = ? WHERE id = 61", ("@SpamBot: Your account is now limited until 25 Dec 2026, 14:30 UTC.",))
+    _seed_tg_account(conn, 62, username="active_pf", health="active", session_path="data/sessions/acc62.session")
+    conn.commit()
+
+    class _ManualGw(_BaseStubGateway):
+        def __init__(self):
+            self.sb_reply = {"ok": True, "limited": True, "limited_until_utc": None, "reply_text": "Still limited."}
+
+        async def session_health(self, session_path: str) -> dict:
+            return {"health": "active", "last_error": None}
+
+        async def search_dialogs(self, session_path: str, query: str, limit: int = 30) -> list:
+            return [{"telegram_user_id": 880100, "username": "pf_target"}]
+
+        async def probe_spambot(self, session_path: str, *, now_utc: datetime | None = None) -> dict:
+            return dict(self.sb_reply)
+
+        async def send_message(self, session_path: str, peer_id, text: str, reply_to=None, image_path=None) -> dict:
+            raise RuntimeError("PeerFloodError: Check @SpamBot")
+
+    gw = _ManualGw()
+    outreach_mod._SPAMBOT_PROBE_CACHE.clear()
+    outreach_mod._ACCOUNT_COOLDOWN_UNTIL.clear()
+    outreach_mod._SPAMBOT_LAST_PROBE_TS.clear()
+    outreach_mod._SPAMBOT_PROBE_BACKOFF_UNTIL.clear()
+
+    # Manual probe_account returning limited=True (no date) MUST preserve last_probe_ts & set backoff
+    res = asyncio.run(accounts_mod.probe_account(conn, 61, gw))
+    assert res["health"] == "frozen"
+    assert outreach_mod.get_spambot_last_probe_ts(conn, 61) is not None
+    assert outreach_mod.get_spambot_probe_backoff_until(conn, 61) is not None
+
+    # Active account hitting PeerFloodError with probe timeout MUST NOT falsely freeze to 'frozen'
+    camp = create_campaign(
+        conn,
+        name="SoftUGC PF Timeout Test",
+        account_ids=[62],
+        daily_limit=10,
+        status="running",
+        steps=[{"step_order": 1, "delay_hours": 0, "template_text": "{step1_text}"}],
+    )
+    conn.execute(
+        """
+        INSERT INTO campaign_recipients (
+            campaign_id, telegram_user_id, username, name, company, category,
+            step1_text, assigned_account_id, current_step, status, created_at, updated_at
+        ) VALUES (?, 880100, 'pf_target', 'PF', 'Co', 'SaaS', ?, 62, 0, 'pending', '2026-12-22T12:00:00', '2026-12-22T12:00:00')
+        """,
+        (camp["id"], VALID_PITCH),
+    )
+    conn.commit()
+    gw.sb_reply = {"ok": False, "limited": None, "limited_until_utc": None, "reply_text": "Timeout"}
+    t_now = datetime(2026, 12, 22, 13, 30, 0, tzinfo=timezone.utc)
+    _set_clock(monkeypatch, "2026-12-22T13:30:00")
+    asyncio.run(run_campaign_batch(conn, camp["id"], gateway=gw, max_send=1, now_dt=t_now))
+    acc62 = conn.execute("SELECT health FROM accounts WHERE id = 62").fetchone()
+    assert acc62["health"] == "active"
+    assert outreach_mod.get_account_cooldown_until(conn, 62, now_dt=t_now) is not None
+    assert outreach_mod.get_spambot_probe_backoff_until(conn, 62, now_dt=t_now) is not None
+
+    # Verify set_account_cooldown commits immediately (survives rollback & reopen)
+    db_path = tmp_path / "spambot_probe_acc.db"
+    outreach_mod.set_account_cooldown(conn, 62, 600, now_dt=t_now)
+    conn.rollback()
+    outreach_mod._ACCOUNT_COOLDOWN_UNTIL.clear()
+    reopened = connect(db_path)
+    assert outreach_mod.get_account_cooldown_until(reopened, 62, now_dt=t_now) is not None
+    reopened.close()
+    conn.close()
