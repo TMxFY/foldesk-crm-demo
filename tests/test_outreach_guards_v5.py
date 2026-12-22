@@ -30,6 +30,7 @@ from leadgen import crm_mcp_push, followup_agent, tg_curate, tg_enrich_leads
 from leadgen.outreach_copy import (
     REVSHARE_OFFER_TEXT,
     SOFTUGC_PITCH_TEXT,
+    START_OFFER_TEXT,
     VLAD_STEP2_TEMPLATE,
     VLAD_STEP3_TEXT,
 )
@@ -478,7 +479,8 @@ def test_v5_guard3_auto_upgrades_creatoros_and_ceiling_on_the_fly_and_scrubs_fol
         assert "if your user growth has hit a ceiling" not in txt.lower()
         assert "plug-and-play growth arm" not in txt.lower()
         assert "SoftUGC" in txt
-        assert txt.endswith(REVSHARE_OFFER_TEXT)
+        assert txt.endswith(START_OFFER_TEXT)
+        assert REVSHARE_OFFER_TEXT not in txt
 
     gw_vac = RecordingGateway()
     res_vac = asyncio.run(run_campaign_batch(conn, vac_camp["id"], gateway=gw_vac, max_send=5))
@@ -719,7 +721,8 @@ def test_v5_guard4_migration_freezes_old_in_progress_consolidates_vse2_and_prese
     assert moved["status"] == "pending"
     assert moved["current_step"] == 0
     assert "SoftUGC" in moved["step1_text"]
-    assert moved["step1_text"].endswith(REVSHARE_OFFER_TEXT)
+    assert moved["step1_text"].endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in moved["step1_text"]
 
     # Duplicate @Existing_Clean was deleted from camp_auto
     dup_count = conn.execute(
@@ -1812,7 +1815,7 @@ def test_v5_guard3b_ignores_soft_deleted_and_pre_unlock_legacy_msgs_only(tmp_pat
     assert rows["post_unlock_user"]["status"] == "in_progress"
     assert rows["post_unlock_user"]["sent_account_id"] == 31
 
-def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
+def test_tg_antiburst_35_to_55_min_applies_to_all_steps_including_followups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from app.outreach import (
@@ -1825,13 +1828,13 @@ def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
     monkeypatch.delenv("TG_MIN_COLD_INTERVAL_SECONDS", raising=False)
     monkeypatch.delenv("TG_MAX_COLD_INTERVAL_SECONDS", raising=False)
 
-    assert TG_MIN_COLD_INTERVAL_SECONDS == 1200
-    assert TG_MAX_COLD_INTERVAL_SECONDS == 2100
+    assert TG_MIN_COLD_INTERVAL_SECONDS == 2100
+    assert TG_MAX_COLD_INTERVAL_SECONDS == 3300
     intervals = {
         _tg_cold_interval_seconds(21, f"2026-12-11T17:0{i}:00+00:00")
         for i in range(10)
     }
-    assert all(1200 <= sec <= 2100 for sec in intervals)
+    assert all(2100 <= sec <= 3300 for sec in intervals)
     assert len(intervals) >= 4
 
     conn = connect(tmp_path / "cold_antiburst.db")
@@ -1895,7 +1898,15 @@ def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
                     "text": "Hey — initial SoftUGC message",
                     "sent_at": prior_iso,
                 }
-            ]
+            ],
+            ("data/sessions/acc21.session", 400200): [
+                {
+                    "telegram_message_id": 102,
+                    "direction": "out",
+                    "text": "Hey — initial SoftUGC message 2",
+                    "sent_at": prior_iso,
+                }
+            ],
         },
     )
 
@@ -1913,10 +1924,10 @@ def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
     assert res_t0["sent"] == 1
     assert len(gw.sent) == 1
 
-    # 10 min later (< 1200s minimum cold interval): second cold lead MUST wait
-    t10 = t0 + timedelta(minutes=10)
-    gw.sent_at_iso = t10.isoformat()
-    res_t10 = asyncio.run(
+    # 20 min later (< 2100s minimum interval): second cold lead MUST wait
+    t20 = t0 + timedelta(minutes=20)
+    gw.sent_at_iso = t20.isoformat()
+    res_t20 = asyncio.run(
         run_campaign_batch(
             conn,
             camp["id"],
@@ -1924,16 +1935,16 @@ def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
             max_send=5,
             respect_delays=True,
             pace_across_schedule=True,
-            now_dt=t10,
+            now_dt=t20,
         )
     )
-    assert res_t10["sent"] == 0
+    assert res_t20["sent"] == 0
     assert len(gw.sent) == 1
 
-    # 36 min later (> 2100s max cold interval): second cold lead sends cleanly
-    t36 = t0 + timedelta(minutes=36)
-    gw.sent_at_iso = t36.isoformat()
-    res_t36 = asyncio.run(
+    # 56 min later (> 3300s max interval): second cold lead sends cleanly
+    t56 = t0 + timedelta(minutes=56)
+    gw.sent_at_iso = t56.isoformat()
+    res_t56 = asyncio.run(
         run_campaign_batch(
             conn,
             camp["id"],
@@ -1941,36 +1952,47 @@ def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
             max_send=5,
             respect_delays=True,
             pace_across_schedule=True,
-            now_dt=t36,
+            now_dt=t56,
         )
     )
-    assert res_t36["sent"] == 1
+    assert res_t56["sent"] == 1
     assert len(gw.sent) == 2
 
-    # 1 min after second cold send (account 21 is cold-blocked again), a due Step 1 follow-up IS exempt
-    t37 = t36 + timedelta(minutes=1)
-    gw.sent_at_iso = t37.isoformat()
+    # 1 min after second send, due follow-ups MUST ALSO wait for the 35-55 min spacing
+    t57 = t56 + timedelta(minutes=1)
+    gw.sent_at_iso = t57.isoformat()
     _seed_prior_outgoing_msg(
         conn,
         account_id=21,
         peer_id=400199,
-        username="fu_exempt",
+        username="fu_spaced_1",
         text="Hey — initial SoftUGC message",
         sent_at=prior_iso,
     )
-    conn.execute(
+    _seed_prior_outgoing_msg(
+        conn,
+        account_id=21,
+        peer_id=400200,
+        username="fu_spaced_2",
+        text="Hey — initial SoftUGC message 2",
+        sent_at=prior_iso,
+    )
+    conn.executemany(
         """
         INSERT INTO campaign_recipients (
             campaign_id, telegram_user_id, username, name, company, category,
             sent_account_id, assigned_account_id, current_step, status,
             last_sent_at, created_at, updated_at
-        ) VALUES (?, 400199, 'fu_exempt', 'Followup Exempt', 'ExemptCo', 'SaaS', 21, 21, 1, 'in_progress', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, 'SpacedCo', 'SaaS', 21, 21, 1, 'in_progress', ?, ?, ?)
         """,
-        (camp["id"], prior_iso, now_iso, now_iso),
+        [
+            (camp["id"], 400199, "fu_spaced_1", "Followup One", prior_iso, now_iso, now_iso),
+            (camp["id"], 400200, "fu_spaced_2", "Followup Two", prior_iso, now_iso, now_iso),
+        ],
     )
     conn.commit()
 
-    res_t37 = asyncio.run(
+    res_t57 = asyncio.run(
         run_campaign_batch(
             conn,
             camp["id"],
@@ -1978,12 +2000,46 @@ def test_tg_cold_antiburst_20_to_35_min_and_followup_exempt(
             max_send=5,
             respect_delays=True,
             pace_across_schedule=True,
-            now_dt=t37,
+            now_dt=t57,
         )
     )
-    assert res_t37["sent"] == 1
+    assert res_t57["sent"] == 0
+    assert len(gw.sent) == 2
+
+    # 56 min after t56: exactly ONE due follow-up sends, and the second waits another 35-55 min
+    t112 = t56 + timedelta(minutes=56)
+    gw.sent_at_iso = t112.isoformat()
+    res_t112 = asyncio.run(
+        run_campaign_batch(
+            conn,
+            camp["id"],
+            gateway=gw,
+            max_send=5,
+            respect_delays=True,
+            pace_across_schedule=True,
+            now_dt=t112,
+        )
+    )
+    assert res_t112["sent"] == 1
     assert len(gw.sent) == 3
-    assert int(gw.sent[-1]["peer_id"]) == 400199
+    assert int(gw.sent[-1]["peer_id"]) in (400199, 400200)
+
+    # 1 min after that follow-up send: second due follow-up MUST wait
+    t113 = t112 + timedelta(minutes=1)
+    gw.sent_at_iso = t113.isoformat()
+    res_t113 = asyncio.run(
+        run_campaign_batch(
+            conn,
+            camp["id"],
+            gateway=gw,
+            max_send=5,
+            respect_delays=True,
+            pace_across_schedule=True,
+            now_dt=t113,
+        )
+    )
+    assert res_t113["sent"] == 0
+    assert len(gw.sent) == 3
 
 
 def test_autopilot_tick_global_expired_spambot_sweep_heals_unassigned_account(

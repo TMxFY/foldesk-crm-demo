@@ -13,6 +13,7 @@ from leadgen.outreach_copy import (
     DEFAULT_VACANCY_SHOWCASE_URL,
     REVSHARE_OFFER_TEXT,
     SOFTUGC_PITCH_TEXT,
+    START_OFFER_TEXT,
     VLAD_STEP2_TEMPLATE,
     VLAD_STEP3_IMAGE_URL,
     VLAD_STEP3_TEXT,
@@ -56,9 +57,11 @@ def test_whale_offer_text_and_whale_mass_default_have_zero_revshare_or_cpa():
     assert resolve_copy_profile(None, segment="whale") == "whale_mass"
     assert resolve_copy_profile("default", segment="whale") == "whale_mass"
 
-    # Legacy first_touch without profile/segment stays backwards-compatible
+    # Default first_touch without profile/segment now uses v6.10 START_OFFER_TEXT (no revshare-only)
     legacy_s1 = first_touch("Acme", "B2B workflow SaaS", category="SaaS")
-    assert REVSHARE_OFFER_TEXT in legacy_s1
+    assert START_OFFER_TEXT in legacy_s1
+    assert REVSHARE_OFFER_TEXT not in legacy_s1
+    assert "only cover the production costs" not in legacy_s1.lower()
 
     # whale_mass via copy_profile or segment="whale" NEVER uses REVSHARE_OFFER_TEXT
     s1_profile = first_touch(
@@ -513,7 +516,7 @@ def test_llm_guided_generation_for_whales_ru_profiles_and_fallbacks(monkeypatch)
     assert det_res[0]["copy_profile"] == "social_manual_bridge"
     assert "Hey Dan, put together a quick 15-sec custom sample reel for NoKeyCo" in det_res[0]["step1_text"]
 
-    # 5. Legacy generate_vlad_sonnet_batch via urllib still preserves REVSHARE_OFFER_TEXT when segment != whale
+    # 5. Legacy generate_vlad_sonnet_batch via urllib uses v6.10 START_OFFER_TEXT when segment != whale
     class _FakeResp:
         def __enter__(self):
             return self
@@ -546,7 +549,8 @@ def test_llm_guided_generation_for_whales_ru_profiles_and_fallbacks(monkeypatch)
     monkeypatch.setenv("RELAYFAST_API_KEY", "test-key")
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: _FakeResp())
     legacy_batch = generate_vlad_sonnet_batch([{"company": "LegacyCo", "category": "SaaS"}])
-    assert legacy_batch[0]["step1_text"].endswith(REVSHARE_OFFER_TEXT)
+    assert legacy_batch[0]["step1_text"].endswith(START_OFFER_TEXT)
+    assert REVSHARE_OFFER_TEXT not in legacy_batch[0]["step1_text"]
 
 
 def test_followup_one_and_two_respect_profiles_and_language():

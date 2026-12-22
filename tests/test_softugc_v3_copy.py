@@ -579,3 +579,348 @@ def test_v3_brand_sanitization_strips_at_handles_and_emojis_across_all_steps() -
     assert "@" not in build_v3_step2("en", brand="@junheeth")
     assert "@" not in build_v3_step3("en", brand="support@apergrex.ru")
 
+
+def test_v3_followup_never_uses_person_name_as_brand_and_heals_svetik(tmp_path) -> None:
+    from app.db import init_db
+    from app.outreach import _render_step_text, create_campaign, preview_outreach_batch
+    from leadgen.outreach_copy import build_outreach_sequence
+    from leadgen.softugc_v3_copy import (
+        _extract_dossier_summary_for_prompt,
+        build_v3_step2,
+        build_v3_step3,
+        has_v3_legacy_or_tag_violation,
+        is_person_name_not_brand,
+    )
+
+    # 1. Exact production regression (#2602 @kissblessing): extracts Svetik App from note and preserves first_name
+    lead_2602 = {
+        "name": "Дмитрий (Дмитрий Мирошников)",
+        "company": "Дмитрий Мирошников",
+        "note": "Заебал zoom? Попробуй svetik-app.ru ⚡⚡⚡",
+        "language": "ru",
+    }
+    ctx = _extract_dossier_summary_for_prompt(lead_2602, lang="ru")
+    assert ctx["first_name"] == "Дмитрий"
+    assert ctx["brand"] == "Svetik App"
+
+    seq_2602 = build_outreach_sequence(
+        lead_2602,
+        copy_profile="softugc_v3_ru",
+        language="ru",
+        provider="telegram",
+    )
+    assert "для Svetik App" in seq_2602.step2_text
+    assert "для Svetik App" in seq_2602.step3_text
+    assert "Дмитрий Мирошников" not in seq_2602.step2_text
+    assert "Дмитрий Мирошников" not in seq_2602.step3_text
+    assert has_v3_legacy_or_tag_violation(seq_2602.step2_text, step_order=2, lead_name=lead_2602["name"]) == (False, "")
+    assert has_v3_legacy_or_tag_violation(seq_2602.step3_text, step_order=3, lead_name=lead_2602["name"]) == (False, "")
+
+    # 2. Person name with NO website falls back cleanly to generic phrase (RU & EN)
+    seq_ru_nosite = build_outreach_sequence(
+        {"name": "Дмитрий Мирошников", "company": "Дмитрий Мирошников", "language": "ru"},
+        copy_profile="softugc_v3_ru",
+        language="ru",
+        provider="telegram",
+    )
+    assert "для вашего проекта" in seq_ru_nosite.step2_text
+    assert "для вашего проекта" in seq_ru_nosite.step3_text
+    assert "Дмитрий" not in seq_ru_nosite.step2_text
+    assert "Мирошников" not in seq_ru_nosite.step3_text
+
+    seq_en_nosite = build_outreach_sequence(
+        {"name": "John Smith", "company": "John Smith", "language": "en"},
+        copy_profile="softugc_v3",
+        language="en",
+        provider="telegram",
+    )
+    assert "for your team" in seq_en_nosite.step2_text
+    assert "for your funnel" in seq_en_nosite.step3_text
+    assert "John Smith" not in seq_en_nosite.step2_text
+    assert "John Smith" not in seq_en_nosite.step3_text
+
+    # 3. Single-word human first names, mixed-script, parenthetical role, initials rejected; real brands preserved
+    for bad_name in (
+        "Дмитрий",
+        "Sergey",
+        "Дмитрий Мирошников",
+        "Дмитрий (Дмитрий Мирошников)",
+        "Дмитрий (Founder)",
+        "Дмитрий Мирошников (Zoom)",
+        "John (Founder)",
+        "John Smith",
+        "Ivan Петров",
+        "Иван Petrov",
+        "Дмитрий, CEO",
+        "Дмитрий Мирошников / CEO",
+        "Сидоров А.В.",
+        "Dr. John Smith",
+        "M. Ivanov",
+        "Chloé Martin",
+        "José García",
+    ):
+        assert is_person_name_not_brand(bad_name) is True, f"Expected person name: {bad_name!r}"
+    for real_brand in (
+        "Junheeth",
+        "Svetik App",
+        "Apergrex",
+        "SlaydTop",
+        "XPLabs",
+        "Kurilo Cars",
+        "Студия Ивана",
+        "Клиника Дмитрия",
+        "Золотое Яблоко",
+        "ИП Мирошников",
+        "ООО Иванов",
+    ):
+        assert is_person_name_not_brand(real_brand, lead_name=real_brand) is False, f"False positive: {real_brand!r}"
+    assert "для вашего проекта" in build_v3_step2("ru", brand="Дмитрий")
+    assert "for your funnel" in build_v3_step3("en", brand="Sergey")
+
+    # 3b. Domain/host edge cases & no "your brand" leak in RU v3
+    from leadgen.softugc_v3_copy import _brand_from_host
+    from leadgen.outreach_copy import clean_brand_name, followup_one
+    from leadgen.crm_mcp_push import build_lead_payload_from_dict
+
+    assert _brand_from_host("app.foo.co.uk") == "Foo"
+    assert _brand_from_host("blog.svetik-app.ru") == "Svetik App"
+    assert _brand_from_host("lk.svetik-app.ru") == "Svetik App"
+    assert _brand_from_host("jitsi.org") == ""
+    assert _brand_from_host("stripe.com") == ""
+    assert _brand_from_host("v2.0.ru") == ""
+    assert clean_brand_name("Иван Петров", site="zoom.us", allow_cyrillic=True) == ""
+    assert "Дмитрий Мирошников" not in followup_one("Дмитрий Мирошников", russian=True)
+    assert "вашего проекта" in followup_one("Дмитрий Мирошников", russian=True)
+    dict_payload = build_lead_payload_from_dict(
+        {"name": "Дмитрий Мирошников", "username": "kissblessing", "bio": "test"},
+        touch_mode="full",
+    )
+    assert dict_payload["company"] is None
+
+    # 4. Violation detector catches RU, EN, mixed-script person names in Step 2/3, allows real brands & generic fallbacks
+    assert has_v3_legacy_or_tag_violation("Поднимаю сообщение по органике для Дмитрий Мирошников. Сразу уточню.", step_order=2, lead_name="Дмитрий Мирошников")[0] is True
+    assert has_v3_legacy_or_tag_violation("Последний короткий фоллоуап для Дмитрий Мирошников. Тест.", step_order=3, lead_name="Дмитрий Мирошников")[0] is True
+    assert has_v3_legacy_or_tag_violation("Bumping this with quick proof for John Smith. No bots.", step_order=2, lead_name="John Smith")[0] is True
+    assert has_v3_legacy_or_tag_violation("Closing the loop here for John Smith. Test tier.", step_order=3, lead_name="John Smith")[0] is True
+    assert has_v3_legacy_or_tag_violation("Поднимаю сообщение по органике для Ivan Петров. Сразу уточню.", step_order=2, lead_name="Ivan Petrov")[0] is True
+    assert has_v3_legacy_or_tag_violation("Поднимаю сообщение по органике для Дмитрий (Founder). Сразу уточню.", step_order=2, lead_name="Дмитрий")[0] is True
+    assert has_v3_legacy_or_tag_violation("Поднимаю сообщение по органике для Svetik App. Сразу уточню.", step_order=2)[0] is False
+    assert has_v3_legacy_or_tag_violation("Поднимаю сообщение по органике для вашего проекта. Сразу уточню.", step_order=2)[0] is False
+    assert has_v3_legacy_or_tag_violation("Bumping this with quick proof for SlaydTop. No bots.", step_order=2)[0] is False
+    assert has_v3_legacy_or_tag_violation("Bumping this with quick proof for your team. No bots.", step_order=2)[0] is False
+
+    # 5. _render_step_text runtime self-heal (including username-only lead with lead_pool_usd -> no "your brand") + preview_outreach_batch Rule 5 gate
+    dirty_rec = {
+        "id": 2602,
+        "name": "Дмитрий (Дмитрий Мирошников)",
+        "company": "Дмитрий Мирошников",
+        "note": "Заебал zoom? Попробуй svetik-app.ru ⚡⚡⚡",
+        "step1_text": "Привет! Увидел Svetik App. Готовы протестировать органический трафик как дополнительный канал привлечения?",
+        "step2_text": "Поднимаю сообщение по органике для Дмитрий Мирошников. Сразу уточню: это не боты.",
+        "step3_text": "Последний короткий фоллоуап для Дмитрий Мирошников. Можно начать с разового теста: 500K за $1,500.",
+    }
+    meta_ru = {"segment": "b2b", "language": "ru", "copy_profile": "softugc_v3_ru", "provider": "telegram"}
+    healed_s2 = _render_step_text({"template_text": "{followup_1}", "_campaign_meta": meta_ru}, 1, dirty_rec, campaign_name="SoftUGC — RU (TG)")
+    healed_s3 = _render_step_text({"template_text": "{followup_2}", "_campaign_meta": meta_ru}, 2, dirty_rec, campaign_name="SoftUGC — RU (TG)")
+    assert "для Svetik App" in healed_s2 and "Дмитрий Мирошников" not in healed_s2
+    assert "для Svetik App" in healed_s3 and "Дмитрий Мирошников" not in healed_s3
+
+    dirty_nosite = {**dirty_rec, "note": ""}
+    healed_ns2 = _render_step_text({"template_text": "{followup_1}", "_campaign_meta": meta_ru}, 1, dirty_nosite, campaign_name="SoftUGC — RU (TG)")
+    healed_ns3 = _render_step_text({"template_text": "{followup_2}", "_campaign_meta": meta_ru}, 2, dirty_nosite, campaign_name="SoftUGC — RU (TG)")
+    assert "для вашего проекта" in healed_ns2 and "Дмитрий Мирошников" not in healed_ns2
+    assert "для вашего проекта" in healed_ns3 and "Дмитрий Мирошников" not in healed_ns3
+
+    uname_only_rec = {
+        "id": 2603,
+        "name": "",
+        "company": "",
+        "username": "somefounder",
+        "lead_pool_usd": 5000,
+        "step2_text": "",
+    }
+    healed_uo2 = _render_step_text({"template_text": "{followup_1}", "_campaign_meta": meta_ru}, 1, uname_only_rec, campaign_name="SoftUGC — RU (TG)")
+    assert "your brand" not in healed_uo2.lower() and "для вашего проекта" in healed_uo2
+
+    db_path = tmp_path / "v3_person_preview.db"
+    conn = connect(db_path)
+    init_db(conn)
+    try:
+        camp_ru = create_campaign(
+            conn,
+            name="SoftUGC — RU Test (TG)",
+            daily_limit=20,
+            segment="b2b",
+            language="ru",
+            copy_profile="softugc_v3_ru",
+        )
+        conn.execute(
+            """
+            INSERT INTO campaign_recipients (
+                campaign_id, telegram_user_id, username, name, company, note,
+                step1_text, step2_text, step3_text,
+                current_step, status, last_sent_at, created_at, updated_at
+            ) VALUES (?, 6444006388, 'kissblessing', 'Дмитрий (Дмитрий Мирошников)', 'Дмитрий Мирошников',
+                      'Заебал zoom? Попробуй svetik-app.ru ⚡⚡⚡',
+                      'Привет! Увидел Svetik App. Готовы протестировать органический трафик как дополнительный канал привлечения?',
+                      'Поднимаю сообщение по органике для Дмитрий Мирошников. Сразу уточню.',
+                      'Последний короткий фоллоуап для Дмитрий Мирошников. Тест.',
+                      1, 'in_progress', '2026-12-13T16:19:07', '2026-12-13T16:00:00', '2026-12-13T16:19:07'),
+                     (?, 6444006389, 'pending_dirty_fu', 'Дмитрий Мирошников', 'Дмитрий Мирошников',
+                      '',
+                      'Привет, Дмитрий! Изучили ваш продукт. Готовы протестировать органический трафик как дополнительный канал привлечения?',
+                      'Поднимаю сообщение по органике для Дмитрий Мирошников. Сразу уточню.',
+                      'Последний короткий фоллоуап для Дмитрий Мирошников. Тест.',
+                      0, 'pending', NULL, '2026-12-13T16:00:00', '2026-12-13T16:00:00')
+            """,
+            (int(camp_ru["id"]), int(camp_ru["id"])),
+        )
+        conn.commit()
+        prev = preview_outreach_batch(conn, int(camp_ru["id"]), strict=False)
+        assert any(
+            v.get("code") == "legacy_v2_or_tag_leak_in_v3" and "Step 2" in str(v.get("message") or "")
+            for v in prev["violations"]
+        )
+        assert any(
+            v.get("code") == "legacy_v2_or_tag_leak_in_v3" and "Step 3" in str(v.get("message") or "")
+            for v in prev["violations"]
+        )
+        # Also verify pending (step_idx == 0) dirty follow-ups are flagged!
+        pending_rec_id = conn.execute(
+            "SELECT id FROM campaign_recipients WHERE username = 'pending_dirty_fu'"
+        ).fetchone()["id"]
+        assert any(
+            v.get("code") == "legacy_v2_or_tag_leak_in_v3"
+            and v.get("recipient_id") == pending_rec_id
+            and "Step 2" in str(v.get("message") or "")
+            for v in prev["violations"]
+        )
+    finally:
+        conn.close()
+
+
+def test_v3_blocks_and_heals_parenthetical_bio_dumps_in_ru_and_en() -> None:
+    from leadgen.softugc_v3_copy import (
+        _sanitize_v3_brand,
+        has_v3_legacy_or_tag_violation,
+    )
+
+    ru_cases = [
+        (
+            {
+                "name": "",
+                "company": "Nikis Way baby shop",
+                "their_angle": "Ника Инст селлер ВБ Nikis Way baby shop",
+            },
+            "Привет! Посмотрели проект Nikis Way baby shop.",
+            "Привет! Посмотрели Nikis Way baby shop (Ника Инст селлер ВБ Nikis Way baby shop). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+        (
+            {
+                "name": "Артем",
+                "company": "Trendino",
+                "their_angle": "Основатель (авто монтаж и субтитры для рилсов)",
+            },
+            "Привет, Артем! Посмотрели проект Trendino.",
+            "Привет, Артем! Посмотрели Trendino (Основатель (авто монтаж и субтитры для рилсов)). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+        (
+            {
+                "name": "Эльвира",
+                "company": "LEACOSMETIC",
+                "their_angle": "Главный технолог и основатель бренда косметики LEACOSMETIC",
+            },
+            "Привет, Эльвира! Посмотрели проект LEACOSMETIC.",
+            "Привет, Эльвира! Посмотрели LEACOSMETIC (Главный технолог и основатель бренда косметики LEACOSMETIC). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+        (
+            {
+                "name": "Елена",
+                "company": "NAILBRAND",
+                "note": "Предприниматель. Магазины NAILBRAND и бренд Tint To Tin",
+                "their_angle": "Предприниматель. Магазины NAILBRAND и бренд Tint To Tin",
+            },
+            "Привет, Елена! Посмотрели проект NAILBRAND.",
+            "Привет, Елена! Посмотрели NAILBRAND (Предприниматель. Магазины NAILBRAND и бренд Tint To Tin). "
+            "Мы в SoftUGC запускаем органический трафик через собственную сетку TikTok, Reels и Shorts, "
+            "гарантируем от 2M просмотров в месяц без съёмок и продакшена: вы платите за реальные просмотры, а не за ролики. "
+            "Готовы протестировать это как дополнительный канал привлечения?",
+        ),
+    ]
+    for lead_row, expected_prefix, bad_msg in ru_cases:
+        clean_msg = build_v3_fallback_step1(lead_row, lang="ru")
+        assert clean_msg.startswith(expected_prefix), f"Unexpected RU prefix: {clean_msg!r}"
+        assert "(" not in clean_msg.split(".", 1)[0]
+        assert validate_v3_step1(clean_msg, lang="ru", allow_tier1=False) == (True, "")
+        assert has_v3_legacy_or_tag_violation(clean_msg, step_order=1) == (False, "")
+        assert validate_v3_step1(bad_msg, lang="ru", allow_tier1=False)[0] is False
+        assert has_v3_legacy_or_tag_violation(bad_msg, step_order=1)[0] is True
+
+    en_lead = {"name": "", "company": "Esimplus", "their_angle": "For sure"}
+    clean_en = build_v3_fallback_step1(en_lead, lang="en")
+    assert clean_en.startswith("Hey, checked out what you're building at Esimplus.")
+    assert "(" not in clean_en.split(".", 1)[0]
+    assert validate_v3_step1(clean_en, lang="en") == (True, "")
+    assert has_v3_legacy_or_tag_violation(clean_en, step_order=1) == (False, "")
+
+    bad_en = (
+        "Hey, looked at Esimplus (For sure). At SoftUGC we layer 2M+ guaranteed Tier-1 organic views/mo "
+        "on top of your funnel across our owned TikTok, Reels and Shorts network without shoots or clippers: "
+        "you pay for views, not videos. Would you be open to testing this as an extra acquisition layer?"
+    )
+    assert validate_v3_step1(bad_en, lang="en")[0] is False
+    assert has_v3_legacy_or_tag_violation(bad_en, step_order=1)[0] is True
+
+    dotted_bad = (
+        "Привет, Игорь! Посмотрели Along.ae (бизнес в Дубае). Мы в SoftUGC запускаем органический трафик "
+        "через собственную сетку TikTok, Reels и Shorts, гарантируем от 2M просмотров в месяц. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
+    )
+    assert validate_v3_step1(dotted_bad, lang="ru", allow_tier1=False)[0] is False
+    assert has_v3_legacy_or_tag_violation(dotted_bad, step_order=1)[0] is True
+
+    # Valid parenthetical in sentence 2 must still pass
+    valid_s2_paren = (
+        "Привет, Игорь! Посмотрели проект Along.ae. Мы в SoftUGC запускаем органический трафик "
+        "через собственную сетку TikTok, Reels и Shorts (США/Европа), гарантируем от 2M Tier-1 просмотров в месяц. "
+        "Готовы протестировать это как дополнительный канал привлечения?"
+    )
+    assert validate_v3_step1(valid_s2_paren, lang="ru", allow_tier1=True) == (True, "")
+    assert has_v3_legacy_or_tag_violation(valid_s2_paren, step_order=1) == (False, "")
+
+    # Brand sanitization strips parenthetical/pipe suffixes and rejects pure bio strings
+    assert _sanitize_v3_brand("Trendino (Основатель (авто монтаж))") == "Trendino"
+    assert _sanitize_v3_brand("NAILBRAND | Магазины косметики") == "NAILBRAND"
+    assert _sanitize_v3_brand("Основатель зообренда Mello") == ""
+    assert _sanitize_v3_brand("Делаю платья не для подиума, а для продаж") == ""
+    assert _sanitize_v3_brand("Nikis Way baby shop") == "Nikis Way baby shop"
+    assert _sanitize_v3_brand("Along.ae") == "Along.ae"
+    assert _sanitize_v3_brand("Welmi.ai / Gymtone.ai") == "Welmi.ai / Gymtone.ai"
+
+    # _render_step_text self-heals a dirty DB row with parenthetical bio dump
+    ru_meta = {"segment": "b2b", "language": "ru", "copy_profile": "softugc_v3_ru", "provider": "telegram"}
+    dirty_ru_rec = {
+        "id": 3408,
+        "name": "Елена",
+        "company": "NAILBRAND",
+        "step1_text": ru_cases[3][2],
+    }
+    healed_ru = _render_step_text(
+        {"template_text": "{first_touch}", "_campaign_meta": ru_meta},
+        0,
+        dirty_ru_rec,
+        campaign_name="Whales RU — TG",
+    )
+    assert healed_ru.startswith("Привет, Елена! Посмотрели проект NAILBRAND.")
+    assert "Предприниматель" not in healed_ru
+    assert "(" not in healed_ru.split(".", 1)[0]
+

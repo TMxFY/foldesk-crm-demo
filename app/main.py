@@ -10,13 +10,14 @@ import logging
 import mimetypes
 import os
 import re
+import signal
 import sqlite3
 import threading
 import time
 import urllib.parse
 import uuid
 import zlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from email.parser import BytesParser
 from email.policy import default as _email_default_policy
@@ -2026,6 +2027,37 @@ def _seed_gateway_session_strings(conn, gateway) -> None:
 def _resolve_app_gateway(app, provider: str = "telegram"):
     norm = str(provider or "telegram").strip().lower()
     if norm == "whatsapp":
+        wa_gw = getattr(app.state, "wa_gateway", None)
+        if wa_gw is not None:
+            return wa_gw
+        if os.getenv("WAHA_BASE_URL", "").strip():
+            from app.whatsapp_gateway import WahaWhatsAppGateway
+
+            wa_gw = WahaWhatsAppGateway()
+            conn = getattr(app.state, "conn", None)
+            if conn is not None:
+                try:
+                    with locked_conn(conn):
+                        wa_proxy_rows = conn.execute(
+                            """
+                            SELECT session_path, proxy_url FROM accounts
+                            WHERE COALESCE(provider, 'telegram') = 'whatsapp'
+                              AND proxy_url IS NOT NULL
+                              AND TRIM(proxy_url) != ''
+                            """
+                        ).fetchall()
+                    for r in wa_proxy_rows:
+                        sp = str(r["session_path"] or "").strip()
+                        pu = str(r["proxy_url"] or "").strip()
+                        if sp and pu:
+                            try:
+                                wa_gw.set_proxy(sp, pu)
+                            except (GatewayError, ValueError):
+                                pass
+                except Exception:
+                    pass
+            app.state.wa_gateway = wa_gw
+            return wa_gw
         return None
     if not getattr(app.state, "tg_lease_ready", True):
         return None
@@ -2074,7 +2106,7 @@ def _gateway(request: Request):
 def _gateway_for_provider(request: Request, provider: str = "telegram"):
     norm = str(provider or "telegram").strip().lower()
     if norm == "whatsapp":
-        return None
+        return _resolve_app_gateway(request.app, "whatsapp")
     return _gateway(request)
 
 
@@ -2735,6 +2767,34 @@ class InboxHub:
         self._lock = threading.Lock()
         self._subs = {}
         self._loops = {}
+        self._closed = False
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def close_all(self) -> None:
+        self._closed = True
+        targets = []
+        acquired = self._lock.acquire(blocking=False)
+        try:
+            for subs in list(self._subs.values()):
+                for queue in list(subs):
+                    targets.append((queue, self._loops.get(queue)))
+        except Exception:
+            targets = []
+        finally:
+            if acquired:
+                self._lock.release()
+        sentinel = {"__sse_shutdown__": True}
+        for queue, loop in targets:
+            try:
+                if loop is not None and not loop.is_closed() and loop.is_running():
+                    loop.call_soon_threadsafe(queue.put_nowait, dict(sentinel))
+                else:
+                    queue.put_nowait(dict(sentinel))
+            except Exception:
+                pass
 
     def subscribe(self, account_id: int) -> asyncio.Queue:
         queue = asyncio.Queue()
@@ -3865,9 +3925,39 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         delay_sec=0.08,
                     )
                 )
+        prev_sigterm = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread():
+            try:
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                if callable(prev_sigterm):
+                    def _graceful_sse_sigterm(signum, frame, _prev=prev_sigterm):
+                        hub_obj = getattr(app.state, "inbox_hub", None)
+                        if hub_obj is not None and hasattr(hub_obj, "close_all"):
+                            try:
+                                hub_obj.close_all()
+                            except Exception:
+                                pass
+                        return _prev(signum, frame)
+
+                    signal.signal(signal.SIGTERM, _graceful_sse_sigterm)
+                    installed_sigterm = True
+            except Exception:
+                installed_sigterm = False
         try:
             yield
         finally:
+            hub_obj = getattr(app.state, "inbox_hub", None)
+            if hub_obj is not None and hasattr(hub_obj, "close_all"):
+                try:
+                    hub_obj.close_all()
+                except Exception:
+                    pass
+            if installed_sigterm and threading.current_thread() is threading.main_thread():
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except Exception:
+                    pass
             boot_t = getattr(app.state, "tg_lease_boot_task", None)
             if boot_t is not None:
                 boot_t.cancel()
@@ -4048,6 +4138,7 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
 
     _PUBLIC_EXACT_PATHS.add("/sw-inbox.js")
     _PUBLIC_EXACT_PATHS.add("/api/webhooks/calcom")
+    _PUBLIC_EXACT_PATHS.add("/api/webhooks/waha")
     register_security_middleware(app)
 
     def _resolve_db_file_path(conn_obj) -> str | None:
@@ -4064,6 +4155,8 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         except Exception:
             return None
         return None
+
+    app.state._db_file_path = _resolve_db_file_path(conn)
 
     def _call_isolated_db(conn_obj, func, *args, **kwargs):
         db_file = _resolve_db_file_path(conn_obj)
@@ -4118,7 +4211,13 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         hygiene_audit: dict = {"ok": True}
         leadgen_readiness: dict = {"ok": True, "missing_components": []}
         try:
-            if conn_obj is not None:
+            db_file = getattr(request.app.state, "_db_file_path", None)
+            if not deep and db_file and str(db_file) != ":memory:":
+                db_uri = f"{Path(str(db_file)).resolve().as_uri()}?mode=ro"
+                with closing(sqlite3.connect(db_uri, uri=True, timeout=1.0)) as ro_conn:
+                    ro_conn.execute("SELECT 1").fetchone()
+                db_ok = True
+            elif conn_obj is not None:
                 with locked_conn(conn_obj):
                     conn_obj.execute("SELECT 1").fetchone()
                     db_ok = True
@@ -4585,11 +4684,21 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
         pre_path = row["session_path"] if row else None
         provider = str((row["provider"] if row else "") or "telegram").strip().lower()
         target_gw = (
-            getattr(request.app.state, "wa_gateway", None)
+            _resolve_app_gateway(request.app, "whatsapp")
             if provider == "whatsapp"
             else request.app.state.gateway
         )
         await _cleanup_deleted_account_runtime(request.app, account_id, pre_path)
+        if (
+            provider == "whatsapp"
+            and target_gw is not None
+            and pre_path
+            and hasattr(target_gw, "delete_session")
+        ):
+            try:
+                await target_gw.delete_session(pre_path)
+            except Exception:
+                pass
         res = _call(
             delete_account,
             request.app.state.conn,
@@ -6022,15 +6131,19 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                         )
                     },
                 )
-                while True:
+                while not hub.is_closed:
                     try:
                         dialog = await asyncio.wait_for(queue.get(), timeout=15)
                     except asyncio.TimeoutError:
-                        if await request.is_disconnected():
+                        if hub.is_closed or await request.is_disconnected():
                             break
                         yield _sse("live", {"ok": _watch_alive(request.app, account_id)})
                         yield ": ping\n\n"
                         continue
+                    if hub.is_closed or (
+                        isinstance(dialog, dict) and dialog.get("__sse_shutdown__")
+                    ):
+                        break
                     if isinstance(dialog, dict) and "__sse_event__" in dialog:
                         yield _sse(
                             str(dialog.get("__sse_event__") or "message"),
@@ -7850,6 +7963,117 @@ def create_app(conn=None, gateway=None, wa_gateway=None) -> FastAPI:
                 "app.funnel_analytics", "record_calcom_booking"
             )
         return _call(record_fn, request.app.state.conn, payload)
+
+    @app.post("/api/webhooks/waha")
+    async def webhook_waha(request: Request):
+        expected_secret = os.getenv("WAHA_WEBHOOK_SECRET", "").strip()
+        provided_secret = str(
+            request.headers.get("x-waha-webhook-secret") or ""
+        ).strip()
+        if not expected_secret or not provided_secret or not hmac.compare_digest(
+            expected_secret, provided_secret
+        ):
+            raise HTTPException(status_code=401, detail="Неверный секрет вебхука WAHA")
+        raw_body = await request.body()
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        from app.whatsapp_gateway import parse_waha_webhook_event, session_name_for
+
+        parsed = parse_waha_webhook_event(payload)
+        if parsed is None:
+            return {"ok": True, "ignored": True}
+        target_session = str(parsed.get("session") or "default").strip() or "default"
+        with locked_conn(request.app.state.conn):
+            wa_rows = request.app.state.conn.execute(
+                """
+                SELECT id, session_path FROM accounts
+                WHERE COALESCE(provider, 'telegram') = 'whatsapp'
+                  AND status = 'connected'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        matched_account_id: int | None = None
+        for r in wa_rows:
+            if session_name_for(r["session_path"]) == target_session:
+                matched_account_id = int(r["id"])
+                break
+        if matched_account_id is None and target_session == "default" and len(wa_rows) == 1:
+            matched_account_id = int(wa_rows[0]["id"])
+        if matched_account_id is None:
+            return {"ok": True, "ignored": True, "reason": "account_not_found"}
+        dialog = await _run_db_sync(
+            request.app.state.conn,
+            apply_incoming,
+            request.app.state.conn,
+            matched_account_id,
+            parsed,
+        )
+        if isinstance(dialog, dict):
+            request.app.state.inbox_hub.publish(matched_account_id, dialog)
+        return {
+            "ok": True,
+            "account_id": matched_account_id,
+            "dialog_id": dialog.get("id") if isinstance(dialog, dict) else None,
+        }
+
+    @app.post("/api/whatsapp/check-exists")
+    async def whatsapp_check_exists(request: Request):
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Некорректный JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Ожидается объект JSON")
+        raw_phones = body.get("phones")
+        if not isinstance(raw_phones, list):
+            raise HTTPException(status_code=400, detail="Передайте список phones")
+        phones = [str(p or "").strip() for p in raw_phones if str(p or "").strip()]
+        if not phones:
+            return {"results": []}
+        wa_gw = _resolve_app_gateway(request.app, "whatsapp")
+        if wa_gw is None:
+            raise HTTPException(
+                status_code=503,
+                detail="WhatsApp-шлюз WAHA не настроен (задайте WAHA_BASE_URL)",
+            )
+        req_account_id = body.get("account_id")
+        session_path = "data/sessions/wa_default.session"
+        with locked_conn(request.app.state.conn):
+            if req_account_id is not None:
+                row = request.app.state.conn.execute(
+                    """
+                    SELECT session_path FROM accounts
+                    WHERE id = ? AND COALESCE(provider, 'telegram') = 'whatsapp'
+                    """,
+                    (int(req_account_id),),
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="WhatsApp аккаунт не найден")
+                session_path = str(row["session_path"] or session_path)
+            else:
+                row = request.app.state.conn.execute(
+                    """
+                    SELECT session_path FROM accounts
+                    WHERE COALESCE(provider, 'telegram') = 'whatsapp'
+                      AND status = 'connected'
+                    ORDER BY id ASC LIMIT 1
+                    """
+                ).fetchone()
+                if row is not None and row["session_path"]:
+                    session_path = str(row["session_path"])
+        try:
+            results = await wa_gw.check_numbers(
+                session_path,
+                phones,
+                conn=request.app.state.conn,
+            )
+        except GatewayError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"results": results}
 
     def _require_admin_or_mcp_auth(request: Request) -> None:
         from app.crm_auth import resolve_request_crm_user

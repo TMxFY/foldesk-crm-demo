@@ -338,16 +338,29 @@ function clearAccountsModalStatus() {
 }
 
 function resetAccountAuthFormState({ clearInputs = true } = {}) {
+  stopWaPoll();
   state.loginId = null;
+  state.waPendingAccountId = null;
   const codeForm = document.querySelector("#code-form");
   const pwdForm = document.querySelector("#password-form");
   const codeInput = document.querySelector("#code");
   const pwdInput = document.querySelector("#password");
   const loginMsg = document.querySelector("#login-msg");
+  const waQrBox = document.querySelector("#wa-qr-box");
+  const waQrWrap = document.querySelector("#wa-qr-wrap");
+  const waQrImg = document.querySelector("#wa-qr-img");
+  const waPairingCode = document.querySelector("#wa-pairing-code");
   if (codeForm) codeForm.hidden = true;
   if (pwdForm) pwdForm.hidden = true;
   if (codeInput) codeInput.value = "";
   if (pwdInput) pwdInput.value = "";
+  if (waQrBox) waQrBox.hidden = true;
+  if (waQrWrap) waQrWrap.hidden = true;
+  if (waQrImg) waQrImg.removeAttribute("src");
+  if (waPairingCode) {
+    waPairingCode.hidden = true;
+    waPairingCode.textContent = "";
+  }
   if (loginMsg) {
     loginMsg.textContent = "";
     loginMsg.setAttribute("role", "status");
@@ -357,12 +370,16 @@ function resetAccountAuthFormState({ clearInputs = true } = {}) {
     const phoneEl = document.querySelector("#phone");
     const customProxyEl = document.querySelector("#account-proxy-custom");
     const sessProxyEl = document.querySelector("#session-proxy-custom");
+    const waPhoneEl = document.querySelector("#wa-phone-input");
+    const waProxyEl = document.querySelector("#wa-proxy-input");
     if (phoneEl) phoneEl.value = "";
     if (customProxyEl) {
       customProxyEl.value = "";
       customProxyEl.placeholder = "socks5://user:pass@host:port";
     }
     if (sessProxyEl) sessProxyEl.value = "";
+    if (waPhoneEl) waPhoneEl.value = "";
+    if (waProxyEl) waProxyEl.value = "";
   }
 }
 
@@ -387,7 +404,19 @@ function prepareReauthForm(account) {
     resetAccountAuthFormState({ clearInputs: false });
   }
   state.reauthAccountId = account.id;
-  switchAuthTab("phone");
+  const isWaReauth = normalizeProvider(account.provider) === "whatsapp";
+  switchAuthTab(isWaReauth ? "whatsapp" : "phone");
+  if (isWaReauth) {
+    const waPhoneInput = document.querySelector("#wa-phone-input");
+    const waProxyInput = document.querySelector("#wa-proxy-input");
+    const waAccessSelect = document.querySelector("#wa-access-select");
+    const rawWaProxy = String(account.proxy_url || account.proxy || "").trim();
+    if (waPhoneInput) waPhoneInput.value = account.phone || "";
+    if (waProxyInput) {
+      waProxyInput.value = (isCustomProxyAddress(rawWaProxy) && !isMaskedProxy(rawWaProxy)) ? rawWaProxy : "";
+    }
+    if (waAccessSelect && account.access_scope) waAccessSelect.value = account.access_scope;
+  }
 
   const proxyVal = String(account.proxy_url || account.proxy || "").trim();
   const maskedProxy = isMaskedProxy(proxyVal);
@@ -6631,15 +6660,21 @@ document.querySelector("#bot-login").addEventListener("click", async () => {
 
 function switchAuthTab(mode) {
   const isSession = mode === "session";
-  const isPhone = !isSession;
+  const isWhatsapp = mode === "whatsapp";
+  const isPhone = !isSession && !isWhatsapp;
+  if (!isWhatsapp) stopWaPoll();
   const btnPhone = document.querySelector("#auth-tab-btn-phone");
   const btnSession = document.querySelector("#auth-tab-btn-session");
+  const btnWhatsapp = document.querySelector("#auth-tab-btn-whatsapp");
   const panePhone = document.querySelector("#auth-pane-phone");
   const paneSession = document.querySelector("#auth-pane-session");
+  const paneWhatsapp = document.querySelector("#auth-pane-whatsapp");
   if (btnPhone) btnPhone.setAttribute("aria-selected", isPhone ? "true" : "false");
   if (btnSession) btnSession.setAttribute("aria-selected", isSession ? "true" : "false");
+  if (btnWhatsapp) btnWhatsapp.setAttribute("aria-selected", isWhatsapp ? "true" : "false");
   if (panePhone) panePhone.hidden = !isPhone;
   if (paneSession) paneSession.hidden = !isSession;
+  if (paneWhatsapp) paneWhatsapp.hidden = !isWhatsapp;
 }
 
 const authTabBtnPhone = document.querySelector("#auth-tab-btn-phone");
@@ -6652,7 +6687,152 @@ if (authTabBtnSession) {
   authTabBtnSession.addEventListener("click", () => switchAuthTab("session"));
 }
 
-function stopWaPoll() {}
+const authTabBtnWhatsapp = document.querySelector("#auth-tab-btn-whatsapp");
+if (authTabBtnWhatsapp) {
+  authTabBtnWhatsapp.addEventListener("click", () => switchAuthTab("whatsapp"));
+}
+
+var waPollTimer = null;
+var waPollAttempts = 0;
+const WA_POLL_MAX_ATTEMPTS = 30;
+
+function stopWaPoll() {
+  if (waPollTimer != null) {
+    window.clearInterval(waPollTimer);
+    waPollTimer = null;
+  }
+  waPollAttempts = 0;
+}
+
+async function checkWaConnectionStatus(accountId, { silent = false } = {}) {
+  if (!accountId) return false;
+  const loginMsg = document.querySelector("#login-msg");
+  try {
+    const res = await api(`/api/accounts/${accountId}/code`, {
+      method: "POST",
+      body: { code: "qr" },
+    });
+    if (res && res.status === "connected") {
+      stopWaPoll();
+      toast("WhatsApp подключён через WAHA GOWS", "success");
+      await loadAccounts();
+      resetAccountAuthFormState();
+      if (loginMsg) loginMsg.textContent = "WhatsApp подключён и готов к прогреву.";
+      return true;
+    }
+    if (!silent && loginMsg) {
+      loginMsg.textContent = "Сессия ещё ожидает сканирования QR-кода.";
+    }
+  } catch (err) {
+    if (!silent) {
+      const msg = (err && err.message) ? err.message : "Не удалось проверить статус WhatsApp";
+      if (loginMsg) loginMsg.textContent = msg;
+      toast(msg, "error");
+    }
+  }
+  return false;
+}
+
+function startWaPoll(accountId) {
+  stopWaPoll();
+  state.waPendingAccountId = accountId;
+  waPollTimer = window.setInterval(async () => {
+    waPollAttempts += 1;
+    if (waPollAttempts > WA_POLL_MAX_ATTEMPTS || !state.waPendingAccountId) {
+      stopWaPoll();
+      return;
+    }
+    await checkWaConnectionStatus(state.waPendingAccountId, { silent: true });
+  }, 4000);
+}
+
+const waLoginForm = document.querySelector("#wa-login-form");
+if (waLoginForm) {
+  bindBusy(waLoginForm, async () => {
+    stopWaPoll();
+    const loginMsg = document.querySelector("#login-msg");
+    const phone = document.querySelector("#wa-phone-input")?.value?.trim() || "";
+    const proxyUrl = document.querySelector("#wa-proxy-input")?.value?.trim() || "";
+    const authMode = document.querySelector("#wa-auth-mode")?.value || "qr";
+    const access = document.querySelector("#wa-access-select")?.value || "workspace";
+    const payload = {
+      provider: "whatsapp",
+      auth_mode: authMode,
+      phone,
+      access_scope: access,
+      access,
+    };
+    if (proxyUrl) {
+      payload.proxy_url = proxyUrl;
+      payload.proxy = proxyUrl;
+    }
+    const result = await api("/api/accounts/start", {
+      method: "POST",
+      body: payload,
+    });
+    if (result && result.status === "connected") {
+      toast("WhatsApp уже подключён", "success");
+      await loadAccounts();
+      resetAccountAuthFormState();
+      if (loginMsg) loginMsg.textContent = "WhatsApp подключён и готов к работе.";
+      return;
+    }
+    state.waPendingAccountId = result?.id || null;
+    const qrBox = document.querySelector("#wa-qr-box");
+    const qrWrap = document.querySelector("#wa-qr-wrap");
+    const qrImg = document.querySelector("#wa-qr-img");
+    const pairingEl = document.querySelector("#wa-pairing-code");
+    const hasRealPngQr = typeof result?.qr_code === "string"
+      && result.qr_code.startsWith("data:image/png;base64,");
+    if (qrImg && qrWrap) {
+      if (hasRealPngQr) {
+        qrImg.src = result.qr_code;
+        qrWrap.hidden = false;
+      } else {
+        qrImg.removeAttribute("src");
+        qrWrap.hidden = true;
+      }
+    }
+    if (pairingEl) {
+      if (result?.pairing_code) {
+        pairingEl.textContent = String(result.pairing_code);
+        pairingEl.hidden = false;
+      } else {
+        pairingEl.textContent = "";
+        pairingEl.hidden = true;
+      }
+    }
+    if (qrBox) qrBox.hidden = !(hasRealPngQr || result?.pairing_code);
+    if (loginMsg) {
+      loginMsg.textContent = hasRealPngQr
+        ? "Отсканируйте реальный QR-код в WhatsApp → Связанные устройства (автопроверка каждые 4 сек)."
+        : (result?.pairing_code
+          ? "Введите код сопряжения в WhatsApp → Связанные устройства → Связать по номеру."
+          : "Сессия создана. Проверьте статус подключения.");
+    }
+    await loadAccounts();
+    if (state.waPendingAccountId) {
+      startWaPoll(state.waPendingAccountId);
+    }
+  });
+}
+
+const waConfirmBtn = document.querySelector("#wa-confirm-btn");
+if (waConfirmBtn) {
+  waConfirmBtn.addEventListener("click", async () => {
+    const targetId = state.waPendingAccountId || state.loginId;
+    if (!targetId) {
+      toast("Сначала запросите QR-код или код сопряжения", "error");
+      return;
+    }
+    waConfirmBtn.disabled = true;
+    try {
+      await checkWaConnectionStatus(targetId, { silent: false });
+    } finally {
+      waConfirmBtn.disabled = false;
+    }
+  });
+}
 
 const openSessionImportPopupBtn = document.querySelector("#open-session-import-popup");
 if (openSessionImportPopupBtn) {

@@ -278,6 +278,7 @@
               <div class="auth-mode-tabs" role="tablist" aria-label="Способ подключения аккаунта">
                 <button type="button" class="auth-tab-btn" id="auth-tab-btn-phone" data-auth-tab="phone" role="tab" aria-selected="true">По номеру</button>
                 <button type="button" class="auth-tab-btn" id="auth-tab-btn-session" data-auth-tab="session" role="tab" aria-selected="false">Session + JSON (ZIP)</button>
+                <button type="button" class="auth-tab-btn" id="auth-tab-btn-whatsapp" data-auth-tab="whatsapp" role="tab" aria-selected="false">WhatsApp (QR)</button>
               </div>
 
               <div id="auth-pane-phone" class="auth-tab-pane">
@@ -365,6 +366,44 @@
                   </label>
                   <div class="row">
                     <button type="button" id="import-session-btn" class="btn primary sm">Импортировать Session + JSON</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="auth-pane-whatsapp" class="auth-tab-pane" hidden>
+                <form id="wa-login-form" class="compact-form stack">
+                  <label for="wa-phone-input">Телефон WhatsApp (необязательно для QR, обязательно для кода)
+                    <input id="wa-phone-input" name="wa_phone" type="tel" autocomplete="tel" placeholder="+447700900123">
+                  </label>
+                  <label for="wa-proxy-input">Выделенный прокси (обязательно в проде)
+                    <input id="wa-proxy-input" name="wa_proxy" type="text" autocomplete="off" placeholder="socks5://user:pass@host:port">
+                    <span class="hint">1 SIM = 1 выделенный мобильный/ISP прокси, НЕ IP сервера</span>
+                  </label>
+                  <div class="auth-meta-grid">
+                    <label for="wa-auth-mode">Режим входа
+                      <select id="wa-auth-mode" name="wa_auth_mode">
+                        <option value="qr">QR-код (WAHA GOWS)</option>
+                        <option value="code">Код сопряжения</option>
+                      </select>
+                    </label>
+                    <label for="wa-access-select">Доступ
+                      <select id="wa-access-select" name="wa_access">
+                        <option value="workspace">Workspace (Общий)</option>
+                        <option value="personal">Personal (Личный)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="row">
+                    <button type="submit" id="wa-start-btn" class="btn primary sm">Получить QR / код</button>
+                  </div>
+                </form>
+                <div id="wa-qr-box" class="stack" hidden>
+                  <div id="wa-qr-wrap" class="wa-qr-wrap" hidden>
+                    <img id="wa-qr-img" alt="WhatsApp QR" width="240" height="240">
+                  </div>
+                  <div id="wa-pairing-code" class="wa-pairing-code" hidden></div>
+                  <div class="row">
+                    <button type="button" id="wa-confirm-btn" class="btn secondary sm">Я отсканировал QR — проверить статус</button>
                   </div>
                 </div>
               </div>

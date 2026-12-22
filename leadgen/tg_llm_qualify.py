@@ -158,6 +158,21 @@ except ImportError:
         except ImportError:
             anti_icp_hard_drop_reason = None  # type: ignore[assignment]
 
+try:
+    from gemini_decision import (
+        filter_b2c_leads_batch as _d2_filter_b2c_leads_batch,
+        is_gemini_decision_configured as _is_d2_configured,
+    )
+except ImportError:
+    try:
+        from leadgen.gemini_decision import (
+            filter_b2c_leads_batch as _d2_filter_b2c_leads_batch,
+            is_gemini_decision_configured as _is_d2_configured,
+        )
+    except ImportError:
+        _d2_filter_b2c_leads_batch = None  # type: ignore[assignment]
+        _is_d2_configured = None  # type: ignore[assignment]
+
 if os.environ.get("CRMTG_SKIP_DOTENV") != "1":
     try:
         from dotenv import load_dotenv
@@ -180,7 +195,7 @@ TIMEOUT = max(15, int(os.getenv("LLM_QUALIFY_TIMEOUT", "35") or "35"))
 DEADLINE_SEC = max(60, int(os.getenv("LLM_QUALIFY_DEADLINE_SEC", "220") or "220"))
 
 CATEGORIES = ["SaaS / AI app", "E-com / D2C", "CEX / биржа", "Проп трейдинг", "DeFi / DEX",
-              "Медиа / контент", "Gaming / AI", "Токен / мемкоин",
+              "Медиа / контент", "Gaming / AI",
               "Платёжки / финтех", "Web3 (общее)", "Сервис / агентство"]
 ROLES = ["Founder", "Marketing", "Community", "Creator/KOL", "Dev", "Trader", ""]
 VALID_MONETIZATIONS = ("subscription", "ecom", "iap", "cpa_deposit", "paid_product", "none")
@@ -196,20 +211,29 @@ Golden ICP clusters (icp_score 70..100 when LTV $50-$100+ consumer/prosumer prod
 3. Crypto B2C wallets, portfolio trackers, exchanges, fintech cards, payment apps, and prop trading challenges / options & trading platforms with deposit/subscription/challenge monetization.
 4. High-ticket info-products, coaching programs, and education businesses with paid cohorts/ads.
 5. Large aesthetic, dental, dermatology, telehealth, lab-testing, and multi-location medical clinics / health-tech brands (especially in GCC/MENA — Saudi Arabia, UAE, Qatar, Kuwait) running paid ads or scaling patient acquisition.
+6. Faith/Bible/Prayer & "Painkiller" consumer apps (habit-breaking, quit-porn/vaping/screen-time, breakup, ADHD, AI beauty — Staia lookalikes) with paid subscriptions/trials.
+7. GLP-1-adjacent compliant wellness & 40-65+ supplements (collagen, protein, electrolytes, menopause — strictly NO injectable peptides) with subscription or repeat D2C monetization.
+8. Pet insurance, vet telehealth & high-repeat pet supplements/tech (Everhound lookalikes) with strong recurring LTV.
+9. High-ticket home wellness/biohacking hardware & keepsakes ($250-$3,000 AOV: water filters/TDS, red light, cold plunge, air purifier) with active paid acquisition.
+10. High-stakes exam/licensing prep (NCLEX/MCAT/Real Estate) & funded Whop Content Rewards buyers with commercial campaign budgets.
 
 Paid Scale Evidence rule (CRITICAL):
 - Active paid video advertising (source in ["meta_ads", "tiktok_ads", "tiktok_shop", "whop_content_rewards", "d2c_whatsapp"]), proven store traction (source="app_stores" with rating_count >= 300), active hiring for UGC/Short-Form/Paid Social (source="ats_hiring"), or monetized YC/PH consumer/prosumer products (subscription, app IAP, paid product) ALREADY prove commercial budget and monetization. Do NOT lower icp_score below 70 solely because an ad snippet or short bio does not print explicit MRR or LTV dollar numbers.
 - Real consumer/prosumer/fintech/trading/AI/D2C advertisers running video ads with monetized plans/apps and short_form_fit=true should score icp_score 70..95 with is_lead=true.
 
-Pricing & Budget Floor (SoftUGC packages):
-- Starter / minimum package: 500 videos = $1,500/mo (~150,000 RUB/mo or 150k RUB/mo).
-- Target package (primary scale tier): 1,000 videos = $2,000/mo (~200,000 RUB/mo or 200k RUB/mo).
-- Reject (is_lead=false, icp_score < 70) any lead with stated budget explicitly below $1,000/mo or zero marketing budget.
+Pricing & Budget Floor (SoftUGC v6.10 2-step offer):
+- 2-step offer: $2,000 upfront / 2-mo Start (500K contractual guarantee, 2M+ forecast) -> Scale Mo 3+ (6-10M/mo, fixed + sales share). Legacy monthly reference: $1,500 (~150,000 RUB/mo or 150k RUB/mo) starter floor, $2,000 (~200,000 RUB/mo or 200k RUB/mo) target tier.
+- Minimum buyer gate: 6-mo LTV >= $125 (hard reject < $50), monthly marketing budget >= $1,000/mo.
+- Reject (is_lead=false, icp_score < 70) any lead with stated budget explicitly below $1,000/mo, zero marketing budget, or 6-mo LTV < $50.
 
 Hard Anti-ICP (MUST return is_lead=false, icp_score=0, monetization="none"):
 1. Freebie freelancers & zero-budget hopefuls: Nigerian/freelance SMM or design profiles hoping for freebies, "looking for free", "work for free", "no budget", "zero budget", "на халяву", "бесплатно" without an own paid product/agency.
 2. OF / OnlyFans / OFM virtual assistants (VAs), chatters, and OFM account managers (OFM share must stay 0%).
-3. Indie / solo developers or creators looking for revenue-share only, CPA-only, or commission-only without a fixed monthly retainer ("только за процент", "без фикса", "no fixed fee").
+3. Indie / solo developers or creators looking for revenue-share only, CPA-only, or commission-only without a fixed upfront fee ("только за процент", "без фикса", "no fixed fee").
+4. Memecoins, token presales, and "Токен / мемкоин" launches (0% fit).
+5. Direct injectable peptides and prescription injectable GLP-1 sellers (only GLP-1-adjacent compliant wellness/supplements are eligible).
+6. Casino, betting, sweepstakes, and prediction-market prop gambling operators.
+7. Pure B2B SaaS, agencies, sub-$1K/mo buyers, and non-EN geo-mismatched leads when targeting the US phone fleet.
 
 Profile Green Flags (positive context when evaluating Telegram profiles):
 1. Real human first/last name (not a channel title, store spam, or ALL CAPS brand ad).
@@ -231,7 +255,8 @@ REJECT (is_lead=false, icp_score < 70, or monetization="none"):
 - B2B SaaS, 1C/Bitrix24/amoCRM/CRM integration, enterprise software, B2B/merchant payments, acquiring ("эквайринг"), chargeback prevention (e.g. OutCharge), company registration/incorporation, B2B video hosting, B2B ad platforms, event ticketing SaaS, business appraisal, corporate merch ("корпоративный мерч"), VC warming, and offline local services (laundries, offline conferences).
 - B2B AI automation & dev consulting: AI employees/agents for business ("ИИ-сотрудники", "ИИ-агенты для бизнеса", e.g. Evahelp.ai), team copilots, n8n/RAG/automation workshops, Highload/systems architecture consulting, WhatsApp Business API / social API connectors, API key resellers, Claude Code / agentic engineering dev tools.
 - Competitors & outreach tools: AI content factories ("контент-завод", autoposting, viral reels trend trackers), mass TG outreach bots/services, TG ad slot sellers.
-- iGaming / gambling / betting affiliate recruiters looking for media buyers or affiliates to push FTD/gambling/betting offers (NOT SoftUGC organic UGC buyers).
+- iGaming / gambling / betting / casino / sweepstakes / prediction-market prop gambling operators and affiliate recruiters (NOT SoftUGC organic UGC buyers).
+- Memecoins / token presales / "Токен / мемкоин" launches, direct injectable peptides / injectable GLP-1 sellers, OFM (0%), sub-$1K/mo or revenue-share only leads, and non-EN geo-mismatched leads when targeting the US phone fleet.
 - Bot hosting / managed server hosting, pure B2D dev-only CLI/SDKs/APIs/infra with no consumer/prosumer short-form angle, open-source repos/tools without paid product monetization, ethical hacking/recovery APIs, coding quizzes.
 - Forum job seekers, freelancers, pure traders/investors without a product, community mods.
 
@@ -241,10 +266,11 @@ Calibration Few-Shot Anchors (30-lead + prod campaign audit):
 
 For EACH lead in the input array decide:
 - is_lead: true ONLY if Founder/CEO/CMO/Marketing/Growth/Advertiser of an own monetized product with short-form viral potential and commercial budget/ads/store evidence — NEVER Gaming/Roblox/Fortnite/FiveM, agencies, consultancies, pure B2D dev-only CLI/SDK/infra, robotics/hardware makers, universities, or free hobbies
+- Note on famous / minimal-bio founders: do NOT reject a well-known or verified B2C founder solely because their Telegram bio is short or empty if `name` + `username`, `personal_channel`, `sample`, or `founder_evidence` proves they run/own a consumer/prosumer B2C product (still NEVER fabricate a product without evidence).
 - icp_score: integer 0..100 (70..95 for verified monetized products with Paid Scale Evidence or clear monetization + short_form_fit; < 70 for unmonetized, pure enterprise B2B ERP/devops without short-form consumer angle, agencies, or weak fit)
 - monetization: one of ["subscription", "ecom", "iap", "cpa_deposit", "paid_product", "none"]
 - short_form_fit: bool (true if product can convert from TikTok/Reels/Shorts)
-- category: one of [SaaS / AI app, E-com / D2C, CEX / биржа, Проп трейдинг, DeFi / DEX, Медиа / контент, Токен / мемкоин, Платёжки / финтех, Web3 (общее), Сервис / агентство]
+- category: one of [SaaS / AI app, E-com / D2C, CEX / биржа, Проп трейдинг, DeFi / DEX, Медиа / контент, Платёжки / финтех, Web3 (общее), Сервис / агентство]
 - role: one of [Founder, Marketing, Community, Creator/KOL, Dev, Trader, ""]
 - project: clean product/brand name (strip "Show HN:", numbering, URLs, human names) or ""
 - project_url: product website URL (not t.me/twitter/linkedin), else ""
@@ -261,8 +287,12 @@ def lead_view(i, r):
         "name": r.get("name") or "",
         "username": r.get("username") or "",
         "source": r.get("source") or r.get("lead_source") or "",
+        "group": r.get("group") or "",
         "role": r.get("role") or "",
         "bio": (r.get("bio") or "")[:400],
+        "personal_channel": (r.get("personal_channel") or "")[:240],
+        "sample": (r.get("sample") or "")[:240],
+        "founder_evidence": (r.get("founder_evidence") or "")[:300],
         "project": r.get("project") or r.get("company") or "",
         "project_url": r.get("project_url") or "",
         "what_they_do": (r.get("what_they_do") or "")[:200],
@@ -773,6 +803,29 @@ def qualify_loaded(
         routed.append(row)
 
     rows = routed
+    if (
+        rows
+        and _is_d2_configured is not None
+        and _d2_filter_b2c_leads_batch is not None
+        and _is_d2_configured()
+        and os.getenv("GEMINI_DECISION_PREFILTER", "1") != "0"
+    ):
+        d2_kept, d2_dropped, d2_stats = _d2_filter_b2c_leads_batch(rows, mode="sieve")
+        for r_drop in d2_dropped:
+            dropped += 1
+            _quarantine_row(
+                r_drop,
+                f"gemini_decision2_sieve:b2c={r_drop.get('decision2_b2c_prob')}:anti={r_drop.get('decision2_anti_icp_prob')}",
+                quarantine,
+            )
+        rows = d2_kept
+        print(
+            f"Gemini Decision 2 sieve: kept {d2_stats['kept']}/{d2_stats['evaluated']}, "
+            f"dropped {d2_stats['dropped']}, degraded {d2_stats['degraded']}, "
+            f"input_tokens={d2_stats['input_tokens']} -> Claude runs ONLY on survivors",
+            file=sys.stderr,
+        )
+
     total = len(rows)
     api_key = (relay_endpoint()[0] or API_KEY or "").strip()
     if total and not api_key:

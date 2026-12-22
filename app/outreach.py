@@ -62,8 +62,8 @@ async def _run_db_off_loop(conn, fn, *args, use_lock: bool = True, **kwargs):
 
 logger = logging.getLogger(__name__)
 PREWARM_STORIES_TIMEOUT_SEC: float = 8.0
-TG_MIN_COLD_INTERVAL_SECONDS: int = 1200  # 20 min
-TG_MAX_COLD_INTERVAL_SECONDS: int = 2100  # 35 min
+TG_MIN_COLD_INTERVAL_SECONDS: int = 2100  # 35 min
+TG_MAX_COLD_INTERVAL_SECONDS: int = 3300  # 55 min
 _DEFAULT_VPS_RO_PREFLIGHT_SESSION = "/opt/crmtg/data/scraper_sessions/phone_checker_1.session"
 MAX_TG_PHONE_DIRECT_PER_ACCOUNT_DAY: int = 5
 MAX_TG_SEND_TIMEOUT_RETRIES: int = 3
@@ -4778,7 +4778,7 @@ def _build_enriched_recipient_ctx(
     if raw_name and not rec_ctx.get("first_name"):
         rec_ctx["first_name"] = raw_name.split()[0]
     if not rec_ctx.get("brand"):
-        rec_ctx["brand"] = str(rec_ctx.get("company") or rec_ctx.get("name") or "your brand").strip()
+        rec_ctx["brand"] = str(rec_ctx.get("company") or "").strip()
     if not rec_ctx.get("role"):
         rec_ctx["role"] = str(rec_ctx.get("their_angle") or rec_ctx.get("company") or "").strip()
     return rec_ctx
@@ -4928,7 +4928,9 @@ def _render_step_text(
             from leadgen.outreach_copy import build_outreach_sequence
             from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
 
-            has_v3_bad, _ = has_v3_legacy_or_tag_violation(base, step_order=step_idx + 1)
+            has_v3_bad, _ = has_v3_legacy_or_tag_violation(
+                base, step_order=step_idx + 1, lead_name=str(rec_ctx.get("name") or "")
+            )
             if has_v3_bad:
                 v3_lang = "ru" if camp_profile_raw == "softugc_v3_ru" else "en"
                 seq_heal = build_outreach_sequence(
@@ -6119,9 +6121,13 @@ def import_campaign_csv(
                 allow_tier1=(v3_lang == "en" or _is_ru_intl_lead(v3_lead_ctx)),
             )[0]:
                 step1_text = v3_seq.step1_text
-            if step2_text and has_v3_legacy_or_tag_violation(step2_text, step_order=2)[0]:
+            if step2_text and has_v3_legacy_or_tag_violation(
+                step2_text, step_order=2, lead_name=str(name or "")
+            )[0]:
                 step2_text = v3_seq.step2_text
-            if step3_text and has_v3_legacy_or_tag_violation(step3_text, step_order=3)[0]:
+            if step3_text and has_v3_legacy_or_tag_violation(
+                step3_text, step_order=3, lead_name=str(name or "")
+            )[0]:
                 step3_text = v3_seq.step3_text
         camp_lang = str(camp.get("language") or "").strip().lower()
         if not error_reason and camp_lang in ("ru", "en", "ar"):
@@ -6576,6 +6582,103 @@ async def _resolve_telethon_client_for_prewarm(gateway, session_path: str):
     return None
 
 
+def _to_utc_aware(val: Any) -> datetime | None:
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+    if isinstance(val, str) and val.strip():
+        parsed = _parse_iso_dt(val.strip())
+        if parsed is not None:
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    return None
+
+
+async def _tg_check_prior_chat_history(
+    client,
+    target_entity: Any,
+    *,
+    fallback_username: str | None = None,
+    expected_outreach_steps: int = 0,
+    first_outreach_at_iso: str | None = None,
+    allow_older_outreach: bool = False,
+    timeout_sec: float = 5.0,
+) -> tuple[bool, str]:
+    """Return (has_prior, reason) by inspecting live Telegram chat history before Step 1 or follow-ups."""
+    if client is None or not hasattr(client, "get_messages"):
+        return False, ""
+
+    lim = 1 if expected_outreach_steps <= 0 else max(10, int(expected_outreach_steps) + 3)
+    clean_fallback_u = str(fallback_username or "").strip().lstrip("@")
+
+    async def _fetch(ent: Any, count: int):
+        raw_call = client.get_messages(ent, limit=count)
+        return await asyncio.wait_for(raw_call, timeout=timeout_sec) if asyncio.iscoroutine(raw_call) else raw_call
+
+    _missing_user_tokens = (
+        "no user has",
+        "username not occupied",
+        "usernamenotoccupied",
+        "username invalid",
+        "usernameinvalid",
+        "nobody is using this username",
+    )
+
+    try:
+        try:
+            msgs = await _fetch(target_entity, lim)
+        except Exception as first_exc:
+            first_low = str(first_exc or "").casefold()
+            if any(tok in first_low for tok in _missing_user_tokens):
+                return False, ""
+            if (
+                clean_fallback_u
+                and ("could not find the input entity" in first_low or "peeruser" in first_low)
+                and str(target_entity).strip().lstrip("@").lower() != clean_fallback_u.lower()
+            ):
+                msgs = await _fetch(f"@{clean_fallback_u}", lim)
+            else:
+                raise
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        logger.warning(
+            "prior TG history check timed out after %.2fs for %s: %s",
+            timeout_sec,
+            target_entity,
+            exc,
+        )
+        return False, "check_timeout"
+    except Exception as exc:
+        exc_low = str(exc or "").casefold()
+        if any(tok in exc_low for tok in _missing_user_tokens):
+            return False, ""
+        logger.warning(
+            "prior TG history check failed for %s: %s",
+            target_entity,
+            exc,
+        )
+        return False, "check_timeout"
+
+    msg_list = list(msgs) if msgs else []
+    if expected_outreach_steps <= 0:
+        if (not allow_older_outreach) and len(msg_list) > 0:
+            return True, "prior_tg_history"
+        return False, ""
+
+    first_dt = _to_utc_aware(first_outreach_at_iso)
+    cutoff_dt = (first_dt - timedelta(minutes=10)) if first_dt is not None else None
+    for m in msg_list:
+        raw_out = m.get("out") if isinstance(m, Mapping) else getattr(m, "out", None)
+        if raw_out is False:
+            return True, "prior_tg_history"
+        if not allow_older_outreach:
+            raw_date = m.get("date") if isinstance(m, Mapping) else getattr(m, "date", None)
+            msg_dt = _to_utc_aware(raw_date)
+            if cutoff_dt is not None and msg_dt is not None and msg_dt < cutoff_dt:
+                return True, "prior_tg_history"
+
+    if (not allow_older_outreach) and len(msg_list) > int(expected_outreach_steps):
+        return True, "prior_tg_history"
+    return False, ""
+
+
 _CLOUD_BACKUP_BG_TASK: asyncio.Task | None = None
 _CLOUD_BACKUP_RERUN: bool = False
 
@@ -6908,6 +7011,8 @@ _GLOBAL_STOP_DNC_LEAD_STATUSES = frozenset(
     {
         "lost",
         "won",
+        "on_hold",
+        "disqualified",
         "dnc",
         "unsubscribed",
         "bounced",
@@ -6919,7 +7024,15 @@ _GLOBAL_STOP_DNC_LEAD_STATUSES = frozenset(
     }
 )
 _GLOBAL_STOP_DNC_AIRTABLE_STATUSES = frozenset(
-    {"cancelled", "lost", "do not contact", "dnc"}
+    {
+        "cancelled",
+        "lost",
+        "do not contact",
+        "dnc",
+        "signed",
+        "call scheduled",
+        "on hold",
+    }
 )
 _GLOBAL_STOP_EVENT_TYPES = frozenset(
     {"global_reply_stop", "email_unsubscribe", "email_bounce", "dnc", "call_booked"}
@@ -6941,6 +7054,8 @@ def _check_recipient_global_stop_or_dnc(
     if conn is None or not isinstance(rec, Mapping):
         return False, ""
 
+    if safe_int(rec.get("do_not_contact"), 0) == 1:
+        return True, "lead_do_not_contact"
     raw_lead_status = str(rec.get("lead_status") or "").strip().lower()
     if raw_lead_status in _GLOBAL_STOP_DNC_LEAD_STATUSES:
         return True, f"lead_status:{raw_lead_status}"
@@ -6980,13 +7095,14 @@ def _check_recipient_global_stop_or_dnc(
         .lower()
     )
 
+    raw_domain = _normalize_stop_domain(
+        rec.get("company_domain") or extra_obj.get("company_domain"),
+        raw_email,
+        rec.get("website") or rec.get("url") or extra_obj.get("website"),
+    )
+
     if _table_exists_outreach(conn, "global_channel_stops"):
         gcs_cols = _table_columns_set(conn, "global_channel_stops")
-        raw_domain = _normalize_stop_domain(
-            rec.get("company_domain") or extra_obj.get("company_domain"),
-            raw_email,
-            rec.get("website") or rec.get("url") or extra_obj.get("website"),
-        )
         raw_linkedin = _normalize_stop_linkedin_url(
             rec.get("linkedin_url")
             or rec.get("manual_action_url")
@@ -7063,6 +7179,9 @@ def _check_recipient_global_stop_or_dnc(
             return True, f"lead_event:{ev['event_type']}"
 
     if _table_exists_outreach(conn, "leads"):
+        lcols = _table_columns_set(conn, "leads")
+        at_sel = ", airtable_status" if "airtable_status" in lcols else ", NULL AS airtable_status"
+        dnc_sel = ", do_not_contact" if "do_not_contact" in lcols else ", 0 AS do_not_contact"
         l_clauses: list[str] = []
         l_params: list[Any] = []
         if lead_id is not None:
@@ -7080,13 +7199,13 @@ def _check_recipient_global_stop_or_dnc(
             )
             l_params.append(norm_phone_digits)
         if l_clauses:
-            lcols = _table_columns_set(conn, "leads")
-            at_sel = ", airtable_status" if "airtable_status" in lcols else ", NULL AS airtable_status"
             lrows = conn.execute(
-                f"SELECT id, status{at_sel} FROM leads WHERE {' OR '.join(l_clauses)} LIMIT 5",
+                f"SELECT id, status{at_sel}{dnc_sel} FROM leads WHERE {' OR '.join(l_clauses)} LIMIT 5",
                 l_params,
             ).fetchall()
             for lrow in lrows:
+                if safe_int(lrow["do_not_contact"], 0) == 1:
+                    return True, "lead_do_not_contact"
                 st = str(lrow["status"] or "").strip().lower()
                 if st in _GLOBAL_STOP_DNC_LEAD_STATUSES:
                     return True, f"lead_status:{st}"
@@ -7101,6 +7220,25 @@ def _check_recipient_global_stop_or_dnc(
                     ).fetchone()
                     if ev is not None:
                         return True, f"lead_event:{ev['event_type']}"
+        if raw_domain and "company_domain" in lcols:
+            dom_conds = ["lower(COALESCE(status, '')) IN ('won', 'call_booked', 'call_scheduled', 'on_hold', 'disqualified')"]
+            if "do_not_contact" in lcols:
+                dom_conds.append("COALESCE(do_not_contact, 0) = 1")
+            if "airtable_status" in lcols:
+                dom_conds.append("lower(COALESCE(airtable_status, '')) IN ('signed', 'call scheduled', 'on hold')")
+            drow = conn.execute(
+                f"SELECT id, status{at_sel}{dnc_sel} FROM leads WHERE lower(COALESCE(company_domain, '')) = ? AND ({' OR '.join(dom_conds)}) LIMIT 1",
+                (raw_domain,),
+            ).fetchone()
+            if drow is not None:
+                if safe_int(drow["do_not_contact"], 0) == 1:
+                    return True, f"company_domain_dnc:{raw_domain}"
+                dst = str(drow["status"] or "").strip().lower()
+                if dst in _GLOBAL_STOP_DNC_LEAD_STATUSES:
+                    return True, f"company_domain_status:{dst}:{raw_domain}"
+                dat = str(drow["airtable_status"] or "").strip().lower()
+                if dat in _GLOBAL_STOP_DNC_AIRTABLE_STATUSES:
+                    return True, f"company_domain_airtable:{dat}:{raw_domain}"
     return False, ""
 
 
@@ -8378,7 +8516,7 @@ async def run_campaign_batch(
                 from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
 
                 v3_bad_send, v3_bad_reason = has_v3_legacy_or_tag_violation(
-                    rendered_text, step_order=step_idx + 1
+                    rendered_text, step_order=step_idx + 1, lead_name=str(rec.get("name") or "")
                 )
                 if v3_bad_send:
                     conn.execute(
@@ -8829,7 +8967,7 @@ async def run_campaign_batch(
                     and not st.get("spambot_warm_only")
                     and (step_idx >= 1 or not st.get("cis_geo_blocked"))
                     and (step_idx >= 1 or not st.get("wa_cold_blocked"))
-                    and (step_idx >= 1 or not st.get("tg_cold_blocked"))
+                    and not st.get("tg_cold_blocked")
                 ]
                 if not globally_available:
                     if step_idx == 0:
@@ -8962,6 +9100,7 @@ async def run_campaign_batch(
                         elif (
                             not pinned_state.get("disabled")
                             and not pinned_state.get("dead")
+                            and not pinned_state.get("tg_cold_blocked")
                             and pinned_state["id"] not in excluded_for_rec
                             and pinned_state["sent_today"] < min(pinned_state["daily_limit"], pinned_state["paced_limit"])
                         ):
@@ -8975,6 +9114,7 @@ async def run_campaign_batch(
                         and not pinned_state.get("spambot_warm_only")
                         and not pinned_state.get("cis_geo_blocked")
                         and not pinned_state.get("wa_cold_blocked")
+                        and not pinned_state.get("tg_cold_blocked")
                         and (
                             not premium_required_for_rec
                             or _is_account_tg_premium(conn, pinned_state["raw"])
@@ -9102,8 +9242,23 @@ async def run_campaign_batch(
                     chosen_state["disabled"] = True
                     continue
                 if acc_provider == "whatsapp" and not is_demo_session and step_idx == 0:
-                    chosen_state["disabled"] = True
-                    continue
+                    from app.whatsapp_gateway import evaluate_wa_cold_send_guard
+
+                    wa_rec_phone = str(rec.get("phone") or "")
+                    wa_allowed, wa_reason = evaluate_wa_cold_send_guard(
+                        conn,
+                        account_raw,
+                        wa_rec_phone,
+                        effective_rendered_text,
+                        now_dt=eff_now_dt,
+                    )
+                    if not wa_allowed:
+                        if wa_reason.startswith(
+                            ("warmup_day_", "warmup_daily_cap_reached", "reply_ratio_breaker")
+                        ):
+                            chosen_state["wa_cold_blocked"] = True
+                            continue
+                        break
                 if (
                     acc_provider == "whatsapp"
                     and not is_demo_session
@@ -9704,8 +9859,28 @@ async def run_campaign_batch(
                         )
                         peer_target = phone_digits or rec.get("telegram_user_id") or dialog["peer_id"]
                         if use_gateway:
+                            send_kwargs: dict[str, Any] = {}
+                            try:
+                                import inspect as _inspect
+
+                                sig_params = _inspect.signature(active_gw.send_message).parameters
+                                accepts_var_kw = any(
+                                    p.kind == _inspect.Parameter.VAR_KEYWORD
+                                    for p in sig_params.values()
+                                )
+                                if accepts_var_kw or "is_cold_step1" in sig_params:
+                                    send_kwargs["is_cold_step1"] = step_idx == 0
+                                if accepts_var_kw or "account_row" in sig_params:
+                                    send_kwargs["account_row"] = account_raw
+                                if accepts_var_kw or "conn" in sig_params:
+                                    send_kwargs["conn"] = conn
+                            except (TypeError, ValueError):
+                                send_kwargs = {}
                             sent = await active_gw.send_message(
-                                session_path, peer_target, effective_rendered_text
+                                session_path,
+                                peer_target,
+                                effective_rendered_text,
+                                **send_kwargs,
                             )
                             tg_mid = int(sent["telegram_message_id"])
                             sent_at = str(sent.get("sent_at") or now)
@@ -9741,42 +9916,170 @@ async def run_campaign_batch(
                                     if (_is_synthetic_peer_id(dialog["peer_id"]) and rec.get("username"))
                                     else dialog["peer_id"]
                                 )
-                                if next_step_order == 1:
-                                    target_entity = peer_target
+                                target_entity = peer_target
+                                _rec_extra_hist = _extract_extra_fields(rec)
+                                _rec_allow_reengage = (
+                                    str(_rec_extra_hist.get("allow_reengage_unread") or "").strip().lower()
+                                    in ("1", "true", "yes")
+                                )
+                                should_prewarm = next_step_order == 1
+                                should_check_prior = (step_idx >= 1) or (not _rec_allow_reengage)
+                                first_outreach_at_iso: str | None = None
+                                if step_idx >= 1:
+                                    if dialog and dialog.get("id") is not None and _table_exists_outreach(conn, "messages"):
+                                        first_row = conn.execute(
+                                            """
+                                            SELECT MIN(sent_at) AS first_sent
+                                            FROM messages
+                                            WHERE dialog_id = ? AND direction = 'out' AND deleted_at IS NULL
+                                            """,
+                                            (dialog["id"],),
+                                        ).fetchone()
+                                        if first_row and first_row["first_sent"]:
+                                            first_outreach_at_iso = str(first_row["first_sent"])
+                                    if not first_outreach_at_iso:
+                                        first_outreach_at_iso = str(
+                                            rec.get("created_at") or rec.get("last_sent_at") or ""
+                                        ).strip() or None
 
-                                    async def _do_bounded_prewarm() -> None:
+                                if should_check_prior or should_prewarm:
+                                    prior_history_has = False
+                                    prior_history_reason = ""
+
+                                    async def _do_prior_check_and_prewarm() -> tuple[bool, str]:
                                         client = await _resolve_telethon_client_for_prewarm(
                                             active_gw, session_path
                                         )
-                                        if client is not None:
-                                            await prewarm_recipient_stories(client, target_entity)
+                                        if client is None:
+                                            return False, ""
+                                        if should_check_prior:
+                                            has_prior, p_reason = await _tg_check_prior_chat_history(
+                                                client,
+                                                target_entity,
+                                                fallback_username=rec.get("username"),
+                                                expected_outreach_steps=step_idx,
+                                                first_outreach_at_iso=first_outreach_at_iso,
+                                                allow_older_outreach=_rec_allow_reengage,
+                                                timeout_sec=5.0,
+                                            )
+                                            if has_prior or p_reason == "check_timeout":
+                                                return has_prior, p_reason
+                                        if should_prewarm:
+                                            try:
+                                                await asyncio.wait_for(
+                                                    prewarm_recipient_stories(client, target_entity),
+                                                    timeout=PREWARM_STORIES_TIMEOUT_SEC,
+                                                )
+                                            except (asyncio.TimeoutError, TimeoutError):
+                                                logger.warning(
+                                                    "prewarm_recipient_stories timed out after %.2fs for %s on %s",
+                                                    PREWARM_STORIES_TIMEOUT_SEC,
+                                                    target_entity,
+                                                    session_path,
+                                                )
+                                            except Exception as pre_exc:
+                                                logger.debug(
+                                                    "prewarm_recipient_stories skipped for %s: %s",
+                                                    target_entity,
+                                                    pre_exc,
+                                                )
+                                        return False, ""
 
                                     try:
                                         lock_fn = getattr(active_gw, "_session_lock", None)
                                         if callable(lock_fn):
                                             async with lock_fn(session_path):
-                                                await asyncio.wait_for(
-                                                    _do_bounded_prewarm(),
-                                                    timeout=PREWARM_STORIES_TIMEOUT_SEC,
-                                                )
+                                                prior_history_has, prior_history_reason = await _do_prior_check_and_prewarm()
                                         else:
-                                            await asyncio.wait_for(
-                                                _do_bounded_prewarm(),
-                                                timeout=PREWARM_STORIES_TIMEOUT_SEC,
-                                            )
+                                            prior_history_has, prior_history_reason = await _do_prior_check_and_prewarm()
                                     except (asyncio.TimeoutError, TimeoutError):
                                         logger.warning(
-                                            "prewarm_recipient_stories timed out after %.2fs for %s on %s",
-                                            PREWARM_STORIES_TIMEOUT_SEC,
+                                            "prior check/prewarm timed out for %s on %s",
                                             target_entity,
                                             session_path,
                                         )
                                     except Exception as pre_exc:
                                         logger.debug(
-                                            "prewarm_recipient_stories skipped for %s: %s",
+                                            "prior check/prewarm skipped for %s: %s",
                                             target_entity,
                                             pre_exc,
                                         )
+
+                                    if prior_history_has:
+                                        if slot_reserved:
+                                            _release_account_send_slot(
+                                                conn, chosen_account_id, today_iso=today_loop_iso
+                                            )
+                                            slot_reserved = False
+                                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                                        conn.execute(
+                                            """
+                                            UPDATE campaign_recipients
+                                            SET status = 'failed',
+                                                error_text = 'global_stop:telegram:prior_tg_history',
+                                                updated_at = ?
+                                            WHERE id = ?
+                                            """,
+                                            (now, rec["id"]),
+                                        )
+                                        if rec_lead_id is not None and _table_exists_outreach(conn, "leads"):
+                                            lcols_hist = _table_columns_set(conn, "leads")
+                                            if "do_not_contact" in lcols_hist:
+                                                conn.execute(
+                                                    "UPDATE leads SET do_not_contact = 1, updated_at = ? WHERE id = ?",
+                                                    (now, rec_lead_id),
+                                                )
+                                        _ensure_global_channel_stops_table(conn)
+                                        hist_dom = _normalize_stop_domain(
+                                            rec.get("company_domain"),
+                                            rec.get("email"),
+                                            rec.get("website") or rec.get("url"),
+                                        )
+                                        dup_stop = None
+                                        stop_chk_clauses: list[str] = []
+                                        stop_chk_params: list[Any] = []
+                                        if rec_lead_id is not None:
+                                            stop_chk_clauses.append("lead_id = ?")
+                                            stop_chk_params.append(rec_lead_id)
+                                        if clean_rec_uname:
+                                            stop_chk_clauses.append("lower(trim(COALESCE(username, ''), '@')) = ?")
+                                            stop_chk_params.append(clean_rec_uname)
+                                        if hist_dom:
+                                            stop_chk_clauses.append("lower(COALESCE(company_domain, '')) = ?")
+                                            stop_chk_params.append(hist_dom)
+                                        if stop_chk_clauses:
+                                            dup_stop = conn.execute(
+                                                f"SELECT id FROM global_channel_stops WHERE reason = 'prior_tg_history' AND ({' OR '.join(stop_chk_clauses)}) LIMIT 1",
+                                                stop_chk_params,
+                                            ).fetchone()
+                                        if dup_stop is None:
+                                            conn.execute(
+                                                """
+                                                INSERT INTO global_channel_stops (
+                                                    lead_id, email, username, phone, x_handle,
+                                                    company_domain, linkedin_url, source_channel, reason, created_at
+                                                ) VALUES (?, NULL, ?, ?, NULL, ?, NULL, 'telegram', 'prior_tg_history', ?)
+                                                """,
+                                                (
+                                                    rec_lead_id,
+                                                    clean_rec_uname or None,
+                                                    clean_rec_phone or None,
+                                                    hist_dom or None,
+                                                    now,
+                                                ),
+                                            )
+                                        conn.commit()
+                                        replied_skipped = True
+                                        break
+                                    if prior_history_reason == "check_timeout":
+                                        if slot_reserved:
+                                            _release_account_send_slot(
+                                                conn, chosen_account_id, today_iso=today_loop_iso
+                                            )
+                                            slot_reserved = False
+                                        _cleanup_empty_step0_dialog(conn, step_idx, dialog)
+                                        replied_skipped = True
+                                        break
                                 try:
                                     sent = await _tg_send_with_timeout_retry(
                                         lambda: _tg_send_with_username_fallback(
@@ -10200,7 +10503,6 @@ async def run_campaign_batch(
                     chosen_state["wa_cold_blocked"] = True
             elif (
                 acc_provider == "telegram"
-                and step_idx == 0
                 and pace_across_schedule
                 and not is_demo_session
             ):
@@ -11003,6 +11305,29 @@ def preview_outreach_batch(
             )
         )
 
+        camp_prof_all = str(camp.get("copy_profile") or "").strip().lower()
+        if camp_prof_all in ("softugc_v3", "softugc_v3_ru") and not is_qa_preview:
+            from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
+
+            for fu_order, fu_col in ((2, "step2_text"), (3, "step3_text")):
+                if step_idx <= fu_order - 1:
+                    fu_val = str(rec.get(fu_col) or "").strip()
+                    if fu_val:
+                        bad_fu, bad_fu_reason = has_v3_legacy_or_tag_violation(
+                            fu_val, step_order=fu_order, lead_name=str(rec.get("name") or "")
+                        )
+                        if bad_fu:
+                            violations.append(
+                                {
+                                    "code": "legacy_v2_or_tag_leak_in_v3",
+                                    "recipient_id": int(rec["id"]),
+                                    "message": (
+                                        f"В v3-кампании для получателя #{rec['id']} Step {fu_order} "
+                                        f"содержит старый v2-копирайт или @тег: {bad_fu_reason}"
+                                    ),
+                                }
+                            )
+
         if step_idx >= 1 or rec.get("status") == "in_progress":
             has_followup_defect = False
             if not is_qa_preview and not rec_has_contact:
@@ -11040,28 +11365,6 @@ def preview_outreach_batch(
                 )
             elif not has_followup_defect:
                 valid_followup_count += 1
-            camp_prof_fu = str(camp.get("copy_profile") or "").strip().lower()
-            if camp_prof_fu in ("softugc_v3", "softugc_v3_ru") and not is_qa_preview:
-                from leadgen.softugc_v3_copy import has_v3_legacy_or_tag_violation
-
-                for fu_order, fu_col in ((2, "step2_text"), (3, "step3_text")):
-                    if step_idx <= fu_order - 1:
-                        fu_val = str(rec.get(fu_col) or "").strip()
-                        if fu_val:
-                            bad_fu, bad_fu_reason = has_v3_legacy_or_tag_violation(
-                                fu_val, step_order=fu_order
-                            )
-                            if bad_fu:
-                                violations.append(
-                                    {
-                                        "code": "legacy_v2_or_tag_leak_in_v3",
-                                        "recipient_id": int(rec["id"]),
-                                        "message": (
-                                            f"В v3-кампании для получателя #{rec['id']} Step {fu_order} "
-                                            f"содержит старый v2-копирайт или @тег: {bad_fu_reason}"
-                                        ),
-                                    }
-                                )
             continue
 
         if is_legacy_exhausted_recipient(rec, step_idx=0, campaign_name=camp.get("name")):

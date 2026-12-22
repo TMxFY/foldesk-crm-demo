@@ -32,17 +32,16 @@ def test_multi_geo_rotation_and_country_forwarding(monkeypatch):
     assert meta_ad_leads.TARGET_COUNTRIES == (
         "US",
         "GB",
-        "AE",
-        "SA",
+        "CA",
+        "AU",
         "DE",
         "FR",
         "NL",
         "ES",
         "IT",
         "SE",
-        "CA",
-        "AU",
     )
+    assert not (set(meta_ad_leads.TARGET_COUNTRIES) & set(meta_ad_leads.GCC_COUNTRIES))
 
     seen_countries: list[str] = []
     base_day = date(2026, 11, 20)

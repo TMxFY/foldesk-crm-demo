@@ -1582,6 +1582,21 @@ if _tg_guards_wc.is_file():
             "Gate AA (Wave C) violation in app/tg_outreach_guards.py: missing evaluate_contact_requirement ($0 Paid Stars guard)"
         )
 
+_wa_gw_wc = root / "app" / "whatsapp_gateway.py"
+if _wa_gw_wc.is_file():
+    _wa_gw_src = _wa_gw_wc.read_text(encoding="utf-8")
+    for _wa_req in (
+        "is_us_cold_wa_blocked",
+        "check_wa_reply_ratio_breaker",
+        "WhatsAppProtocol463Error",
+        "has_forbidden_step1_link",
+        "whatsapp_number_cache",
+    ):
+        if _wa_req not in _wa_gw_src:
+            errors.append(
+                f"Gate AA (Wave C) violation in app/whatsapp_gateway.py: missing required anti-ban/cache token '{_wa_req}'"
+            )
+
 if main_py_file.is_file():
     _main_wc_src = main_py_file.read_text(encoding="utf-8")
     _main_wave_c_updated = any(
@@ -1916,9 +1931,18 @@ if _tg_gw_file_ac.is_file():
 
 _v3_copy_file_ac = root / "leadgen" / "softugc_v3_copy.py"
 if _v3_copy_file_ac.is_file():
-    if "def has_v3_legacy_or_tag_violation(" not in _v3_copy_file_ac.read_text(encoding="utf-8"):
+    _v3_copy_src_ac = _v3_copy_file_ac.read_text(encoding="utf-8")
+    if "def has_v3_legacy_or_tag_violation(" not in _v3_copy_src_ac:
         errors.append(
             "Gate AC violation in leadgen/softugc_v3_copy.py: missing has_v3_legacy_or_tag_violation"
+        )
+    if "Посмотрели {brand} (" in _v3_copy_src_ac or "looked at {brand} (" in _v3_copy_src_ac:
+        errors.append(
+            "Gate AC violation in leadgen/softugc_v3_copy.py: parenthetical bio template 'Посмотрели {brand} (' / 'looked at {brand} (' is forbidden"
+        )
+    if "_STEP1_PARENTHETICAL_BIO_RE" not in _v3_copy_src_ac:
+        errors.append(
+            "Gate AC violation in leadgen/softugc_v3_copy.py: missing _STEP1_PARENTHETICAL_BIO_RE guard"
         )
 for _v3_guard_rel in ("app/mcp_server.py", "app/outreach.py"):
     _v3_guard_path = root / _v3_guard_rel
@@ -2013,65 +2037,144 @@ if _qa_json_ad.is_file():
     elif _qa_items_ad is not None:
         errors.append("Gate AD violation in app/softugc_qa_dataset.json: root must be a JSON array")
 
-# Gate AE: @SpamBot anti-loop ratchet (AST-verified constants, no automated sends from frozen accounts, persistent backoff)
+# Gate AE: SoftUGC v3 person-name-in-brand-slot guard (anti-regression for "для Дмитрий Мирошников")
+_v3_copy_ae = root / "leadgen" / "softugc_v3_copy.py"
+if _v3_copy_ae.is_file():
+    _v3_src_ae = _v3_copy_ae.read_text(encoding="utf-8")
+    try:
+        _v3_tree_ae = ast.parse(_v3_src_ae, filename=str(_v3_copy_ae))
+    except SyntaxError:
+        _v3_tree_ae = None
+    _v3_fns_ae = {
+        _n.name: _n
+        for _n in (_v3_tree_ae.body if _v3_tree_ae is not None else [])
+        if isinstance(_n, ast.FunctionDef)
+    }
+    for _fn_req_ae, _callee_req_ae in (
+        ("is_person_name_not_brand", None),
+        ("has_v3_person_name_in_brand_slot", "is_person_name_not_brand"),
+        ("_sanitize_v3_brand", "is_person_name_not_brand"),
+        ("has_v3_legacy_or_tag_violation", "has_v3_person_name_in_brand_slot"),
+    ):
+        _fnode_ae = _v3_fns_ae.get(_fn_req_ae)
+        if _fnode_ae is None:
+            errors.append(f"Gate AE violation in leadgen/softugc_v3_copy.py: missing function '{_fn_req_ae}'")
+        elif _callee_req_ae is not None:
+            _called_ae = any(
+                isinstance(_sub, ast.Call)
+                and isinstance(_sub.func, ast.Name)
+                and _sub.func.id == _callee_req_ae
+                for _sub in ast.walk(_fnode_ae)
+            )
+            if not _called_ae:
+                errors.append(
+                    f"Gate AE violation in leadgen/softugc_v3_copy.py: {_fn_req_ae}() must call {_callee_req_ae}()"
+                )
+    try:
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from leadgen.softugc_v3_copy import (
+            _brand_from_host as _bh_ae,
+            build_v3_step2 as _b2_ae,
+            build_v3_step3 as _b3_ae,
+            has_v3_legacy_or_tag_violation as _chk_ae,
+            is_person_name_not_brand as _ip_ae,
+        )
+        for _st_ae, _fn_ae in ((2, _b2_ae), (3, _b3_ae)):
+            _out_ru_ae = _fn_ae("ru", brand="Дмитрий Мирошников", lead_name="Дмитрий (Дмитрий Мирошников)")
+            if "Дмитрий" in _out_ru_ae or "Мирошников" in _out_ru_ae or "для вашего проекта" not in _out_ru_ae:
+                errors.append(
+                    f"Gate AE runtime violation: build_v3_step{_st_ae}('ru') leaked person name or missed fallback: {_out_ru_ae[:120]!r}"
+                )
+            _out_en_ae = _fn_ae("en", brand="John Smith", lead_name="John Smith")
+            if "John Smith" in _out_en_ae:
+                errors.append(
+                    f"Gate AE runtime violation: build_v3_step{_st_ae}('en') leaked person name: {_out_en_ae[:120]!r}"
+                )
+        for _bad_name_ae in (
+            "Дмитрий",
+            "Sergey",
+            "Дмитрий Мирошников",
+            "Дмитрий (Founder)",
+            "Ivan Петров",
+            "Сидоров А.В.",
+            "Дмитрий, CEO",
+        ):
+            if not _ip_ae(_bad_name_ae):
+                errors.append(f"Gate AE runtime violation: is_person_name_not_brand missed {_bad_name_ae!r}")
+        for _ok_brand_ae in ("Золотое Яблоко", "ИП Мирошников", "ООО Иванов", "Svetik App", "Junheeth"):
+            if _ip_ae(_ok_brand_ae, lead_name=_ok_brand_ae):
+                errors.append(f"Gate AE runtime violation: is_person_name_not_brand false-positived {_ok_brand_ae!r}")
+        if _bh_ae("app.foo.co.uk") != "Foo" or _bh_ae("blog.svetik-app.ru") != "Svetik App" or _bh_ae("v2.0.ru") != "":
+            errors.append("Gate AE runtime violation: _brand_from_host failed multi-level TLD / subdomain / version guard")
+        if not _chk_ae("Поднимаю сообщение по органике для Дмитрий Мирошников. Тест.", step_order=2, lead_name="Дмитрий Мирошников")[0]:
+            errors.append("Gate AE runtime violation: has_v3_legacy_or_tag_violation failed to catch RU person name in Step 2")
+        if not _chk_ae("Последний короткий фоллоуап для Дмитрий Мирошников. Тест.", step_order=3, lead_name="Дмитрий Мирошников")[0]:
+            errors.append("Gate AE runtime violation: has_v3_legacy_or_tag_violation failed to catch RU person name in Step 3")
+        if not _chk_ae("Bumping this with quick proof for Ivan Петров. Test.", step_order=2, lead_name="Ivan Petrov")[0]:
+            errors.append("Gate AE runtime violation: has_v3_legacy_or_tag_violation failed to catch mixed-script person name in Step 2")
+    except Exception as _ae_exc:
+        errors.append(f"Gate AE runtime check failed: {_ae_exc}")
+
+# Gate AF: @SpamBot anti-loop ratchet (AST-verified constants, no automated sends from frozen accounts, persistent backoff)
 if (root / "app" / "outreach.py").is_file():
-    _outreach_src_ae = (root / "app" / "outreach.py").read_text(encoding="utf-8")
-    _outreach_tree_ae = ast.parse(_outreach_src_ae)
-    _consts_ae = {}
-    for _node_ae in _outreach_tree_ae.body:
-        if isinstance(_node_ae, ast.Assign) and len(_node_ae.targets) == 1 and isinstance(_node_ae.targets[0], ast.Name):
-            if isinstance(_node_ae.value, ast.Constant) and isinstance(_node_ae.value.value, (int, float)):
-                _consts_ae[_node_ae.targets[0].id] = float(_node_ae.value.value)
-        elif isinstance(_node_ae, ast.AnnAssign) and isinstance(_node_ae.target, ast.Name):
-            if isinstance(_node_ae.value, ast.Constant) and isinstance(_node_ae.value.value, (int, float)):
-                _consts_ae[_node_ae.target.id] = float(_node_ae.value.value)
-    for _cname_ae, _cmin_ae in (
+    _outreach_src_af = (root / "app" / "outreach.py").read_text(encoding="utf-8")
+    _outreach_tree_af = ast.parse(_outreach_src_af)
+    _consts_af = {}
+    for _node_af in _outreach_tree_af.body:
+        if isinstance(_node_af, ast.Assign) and len(_node_af.targets) == 1 and isinstance(_node_af.targets[0], ast.Name):
+            if isinstance(_node_af.value, ast.Constant) and isinstance(_node_af.value.value, (int, float)):
+                _consts_af[_node_af.targets[0].id] = float(_node_af.value.value)
+        elif isinstance(_node_af, ast.AnnAssign) and isinstance(_node_af.target, ast.Name):
+            if isinstance(_node_af.value, ast.Constant) and isinstance(_node_af.value.value, (int, float)):
+                _consts_af[_node_af.target.id] = float(_node_af.value.value)
+    for _cname_af, _cmin_af in (
         ("_SPAMBOT_PROBE_COOLDOWN_SEC", 900.0),
         ("_SPAMBOT_EXPIRED_RETRY_SEC", 900.0),
         ("_SPAMBOT_UNKNOWN_COOLDOWN_SEC", 1800.0),
         ("_SPAMBOT_WARM_RECHECK_SEC", 21600.0),
     ):
-        if _consts_ae.get(_cname_ae, 0.0) < _cmin_ae:
+        if _consts_af.get(_cname_af, 0.0) < _cmin_af:
             errors.append(
-                f"Gate AE violation in app/outreach.py: {_cname_ae} must be >= {_cmin_ae}"
+                f"Gate AF violation in app/outreach.py: {_cname_af} must be >= {_cmin_af}"
             )
-    _run_batch_fn_ae = next(
-        (n for n in _outreach_tree_ae.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_campaign_batch"),
+    _run_batch_fn_af = next(
+        (n for n in _outreach_tree_af.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_campaign_batch"),
         None,
     )
-    if _run_batch_fn_ae is None:
-        errors.append("Gate AE violation in app/outreach.py: run_campaign_batch not found")
+    if _run_batch_fn_af is None:
+        errors.append("Gate AF violation in app/outreach.py: run_campaign_batch not found")
     else:
-        for _sub_ae in ast.walk(_run_batch_fn_ae):
-            if isinstance(_sub_ae, ast.Call) and isinstance(_sub_ae.func, ast.Name):
-                if _sub_ae.func.id in ("_reserve_account_send_slot", "is_account_eligible_for_outreach"):
-                    for _kw_ae in _sub_ae.keywords:
-                        if _kw_ae.arg == "allow_spambot_warm" and _sub_ae.func.id == "_reserve_account_send_slot":
-                            if not (isinstance(_kw_ae.value, ast.Constant) and _kw_ae.value.value is False):
+        for _sub_af in ast.walk(_run_batch_fn_af):
+            if isinstance(_sub_af, ast.Call) and isinstance(_sub_af.func, ast.Name):
+                if _sub_af.func.id in ("_reserve_account_send_slot", "is_account_eligible_for_outreach"):
+                    for _kw_af in _sub_af.keywords:
+                        if _kw_af.arg == "allow_spambot_warm" and _sub_af.func.id == "_reserve_account_send_slot":
+                            if not (isinstance(_kw_af.value, ast.Constant) and _kw_af.value.value is False):
                                 errors.append(
-                                    "Gate AE violation in app/outreach.py: _reserve_account_send_slot must pass allow_spambot_warm=False"
+                                    "Gate AF violation in app/outreach.py: _reserve_account_send_slot must pass allow_spambot_warm=False"
                                 )
-        _rb_src_ae = ast.get_source_segment(_outreach_src_ae, _run_batch_fn_ae) or ""
-        if "acc_cd_until is not None and not is_spambot_warm_only" in _rb_src_ae:
+        _rb_src_af = ast.get_source_segment(_outreach_src_af, _run_batch_fn_af) or ""
+        if "acc_cd_until is not None and not is_spambot_warm_only" in _rb_src_af:
             errors.append(
-                "Gate AE violation in app/outreach.py: frozen @SpamBot accounts must stay disabled during automated outreach"
+                "Gate AF violation in app/outreach.py: frozen @SpamBot accounts must stay disabled during automated outreach"
             )
-        if "not st.get(\"spambot_warm_only\")" not in _rb_src_ae:
+        if "not st.get(\"spambot_warm_only\")" not in _rb_src_af:
             errors.append(
-                "Gate AE violation in app/outreach.py: run_campaign_batch must filter out spambot_warm_only for all steps"
+                "Gate AF violation in app/outreach.py: run_campaign_batch must filter out spambot_warm_only for all steps"
             )
-        for _req_ae in ("_should_probe_frozen_spambot", "set_spambot_last_probe_ts", "set_spambot_probe_backoff_until"):
-            if _req_ae not in _outreach_src_ae:
-                errors.append(f"Gate AE violation in app/outreach.py: missing {_req_ae}")
+        for _req_af in ("_should_probe_frozen_spambot", "set_spambot_last_probe_ts", "set_spambot_probe_backoff_until"):
+            if _req_af not in _outreach_src_af:
+                errors.append(f"Gate AF violation in app/outreach.py: missing {_req_af}")
     if (root / "app" / "accounts.py").is_file():
-        _acc_src_ae = (root / "app" / "accounts.py").read_text(encoding="utf-8")
-        if "clear_spambot_last_probe_ts" in _acc_src_ae:
+        _acc_src_af = (root / "app" / "accounts.py").read_text(encoding="utf-8")
+        if "clear_spambot_last_probe_ts" in _acc_src_af:
             errors.append(
-                "Gate AE violation in app/accounts.py: probe_account must not unconditionally clear_spambot_last_probe_ts"
+                "Gate AF violation in app/accounts.py: probe_account must not unconditionally clear_spambot_last_probe_ts"
             )
-        if "_apply_frozen_spambot_probe_outcome" not in _acc_src_ae:
+        if "_apply_frozen_spambot_probe_outcome" not in _acc_src_af:
             errors.append(
-                "Gate AE violation in app/accounts.py: probe_account must use _apply_frozen_spambot_probe_outcome"
+                "Gate AF violation in app/accounts.py: probe_account must use _apply_frozen_spambot_probe_outcome"
             )
 
 if errors:

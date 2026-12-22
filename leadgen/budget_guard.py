@@ -1,4 +1,4 @@
-"""Enrichment budget guard for paid treg/monid layers.
+"""Enrichment budget guard for paid treg/monid/apify layers.
 
 Tracks per-day enrichment spend in SQLite (`enrichment_ledger`), enforces
 per-day dollar caps (`$5/day` default), parses live `treg balance` and
@@ -31,7 +31,47 @@ DEFAULT_DAILY_CAP_USD = 5.0
 DEFAULT_LOW_BALANCE_WARN_USD = 2.0
 DEFAULT_LOW_BALANCE_STOP_USD = 0.50
 DEFAULT_APOLLO_DAILY_CAP_USD = 3.50
+SUPPORTED_PROVIDERS: tuple[str, ...] = ("treg", "monid", "apify")
+TREG_SUB_ENDPOINT_PREFIXES: tuple[str, ...] = (
+    "treg.",
+    "blitzapi.",
+    "millionverifier.",
+    "bounceban.",
+    "hlrlookup.",
+    "anyapi.",
+    "serper.",
+    "apollo.",
+    "findymail.",
+    "prospeo.",
+    "oceanio.",
+    "aiark.",
+    "exa.",
+    "scrapecreators.",
+    "crawl4ai.",
+    "adyntel.",
+    "tikhub.",
+    "filtrat.",
+    "filtrat-finder.",
+    "enrow.",
+    "quickenrich.",
+    "trykitt.",
+    "leadocean.",
+    "trestleiq.",
+)
+_TREG_BARE_SUBPROVIDERS: frozenset[str] = frozenset(
+    prefix.rstrip(".") for prefix in TREG_SUB_ENDPOINT_PREFIXES
+)
 _EPS = 1e-9
+
+
+def normalize_billing_provider(provider: str) -> str:
+    """Resolve treg sub-endpoint names (e.g. `blitzapi.*`) to billing provider `treg`."""
+    clean = str(provider or "").strip().lower()
+    if not clean:
+        return "unknown"
+    if clean in _TREG_BARE_SUBPROVIDERS or clean.startswith(TREG_SUB_ENDPOINT_PREFIXES):
+        return "treg"
+    return clean
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _BALANCE_DOLLAR_RE = re.compile(
@@ -254,10 +294,10 @@ def is_provider_paid_allowed(
     *,
     low_balance_stop_usd: float = DEFAULT_LOW_BALANCE_STOP_USD,
 ) -> bool:
-    """Return True when a specific paid provider ('treg' or 'monid') has healthy balance under daily cap.
+    """Return True when a paid provider ('treg'/sub-endpoints, 'monid', or 'apify') is allowed under daily cap.
 
-    Isolates `treg` and `monid` balances: a low or depleted balance on one provider
-    does NOT freeze the other healthy provider, while daily-cap breaches and LLM stops
+    Isolates `treg`, `monid`, and `apify`: a low or depleted balance on `treg` or `monid`
+    does NOT freeze the other healthy providers, while daily-cap breaches and LLM stops
     remain global fail-closed guards.
     """
     if state is None:
@@ -268,11 +308,13 @@ def is_provider_paid_allowed(
         return True
     if state.daily_cap_usd <= 0.0 or state.spent_usd >= state.daily_cap_usd - _EPS:
         return False
-    prov = str(provider or "").strip().lower()
+    prov = normalize_billing_provider(provider)
     if prov == "treg":
         return state.treg_balance_usd is not None and state.treg_balance_usd >= low_balance_stop_usd
     if prov == "monid":
         return state.monid_balance_usd is not None and state.monid_balance_usd >= low_balance_stop_usd
+    if prov == "apify":
+        return True
     return bool(state.paid_allowed)
 
 
@@ -497,25 +539,29 @@ def check_and_reserve_budget(
     ensure_enrichment_ledger_table(conn)
 
     clean_prov = str(provider or "").strip().lower()
-    if clean_prov in ("treg", "monid"):
-        prov_stop = _kv_get(conn, _provider_balance_stop_kv_key(clean_prov, eff_day))
+    billing_prov = normalize_billing_provider(clean_prov)
+    if billing_prov in ("treg", "monid", "apify"):
+        prov_stop = _kv_get(conn, _provider_balance_stop_kv_key(billing_prov, eff_day))
         if prov_stop:
             return False, prov_stop
         global_stop = _kv_get(conn, _balance_stop_kv_key(eff_day))
         if global_stop:
-            other_prov = "monid" if clean_prov == "treg" else "treg"
+            other_provs = tuple(p for p in ("treg", "monid") if p != billing_prov)
             low_global = global_stop.lower()
             if low_global.startswith("llm_"):
                 return False, global_stop
             body = global_stop.split(":", 1)[1] if ":" in global_stop else global_stop
             parts = [p.strip().lower() for p in body.split(";") if p.strip()]
-            only_other_provider = bool(parts) and all(
-                p.startswith(f"{other_prov}=")
-                or p.startswith(f"{other_prov}_")
-                or p == other_prov
+            only_other_providers = bool(parts) and all(
+                any(
+                    p.startswith(f"{other}=")
+                    or p.startswith(f"{other}_")
+                    or p == other
+                    for other in other_provs
+                )
                 for p in parts
             )
-            if not only_other_provider:
+            if not only_other_providers:
                 return False, global_stop
     else:
         stop_reason = _kv_get(conn, _balance_stop_kv_key(eff_day))

@@ -290,8 +290,8 @@ def smart_fallback_followups(
         return _sanitize_followup(f1, raw_name, prod), _sanitize_followup(f2, raw_name, prod)
 
     return (
-        followup_one(prod or raw_name, their_angle, russian=False, category=category, site=site),
-        followup_two(prod or raw_name, russian=False),
+        followup_one(prod, their_angle, russian=False, category=category, site=site),
+        followup_two(prod, russian=False),
     )
 
 
