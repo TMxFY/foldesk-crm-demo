@@ -11615,6 +11615,19 @@ _NON_COMPANY_STOP_HOSTS: frozenset[str] = frozenset(
         "facebook.com",
         "tiktok.com",
         "github.com",
+        "substack.com",
+        "medium.com",
+        "notion.site",
+        "linktr.ee",
+        "carrd.co",
+        "shopify.com",
+        "myshopify.com",
+        "apps.apple.com",
+        "play.google.com",
+        "producthunt.com",
+        "whop.com",
+        "gumroad.com",
+        "discord.gg",
     }
 )
 _STOP_LINKEDIN_RE = re.compile(
@@ -11720,6 +11733,7 @@ def global_stop_all_channels_for_lead(
     extra_meta: Mapping[str, Any] | None = None,
     min_sent_at: str | None = None,
     clear_snooze: bool = True,
+    include_company_siblings: bool = True,
 ) -> dict[str, Any]:
     """Stop ALL pending/in_progress outreach across SQLite queues for `lead_id` and log lead_events."""
     from app.events import record_lead_event
@@ -11739,6 +11753,7 @@ def global_stop_all_channels_for_lead(
     )
     lead_email = _normalize_stop_email(lead_row["email"]) if lead_row is not None and "email" in lead_row.keys() else ""
     lead_phone = str(lead_row["phone"] or "").strip() if lead_row is not None and "phone" in lead_row.keys() else ""
+    lead_phone_digits = re.sub(r"\D", "", lead_phone)[-15:] if lead_phone else ""
     lead_user = (
         clean_tg_username_lookup(lead_row["username"])
         if lead_row is not None and "username" in lead_row.keys() and lead_row["username"]
@@ -11772,7 +11787,7 @@ def global_stop_all_channels_for_lead(
                     break
 
     sibling_lead_ids: set[int] = set()
-    if _table_exists_outreach(conn, "leads") and (lead_domain or lead_linkedin):
+    if include_company_siblings and _table_exists_outreach(conn, "leads") and (lead_domain or lead_linkedin):
         lcols_all = _table_columns_set(conn, "leads")
         sel_cols = ["id", "email", "url"]
         if "company_domain" in lcols_all:
@@ -11852,7 +11867,7 @@ def global_stop_all_channels_for_lead(
             ph = ",".join("?" for _ in variants)
             rec_clauses.append(f"(cr.phone IS NOT NULL AND cr.phone IN ({ph}))")
             rec_params.extend(sorted(variants))
-        if lead_domain:
+        if include_company_siblings and lead_domain:
             rec_clauses.append("(cr.website IS NOT NULL AND lower(cr.website) LIKE ?)")
             rec_params.append(f"%{lead_domain}%")
 
@@ -11874,14 +11889,15 @@ def global_stop_all_channels_for_lead(
                 if rec_sent_norm and rec_sent_norm > min_sent_norm:
                     continue
             rr_lid = int(rr["lead_id"]) if rr["lead_id"] is not None else None
+            rr_phone_digits = re.sub(r"\D", "", str(rr["phone"] or ""))[-15:] if rr["phone"] else ""
             is_primary_match = (
                 rr_lid == lid
                 or (lead_tg_uid is not None and rr["telegram_user_id"] is not None and int(rr["telegram_user_id"]) == int(lead_tg_uid))
                 or (lead_user and rr["username"] and clean_tg_username_lookup(rr["username"]) == lead_user)
+                or (len(lead_phone_digits) >= 7 and rr_phone_digits == lead_phone_digits)
             )
             if not is_primary_match and rr_lid not in sibling_lead_ids:
-                # Matched solely by website LIKE -> verify exact domain match
-                if not (lead_domain and _normalize_stop_domain(None, None, rr["website"]) == lead_domain):
+                if not (include_company_siblings and lead_domain and _normalize_stop_domain(None, None, rr["website"]) == lead_domain):
                     continue
             row_status = target_rec_status if is_primary_match else "failed"
             row_err = stop_error_text if is_primary_match else f"global_stop:{clean_channel}:{clean_reason}:company_domain"
@@ -11981,8 +11997,8 @@ def global_stop_all_channels_for_lead(
                 lead_user or None,
                 lead_phone or None,
                 lead_x_handle or None,
-                lead_domain or None,
-                lead_linkedin or None,
+                (lead_domain or None) if include_company_siblings else None,
+                (lead_linkedin or None) if include_company_siblings else None,
                 clean_channel,
                 clean_reason,
                 now,
@@ -11990,8 +12006,16 @@ def global_stop_all_channels_for_lead(
         )
 
     if lead_row is not None:
+        from app.db import UNQUALIFIED_STATUS_ALIASES
+        from app.digest import is_closed_lead_status
+
         prev_status = str(lead_row["status"] or "").strip().lower()
-        if is_reply and prev_status not in ("won", "lost"):
+        prev_at = (
+            str(lead_row["airtable_status"] or "").strip().lower()
+            if "airtable_status" in lead_row.keys()
+            else ""
+        )
+        if is_reply and not is_closed_lead_status(prev_status, prev_at):
             if clear_snooze:
                 conn.execute(
                     """
@@ -12013,7 +12037,10 @@ def global_stop_all_channels_for_lead(
                     """,
                     (now, lid),
                 )
-        elif is_unsub and prev_status != "won":
+        elif is_unsub and not is_closed_lead_status(prev_status, prev_at, won_only=True) and (
+            prev_status not in UNQUALIFIED_STATUS_ALIASES
+            and prev_at not in UNQUALIFIED_STATUS_ALIASES
+        ):
             conn.execute(
                 """
                 UPDATE leads

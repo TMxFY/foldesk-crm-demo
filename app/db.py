@@ -22,7 +22,23 @@ INBOX_MEDIA_DIR = ROOT / "data" / "inbox_media"
 CANONICAL_STEP3_IMAGE_URL = "/media/outreach/4fa85f083f9e2911.jpg"
 _STATIC_KERMIT_PATH = ROOT / "app" / "static" / "outreach-kermit.jpg"
 
-STATUSES = ("new", "talking", "waiting", "won", "lost")
+STATUSES = ("new", "talking", "waiting", "won", "lost", "unqualified")
+NON_ACTIVE_LEAD_STATUSES = frozenset({"won", "lost", "unqualified"})
+UNQUALIFIED_STATUS_ALIASES = frozenset(
+    {
+        "unqualified",
+        "disqualified",
+        "неквал",
+        "неквалифицирован",
+        "неквалифицированный",
+        "нецелевой",
+        "not qualified",
+        "not_qualified",
+        "dq",
+        "junk",
+        "spam",
+    }
+)
 AIRTABLE_STAGE_KEYS = (
     "new",
     "talking",
@@ -31,6 +47,7 @@ AIRTABLE_STAGE_KEYS = (
     "on_hold",
     "won",
     "lost",
+    "unqualified",
 )
 DEFAULT_PIPELINE_STAGES = (
     ("new", "Лид", 1, "#94a3b8"),
@@ -38,6 +55,7 @@ DEFAULT_PIPELINE_STAGES = (
     ("waiting", "Ждём", 3, "#fbbf24"),
     ("won", "Выигран", 4, "#34d399"),
     ("lost", "Проигран", 5, "#f87171"),
+    ("unqualified", "Неквал", 6, "#fb923c"),
 )
 AIRTABLE_PIPELINE_STAGES = (
     ("new", "Лид", 1, "#94a3b8"),
@@ -47,6 +65,7 @@ AIRTABLE_PIPELINE_STAGES = (
     ("on_hold", "На паузе", 5, "#64748b"),
     ("won", "Выигран", 6, "#34d399"),
     ("lost", "Проигран", 7, "#f87171"),
+    ("unqualified", "Неквал", 8, "#fb923c"),
 )
 AIRTABLE_STATUS_TO_KEY = {
     "new": "new",
@@ -71,6 +90,17 @@ AIRTABLE_STATUS_TO_KEY = {
     "canceled": "lost",
     "lost": "lost",
     "проигран": "lost",
+    "unqualified": "unqualified",
+    "disqualified": "unqualified",
+    "неквал": "unqualified",
+    "неквалифицирован": "unqualified",
+    "неквалифицированный": "unqualified",
+    "нецелевой": "unqualified",
+    "not qualified": "unqualified",
+    "not_qualified": "unqualified",
+    "dq": "unqualified",
+    "junk": "unqualified",
+    "spam": "unqualified",
     "contacted": "talking",
     "qualified": "waiting",
     "converted": "won",
@@ -83,6 +113,7 @@ KEY_TO_AIRTABLE_STATUS = {
     "on_hold": "On hold",
     "won": "Signed",
     "lost": "Cancelled",
+    "unqualified": "Disqualified",
 }
 ACCOUNT_STATUSES = ("pending_code", "pending_password", "connected", "error")
 
@@ -1413,6 +1444,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
     ensure_default_crm_users(conn)
     _ensure_default_pipeline_stages(conn)
+    if not getattr(conn, "_is_readonly_conn", False):
+        _dq_ph = ", ".join("?" for _ in UNQUALIFIED_STATUS_ALIASES)
+        conn.execute(
+            f"""
+            UPDATE leads
+            SET status = 'unqualified',
+                airtable_status = COALESCE(NULLIF(trim(airtable_status), ''), 'Disqualified')
+            WHERE lower(trim(COALESCE(status, ''))) IN ({_dq_ph})
+            """,
+            sorted(UNQUALIFIED_STATUS_ALIASES),
+        )
     conn.execute("CREATE INDEX IF NOT EXISTS accounts_health ON accounts(health)")
     conn.execute("CREATE INDEX IF NOT EXISTS leads_folder ON leads(folder_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_leads_company_domain ON leads(company_domain)")
@@ -2765,22 +2807,23 @@ def ensure_airtable_pipeline_stages(conn: sqlite3.Connection) -> list[dict]:
         "SELECT key, position FROM pipeline_stages"
     ).fetchall()
     existing_by_key = {str(r[0]): int(r[1]) for r in existing_rows}
-    airtable_keys = {k for k, _, _, _ in AIRTABLE_PIPELINE_STAGES}
-    all_present = airtable_keys.issubset(existing_by_key.keys())
-    airtable_positions = [
-        existing_by_key[k] for k in airtable_keys if k in existing_by_key
-    ]
-    positions_unique = len(airtable_positions) == len(set(airtable_positions))
+    existing_positions = list(existing_by_key.values())
+    has_existing_collision = len(existing_positions) != len(set(existing_positions))
 
     for key, label, position, color in AIRTABLE_PIPELINE_STAGES:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO pipeline_stages (key, label, position, color)
-            VALUES (?, ?, ?, ?)
-            """,
-            (key, label, position, color),
-        )
-        if not (all_present and positions_unique):
+        if key not in existing_by_key:
+            insert_pos = position
+            if insert_pos in existing_by_key.values():
+                insert_pos = (max(existing_by_key.values()) + 1) if existing_by_key else position
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO pipeline_stages (key, label, position, color)
+                VALUES (?, ?, ?, ?)
+                """,
+                (key, label, insert_pos, color),
+            )
+            existing_by_key[key] = insert_pos
+        elif has_existing_collision:
             conn.execute(
                 "UPDATE pipeline_stages SET position = ? WHERE key = ?",
                 (position, key),
@@ -3136,6 +3179,7 @@ CLOSED_WAITING_STATUSES = frozenset(
         "done",
         "rejected",
     }
+    | UNQUALIFIED_STATUS_ALIASES
 )
 
 

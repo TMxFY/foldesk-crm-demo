@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 
-from app.db import as_dict, clean_tg_username, utc_now
+from app.db import as_dict, clean_tg_username, is_waiting_our_answer, utc_now
 
 EVENT_TYPES = (
     "created",
@@ -21,6 +21,7 @@ STATUS_LABELS_RU = {
     "waiting": "Ждём",
     "won": "Выигран",
     "lost": "Проигран",
+    "unqualified": "Неквал",
 }
 
 
@@ -256,7 +257,8 @@ def get_today_focus(
             l.id AS joined_lead_id,
             l.name AS lead_name,
             l.username AS lead_username,
-            l.status AS lead_status
+            l.status AS lead_status,
+            l.airtable_status AS lead_airtable_status
         FROM dialogs d
         LEFT JOIN accounts a ON a.id = d.account_id
         LEFT JOIN leads l ON l.id = d.lead_id
@@ -274,6 +276,7 @@ def get_today_focus(
         lead_id = d.get("lead_id") or d.get("joined_lead_id")
         lead_name = d.get("lead_name")
         lead_status = d.get("lead_status")
+        lead_airtable_status = d.get("lead_airtable_status")
         if lead_id is None:
             match_clauses = []
             match_params = []
@@ -288,13 +291,16 @@ def get_today_focus(
                 match_params.append(str(d["phone"]))
             if match_clauses:
                 l_row = conn.execute(
-                    f"SELECT id, name, status FROM leads WHERE {' OR '.join(match_clauses)} ORDER BY id LIMIT 1",
+                    f"SELECT id, name, status, airtable_status FROM leads WHERE {' OR '.join(match_clauses)} ORDER BY id LIMIT 1",
                     match_params,
                 ).fetchone()
                 if l_row is not None:
                     lead_id = int(l_row["id"])
                     lead_name = l_row["name"]
                     lead_status = l_row["status"]
+                    lead_airtable_status = l_row["airtable_status"]
+        if not is_waiting_our_answer(d.get("last_from_peer"), lead_status, lead_airtable_status):
+            continue
 
         provider = (d.get("resolved_provider") or d.get("provider") or "telegram").strip().lower()
         display_name = (d.get("title") or "").strip() or (lead_name or "").strip() or d.get("username") or d.get("phone") or f"Диалог #{d['id']}"

@@ -70,6 +70,7 @@ interface ClientContextPanelProps {
   onClose: () => void;
   onOpenFullProfile: () => void;
   onCreateLead: () => void;
+  onMarkUnqualified?: () => void;
   onPatchLeadField: (leadId: number, patch: Record<string, unknown>) => Promise<void>;
   onAddNote: (leadId: number, body: string) => Promise<void>;
   onCreateSnippet?: (payload: { shortcut: string; title: string; body: string }) => Promise<unknown>;
@@ -116,6 +117,7 @@ export function ClientContextPanel({
   onClose,
   onOpenFullProfile,
   onCreateLead,
+  onMarkUnqualified,
   onPatchLeadField,
   onAddNote,
   onEnrichLead,
@@ -528,6 +530,17 @@ export function ClientContextPanel({
               >
                 В лиды
               </button>
+              {onMarkUnqualified ? (
+                <button
+                  type="button"
+                  id="nolead-unqualified-btn"
+                  className="btn-subtle"
+                  onClick={onMarkUnqualified}
+                  title="Закрыть диалог как нецелевой и отключить алерты"
+                >
+                  Неквал
+                </button>
+              ) : null}
               <button
                 type="button"
                 id="nolead-client-profile-btn"

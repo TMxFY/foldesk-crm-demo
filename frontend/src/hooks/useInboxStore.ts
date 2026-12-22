@@ -69,6 +69,7 @@ import {
   DEFAULT_STAGES,
   isAccountDead,
   isDialogWaitingOurAnswer,
+  isLeadStatusClosed,
   matchLeadForDialog,
   messageIdentityKey,
   normalizeDialogStamp,
@@ -92,18 +93,42 @@ const EMPTY_COUNTS: InboxCounts = {
 const HOT_AI_INTENTS = new Set(["hot_positive", "pricing_question", "demo_request"]);
 
 function isHotSlaDialog(d: DialogItem, lead: LeadItem | null): boolean {
+  if (
+    isLeadStatusClosed(
+      lead?.status || d.lead_status,
+      lead?.airtable_status || d.lead_airtable_status,
+    )
+  ) {
+    return false;
+  }
   const sla = String(d.sla_level || "none").trim().toLowerCase();
   if (sla === "warn_5m" || sla === "breach_15m") return true;
   const intent = String(d.ai_intent || "").trim().toLowerCase();
-  if (HOT_AI_INTENTS.has(intent)) {
-    const st = String(lead?.status || d.lead_status || "").trim().toLowerCase();
-    if (st !== "won" && st !== "lost") return true;
-  }
+  if (HOT_AI_INTENTS.has(intent)) return true;
   return false;
 }
 
-function isGhostingRescueDialog(d: DialogItem): boolean {
+function isGhostingRescueDialog(d: DialogItem, lead?: LeadItem | null): boolean {
+  if (
+    isLeadStatusClosed(
+      lead?.status || d.lead_status,
+      lead?.airtable_status || d.lead_airtable_status,
+    )
+  ) {
+    return false;
+  }
   return Boolean(d.is_ghosting_rescue);
+}
+
+function doesDialogMatchLead(row: DialogItem, lead: LeadItem): boolean {
+  if (row.lead_id != null && Number(row.lead_id) === Number(lead.id)) return true;
+  const dlgTgId = row.telegram_user_id ?? row.peer_id;
+  if (dlgTgId != null && lead.telegram_user_id != null && Number(dlgTgId) === Number(lead.telegram_user_id)) {
+    return true;
+  }
+  const rowU = String(row.username || "").replace(/^@+/, "").trim().toLowerCase();
+  const leadU = String(lead.username || "").replace(/^@+/, "").trim().toLowerCase();
+  return Boolean(rowU && leadU && rowU === leadU);
 }
 
 const MESSAGE_PAGE_LIMIT = 50;
@@ -160,6 +185,14 @@ function isSilent24hDialog(d: DialogItem, lead: LeadItem | null): boolean {
 
 function dialogMatchesQueue(d: DialogItem, queue: VladQueueKey, lead: LeadItem | null): boolean {
   if (queue === "all") return true;
+  if (
+    isLeadStatusClosed(
+      lead?.status || d.lead_status,
+      lead?.airtable_status || d.lead_airtable_status,
+    )
+  ) {
+    return false;
+  }
   if (queue === "unread") return Number(d.unread_count || 0) > 0;
   if (queue === "waiting_videos") {
     return String(lead?.video_status || d.video_status || "").trim() === "waiting_videos";
@@ -219,7 +252,7 @@ function computeLocalCounts(
     }
     if (dialogMatchesQueue(d, "whales", lead)) counts.whales = (counts.whales || 0) + 1;
     if (isHotSlaDialog(d, lead)) counts.hot_sla = (counts.hot_sla || 0) + 1;
-    if (isGhostingRescueDialog(d)) counts.ghosting_rescue = (counts.ghosting_rescue || 0) + 1;
+    if (isGhostingRescueDialog(d, lead)) counts.ghosting_rescue = (counts.ghosting_rescue || 0) + 1;
   }
   return counts;
 }
@@ -363,7 +396,8 @@ function patchGroupWithRawDialog(
       }
     }
     if (base.lead_id == null && incoming.lead_id != null) base.lead_id = incoming.lead_id;
-    if (!base.lead_status && incoming.lead_status) base.lead_status = incoming.lead_status;
+    if (incoming.lead_status) base.lead_status = incoming.lead_status;
+    if (incoming.lead_airtable_status !== undefined) base.lead_airtable_status = incoming.lead_airtable_status;
   }
 
   const existingPeers = Array.isArray(base.peer_dialogs) ? base.peer_dialogs : [];
@@ -2605,23 +2639,57 @@ export function useInboxStore() {
             dialog_id: dlg.id,
           });
         }
-        setLeads((prev) => {
-          const idx = prev.findIndex((l) => Number(l.id) === Number(updated.id));
+        const nextLeads = (() => {
+          const cur = stateRef.current.leads;
+          const idx = cur.findIndex((l) => Number(l.id) === Number(updated.id));
           if (idx >= 0) {
-            const copy = [...prev];
+            const copy = [...cur];
             copy[idx] = { ...copy[idx], ...updated };
             return copy;
           }
-          return [updated, ...prev];
+          return [updated, ...cur];
+        })();
+        setLeads(nextLeads);
+        const closedStage = isLeadStatusClosed(updated.status, updated.airtable_status);
+        const buildDialogPatch = (row: DialogItem): Partial<DialogItem> => ({
+          lead_id: updated.id,
+          lead_status: updated.status,
+          lead_airtable_status: updated.airtable_status ?? null,
+          ...(closedStage
+            ? {
+                is_waiting_our_answer: false,
+                waiting_our_answer: false,
+                sla_level: "none",
+                is_ghosting_rescue: false,
+              }
+            : {
+                is_waiting_our_answer: Number(row.last_from_peer || 0) === 1,
+                waiting_our_answer: Number(row.last_from_peer || 0) === 1,
+              }),
         });
-        setDialogsById((prev) => ({
-          ...prev,
-          [dlg.id]: { ...prev[dlg.id], lead_id: updated.id, lead_status: updated.status },
-        }));
-        window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
-        loadContextForDialog({ ...dlg, lead_id: updated.id, lead_status: updated.status }).catch(
-          () => {},
+        setDialogsById((prev) => {
+          const next = { ...prev };
+          if (next[dlg.id]) {
+            next[dlg.id] = { ...next[dlg.id], ...buildDialogPatch(next[dlg.id]) };
+          }
+          for (const key of Object.keys(next)) {
+            const row = next[Number(key)];
+            if (row && doesDialogMatchLead(row, updated)) {
+              next[Number(key)] = { ...row, ...buildDialogPatch(row) };
+            }
+          }
+          return next;
+        });
+        const nextPool = stateRef.current.allDialogsPool.map((row) =>
+          Number(row.id) === Number(dlg.id) || doesDialogMatchLead(row, updated)
+            ? { ...row, ...buildDialogPatch(row) }
+            : row,
         );
+        setAllDialogsPool(nextPool);
+        setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
+        const ctxPatch = buildDialogPatch(dlg);
+        window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
+        loadContextForDialog({ ...dlg, ...ctxPatch }).catch(() => {});
         const stLabel = stages.find((s) => s.key === targetStatus)?.label || targetStatus;
         notifyToast(`Этап: «${stLabel}»`, "ok");
       } catch (err) {
@@ -2643,13 +2711,26 @@ export function useInboxStore() {
         phone: dlg.phone || null,
         dialog_id: dlg.id,
       });
-      setLeads((prev) => [created, ...prev]);
+      const nextLeads = [created, ...stateRef.current.leads];
+      setLeads(nextLeads);
+      const leadPatch: Partial<DialogItem> = {
+        lead_id: created.id,
+        lead_status: created.status,
+        lead_airtable_status: created.airtable_status ?? null,
+      };
       setDialogsById((prev) => ({
         ...prev,
-        [dlg.id]: { ...prev[dlg.id], lead_id: created.id, lead_status: created.status },
+        [dlg.id]: { ...prev[dlg.id], ...leadPatch },
       }));
+      const nextPool = stateRef.current.allDialogsPool.map((row) =>
+        Number(row.id) === Number(dlg.id) || doesDialogMatchLead(row, created)
+          ? { ...row, ...leadPatch }
+          : row,
+      );
+      setAllDialogsPool(nextPool);
+      setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
       window.__CRM_BRIDGE__?.onLeadUpdated?.(created);
-      loadContextForDialog({ ...dlg, lead_id: created.id }).catch(() => {});
+      loadContextForDialog({ ...dlg, ...leadPatch }).catch(() => {});
       notifyToast("Записан в лиды", "ok");
     } catch (err) {
       notifyToast(err instanceof Error ? err.message : "Не удалось создать лида", "error");
@@ -2752,8 +2833,45 @@ export function useInboxStore() {
 
   const handlePatchLeadField = useCallback(async (leadId: number, patch: Record<string, unknown>) => {
     const updated = await patchLeadApi(leadId, patch);
-    setLeads((prev) => prev.map((l) => (Number(l.id) === Number(leadId) ? { ...l, ...updated } : l)));
+    const nextLeads = stateRef.current.leads.map((l) =>
+      Number(l.id) === Number(leadId) ? { ...l, ...updated } : l,
+    );
+    setLeads(nextLeads);
     setCardsByLeadId((prev) => ({ ...prev, [leadId]: { ...(prev[leadId] || {}), ...updated } }));
+    if (patch.status !== undefined || updated.status) {
+      const closedStage = isLeadStatusClosed(updated.status, updated.airtable_status);
+      const buildDialogPatch = (row: DialogItem): Partial<DialogItem> => ({
+        lead_id: updated.id,
+        lead_status: updated.status,
+        lead_airtable_status: updated.airtable_status ?? null,
+        ...(closedStage
+          ? {
+              is_waiting_our_answer: false,
+              waiting_our_answer: false,
+              sla_level: "none",
+              is_ghosting_rescue: false,
+            }
+          : {
+              is_waiting_our_answer: Number(row.last_from_peer || 0) === 1,
+              waiting_our_answer: Number(row.last_from_peer || 0) === 1,
+            }),
+      });
+      setDialogsById((prev) => {
+        const next = { ...prev };
+        for (const key of Object.keys(next)) {
+          const row = next[Number(key)];
+          if (row && doesDialogMatchLead(row, updated)) {
+            next[Number(key)] = { ...row, ...buildDialogPatch(row) };
+          }
+        }
+        return next;
+      });
+      const nextPool = stateRef.current.allDialogsPool.map((row) =>
+        doesDialogMatchLead(row, updated) ? { ...row, ...buildDialogPatch(row) } : row,
+      );
+      setAllDialogsPool(nextPool);
+      setCounts(computeLocalCounts(nextPool, stateRef.current.sessionFilter, nextLeads));
+    }
     window.__CRM_BRIDGE__?.onLeadUpdated?.(updated);
     notifyToast("Сохранено", "ok");
   }, []);

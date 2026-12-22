@@ -4,7 +4,7 @@ import { CalendarDays, Clock, Copy, ExternalLink, MessageSquare, Plus, X } from 
 import { apiFetch, fetchLeadsApi, patchLeadApi } from "../api";
 import * as themeMod from "../theme";
 import type { LeadItem } from "../types";
-import { formatMoney, normalizeDialogStamp, safeHref } from "../utils/format";
+import { formatMoney, isLeadStatusClosed, normalizeDialogStamp, safeHref } from "../utils/format";
 
 type ExtLeadItem = LeadItem & {
   video_status?: string | null;
@@ -595,10 +595,7 @@ export function CalendarApp() {
   }, [filteredItems, focusData]);
 
   const silentLeads = useMemo(() => {
-    const isClosed = (l: ExtLeadItem) => {
-      const st = String(l.status || "").trim().toLowerCase();
-      return st === "won" || st === "lost";
-    };
+    const isClosed = (l: ExtLeadItem) => isLeadStatusClosed(l.status, l.airtable_status);
     const explicit = leads.filter((l) => {
       if (isClosed(l)) return false;
       if (l.video_status === "videos_silent_24h") return true;
@@ -615,10 +612,9 @@ export function CalendarApp() {
   const waitingVideosLeads = useMemo(
     () =>
       leads
-        .filter((l) => {
-          const st = String(l.status || "").trim().toLowerCase();
-          return l.video_status === "waiting_videos" && st !== "won" && st !== "lost";
-        })
+        .filter(
+          (l) => l.video_status === "waiting_videos" && !isLeadStatusClosed(l.status, l.airtable_status),
+        )
         .slice(0, 6),
     [leads],
   );

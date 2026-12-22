@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.db import (
     ROOT,
+    UNQUALIFIED_STATUS_ALIASES,
     as_dict,
     clean_tg_username_lookup,
     is_recipient_contacted_outreach,
@@ -49,8 +50,11 @@ INTERNAL_TEAM_USERNAMES = frozenset(
         "telegram",
     }
 )
-CLOSED_LEAD_STATUSES = frozenset({"won", "lost"})
-CLOSED_AIRTABLE_STATUSES = frozenset({"signed", "cancelled", "closed won", "closed lost"})
+CLOSED_LEAD_STATUSES = frozenset({"won", "lost"}) | UNQUALIFIED_STATUS_ALIASES
+CLOSED_AIRTABLE_STATUSES = (
+    frozenset({"signed", "cancelled", "canceled", "closed won", "closed lost"})
+    | UNQUALIFIED_STATUS_ALIASES
+)
 _BOT_USERNAME_SUFFIX_RE = re.compile(
     r"(?:_bot|(?:collega|crm|outreach|notify|alert|helper|support|shop|futurology|acc)bot)$",
     re.IGNORECASE,
@@ -329,6 +333,12 @@ def _check_lead_or_recipient_backing(
     if matched_leads:
         if any(is_closed_lead_status(r["status"], r["airtable_status"], won_only=True) for r in matched_leads):
             return False, "closed_won_client"
+        if any(
+            str(r["status"] or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+            or str(r["airtable_status"] or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+            for r in matched_leads
+        ):
+            return False, "closed_unqualified_lead"
         if all(is_closed_lead_status(r["status"], r["airtable_status"]) for r in matched_leads):
             return False, "closed_lost_lead"
         return True, "open_lead"
@@ -1346,14 +1356,18 @@ def send_lead_reply_notification(
                     row1.append({"text": "💬 Черновик 2 в чат", "url": chat_url_2})
                 row2: list[dict] = [
                     {"text": "✍️ Свой ответ", "callback_data": f"reply_dlg:{final_dialog_id}"},
+                    {"text": "🚫 Неквал", "callback_data": f"unqualify_dlg:{final_dialog_id}"},
                 ]
                 payload["reply_markup"] = {"inline_keyboard": [r for r in (row1, row2) if r]}
             else:
                 buttons: list[dict] = []
+                row2_unq: list[dict] = []
                 if final_dialog_id is not None:
                     buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_dlg:{final_dialog_id}"})
+                    row2_unq.append({"text": "🚫 Неквал", "callback_data": f"unqualify_dlg:{final_dialog_id}"})
                 elif final_lead_id is not None:
                     buttons.append({"text": "✍️ Ответить", "callback_data": f"reply_lead:{final_lead_id}"})
+                    row2_unq.append({"text": "🚫 Неквал", "callback_data": f"unqualify_lead:{final_lead_id}"})
                 if base_url.startswith("https://"):
                     buttons.append(
                         {
@@ -1361,8 +1375,9 @@ def send_lead_reply_notification(
                             "web_app": {"url": f"{base_url}/?tg_miniapp=1#inbox"},
                         }
                     )
-                if buttons:
-                    payload["reply_markup"] = {"inline_keyboard": [buttons]}
+                kb_rows = [r for r in (buttons, row2_unq) if r]
+                if kb_rows:
+                    payload["reply_markup"] = {"inline_keyboard": kb_rows}
 
             # HTTP call runs outside SQLite connection lock to avoid blocking DB readers/writers
             parsed = _post(SEND_URL.format(token=token), payload, opener)
@@ -1460,7 +1475,13 @@ def _store_active_reply_dialog(conn, dialog_id: int, chat_id: str | None = None)
     conn.commit()
 
 
-def apply_digest_callback(conn, data: str, chat_id: str | None = None) -> dict:
+def apply_digest_callback(
+    conn,
+    data: str,
+    chat_id: str | None = None,
+    *,
+    require_chat_auth: bool = False,
+) -> dict:
     # Не шлёт сообщение: ни оператору, ни лиду.
     raw = (data or "").strip()
     action, sep, rest = raw.partition(":")
@@ -1539,6 +1560,186 @@ def apply_digest_callback(conn, data: str, chat_id: str | None = None) -> dict:
             dialog_id = int(opened["id"])
         _store_active_reply_dialog(conn, dialog_id, chat_id=chat_id)
         return {"ok": True, "action": "reply_prompt", "dialog_id": dialog_id}
+    if action in ("unqualify_dlg", "unqualify_lead"):
+        _, expected_chat = resolve_colleague_bot_credentials(conn)
+        clean_expected = str(expected_chat or "").strip()
+        clean_got = str(chat_id or "").strip()
+        if require_chat_auth and not clean_expected:
+            return {"ok": False, "error": "unauthorized_chat", "action": action}
+        if clean_expected and (
+            (require_chat_auth and not clean_got)
+            or (clean_got and clean_got != clean_expected)
+        ):
+            return {"ok": False, "error": "unauthorized_chat", "action": action}
+    if action == "unqualify_dlg":
+        try:
+            dialog_id = int(rest)
+        except ValueError as exc:
+            raise ValueError("Неизвестное действие") from exc
+        dlg_row = conn.execute("SELECT * FROM dialogs WHERE id = ?", (dialog_id,)).fetchone()
+        if dlg_row is None:
+            raise LookupError("dialog")
+        from app.leads import create_lead, update_lead
+
+        dlg_dict = as_dict(dlg_row)
+        matched_rows: list = []
+        seen_lids: set[int] = set()
+        if _table_exists(conn, "leads"):
+            if dlg_dict.get("lead_id") is not None:
+                l0 = conn.execute(
+                    "SELECT id, status, airtable_status FROM leads WHERE id = ?",
+                    (int(dlg_dict["lead_id"]),),
+                ).fetchone()
+                if l0 is not None:
+                    matched_rows.append(l0)
+                    seen_lids.add(int(l0["id"]))
+            clauses: list[str] = []
+            params: list = []
+            if dlg_dict.get("peer_id") is not None:
+                clauses.append("telegram_user_id = ?")
+                params.append(int(dlg_dict["peer_id"]))
+            clean_u = clean_tg_username_lookup(dlg_dict.get("username"))
+            if clean_u:
+                clauses.append(f"(username IS NOT NULL AND {sql_norm_tg_username_expr('username')} = ?)")
+                params.append(clean_u)
+            p_digits = re.sub(r"\D", "", str(dlg_dict.get("phone") or ""))
+            if len(p_digits) >= 7:
+                sql_phone_expr = (
+                    "substr(replace(replace(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), -15)"
+                )
+                clauses.append(f"(phone IS NOT NULL AND {sql_phone_expr} = ?)")
+                params.append(p_digits[-15:])
+            if clauses:
+                for mr in conn.execute(
+                    f"SELECT id, status, airtable_status FROM leads WHERE {' OR '.join(clauses)} ORDER BY id",
+                    params,
+                ).fetchall():
+                    mlid = int(mr["id"])
+                    if mlid not in seen_lids:
+                        matched_rows.append(mr)
+                        seen_lids.add(mlid)
+
+        target_lead_id: int | None = None
+        if matched_rows:
+            target_lead_id = int(matched_rows[0]["id"])
+            if all(
+                is_closed_lead_status(mr["status"], mr["airtable_status"], won_only=True)
+                for mr in matched_rows
+            ):
+                return {
+                    "ok": True,
+                    "action": "unqualified_skipped_won",
+                    "dialog_id": dialog_id,
+                    "lead_id": target_lead_id,
+                    "status": str(matched_rows[0]["status"] or "won").strip().lower(),
+                }
+            for mr in matched_rows:
+                mlid = int(mr["id"])
+                cur_st = str(mr["status"] or "").strip().lower()
+                cur_at = str(mr["airtable_status"] or "").strip().lower()
+                if cur_st == "unqualified" and cur_at == "disqualified":
+                    continue
+                if is_closed_lead_status(cur_st, cur_at, won_only=True):
+                    continue
+                update_lead(conn, mlid, status="unqualified")
+            if dlg_dict.get("lead_id") != target_lead_id:
+                conn.execute(
+                    "UPDATE dialogs SET lead_id = ?, updated_at = ? WHERE id = ?",
+                    (target_lead_id, utc_now(), dialog_id),
+                )
+                conn.commit()
+        else:
+            inelig, inelig_reason = is_ineligible_reply_notify_peer(
+                conn,
+                peer_id=dlg_dict.get("peer_id"),
+                username=dlg_dict.get("username"),
+                phone=dlg_dict.get("phone"),
+                account_id=dlg_dict.get("account_id"),
+                is_bot=bool(dlg_dict.get("is_bot")),
+            )
+            if inelig:
+                return {
+                    "ok": True,
+                    "action": "unqualified_skipped_ineligible",
+                    "dialog_id": dialog_id,
+                    "lead_id": None,
+                    "reason": inelig_reason,
+                }
+            created = create_lead(
+                conn,
+                account_id=dlg_dict.get("account_id"),
+                telegram_user_id=dlg_dict.get("peer_id"),
+                username=dlg_dict.get("username"),
+                name=(
+                    str(dlg_dict.get("title") or "").strip()
+                    or str(dlg_dict.get("username") or "").strip()
+                    or f"Диалог #{dialog_id}"
+                ),
+                phone=dlg_dict.get("phone"),
+                status="unqualified",
+            )
+            target_lead_id = int(created["id"])
+            conn.execute(
+                "UPDATE dialogs SET lead_id = ?, updated_at = ? WHERE id = ?",
+                (target_lead_id, utc_now(), dialog_id),
+            )
+            conn.commit()
+
+        if _table_exists(conn, "notifications"):
+            try:
+                conn.execute(
+                    "UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE dialog_id = ? AND read_at IS NULL",
+                    (utc_now(), dialog_id),
+                )
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
+        return {
+            "ok": True,
+            "action": "unqualified",
+            "dialog_id": dialog_id,
+            "lead_id": target_lead_id,
+            "status": "unqualified",
+        }
+    if action == "unqualify_lead":
+        try:
+            lead_id = int(rest)
+        except ValueError as exc:
+            raise ValueError("Неизвестное действие") from exc
+        lrow = conn.execute(
+            "SELECT id, status, airtable_status FROM leads WHERE id = ?",
+            (lead_id,),
+        ).fetchone()
+        if lrow is None:
+            raise LookupError("lead")
+        cur_st = str(lrow["status"] or "").strip().lower()
+        cur_at = str(lrow["airtable_status"] or "").strip().lower()
+        if is_closed_lead_status(cur_st, cur_at, won_only=True):
+            return {
+                "ok": True,
+                "action": "unqualified_skipped_won",
+                "lead_id": lead_id,
+                "status": cur_st or "won",
+            }
+        if not (cur_st == "unqualified" and cur_at == "disqualified"):
+            from app.leads import update_lead
+
+            update_lead(conn, lead_id, status="unqualified")
+        if _table_exists(conn, "notifications"):
+            try:
+                conn.execute(
+                    "UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE lead_id = ? AND read_at IS NULL",
+                    (utc_now(), lead_id),
+                )
+                conn.commit()
+            except sqlite3.OperationalError:
+                pass
+        return {
+            "ok": True,
+            "action": "unqualified",
+            "lead_id": lead_id,
+            "status": "unqualified",
+        }
     raise ValueError("Неизвестное действие")
 
 
@@ -2123,12 +2324,18 @@ def send_sla_breach_alerts(
                         {"text": "💬 Черновик 2 в чат", "url": chat_url_2},
                     ]
                 )
-            keyboard_rows.append([{"text": "✍️ Быстрый ответ", "callback_data": f"reply_dlg:{did}"}])
+            keyboard_rows.append(
+                [
+                    {"text": "✍️ Быстрый ответ", "callback_data": f"reply_dlg:{did}"},
+                    {"text": "🚫 Неквал", "callback_data": f"unqualify_dlg:{did}"},
+                ]
+            )
         else:
             buttons: list[dict] = []
             if chat_url.startswith("https://"):
                 buttons.append({"text": "💬 Открыть чат в CRM", "url": chat_url})
             buttons.append({"text": "✍️ Быстрый ответ", "callback_data": f"reply_dlg:{did}"})
+            buttons.append({"text": "🚫 Неквал", "callback_data": f"unqualify_dlg:{did}"})
             keyboard_rows = [buttons]
 
         payload: dict = {

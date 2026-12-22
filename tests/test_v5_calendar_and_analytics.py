@@ -432,10 +432,11 @@ def test_analytics_five_charts_and_periods(tmp_path):
         assert summary["monthly_value"] == 4000  # active (2500) + won (1500)
 
         funnel = summary["funnel"]
-        assert len(funnel["stages"]) == 7
+        assert len(funnel["stages"]) == 8
         for st_key in ("new", "talking", "call_scheduled", "waiting", "on_hold", "won", "lost"):
             assert st_key in funnel["by_stage"]
             assert funnel["by_stage"][st_key]["count"] == 1
+        assert funnel["by_stage"]["unqualified"]["count"] == 0
 
         charts = summary["charts"]
         assert set(charts.keys()) == {
@@ -465,7 +466,7 @@ def test_analytics_five_charts_and_periods(tmp_path):
 
         # Chart 3: funnel_dropoff
         fd = charts["funnel_dropoff"]
-        assert len(fd) == 7
+        assert len(fd) == 8
         assert [s["key"] for s in fd] == [
             "new",
             "talking",
@@ -474,6 +475,7 @@ def test_analytics_five_charts_and_periods(tmp_path):
             "on_hold",
             "won",
             "lost",
+            "unqualified",
         ]
         for s in fd:
             assert {

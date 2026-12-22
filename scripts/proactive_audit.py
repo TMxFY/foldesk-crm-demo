@@ -1246,8 +1246,13 @@ _WAVE_C_NON_PRIVATE_PEER_TYPES: frozenset[str] = frozenset(
 _WAVE_C_HOT_INTENTS: frozenset[str] = frozenset(
     {"hot_positive", "pricing_question", "demo_request"}
 )
-_WAVE_C_CLOSED_LEAD_STATUSES: frozenset[str] = frozenset(
-    {"won", "lost", "dnc", "archived", "not_interested", "call_booked"}
+try:
+    from app.db import UNQUALIFIED_STATUS_ALIASES as _UNQUALIFIED_STATUS_ALIASES
+except ImportError:  # pragma: no cover
+    _UNQUALIFIED_STATUS_ALIASES = frozenset({"unqualified", "disqualified", "неквал"})
+_WAVE_C_CLOSED_LEAD_STATUSES: frozenset[str] = (
+    frozenset({"won", "lost", "dnc", "archived", "not_interested", "call_booked"})
+    | _UNQUALIFIED_STATUS_ALIASES
 )
 
 

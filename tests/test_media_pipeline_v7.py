@@ -454,8 +454,8 @@ def test_db_v7_migrations_idempotency_and_media_snippets_seed():
     assert macro["set_video_status"] == "videos_sent"
     assert macro["snooze_hours"] == 24
 
-    # AIRTABLE_PIPELINE_STAGES untouched
-    assert len(AIRTABLE_PIPELINE_STAGES) == 7
+    # AIRTABLE_PIPELINE_STAGES includes unqualified ("Неквал")
+    assert len(AIRTABLE_PIPELINE_STAGES) == 8
     assert [k for k, _, _, _ in AIRTABLE_PIPELINE_STAGES] == [
         "new",
         "talking",
@@ -464,6 +464,7 @@ def test_db_v7_migrations_idempotency_and_media_snippets_seed():
         "on_hold",
         "won",
         "lost",
+        "unqualified",
     ]
 
     # Re-running init_db with non-empty media_snippets must not overwrite or duplicate

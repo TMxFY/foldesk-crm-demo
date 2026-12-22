@@ -2177,6 +2177,131 @@ if (root / "app" / "outreach.py").is_file():
                 "Gate AF violation in app/accounts.py: probe_account must use _apply_frozen_spambot_probe_outcome"
             )
 
+# Gate AG: SSOT invariant — 'unqualified' ('Неквал') across closed sets, authz & aliases
+_db_ag = root / "app" / "db.py"
+if _db_ag.is_file():
+    _db_tree_ag = ast.parse(_db_ag.read_text(encoding="utf-8"), filename=str(_db_ag))
+    _unq_aliases_ag = set()
+    for _n_ag in _db_tree_ag.body:
+        if isinstance(_n_ag, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "UNQUALIFIED_STATUS_ALIASES" for t in _n_ag.targets
+        ):
+            _unq_aliases_ag = {
+                c.value for c in ast.walk(_n_ag.value)
+                if isinstance(c, ast.Constant) and isinstance(c.value, str)
+            }
+            break
+    for _req_alias_ag in (
+        "unqualified",
+        "disqualified",
+        "неквал",
+        "неквалифицирован",
+        "неквалифицированный",
+        "нецелевой",
+        "not qualified",
+        "not_qualified",
+        "dq",
+        "junk",
+        "spam",
+    ):
+        if _req_alias_ag not in _unq_aliases_ag:
+            errors.append(
+                f"Gate AG violation in app/db.py: UNQUALIFIED_STATUS_ALIASES missing {_req_alias_ag!r}"
+            )
+
+for _rel_ag, _sym_ag in (
+    ("app/digest.py", "CLOSED_LEAD_STATUSES"),
+    ("app/digest.py", "CLOSED_AIRTABLE_STATUSES"),
+    ("app/db.py", "CLOSED_WAITING_STATUSES"),
+    ("app/ai_inbox.py", "GHOSTING_EXCLUDED_STAGES"),
+):
+    _f_ag = root / _rel_ag
+    if not _f_ag.is_file():
+        continue
+    _src_ag = _f_ag.read_text(encoding="utf-8")
+    _tree_ag = ast.parse(_src_ag, filename=str(_f_ag))
+    _found_ag = False
+    _has_unq_ag = False
+    for _n_ag in _tree_ag.body:
+        _tgt_ag = None
+        if isinstance(_n_ag, ast.Assign):
+            _tgt_ag = next((t.id for t in _n_ag.targets if isinstance(t, ast.Name) and t.id == _sym_ag), None)
+        elif isinstance(_n_ag, ast.AnnAssign) and isinstance(_n_ag.target, ast.Name) and _n_ag.target.id == _sym_ag:
+            _tgt_ag = _n_ag.target.id
+        if _tgt_ag == _sym_ag:
+            _found_ag = True
+            _lits_ag = {
+                c.value for c in ast.walk(_n_ag.value)
+                if isinstance(c, ast.Constant) and isinstance(c.value, str)
+            } if _n_ag.value is not None else set()
+            _names_ag = {
+                c.id for c in ast.walk(_n_ag.value)
+                if isinstance(c, ast.Name)
+            } if _n_ag.value is not None else set()
+            _has_unq_ag = ("unqualified" in _lits_ag) or ("UNQUALIFIED_STATUS_ALIASES" in _names_ag)
+            break
+    if not _found_ag or not _has_unq_ag:
+        errors.append(
+            f"Gate AG violation in {_rel_ag}: {_sym_ag} must include 'unqualified' or UNQUALIFIED_STATUS_ALIASES"
+        )
+
+_dig_ag = root / "app" / "digest.py"
+if _dig_ag.is_file():
+    _dig_src_ag = _dig_ag.read_text(encoding="utf-8")
+    _dig_tree_ag = ast.parse(_dig_src_ag, filename=str(_dig_ag))
+    _cb_fn_ag = next(
+        (n for n in _dig_tree_ag.body if isinstance(n, ast.FunctionDef) and n.name == "apply_digest_callback"),
+        None,
+    )
+    if _cb_fn_ag is None:
+        errors.append("Gate AG violation in app/digest.py: apply_digest_callback missing")
+    else:
+        _cb_names_ag = {n.id for n in ast.walk(_cb_fn_ag) if isinstance(n, ast.Name)}
+        _cb_strs_ag = {
+            n.value for n in ast.walk(_cb_fn_ag)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        }
+        _cb_kws_ag = {kw.arg for n in ast.walk(_cb_fn_ag) if isinstance(n, ast.Call) for kw in n.keywords}
+        _cb_args_ag = {a.arg for a in (_cb_fn_ag.args.args + _cb_fn_ag.args.kwonlyargs)}
+        if "require_chat_auth" not in _cb_args_ag or "unauthorized_chat" not in _cb_strs_ag:
+            errors.append(
+                "Gate AG violation in app/digest.py: apply_digest_callback must enforce require_chat_auth and return 'unauthorized_chat'"
+            )
+        if "won_only" not in _cb_kws_ag or "unqualified_skipped_won" not in _cb_strs_ag:
+            errors.append(
+                "Gate AG violation in app/digest.py: apply_digest_callback must protect won leads (won_only=True, 'unqualified_skipped_won')"
+            )
+
+_main_ag = root / "app" / "main.py"
+if _main_ag.is_file():
+    _main_src_ag = _main_ag.read_text(encoding="utf-8")
+    if "apply_digest_callback" in _main_src_ag and "require_chat_auth=True" not in _main_src_ag:
+        errors.append(
+            "Gate AG violation in app/main.py: webhook must call apply_digest_callback with require_chat_auth=True"
+        )
+
+_fa_ag = root / "app" / "funnel_analytics.py"
+if _fa_ag.is_file():
+    _fa_src_ag = _fa_ag.read_text(encoding="utf-8")
+    if _fa_src_ag.count("lead_airtable_status") < 5:
+        errors.append(
+            "Gate AG violation in app/funnel_analytics.py: must select and check lead_airtable_status in all funnel/AB/RP100 paths"
+        )
+
+_fmt_ts_ag = root / "frontend" / "src" / "utils" / "format.ts"
+if _fmt_ts_ag.is_file():
+    _fmt_src_ag = _fmt_ts_ag.read_text(encoding="utf-8")
+    _m_ag = re.search(r"export const CLOSED_DEAL_STATUSES\s*=\s*new Set\(\[(.*?)\]\)", _fmt_src_ag, re.DOTALL)
+    if (
+        not _m_ag
+        or '"unqualified"' not in _m_ag.group(1)
+        or '"disqualified"' not in _m_ag.group(1)
+        or '"неквал"' not in _m_ag.group(1)
+    ):
+        errors.append(
+            "Gate AG violation in frontend/src/utils/format.ts: CLOSED_DEAL_STATUSES must include \"unqualified\", \"disqualified\", \"неквал\""
+        )
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)

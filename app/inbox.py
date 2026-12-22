@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover
 from app.db import (
     INBOX_MEDIA_DIR,
     PERSONAL_HYGIENE_ERRORS,
+    UNQUALIFIED_STATUS_ALIASES,
     _ensure_column,
     as_dict,
     clean_tg_username,
@@ -1043,6 +1044,12 @@ def stop_outreach_on_reply(
     if matched_lead_ids:
         if preview and _FAKE_VACANCY_BAIT_RE.search(str(preview)):
             ph_bait = ",".join("?" for _ in matched_lead_ids)
+            bait_status_excl = frozenset({"won", "on_hold", "call_scheduled"}) | UNQUALIFIED_STATUS_ALIASES
+            bait_at_excl = (
+                frozenset({"signed", "on hold", "call scheduled"}) | UNQUALIFIED_STATUS_ALIASES
+            )
+            bait_status_sql = ", ".join(f"'{s}'" for s in sorted(bait_status_excl))
+            bait_at_sql = ", ".join(f"'{s}'" for s in sorted(bait_at_excl))
             conn.execute(
                 f"""
                 UPDATE leads
@@ -1051,17 +1058,16 @@ def stop_outreach_on_reply(
                     next_step = 'Авто-карантин Sniper ICP: фейк-вакансия / спам-приманка в ответе',
                     updated_at = ?
                 WHERE id IN ({ph_bait})
-                  AND lower(coalesce(status, '')) NOT IN ('won', 'on_hold', 'call_scheduled')
-                  AND lower(coalesce(airtable_status, '')) NOT IN ('signed', 'on hold', 'call scheduled')
+                  AND lower(coalesce(status, '')) NOT IN ({bait_status_sql})
+                  AND lower(coalesce(airtable_status, '')) NOT IN ({bait_at_sql})
                 """,
                 [now, *sorted(matched_lead_ids)],
             )
             for lid in matched_lead_ids:
                 if (
-                    str(prev_lead_statuses.get(lid) or "").lower()
-                    not in ("won", "on_hold", "call_scheduled")
-                    and str(prev_lead_airtable_statuses.get(lid) or "").lower()
-                    not in ("signed", "on hold", "call scheduled")
+                    str(prev_lead_statuses.get(lid) or "").strip().lower() not in bait_status_excl
+                    and str(prev_lead_airtable_statuses.get(lid) or "").strip().lower()
+                    not in bait_at_excl
                 ):
                     prev_lead_statuses[lid] = "lost"
                     prev_lead_airtable_statuses[lid] = "Cancelled"
@@ -1099,7 +1105,14 @@ def stop_outreach_on_reply(
 
         backfill_dlg_id = int(dlg_row["id"]) if dlg_row is not None else None
         ph = ",".join("?" for _ in matched_lead_ids)
-        open_at_guard = "lower(coalesce(airtable_status, '')) NOT IN ('signed', 'cancelled', 'closed won', 'closed lost')"
+        open_at_excl = (
+            frozenset({"signed", "cancelled", "canceled", "closed won", "closed lost"})
+            | UNQUALIFIED_STATUS_ALIASES
+        )
+        open_at_sql = ", ".join(f"'{s}'" for s in sorted(open_at_excl))
+        open_at_guard = f"lower(coalesce(airtable_status, '')) NOT IN ({open_at_sql})"
+        open_st_excl = frozenset({"won", "lost"}) | UNQUALIFIED_STATUS_ALIASES
+        open_st_sql = ", ".join(f"'{s}'" for s in sorted(open_st_excl))
         conn.execute(
             f"""
             UPDATE leads
@@ -1108,7 +1121,7 @@ def stop_outreach_on_reply(
                 next_step = CASE
                     WHEN status IN ('new', 'waiting') AND {open_at_guard}
                     THEN 'Клиент ответил — цепочка остановлена, ответьте вручную'
-                    WHEN status NOT IN ('won', 'lost') AND {open_at_guard}
+                    WHEN lower(coalesce(status, '')) NOT IN ({open_st_sql}) AND {open_at_guard}
                     THEN COALESCE(next_step, 'Клиент ответил — цепочка остановлена, ответьте вручную')
                     ELSE next_step
                 END,
@@ -1203,6 +1216,12 @@ def stop_outreach_on_reply(
         )
         for lid in matched_lead_ids
     )
+    has_unqualified_lead = any(
+        str(prev_lead_statuses.get(lid) or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+        or str(prev_lead_airtable_statuses.get(lid) or "").strip().lower()
+        in UNQUALIFIED_STATUS_ALIASES
+        for lid in matched_lead_ids
+    )
     has_open_lead = any(
         not is_closed_lead_status(
             prev_lead_statuses.get(lid), prev_lead_airtable_statuses.get(lid)
@@ -1215,7 +1234,7 @@ def stop_outreach_on_reply(
         )
         for lid in matched_lead_ids
     )
-    base_notify_trigger = (not has_won_lead and not all_matched_closed) and (
+    base_notify_trigger = (not has_won_lead and not has_unqualified_lead and not all_matched_closed) and (
         stopped_count > 0
         or any_lead_status_moved
         or (
@@ -2236,7 +2255,48 @@ def apply_incoming(conn, account_id: int, message: dict, opener=None) -> dict:
                     is_bot=row_is_bot,
                 )
                 cancelled_cnt = int(snooze_res.get("cancelled_count") or 0)
-                if not inelig_peer and (row["lead_id"] is not None or cancelled_cnt > 0):
+                lead_is_closed = False
+                matched_lrows = []
+                l_clauses: list[str] = []
+                l_params: list = []
+                if row["lead_id"] is not None:
+                    l_clauses.append("id = ?")
+                    l_params.append(int(row["lead_id"]))
+                if row["peer_id"] is not None:
+                    l_clauses.append("telegram_user_id = ?")
+                    l_params.append(int(row["peer_id"]))
+                clean_u_in = clean_tg_username_lookup(row["username"])
+                if clean_u_in:
+                    l_clauses.append(
+                        f"(username IS NOT NULL AND {sql_norm_tg_username_expr('username')} = ?)"
+                    )
+                    l_params.append(clean_u_in)
+                p_digits_in = re.sub(r"\D", "", str(row["phone"] or ""))
+                if len(p_digits_in) >= 7:
+                    sql_phone_expr_in = (
+                        "substr(replace(replace(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), -15)"
+                    )
+                    l_clauses.append(f"(phone IS NOT NULL AND {sql_phone_expr_in} = ?)")
+                    l_params.append(p_digits_in[-15:])
+                if l_clauses:
+                    matched_lrows = conn.execute(
+                        f"SELECT id, status, airtable_status FROM leads WHERE {' OR '.join(l_clauses)}",
+                        l_params,
+                    ).fetchall()
+                if matched_lrows:
+                    has_unq_dup = any(
+                        str(lr["status"] or "").strip().lower() in UNQUALIFIED_STATUS_ALIASES
+                        or str(lr["airtable_status"] or "").strip().lower()
+                        in UNQUALIFIED_STATUS_ALIASES
+                        for lr in matched_lrows
+                    )
+                    all_closed_dup = all(
+                        is_closed_lead_status(lr["status"], lr["airtable_status"])
+                        for lr in matched_lrows
+                    )
+                    if has_unq_dup or all_closed_dup:
+                        lead_is_closed = True
+                if not inelig_peer and not lead_is_closed and (row["lead_id"] is not None or cancelled_cnt > 0):
                     chat_label = (row["title"] or row["username"] or f"Диалог #{row['id']}").strip()
                     notif_kind = "urgent_reply" if cancelled_cnt > 0 else "reply"
                     notif_title = (
@@ -2748,7 +2808,12 @@ _INBOX_SELECT_SQL = """
             (SELECT l.status FROM leads l WHERE l.id = d.lead_id LIMIT 1),
             (SELECT l.status FROM leads l WHERE l.telegram_user_id = d.peer_id AND (l.account_id = d.account_id OR l.account_id IS NULL) ORDER BY l.account_id DESC, l.id LIMIT 1),
             (SELECT l.status FROM leads l WHERE l.telegram_user_id = d.peer_id ORDER BY l.id LIMIT 1)
-        ) AS lead_status
+        ) AS lead_status,
+        COALESCE(
+            (SELECT l.airtable_status FROM leads l WHERE l.id = d.lead_id LIMIT 1),
+            (SELECT l.airtable_status FROM leads l WHERE l.telegram_user_id = d.peer_id AND (l.account_id = d.account_id OR l.account_id IS NULL) ORDER BY l.account_id DESC, l.id LIMIT 1),
+            (SELECT l.airtable_status FROM leads l WHERE l.telegram_user_id = d.peer_id ORDER BY l.id LIMIT 1)
+        ) AS lead_airtable_status
     FROM dialogs d
     JOIN accounts a ON a.id = d.account_id
 """
@@ -2834,10 +2899,12 @@ def _resolve_missing_lead_status_by_phone(conn, dialogs: list[dict]) -> None:
         )[0]
         if not d.get("lead_status") and best.get("status"):
             d["lead_status"] = best["status"]
+        if not d.get("lead_airtable_status") and best.get("airtable_status"):
+            d["lead_airtable_status"] = best["airtable_status"]
         if not d.get("lead_id") and best.get("id"):
             d["lead_id"] = best["id"]
         d["is_waiting_our_answer"] = is_waiting_our_answer(
-            d.get("last_from_peer"), d.get("lead_status")
+            d.get("last_from_peer"), d.get("lead_status"), d.get("lead_airtable_status")
         )
 
 
@@ -3342,7 +3409,9 @@ def compute_inbox_counts(dialogs: list[dict], *, include_ai_counts: bool = False
         "waiting": sum(
             1
             for d in dialogs
-            if is_waiting_our_answer(d.get("last_from_peer"), d.get("lead_status"))
+            if is_waiting_our_answer(
+                d.get("last_from_peer"), d.get("lead_status"), d.get("lead_airtable_status")
+            )
         ),
         "our_turn": sum(1 for d in dialogs if int(d.get("last_from_peer") or 0) == 0),
         "unread": sum(1 for d in dialogs if int(d.get("unread_count") or 0) > 0),
@@ -3385,7 +3454,7 @@ def get_inbox_counts(
 
 def _matches_chips(row: dict, chips: set[str]) -> bool:
     if "waiting" in chips and not is_waiting_our_answer(
-        row.get("last_from_peer"), row.get("lead_status")
+        row.get("last_from_peer"), row.get("lead_status"), row.get("lead_airtable_status")
     ):
         return False
     if "our_turn" in chips and int(row.get("last_from_peer") or 0) != 0:
