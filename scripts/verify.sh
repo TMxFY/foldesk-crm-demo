@@ -2013,6 +2013,67 @@ if _qa_json_ad.is_file():
     elif _qa_items_ad is not None:
         errors.append("Gate AD violation in app/softugc_qa_dataset.json: root must be a JSON array")
 
+# Gate AE: @SpamBot anti-loop ratchet (AST-verified constants, no automated sends from frozen accounts, persistent backoff)
+if (root / "app" / "outreach.py").is_file():
+    _outreach_src_ae = (root / "app" / "outreach.py").read_text(encoding="utf-8")
+    _outreach_tree_ae = ast.parse(_outreach_src_ae)
+    _consts_ae = {}
+    for _node_ae in _outreach_tree_ae.body:
+        if isinstance(_node_ae, ast.Assign) and len(_node_ae.targets) == 1 and isinstance(_node_ae.targets[0], ast.Name):
+            if isinstance(_node_ae.value, ast.Constant) and isinstance(_node_ae.value.value, (int, float)):
+                _consts_ae[_node_ae.targets[0].id] = float(_node_ae.value.value)
+        elif isinstance(_node_ae, ast.AnnAssign) and isinstance(_node_ae.target, ast.Name):
+            if isinstance(_node_ae.value, ast.Constant) and isinstance(_node_ae.value.value, (int, float)):
+                _consts_ae[_node_ae.target.id] = float(_node_ae.value.value)
+    for _cname_ae, _cmin_ae in (
+        ("_SPAMBOT_PROBE_COOLDOWN_SEC", 900.0),
+        ("_SPAMBOT_EXPIRED_RETRY_SEC", 900.0),
+        ("_SPAMBOT_UNKNOWN_COOLDOWN_SEC", 1800.0),
+        ("_SPAMBOT_WARM_RECHECK_SEC", 21600.0),
+    ):
+        if _consts_ae.get(_cname_ae, 0.0) < _cmin_ae:
+            errors.append(
+                f"Gate AE violation in app/outreach.py: {_cname_ae} must be >= {_cmin_ae}"
+            )
+    _run_batch_fn_ae = next(
+        (n for n in _outreach_tree_ae.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_campaign_batch"),
+        None,
+    )
+    if _run_batch_fn_ae is None:
+        errors.append("Gate AE violation in app/outreach.py: run_campaign_batch not found")
+    else:
+        for _sub_ae in ast.walk(_run_batch_fn_ae):
+            if isinstance(_sub_ae, ast.Call) and isinstance(_sub_ae.func, ast.Name):
+                if _sub_ae.func.id in ("_reserve_account_send_slot", "is_account_eligible_for_outreach"):
+                    for _kw_ae in _sub_ae.keywords:
+                        if _kw_ae.arg == "allow_spambot_warm" and _sub_ae.func.id == "_reserve_account_send_slot":
+                            if not (isinstance(_kw_ae.value, ast.Constant) and _kw_ae.value.value is False):
+                                errors.append(
+                                    "Gate AE violation in app/outreach.py: _reserve_account_send_slot must pass allow_spambot_warm=False"
+                                )
+        _rb_src_ae = ast.get_source_segment(_outreach_src_ae, _run_batch_fn_ae) or ""
+        if "acc_cd_until is not None and not is_spambot_warm_only" in _rb_src_ae:
+            errors.append(
+                "Gate AE violation in app/outreach.py: frozen @SpamBot accounts must stay disabled during automated outreach"
+            )
+        if "not st.get(\"spambot_warm_only\")" not in _rb_src_ae:
+            errors.append(
+                "Gate AE violation in app/outreach.py: run_campaign_batch must filter out spambot_warm_only for all steps"
+            )
+        for _req_ae in ("_should_probe_frozen_spambot", "set_spambot_last_probe_ts", "set_spambot_probe_backoff_until"):
+            if _req_ae not in _outreach_src_ae:
+                errors.append(f"Gate AE violation in app/outreach.py: missing {_req_ae}")
+    if (root / "app" / "accounts.py").is_file():
+        _acc_src_ae = (root / "app" / "accounts.py").read_text(encoding="utf-8")
+        if "clear_spambot_last_probe_ts" in _acc_src_ae:
+            errors.append(
+                "Gate AE violation in app/accounts.py: probe_account must not unconditionally clear_spambot_last_probe_ts"
+            )
+        if "_apply_frozen_spambot_probe_outcome" not in _acc_src_ae:
+            errors.append(
+                "Gate AE violation in app/accounts.py: probe_account must use _apply_frozen_spambot_probe_outcome"
+            )
+
 if errors:
     for err in errors:
         print("FAIL:", err, file=sys.stderr)
