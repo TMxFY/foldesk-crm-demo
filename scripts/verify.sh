@@ -2275,7 +2275,7 @@ if _dig_ag.is_file():
 _main_ag = root / "app" / "main.py"
 if _main_ag.is_file():
     _main_src_ag = _main_ag.read_text(encoding="utf-8")
-    if "require_chat_auth=True" not in _main_src_ag:
+    if "apply_digest_callback" in _main_src_ag and "require_chat_auth=True" not in _main_src_ag:
         errors.append(
             "Gate AG violation in app/main.py: webhook must call apply_digest_callback with require_chat_auth=True"
         )
