@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Archive,
@@ -46,9 +46,12 @@ import {
   resolveDialogAvatarSrc,
   resolveSenderAccountMeta,
 } from "../utils/format";
-
-const DIALOG_ROW_HEIGHT_EST = 82;
-const DIALOG_OVERSCAN = 12;
+import {
+  computeVirtualWindow,
+  DEFAULT_DIALOG_ROW_HEIGHT,
+  DIALOG_OVERSCAN,
+  DIALOG_WINDOW_THRESHOLD,
+} from "../utils/virtualList";
 
 const DIALOG_AVATAR_PALETTE = [
   "#2D323E",
@@ -474,10 +477,14 @@ export function DialogListPane({
   const peekMessagesRef = useRef<HTMLDivElement | null>(null);
   const peekSeqRef = useRef<number>(0);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const dialogListRef = useRef<HTMLUListElement | null>(null);
+  const measuredHeightsRef = useRef<Map<number, number>>(new Map());
+  const prevFilterResetKeyRef = useRef<string | null>(null);
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const rafScrollRef = useRef<number | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(640);
+  const [measureEpoch, setMeasureEpoch] = useState(0);
 
   const accountsById = useMemo(() => {
     const map = new Map<number, AccountItem>();
@@ -803,8 +810,12 @@ export function DialogListPane({
 
   const visibleFilteredDialogs = useMemo(() => {
     const extDialogs = dialogs as ExtDialogItem[];
+    const seenIds = new Set<number>();
     const list = extDialogs.filter((rawDlg) => {
-      const patch = localChatPatches[Number(rawDlg.id)];
+      const dlgId = Number(rawDlg?.id);
+      if (!Number.isFinite(dlgId) || seenIds.has(dlgId)) return false;
+      seenIds.add(dlgId);
+      const patch = localChatPatches[dlgId];
       const isArchived = patch?.archived ?? Boolean(rawDlg.archived);
       if (isArchived && !showArchived) return false;
 
@@ -898,6 +909,107 @@ export function DialogListPane({
         : "empty"
       : inboxViewState;
 
+  const visibleDialogIds = useMemo(
+    () => visibleFilteredDialogs.map((d) => Number(d.id)),
+    [visibleFilteredDialogs],
+  );
+
+  const virtualWindow = useMemo(
+    () =>
+      computeVirtualWindow({
+        ids: visibleDialogIds,
+        measuredHeights: measuredHeightsRef.current,
+        scrollTop,
+        viewportHeight: viewportH,
+        overscan: DIALOG_OVERSCAN,
+        defaultHeight: DEFAULT_DIALOG_ROW_HEIGHT,
+        threshold: DIALOG_WINDOW_THRESHOLD,
+      }),
+    [visibleDialogIds, scrollTop, viewportH, measureEpoch],
+  );
+
+  const renderedDialogs = useMemo(
+    () =>
+      virtualWindow.useWindowing
+        ? visibleFilteredDialogs.slice(virtualWindow.winStart, virtualWindow.winEnd)
+        : visibleFilteredDialogs,
+    [visibleFilteredDialogs, virtualWindow.useWindowing, virtualWindow.winStart, virtualWindow.winEnd],
+  );
+
+  useLayoutEffect(() => {
+    if (!virtualWindow.useWindowing || effectiveViewState !== "filled") return;
+    const ul = dialogListRef.current;
+    if (!ul) return;
+    const map = measuredHeightsRef.current;
+    let changed = false;
+    let deltaAbove = 0;
+    const children = ul.children;
+    for (let i = 0; i < children.length; i += 1) {
+      const el = children[i] as HTMLElement;
+      const rawId = el.dataset.dialogId;
+      const rawIdx = el.dataset.rowIndex;
+      if (!rawId || !rawIdx) continue;
+      const id = Number(rawId);
+      const rowIdx = Number(rawIdx);
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (!Number.isFinite(h) || h < 24) continue;
+      const prev = map.get(id) ?? DEFAULT_DIALOG_ROW_HEIGHT;
+      if (Math.abs(h - prev) >= 1) {
+        map.set(id, h);
+        changed = true;
+        if (rowIdx < virtualWindow.firstVisibleIdx) {
+          deltaAbove += h - prev;
+        }
+      }
+    }
+    if (changed) {
+      if (deltaAbove !== 0 && listScrollRef.current && listScrollRef.current.scrollTop > 0) {
+        const nextTop = Math.max(0, listScrollRef.current.scrollTop + deltaAbove);
+        listScrollRef.current.scrollTop = nextTop;
+        setScrollTop(nextTop);
+      }
+      setMeasureEpoch((e) => e + 1);
+    }
+  }, [
+    virtualWindow.useWindowing,
+    virtualWindow.winStart,
+    virtualWindow.winEnd,
+    virtualWindow.firstVisibleIdx,
+    effectiveViewState,
+    visibleDialogIds,
+    viewportH,
+  ]);
+
+  const filterResetKey = [
+    activeTab,
+    activeQueue,
+    selectedFolderId ?? "",
+    sessionFilter,
+    inboxMode,
+    showArchived ? "1" : "0",
+    includeReadWaiting ? "1" : "0",
+    activeChips.join(","),
+    query.trim(),
+    searchMode,
+  ].join("|");
+
+  useEffect(() => {
+    if (prevFilterResetKeyRef.current === null) {
+      prevFilterResetKeyRef.current = filterResetKey;
+      return;
+    }
+    if (prevFilterResetKeyRef.current === filterResetKey) return;
+    prevFilterResetKeyRef.current = filterResetKey;
+    if (rafScrollRef.current != null) {
+      window.cancelAnimationFrame(rafScrollRef.current);
+      rafScrollRef.current = null;
+    }
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollTop = 0;
+    }
+    setScrollTop(0);
+  }, [filterResetKey]);
+
   useEffect(() => {
     const el = listScrollRef.current;
     if (!el) return;
@@ -906,7 +1018,7 @@ export function DialogListPane({
       el.scrollTop = maxScrollPx;
       setScrollTop(maxScrollPx);
     }
-  }, [visibleFilteredDialogs.length, viewportH]);
+  }, [visibleFilteredDialogs.length, viewportH, measureEpoch]);
 
   const handleTabClick = (tab: ListTabKey) => {
     setActiveTab(tab);
@@ -1624,40 +1736,24 @@ export function DialogListPane({
           {inboxError}
         </p>
 
-        {(() => {
-          const totalRows = visibleFilteredDialogs.length;
-          const useWindowing = totalRows > 40;
-          const maxScrollPx = Math.max(0, totalRows * DIALOG_ROW_HEIGHT_EST - Math.max(320, viewportH));
-          const effScrollTop = Math.min(scrollTop, maxScrollPx);
-          const winStart = useWindowing
-            ? Math.max(0, Math.floor(effScrollTop / DIALOG_ROW_HEIGHT_EST) - DIALOG_OVERSCAN)
-            : 0;
-          const winEnd = useWindowing
-            ? Math.min(
-                totalRows,
-                Math.ceil((effScrollTop + Math.max(320, viewportH)) / DIALOG_ROW_HEIGHT_EST) + DIALOG_OVERSCAN,
-              )
-            : totalRows;
-          const padTopPx = useWindowing ? winStart * DIALOG_ROW_HEIGHT_EST : 0;
-          const padBottomPx = useWindowing ? Math.max(0, (totalRows - winEnd) * DIALOG_ROW_HEIGHT_EST) : 0;
-          const renderedDialogs = useWindowing
-            ? visibleFilteredDialogs.slice(winStart, winEnd)
-            : visibleFilteredDialogs;
-
-          return (
         <ul
+          ref={dialogListRef}
           data-when="filled"
           id="dialog-results"
           className="dialog-list"
           hidden={effectiveViewState !== "filled"}
           style={
-            useWindowing
-              ? { paddingTop: `${padTopPx}px`, paddingBottom: `${padBottomPx}px` }
+            virtualWindow.useWindowing
+              ? {
+                  paddingTop: `${virtualWindow.padTopPx}px`,
+                  paddingBottom: `${virtualWindow.padBottomPx}px`,
+                }
               : undefined
           }
         >
-          {renderedDialogs.map((dialog) => {
+          {renderedDialogs.map((dialog, idx) => {
             const dlgId = Number(dialog.id);
+            const rowIndex = virtualWindow.winStart + idx;
             const patch = localChatPatches[dlgId];
             const name = dialog.name || dialog.title || "Без имени";
             const ownerAcc = accountsById.get(Number(dialog.account_id)) || null;
@@ -1698,10 +1794,19 @@ export function DialogListPane({
               formatBubbleTime(dialog.last_message_at) || formatShortTime(dialog.last_message_at);
 
             return (
-              <li key={dialog.id} className="dialog-row-deferred dialog-item-wrap">
+              <li
+                key={dialog.id}
+                data-dialog-id={dlgId}
+                data-row-index={rowIndex}
+                className={
+                  virtualWindow.useWindowing
+                    ? "dialog-item-wrap"
+                    : "dialog-row-deferred dialog-item-wrap"
+                }
+              >
                 <button
                   type="button"
-                  className={`dialog chat-row dialog-row-deferred${isSelected ? " selected" : ""}`}
+                  className={`dialog chat-row${isSelected ? " selected" : ""}`}
                   aria-current={isSelected ? "true" : "false"}
                   aria-label={unread ? `${name}, не прочитано, ${unread}` : `${name}, ${userHandle}`}
                   onClick={() => {
@@ -1928,8 +2033,6 @@ export function DialogListPane({
             );
           })}
         </ul>
-          );
-        })()}
       </div>
 
       {/* Right-click Dialog Context Menu */}

@@ -790,7 +790,14 @@ export function useInboxStore() {
       return next;
     });
     if (replaceList) {
-      const nextIds = sorted.map((d) => Number(d.id));
+      const seen = new Set<number>();
+      const nextIds: number[] = [];
+      for (const d of sorted) {
+        const id = Number(d.id);
+        if (!Number.isFinite(id) || seen.has(id)) continue;
+        seen.add(id);
+        nextIds.push(id);
+      }
       const curPinned = stateRef.current.pinnedDialogId;
       const isCoveredByPeer =
         curPinned != null &&

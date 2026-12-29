@@ -684,26 +684,40 @@ html[data-theme="light"] {
   font-weight: 600;
 }
 
-#inbox-v2-host #inbox-view {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-#inbox-v2-host #dialog-results,
+#inbox-v2-host #inbox-view,
 .chat-list-scroll {
   flex: 1 1 auto;
   min-height: 0;
   max-height: none;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 4px 0 12px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+}
+
+#inbox-v2-host #dialog-results,
+#inbox-v2-host #dialog-results.dialog-list {
+  flex: 0 0 auto;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  overflow: visible;
+  overflow-anchor: none;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+#inbox-v2-host #dialog-results[hidden] {
+  display: none !important;
 }
 
 /* Gate T required: scrollbar-color */
+#inbox-v2-host #inbox-view,
 #inbox-v2-host #dialog-results,
 #inbox-v2-host #messages,
 #inbox-v2-host .dossier-scroll,
@@ -717,15 +731,18 @@ html[data-theme="light"] {
 }
 
 @supports not (scrollbar-color: auto) {
+  #inbox-v2-host #inbox-view::-webkit-scrollbar,
   #inbox-v2-host #dialog-results::-webkit-scrollbar,
   #inbox-v2-host #messages::-webkit-scrollbar {
     width: 5px;
     height: 5px;
   }
+  #inbox-v2-host #inbox-view::-webkit-scrollbar-track,
   #inbox-v2-host #dialog-results::-webkit-scrollbar-track,
   #inbox-v2-host #messages::-webkit-scrollbar-track {
     background: transparent;
   }
+  #inbox-v2-host #inbox-view::-webkit-scrollbar-thumb,
   #inbox-v2-host #dialog-results::-webkit-scrollbar-thumb,
   #inbox-v2-host #messages::-webkit-scrollbar-thumb {
     background: rgba(130, 136, 150, 0.25);
