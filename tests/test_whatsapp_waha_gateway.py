@@ -163,7 +163,7 @@ def test_antiban_guards_block_us_cold_links_night_warmup_and_low_reply_ratio(tmp
                 (dlg_id, 200 + i, sent_iso, sent_iso, sent_iso),
             )
     conn.commit()
-    tripped, stats = check_wa_reply_ratio_breaker(conn, acc_id)
+    tripped, stats = check_wa_reply_ratio_breaker(conn, acc_id, now_dt=now_dt)
     assert tripped is True
     assert stats["cold_sent"] == 15 and stats["replied"] == 1
 
