@@ -266,11 +266,17 @@ def check_wa_reply_ratio_breaker(
     min_sends: int = 15,
     min_ratio: float = 0.10,
     window_days: int = 7,
+    now_dt: datetime | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Pause cold WA outreach when >=min_sends unique dialogs have <min_ratio reply rate."""
     if conn is None:
         return False, {"cold_sent": 0, "replied": 0, "reply_ratio": 1.0, "window_days": window_days}
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(window_days)))).isoformat()
+    ref_now = (
+        now_dt.astimezone(timezone.utc)
+        if now_dt is not None and now_dt.tzinfo is not None
+        else (now_dt.replace(tzinfo=timezone.utc) if now_dt is not None else datetime.now(timezone.utc))
+    )
+    cutoff = (ref_now - timedelta(days=max(1, int(window_days)))).isoformat()
     row = conn.execute(
         """
         SELECT
@@ -337,7 +343,7 @@ def evaluate_wa_cold_send_guard(
         return False, f"outside_local_window:{local_hour:02d}h"
     acc_id = acc.get("id")
     if conn is not None and acc_id is not None:
-        tripped, stats = check_wa_reply_ratio_breaker(conn, int(acc_id))
+        tripped, stats = check_wa_reply_ratio_breaker(conn, int(acc_id), now_dt=now_utc)
         if tripped:
             return False, f"reply_ratio_breaker:{stats['replied']}/{stats['cold_sent']}"
     return True, "ok"
